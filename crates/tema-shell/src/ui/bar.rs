@@ -12,6 +12,7 @@ use crate::{
     config::{BarConfig, BarModule, Rgba, ShellConfig},
     ipc::TemaState,
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
+    telemetry::{format_rate_bps, TelemetrySnapshot},
     ui::{
         anim::{lerp_rgba, AnimFloat, CubicBezier},
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
@@ -35,6 +36,7 @@ pub struct BarView {
     hovered: Option<HitId>,
     hover_anims: HashMap<HitId, AnimFloat>,
     hit_actions: HashMap<HitId, BarAction>,
+    stats: TelemetrySnapshot,
     last_layout: LayoutOutput,
 }
 
@@ -51,8 +53,14 @@ impl BarView {
             hovered: None,
             hover_anims: HashMap::new(),
             hit_actions: HashMap::new(),
+            stats: TelemetrySnapshot::default(),
             last_layout: LayoutOutput::default(),
         }
+    }
+
+    /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
+    pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
+        self.stats = snapshot;
     }
 
     /// Currently hovered hit target, if any.
@@ -338,15 +346,11 @@ impl BarView {
         *next_hit_id += 1;
         active_ids.insert(hit_id);
 
-        match module {
-            BarModule::Stats { .. } => {
-                self.hit_actions.insert(hit_id, BarAction::ToggleStats);
-            }
-            BarModule::ControlCenter => {
-                self.hit_actions
-                    .insert(hit_id, BarAction::ToggleControlCenter);
-            }
-            _ => {}
+        if contains_stats(module) {
+            self.hit_actions.insert(hit_id, BarAction::ToggleStats);
+        } else if matches!(module, BarModule::ControlCenter) {
+            self.hit_actions
+                .insert(hit_id, BarAction::ToggleControlCenter);
         }
 
         let hover_t = self
@@ -622,7 +626,7 @@ impl BarView {
                 )),
             },
             other => {
-                let (label, color, bold) = module_text_spec(other, config, tema);
+                let (label, color, bold) = module_text_spec(other, config, tema, &self.stats);
                 UiNode {
                     style: Style::default(),
                     background: UiBackground::None,
@@ -667,10 +671,48 @@ fn title_text_and_color(config: &ShellConfig, tema: &TemaState) -> (String, Rgba
     ("Desktop".to_string(), config.theme.muted)
 }
 
+fn contains_stats(module: &BarModule) -> bool {
+    match module {
+        BarModule::Stats { .. } => true,
+        BarModule::Pill { children, .. } => children.iter().any(contains_stats),
+        _ => false,
+    }
+}
+
+fn format_stats_text(
+    stats: &TelemetrySnapshot,
+    show_cpu: bool,
+    show_memory: bool,
+    show_temp: bool,
+    show_net: bool,
+) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if show_cpu {
+        parts.push(format!("{:.0}%", stats.cpu_pct));
+    }
+    if show_memory {
+        parts.push(format!("{:.0}%", stats.ram_pct));
+    }
+    if show_temp {
+        if let Some(t) = stats.temp_c {
+            parts.push(format!("{t:.0}°C"));
+        }
+    }
+    if show_net {
+        parts.push(format_rate_bps(stats.net_rx_bps.saturating_add(stats.net_tx_bps)));
+    }
+    if parts.is_empty() {
+        "Stats".to_string()
+    } else {
+        parts.join("  ")
+    }
+}
+
 fn module_text_spec(
     module: &BarModule,
     config: &ShellConfig,
     tema: &TemaState,
+    stats: &TelemetrySnapshot,
 ) -> (String, Rgba, bool) {
     match module {
         BarModule::Tray => ("Tray".to_string(), config.theme.text, false),
@@ -679,7 +721,11 @@ fn module_text_spec(
             (title, color, false)
         }
         BarModule::Media => ("Media".to_string(), config.theme.text, false),
-        BarModule::Stats { .. } => ("Stats".to_string(), config.theme.text, false),
+        BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => (
+            format_stats_text(stats, *show_cpu, *show_memory, *show_temp, *show_net),
+            config.theme.text,
+            false,
+        ),
         BarModule::Audio { .. } => ("Audio".to_string(), config.theme.text, false),
         BarModule::Battery { .. } => ("Battery".to_string(), config.theme.text, false),
         BarModule::Clock { format } => {
@@ -984,6 +1030,57 @@ mod tests {
                 let expected = text.shape_line(&rendered, &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bar_view_formats_live_stats_pill_according_to_flags() {
+        let snap = TelemetrySnapshot {
+            cpu_pct: 14.2,
+            ram_pct: 32.4,
+            temp_c: Some(47.4),
+            net_rx_bps: 1536,
+            net_tx_bps: 512,
+            ..Default::default()
+        };
+
+        assert_eq!(format_stats_text(&snap, true, true, true, true), "14%  32%  47°C  2.0 KB/s");
+        assert_eq!(format_stats_text(&snap, true, false, false, false), "14%");
+        assert_eq!(format_stats_text(&snap, false, false, false, false), "Stats");
+
+        let no_temp = TelemetrySnapshot { temp_c: None, ..snap.clone() };
+        assert_eq!(format_stats_text(&no_temp, true, true, true, true), "14%  32%  2.0 KB/s");
+        assert_eq!(format_stats_text(&no_temp, false, false, true, false), "Stats");
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: 1000,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: false,
+            }],
+        }];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.set_telemetry(snap);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 1);
+        assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleStats));
+
+        let expected = text.shape_line("14%  32%  47°C", &config.theme.font, 12.0, false, None);
+        match &out.draw_ops[1] {
+            DrawOp::Text { shaped, .. } => assert_eq!(shaped.width, expected.width),
             other => panic!("expected Text op, got {other:?}"),
         }
     }

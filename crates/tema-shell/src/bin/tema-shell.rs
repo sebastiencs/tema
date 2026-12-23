@@ -24,7 +24,11 @@ use tema_shell::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
     },
-    ui::{BarAction, BarView, PopupBackdrop, WallpaperRenderer},
+    telemetry::{ProcessSort, TelemetryCollector},
+    ui::{
+        BarAction, BarView, BentoMonitorView, MonitorAction, PopupBackdrop, WallpaperRenderer,
+        BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+    },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
@@ -178,6 +182,39 @@ fn bar_clock_format(config: &ShellConfig) -> &str {
     first.unwrap_or("%H:%M")
 }
 
+fn find_min_stats_interval(modules: &[BarModule]) -> Option<u32> {
+    let mut min_ms: Option<u32> = None;
+    for module in modules {
+        let candidate = match module {
+            BarModule::Stats { interval_ms, .. } => Some(*interval_ms),
+            BarModule::Pill { children, .. } => find_min_stats_interval(children),
+            _ => None,
+        };
+        if let Some(ms) = candidate {
+            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+    }
+    min_ms
+}
+
+fn stats_interval_ms(config: &ShellConfig) -> u64 {
+    let raw = [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .filter_map(|section| find_min_stats_interval(section))
+        .min()
+        .unwrap_or(1000);
+    u64::from(raw.clamp(250, 60_000))
+}
+
+fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
+    if deadline > now {
+        let nanos = deadline.saturating_duration_since(now).as_nanos();
+        ((nanos + 999_999) / 1_000_000) as u64
+    } else {
+        0
+    }
+}
+
 struct GpuState {
     _gbm: Rc<GbmAllocator>,
     wallpaper: WallpaperRenderer,
@@ -260,6 +297,21 @@ struct WallpaperSurface {
     swapchain_generation: u64,
 }
 
+struct MonitorSurface {
+    output_id: Option<u32>,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: BentoMonitorView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+}
+
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
     bar.targets.clear();
     bar.swapchain.clear(client);
@@ -276,6 +328,28 @@ fn cleanup_wallpaper(wp: &mut WallpaperSurface, client: &mut WaylandClient) {
         client.destroy_buffer(buf.buffer_id);
     }
     client.destroy_layer_surface(&wp.ids);
+}
+
+fn cleanup_monitor(monitor: &mut MonitorSurface, client: &mut WaylandClient) {
+    monitor.targets.clear();
+    monitor.swapchain.clear(client);
+    for buf in monitor.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&monitor.ids);
+}
+
+fn close_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut monitor) = monitor_popup.take() {
+        cleanup_monitor(&mut monitor, client);
+    }
+    backdrop.close(client);
+    collector.set_full_mode(false);
 }
 
 fn effective_scale(ids: &LayerSurfaceIds, scale_120: u32) -> f32 {
@@ -579,6 +653,174 @@ fn present_wallpaper(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_monitor(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    monitor: &mut MonitorSurface,
+    config: &ShellConfig,
+    collector: &TelemetryCollector,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&monitor.ids, monitor.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            monitor.ids.surface_id,
+            &mut monitor.swapchain,
+            &mut monitor.swapchain_generation,
+            &mut monitor.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = monitor.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        monitor.view.build_and_render(
+            config,
+            collector.snapshot(),
+            collector.process_sort(),
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = monitor.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &monitor.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        let buf = client
+            .ack_and_present_solid(
+                &monitor.ids,
+                serial,
+                logical_w,
+                logical_h,
+                monitor.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid monitor: {e}"))?;
+        monitor.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    config: &ShellConfig,
+    target_output: Option<(u32, Option<String>)>,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+) -> Result<(), String> {
+    if monitor_popup.is_some() || backdrop.is_open() {
+        close_monitor_popup(monitor_popup, backdrop, collector, client);
+        return Ok(());
+    }
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open monitor backdrop: {e}"))?;
+
+    let bar_cfg = config.bar_for_output(output_name.as_deref());
+    let margin_gap = 12_i32;
+    let bar_clearance = bar_cfg.height as i32 + margin_gap;
+    let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
+        BarPosition::Top => (Anchor::RIGHT | Anchor::TOP, bar_clearance, 0),
+        BarPosition::Bottom => (Anchor::RIGHT | Anchor::BOTTOM, 0, bar_clearance),
+    };
+
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-monitor",
+        BENTO_LOGICAL_W,
+        BENTO_LOGICAL_H,
+        anchor,
+        0,
+        zwlr_layer_surface_v1::KB_NONE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            backdrop.close(client);
+            return Err(format!("create_layer_surface monitor: {err}"));
+        }
+    };
+
+    client.set_layer_margins(ids.layer_surface_id, top_margin, margin_gap, bottom_margin, 0);
+
+    let now = Instant::now();
+    collector.set_full_mode(true);
+    collector.sample(now);
+    *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
+    let snap = collector.snapshot();
+    for bar in bars.iter_mut() {
+        bar.view.set_telemetry(snap.clone());
+    }
+    *bars_dirty = true;
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *monitor_popup = Some(MonitorSurface {
+        output_id,
+        ids,
+        configured: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view: BentoMonitorView::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+    });
+
+    log::info!(
+        "opened Bento system monitor on output={:?} ({:?}) {}x{}",
+        output_id,
+        output_name,
+        BENTO_LOGICAL_W,
+        BENTO_LOGICAL_H
+    );
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reload_config(
     config_path: &Path,
     config: &mut ShellConfig,
@@ -664,12 +906,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
     let mut tema_ipc = TemaIpcClient::connect_default();
-    let mut next_clock_tick = Instant::now()
-        + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+    let boot_now = Instant::now();
+    let mut next_clock_tick =
+        boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+    let mut collector = TelemetryCollector::new();
+    collector.sample(boot_now);
+    let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
 
     let mut wallpapers = Vec::new();
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
+    let mut monitor_popup: Option<MonitorSurface> = None;
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -686,7 +933,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             output.wl_output_id,
             output.name.as_deref(),
         )?);
-        bars.push(map_bar_for_output(&mut client, &config, output.wl_output_id, output.name)?);
+        let mut bar = map_bar_for_output(&mut client, &config, output.wl_output_id, output.name)?;
+        bar.view.set_telemetry(collector.snapshot().clone());
+        bars.push(bar);
     }
 
     'main_loop: while RUNNING.load(Ordering::SeqCst) {
@@ -714,16 +963,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         });
 
         let now = Instant::now();
-        let clock_timeout_ms = if next_clock_tick > now {
-            let nanos = next_clock_tick.saturating_duration_since(now).as_nanos();
-            ((nanos + 999_999) / 1_000_000) as u64
-        } else {
-            0
-        };
-        let timeout_ms = match tema_ipc.ms_until_reconnect(now) {
-            Some(reconnect_ms) => clock_timeout_ms.min(reconnect_ms),
-            None => clock_timeout_ms,
-        };
+        let clock_timeout_ms = ms_until_deadline(next_clock_tick, now);
+        let sample_timeout_ms = ms_until_deadline(next_sample_at, now);
+        let mut timeout_ms = clock_timeout_ms.min(sample_timeout_ms);
+        if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
+            timeout_ms = timeout_ms.min(reconnect_ms);
+        }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
         match poll(&mut pollfds, poll_timeout) {
@@ -752,6 +997,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
         }
+        if now >= next_sample_at {
+            collector.sample(now);
+            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+            let snap = collector.snapshot();
+            for bar in &mut bars {
+                bar.view.set_telemetry(snap.clone());
+            }
+            bars_dirty = true;
+            if let Some(monitor) = monitor_popup.as_mut() {
+                if let Some((w, h)) = monitor.configured {
+                    present_monitor(
+                        &mut client,
+                        gpu.as_mut(),
+                        monitor,
+                        &config,
+                        &collector,
+                        None,
+                        w,
+                        h,
+                    )?;
+                }
+            }
+        }
 
         let events = client
             .dispatch_pending()
@@ -775,16 +1043,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         )?);
                     }
                     if !bars.iter().any(|b| b.output_id == info.wl_output_id) {
-                        bars.push(map_bar_for_output(
-                            &mut client,
-                            &config,
-                            info.wl_output_id,
-                            info.name,
-                        )?);
+                        let mut bar =
+                            map_bar_for_output(&mut client, &config, info.wl_output_id, info.name)?;
+                        bar.view.set_telemetry(collector.snapshot().clone());
+                        bars.push(bar);
                     }
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
+                    if monitor_popup
+                        .as_ref()
+                        .is_some_and(|m| m.output_id == Some(wl_output_id))
+                    {
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut backdrop,
+                            &mut collector,
+                            &mut client,
+                        );
+                    }
                     let mut idx = 0;
                     while idx < bars.len() {
                         if bars[idx].output_id == wl_output_id {
@@ -841,12 +1118,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             width,
                             height,
                         )?;
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { BENTO_LOGICAL_W } else { width };
+                        let h = if height == 0 { BENTO_LOGICAL_H } else { height };
+                        monitor.configured = Some((w, h));
+                        present_monitor(
+                            &mut client,
+                            gpu.as_mut(),
+                            monitor,
+                            &config,
+                            &collector,
+                            Some(serial),
+                            w,
+                            h,
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
                     log::info!("layer closed: surface={surface_id}");
-                    if backdrop.surface_id() == Some(surface_id) {
-                        backdrop.close(&mut client);
+                    if backdrop.surface_id() == Some(surface_id)
+                        || monitor_popup
+                            .as_ref()
+                            .is_some_and(|m| m.ids.surface_id == surface_id)
+                    {
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut backdrop,
+                            &mut collector,
+                            &mut client,
+                        );
                         continue;
                     }
                     let mut idx = 0;
@@ -896,6 +1199,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if let Some((w, h)) = wp.configured {
                             present_wallpaper(&mut client, gpu.as_mut(), wp, &config, None, w, h)?;
                         }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.scale_120 = scale_120;
+                        if let Some((w, h)) = monitor.configured {
+                            present_monitor(
+                                &mut client,
+                                gpu.as_mut(),
+                                monitor,
+                                &config,
+                                &collector,
+                                None,
+                                w,
+                                h,
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -914,6 +1234,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if wp.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     break;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(monitor) = monitor_popup.as_mut() {
+                                if monitor.swapchain.mark_released(buffer_id) {
+                                    handled = true;
                                 }
                             }
                         }
@@ -942,7 +1269,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 wp.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
                                 break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if let Some(pos) = monitor
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                monitor.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
                             }
                         }
                     }
@@ -999,6 +1339,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.pointer_enter_serial = Some(serial);
+                        monitor.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                        let hit = monitor
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        monitor.last_cursor_shape = Some(shape);
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
@@ -1023,6 +1380,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.pointer_enter_serial = None;
+                        monitor.last_cursor_shape = None;
+                        monitor.pointer_pos = None;
                     }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } => {
@@ -1055,6 +1419,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                        let hit = monitor
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = monitor.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if monitor.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                monitor.last_cursor_shape = Some(shape);
+                            }
+                        }
                     }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
@@ -1062,23 +1446,85 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
                     if pressed && backdrop.surface_id() == Some(surface_id) {
-                        backdrop.close(&mut client);
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut backdrop,
+                            &mut collector,
+                            &mut client,
+                        );
                     } else if pressed && button == BTN_LEFT {
-                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
-                            if let Some(hit) = bar.view.hovered() {
-                                match bar.view.action_for_hit(hit) {
-                                    Some(BarAction::SwitchWorkspace(idx)) => {
+                        if let Some(monitor) = monitor_popup
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if let Some((x, y)) = monitor.pointer_pos {
+                                let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                                if let Some(action) = monitor
+                                    .view
+                                    .hit_test((x as f32) * scale, (y as f32) * scale)
+                                {
+                                    let sort = match action {
+                                        MonitorAction::SortCpu => ProcessSort::Cpu,
+                                        MonitorAction::SortRam => ProcessSort::Memory,
+                                    };
+                                    let now = Instant::now();
+                                    collector.set_process_sort(sort);
+                                    collector.sample(now);
+                                    next_sample_at =
+                                        now + Duration::from_millis(stats_interval_ms(&config));
+                                    let snap = collector.snapshot();
+                                    for bar in &mut bars {
+                                        bar.view.set_telemetry(snap.clone());
+                                    }
+                                    bars_dirty = true;
+                                    if let Some((w, h)) = monitor.configured {
+                                        present_monitor(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            monitor,
+                                            &config,
+                                            &collector,
+                                            None,
+                                            w,
+                                            h,
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else {
+                            let bar_click = bars
+                                .iter()
+                                .find(|b| b.ids.surface_id == surface_id)
+                                .map(|bar| {
+                                    let action = bar
+                                        .view
+                                        .hovered()
+                                        .and_then(|hit| bar.view.action_for_hit(hit));
+                                    (bar.output_id, bar.output_name.clone(), action)
+                                });
+                            if let Some((output_id, output_name, Some(action))) = bar_click {
+                                match action {
+                                    BarAction::SwitchWorkspace(idx) => {
                                         if let Err(e) = tema_ipc.switch_workspace(idx) {
                                             log::warn!("switch_workspace({idx}) failed: {e}");
                                         }
                                     }
-                                    Some(
-                                        action @ (BarAction::ToggleStats
-                                        | BarAction::ToggleControlCenter),
-                                    ) => {
-                                        log::debug!("bar action {action:?} clicked");
+                                    BarAction::ToggleStats => {
+                                        toggle_monitor_popup(
+                                            &mut monitor_popup,
+                                            &mut backdrop,
+                                            &mut collector,
+                                            &mut client,
+                                            &config,
+                                            Some((output_id, output_name)),
+                                            &mut next_sample_at,
+                                            &mut bars,
+                                            &mut bars_dirty,
+                                        )?;
                                     }
-                                    None => {}
+                                    BarAction::ToggleControlCenter => {
+                                        log::debug!("bar action ToggleControlCenter clicked");
+                                    }
                                 }
                             }
                         }
@@ -1086,9 +1532,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::Key { keysym, utf8, pressed } => {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
-                    if pressed && keysym == 0xff1b {
-                        log::info!("Escape pressed, exiting");
-                        break 'main_loop;
+                    if pressed
+                        && keysym == 0xff1b
+                        && (monitor_popup.is_some() || backdrop.is_open())
+                    {
+                        log::info!("Escape pressed, closing Bento system monitor");
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut backdrop,
+                            &mut collector,
+                            &mut client,
+                        );
                     }
                 }
                 ShellEvent::FrameDone { surface_id } => {
@@ -1127,8 +1581,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 tema_ipc.state(),
             )?
         {
-            next_clock_tick = Instant::now()
-                + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            let now = Instant::now();
+            next_clock_tick =
+                now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+            if let Some(monitor) = monitor_popup.as_mut() {
+                if let Some((w, h)) = monitor.configured {
+                    present_monitor(
+                        &mut client,
+                        gpu.as_mut(),
+                        monitor,
+                        &config,
+                        &collector,
+                        None,
+                        w,
+                        h,
+                    )?;
+                }
+            }
             bars_dirty = false;
         }
 
@@ -1145,16 +1615,52 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut wallpapers,
                         tema_ipc.state(),
                     )? {
-                        next_clock_tick = Instant::now()
+                        let now = Instant::now();
+                        next_clock_tick = now
                             + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(
                                 &config,
                             )));
+                        next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if let Some((w, h)) = monitor.configured {
+                                present_monitor(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    monitor,
+                                    &config,
+                                    &collector,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                         bars_dirty = false;
                     }
                 }
-                CtlRequest::ToggleControlCenter
-                | CtlRequest::ToggleDnd
-                | CtlRequest::ToggleStats => {
+                CtlRequest::ToggleStats => {
+                    let target_output = bars
+                        .first()
+                        .map(|b| (b.output_id, b.output_name.clone()))
+                        .or_else(|| {
+                            client
+                                .outputs()
+                                .first()
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    toggle_monitor_popup(
+                        &mut monitor_popup,
+                        &mut backdrop,
+                        &mut collector,
+                        &mut client,
+                        &config,
+                        target_output,
+                        &mut next_sample_at,
+                        &mut bars,
+                        &mut bars_dirty,
+                    )?;
+                }
+                CtlRequest::ToggleControlCenter | CtlRequest::ToggleDnd => {
                     log::info!("ctl command {req:?} received");
                 }
                 CtlRequest::Quit => {
@@ -1184,7 +1690,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     log::info!("shutting down");
-    backdrop.close(&mut client);
+    close_monitor_popup(&mut monitor_popup, &mut backdrop, &mut collector, &mut client);
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
     }
@@ -1192,6 +1698,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         cleanup_wallpaper(wp, &mut client);
     }
     let _ = client.flush();
+    drop(monitor_popup);
     drop(bars);
     drop(wallpapers);
     drop(ctl_server);
@@ -1235,5 +1742,46 @@ mod tests {
         cfg.bar.center.clear();
         cfg.bar.right = vec![BarModule::Title];
         assert_eq!(bar_clock_format(&cfg), "%H:%M");
+    }
+
+    #[test]
+    fn stats_interval_ms_uses_minimum_across_pills_and_clamps() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(stats_interval_ms(&cfg), 1000);
+
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: 500,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            }],
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 500);
+
+        cfg.bar.center = vec![BarModule::Stats {
+            interval_ms: 50,
+            show_cpu: true,
+            show_memory: false,
+            show_temp: false,
+            show_net: false,
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 250);
+
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Stats {
+            interval_ms: 120_000,
+            show_cpu: true,
+            show_memory: false,
+            show_temp: false,
+            show_net: false,
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 60_000);
+
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(stats_interval_ms(&cfg), 1000);
     }
 }
