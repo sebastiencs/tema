@@ -12,6 +12,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::screenshot::ScreenshotMode;
+
 const MAX_REQUEST_LINE_BYTES: u64 = 4096;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -23,6 +25,11 @@ pub enum CtlRequest {
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
+    Screenshot {
+        mode: ScreenshotMode,
+        #[serde(default)]
+        delay_secs: u8,
+    },
     Quit,
 }
 
@@ -48,9 +55,74 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, screenshot, quit)"
         )),
     }
+}
+
+pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
+    let Some(cmd) = args.first() else {
+        return Err(
+            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, screenshot, quit)".to_string(),
+        );
+    };
+
+    if cmd != "screenshot" {
+        if let Some(extra) = args.get(1) {
+            return Err(format!("unexpected argument after ctl command: {extra}"));
+        }
+        return parse_ctl_cli_arg(cmd);
+    }
+
+    let mut idx = 1;
+    let mut mode: Option<ScreenshotMode> = None;
+    let mut delay_secs: Option<u8> = None;
+
+    while idx < args.len() {
+        let token = args[idx].as_str();
+        match token {
+            "full" | "zone" | "window" => {
+                if mode.is_some() {
+                    return Err(format!("unexpected duplicate screenshot mode '{token}'"));
+                }
+                mode = Some(match token {
+                    "full" => ScreenshotMode::Full,
+                    "zone" => ScreenshotMode::Zone,
+                    "window" => ScreenshotMode::Window,
+                    _ => unreachable!(),
+                });
+                idx += 1;
+            }
+            "--delay" => {
+                if delay_secs.is_some() {
+                    return Err("duplicate --delay flag".to_string());
+                }
+                let raw = args.get(idx + 1).ok_or_else(|| {
+                    "missing value after --delay (expected integer 0..=60)".to_string()
+                })?;
+                let parsed = raw.parse::<u8>().map_err(|_| {
+                    format!("invalid --delay value '{raw}' (expected integer 0..=60)")
+                })?;
+                if parsed > 60 {
+                    return Err(format!(
+                        "invalid --delay value {parsed} (must be between 0 and 60 seconds)"
+                    ));
+                }
+                delay_secs = Some(parsed);
+                idx += 2;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected screenshot argument '{token}' (expected [full|zone|window] [--delay <0..=60>])"
+                ));
+            }
+        }
+    }
+
+    Ok(CtlRequest::Screenshot {
+        mode: mode.unwrap_or(ScreenshotMode::Full),
+        delay_secs: delay_secs.unwrap_or(0),
+    })
 }
 
 #[derive(Debug)]
@@ -276,5 +348,62 @@ mod tests {
         assert_eq!(parse_ctl_cli_arg("quit"), Ok(CtlRequest::Quit));
         assert!(parse_ctl_cli_arg("unknown").is_err());
         assert!(parse_ctl_cli_arg("").is_err());
+    }
+
+    #[test]
+    fn ctl_parses_screenshot_modes_and_optional_delay() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "full"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "zone"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "window"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 0 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "0"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "3"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 3 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "zone", "--delay", "5"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 5 })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "window", "--delay", "60"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 60 })
+        );
+        assert_eq!(parse_ctl_cli_args(&to_args(&["reload"])), Ok(CtlRequest::Reload));
+
+        assert!(parse_ctl_cli_args(&[]).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["reload", "extra"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "bogus"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "--delay"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "61"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "-1"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "abc"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "full", "zone"])).is_err());
+        assert!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "1", "--delay", "2"])).is_err()
+        );
+
+        // Serde deserialization defaults delay_secs to 0 when omitted.
+        let req: CtlRequest = serde_json::from_str(r#"{"command":"screenshot","mode":"zone"}"#)
+            .expect("deserialize screenshot without delay_secs");
+        assert_eq!(req, CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0 });
     }
 }

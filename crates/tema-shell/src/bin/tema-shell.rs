@@ -36,6 +36,7 @@ use tema_shell::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
         RectF, SwapchainError, TextEngine,
     },
+    screenshot::{self, CropRect, ScreenshotMode},
     system::{PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
@@ -43,9 +44,9 @@ use tema_shell::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
         ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
         PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
-        PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
-        WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
-        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        PreviewAction, PreviewCardData, ScreenshotOverlayView, ToastAction, TrayMenuAction,
+        TrayMenuView, WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+        CC_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -137,17 +138,8 @@ fn parse_cli_args() -> Result<CliMode, String> {
     };
 
     if first == "ctl" {
-        let cmd = args.next().ok_or_else(|| {
-            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, quit)".to_string()
-        })?;
-        if let Some(extra) = args.next() {
-            return Err(format!(
-                "unexpected argument after ctl command: {}",
-                extra.to_string_lossy()
-            ));
-        }
-        let cmd_str = cmd.to_string_lossy();
-        let req = ctl::parse_ctl_cli_arg(&cmd_str)?;
+        let ctl_args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let req = ctl::parse_ctl_cli_args(&ctl_args)?;
         return Ok(CliMode::Ctl(req));
     }
 
@@ -547,6 +539,42 @@ struct ControlCenterSurface {
     closing: bool,
 }
 
+struct PendingScreenshot {
+    mode: ScreenshotMode,
+    output_id: Option<u32>,
+    run_at: Instant,
+}
+
+struct ActiveScreenshotCapture {
+    mode: ScreenshotMode,
+    output_id: Option<u32>,
+    source_id: u32,
+    session_id: u32,
+    frame_id: Option<u32>,
+    shm_buf: Option<ShmCaptureBuffer>,
+}
+
+struct ScreenshotOverlaySurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    captured_rgba: Vec<u8>,
+    captured_w: u32,
+    captured_h: u32,
+    view: ScreenshotOverlayView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    dirty: bool,
+}
+
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
     bar.targets.clear();
     bar.swapchain.clear(client);
@@ -582,6 +610,298 @@ fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
     if let Some(buf) = job.shm_buf {
         client.destroy_buffer(buf.buffer_id);
         drop(buf);
+    }
+}
+
+fn cleanup_active_screenshot_capture(
+    capture: &mut Option<ActiveScreenshotCapture>,
+    client: &mut WaylandClient,
+) {
+    if let Some(cap) = capture.take() {
+        if let Some(frame_id) = cap.frame_id {
+            client.destroy_capture_frame(frame_id);
+        }
+        client.destroy_capture_session(cap.source_id, cap.session_id);
+        if let Some(buf) = cap.shm_buf {
+            client.destroy_buffer(buf.buffer_id);
+            drop(buf);
+        }
+    }
+}
+
+fn cleanup_screenshot_overlay_surface(
+    ov: &mut ScreenshotOverlaySurface,
+    client: &mut WaylandClient,
+) {
+    ov.targets.clear();
+    ov.swapchain.clear(client);
+    for buf in ov.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&ov.ids);
+}
+
+fn cleanup_screenshot_overlay(
+    overlay: &mut Option<ScreenshotOverlaySurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut ov) = overlay.take() {
+        cleanup_screenshot_overlay_surface(&mut ov, client);
+    }
+}
+
+fn scale_crop_rect(
+    rect: (u32, u32, u32, u32),
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> CropRect {
+    let (rx, ry, rw, rh) = rect;
+    if src_w == 0 || src_h == 0 || (src_w == dst_w && src_h == dst_h) {
+        return CropRect { x: rx, y: ry, width: rw, height: rh };
+    }
+    let sx = dst_w as f64 / src_w as f64;
+    let sy = dst_h as f64 / src_h as f64;
+    CropRect {
+        x: ((rx as f64) * sx).round().max(0.0) as u32,
+        y: ((ry as f64) * sy).round().max(0.0) as u32,
+        width: ((rw as f64) * sx).round().max(1.0) as u32,
+        height: ((rh as f64) * sy).round().max(1.0) as u32,
+    }
+}
+
+fn present_screenshot_overlay(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    overlay: &mut ScreenshotOverlaySurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&overlay.ids, overlay.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            overlay.ids.surface_id,
+            &mut overlay.swapchain,
+            &mut overlay.swapchain_generation,
+            &mut overlay.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        overlay.dirty = false;
+        let target = overlay.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        overlay.view.render(
+            config,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if !overlay.frame_pending {
+            client.request_frame(overlay.ids.surface_id);
+            overlay.frame_pending = true;
+        }
+
+        let wl_buffer_id = overlay.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &overlay.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        overlay.dirty = false;
+        let buf = client
+            .ack_and_present_solid(
+                &overlay.ids,
+                serial,
+                logical_w,
+                logical_h,
+                overlay.scale_120,
+                Rgba::new(10, 14, 22, 115),
+            )
+            .map_err(|e| format!("present solid screenshot overlay: {e}"))?;
+        overlay.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn open_screenshot_overlay(
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    client: &mut WaylandClient,
+    bars: &[BarSurface],
+    output_id: Option<u32>,
+    captured_rgba: Vec<u8>,
+    captured_w: u32,
+    captured_h: u32,
+) -> Result<(), String> {
+    cleanup_screenshot_overlay(screenshot_overlay, client);
+
+    let resolved_output_id = output_id
+        .filter(|id| client.outputs().iter().any(|o| o.wl_output_id == *id))
+        .or_else(|| bars.first().map(|b| b.output_id))
+        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+
+    let ids = client
+        .create_layer_surface(
+            resolved_output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-screenshot-overlay",
+            0,
+            0,
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            -1,
+            zwlr_layer_surface_v1::KB_EXCLUSIVE,
+        )
+        .map_err(|e| format!("create_layer_surface screenshot overlay: {e}"))?;
+
+    let initial_scale_120 = resolved_output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *screenshot_overlay = Some(ScreenshotOverlaySurface {
+        ids,
+        output_id: resolved_output_id,
+        scale_120: initial_scale_120,
+        configured: None,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        captured_rgba,
+        captured_w,
+        captured_h,
+        view: ScreenshotOverlayView::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        dirty: false,
+    });
+    Ok(())
+}
+
+fn start_screenshot_capture(
+    pending: PendingScreenshot,
+    active_screenshot_capture: &mut Option<ActiveScreenshotCapture>,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    client: &mut WaylandClient,
+    bars: &[BarSurface],
+    tema_ipc: &TemaIpcClient,
+) {
+    cleanup_active_screenshot_capture(active_screenshot_capture, client);
+    cleanup_screenshot_overlay(screenshot_overlay, client);
+
+    let output_id = pending
+        .output_id
+        .filter(|id| client.outputs().iter().any(|o| o.wl_output_id == *id))
+        .or_else(|| bars.first().map(|b| b.output_id))
+        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+
+    match pending.mode {
+        ScreenshotMode::Full | ScreenshotMode::Zone => {
+            if !client.can_capture_outputs() {
+                log::warn!(
+                    "cannot capture output screenshot: missing ext_output_image_capture_source_manager_v1"
+                );
+                return;
+            }
+            let Some(out_id) = output_id else {
+                log::warn!("cannot capture output screenshot: no Wayland output available");
+                return;
+            };
+            match client.create_output_capture_session(out_id) {
+                Ok((source_id, session_id)) => {
+                    *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                        mode: pending.mode,
+                        output_id: Some(out_id),
+                        source_id,
+                        session_id,
+                        frame_id: None,
+                        shm_buf: None,
+                    });
+                }
+                Err(err) => log::warn!("failed to create output capture session: {err}"),
+            }
+        }
+        ScreenshotMode::Window => {
+            let toplevel_handle = tema_ipc
+                .state()
+                .focused_window
+                .as_ref()
+                .and_then(|w| w.foreign_toplevel_id.as_deref())
+                .and_then(|id| client.toplevel_handle_by_identifier(id));
+            if let Some(handle) = toplevel_handle {
+                if client.can_capture_toplevels() {
+                    match client.create_toplevel_capture_session(handle) {
+                        Ok((source_id, session_id)) => {
+                            *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                                mode: ScreenshotMode::Window,
+                                output_id,
+                                source_id,
+                                session_id,
+                                frame_id: None,
+                                shm_buf: None,
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "toplevel capture session failed ({err}), falling back to output capture"
+                            );
+                        }
+                    }
+                }
+            }
+            if client.can_capture_outputs() {
+                if let Some(out_id) = output_id {
+                    match client.create_output_capture_session(out_id) {
+                        Ok((source_id, session_id)) => {
+                            *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                                mode: ScreenshotMode::Window,
+                                output_id: Some(out_id),
+                                source_id,
+                                session_id,
+                                frame_id: None,
+                                shm_buf: None,
+                            });
+                        }
+                        Err(err) => log::warn!("fallback output capture failed: {err}"),
+                    }
+                } else {
+                    log::warn!("cannot capture window screenshot: no Wayland output available");
+                }
+            } else {
+                log::warn!("cannot capture window screenshot: capture protocols unavailable");
+            }
+        }
     }
 }
 
@@ -3489,6 +3809,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut notif_surface: Option<NotificationSurface> = None;
     let mut polkit_modal: Option<PolkitModalSurface> = None;
     let mut cancelled_polkit_cookie: Option<String> = None;
+    let mut pending_screenshot: Option<PendingScreenshot> = None;
+    let mut active_screenshot_capture: Option<ActiveScreenshotCapture> = None;
+    let mut screenshot_overlay: Option<ScreenshotOverlaySurface> = None;
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -3568,6 +3891,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
             timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
+        }
+        if let Some(pending) = pending_screenshot.as_ref() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(pending.run_at, now));
         }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
@@ -3731,6 +4057,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
+                    if pending_screenshot
+                        .as_ref()
+                        .is_some_and(|p| p.output_id == Some(wl_output_id))
+                    {
+                        pending_screenshot = None;
+                    }
+                    if active_screenshot_capture
+                        .as_ref()
+                        .is_some_and(|c| c.output_id == Some(wl_output_id))
+                    {
+                        cleanup_active_screenshot_capture(
+                            &mut active_screenshot_capture,
+                            &mut client,
+                        );
+                    }
+                    if screenshot_overlay
+                        .as_ref()
+                        .is_some_and(|o| o.output_id == Some(wl_output_id))
+                    {
+                        cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                    }
                     if monitor_popup
                         .as_ref()
                         .is_some_and(|m| m.output_id == Some(wl_output_id))
@@ -4015,6 +4362,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             h,
                             modal.password.is_animating(),
                         )?;
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        let fallback = ov
+                            .output_id
+                            .and_then(|id| client.outputs().iter().find(|o| o.wl_output_id == id))
+                            .map(|o| (o.width.max(1) as u32, o.height.max(1) as u32))
+                            .unwrap_or((1280, 720));
+                        let w = if width == 0 { fallback.0 } else { width };
+                        let h = if height == 0 { fallback.1 } else { height };
+                        ov.configured = Some((w, h));
+                        present_screenshot_overlay(
+                            &mut client,
+                            gpu.as_mut(),
+                            ov,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -4101,6 +4469,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|n| n.ids.surface_id == surface_id)
                     {
                         close_notification_surface(&mut notif_surface, &mut client);
+                        continue;
+                    }
+                    if screenshot_overlay
+                        .as_ref()
+                        .is_some_and(|o| o.ids.surface_id == surface_id)
+                    {
+                        cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                         continue;
                     }
                     let mut idx = 0;
@@ -4269,6 +4644,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 modal.password.is_animating(),
                             )?;
                         }
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.scale_120 = scale_120;
+                        if let Some((w, h)) = ov.configured {
+                            present_screenshot_overlay(
+                                &mut client,
+                                gpu.as_mut(),
+                                ov,
+                                &config,
+                                None,
+                                w,
+                                h,
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -4280,6 +4671,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_preview = false;
                     let mut released_notif = false;
                     let mut released_polkit = false;
+                    let mut released_screenshot_overlay = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -4341,6 +4733,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if modal.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_polkit = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(ov) = screenshot_overlay.as_mut() {
+                                if ov.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_screenshot_overlay = true;
                                 }
                             }
                         }
@@ -4453,7 +4853,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 modal.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
                                 released_polkit = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(ov) = screenshot_overlay.as_mut() {
+                            if let Some(pos) = ov
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                ov.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                released_screenshot_overlay = true;
                             }
                         }
                     }
@@ -4683,6 +5097,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_screenshot_overlay {
+                        if let Some(ov) = screenshot_overlay.as_mut() {
+                            if ov.dirty && !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_screenshot_overlay(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerEnter { surface_id, serial, x, y } => {
                     log::debug!(
@@ -4903,6 +5334,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         modal.last_cursor_shape = Some(shape);
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_enter_serial = Some(serial);
+                        ov.pointer_pos = Some((x, y));
+                        let shape = wp_cursor_shape_device_v1::SHAPE_CROSSHAIR;
+                        client.set_cursor_shape(serial, shape);
+                        ov.last_cursor_shape = Some(shape);
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
@@ -5003,6 +5443,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.pointer_enter_serial = None;
                         modal.last_cursor_shape = None;
                         modal.pointer_pos = None;
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_enter_serial = None;
+                        ov.last_cursor_shape = None;
+                        ov.pointer_pos = None;
                     }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } => {
@@ -5201,12 +5648,128 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 modal.last_cursor_shape = Some(shape);
                             }
                         }
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_pos = Some((x, y));
+                        if let Some(serial) = ov.pointer_enter_serial {
+                            let shape = wp_cursor_shape_device_v1::SHAPE_CROSSHAIR;
+                            if ov.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                ov.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        if ov.view.on_motion((x as f32) * scale, (y as f32) * scale) {
+                            ov.dirty = true;
+                            if !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_screenshot_overlay(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
                     log::info!(
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
+                    if screenshot_overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.ids.surface_id == surface_id)
+                    {
+                        if pressed {
+                            if button == wl_pointer::BTN_RIGHT {
+                                cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                            } else if button == wl_pointer::BTN_LEFT {
+                                if let Some(ov) = screenshot_overlay.as_mut() {
+                                    if let Some((x, y)) = ov.pointer_pos {
+                                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                                        ov.view.on_press((x as f32) * scale, (y as f32) * scale);
+                                        ov.dirty = true;
+                                        if !ov.frame_pending {
+                                            if let Some((w, h)) = ov.configured {
+                                                present_screenshot_overlay(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    ov,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if button == wl_pointer::BTN_LEFT {
+                            let selection = screenshot_overlay
+                                .as_mut()
+                                .and_then(|ov| ov.view.on_release());
+                            if let Some(rect) = selection {
+                                if let Some(mut ov) = screenshot_overlay.take() {
+                                    let (lw, lh) =
+                                        ov.configured.unwrap_or((ov.captured_w, ov.captured_h));
+                                    let (_, surf_phys_w, surf_phys_h) =
+                                        compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
+                                    let crop = scale_crop_rect(
+                                        rect,
+                                        surf_phys_w,
+                                        surf_phys_h,
+                                        ov.captured_w,
+                                        ov.captured_h,
+                                    );
+                                    let captured_rgba = std::mem::take(&mut ov.captured_rgba);
+                                    let captured_w = ov.captured_w;
+                                    let captured_h = ov.captured_h;
+                                    cleanup_screenshot_overlay_surface(&mut ov, &mut client);
+                                    drop(ov);
+                                    match screenshot::save_and_copy_screenshot(
+                                        &captured_rgba,
+                                        captured_w,
+                                        captured_h,
+                                        Some(crop),
+                                    ) {
+                                        Ok(path) => {
+                                            log::info!(
+                                                "saved zone screenshot to {}",
+                                                path.display()
+                                            );
+                                        }
+                                        Err(err) => {
+                                            log::error!("failed to save zone screenshot: {err}");
+                                        }
+                                    }
+                                }
+                            } else if let Some(ov) = screenshot_overlay.as_mut() {
+                                ov.dirty = true;
+                                if !ov.frame_pending {
+                                    if let Some((w, h)) = ov.configured {
+                                        present_screenshot_overlay(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            ov,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if pressed && backdrop.surface_id() == Some(surface_id) {
                         if let Some(modal) = polkit_modal.as_ref() {
                             let cookie = modal.request.cookie.clone();
@@ -5396,8 +5959,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 BluetoothCommand::Refresh,
                                                             );
                                                         }
-                                                        Some(ControlCenterDrawer::Audio) | None => {
-                                                        }
+                                                        Some(
+                                                            ControlCenterDrawer::Audio
+                                                            | ControlCenterDrawer::Screenshot,
+                                                        )
+                                                        | None => {}
                                                     }
                                                     let audio_state = audio.state();
                                                     sync_control_center_height(
@@ -5497,6 +6063,65 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 dbus.send_system(SystemCommand::SetBrightnessPct(
                                                     pct,
                                                 ));
+                                            }
+                                            ControlCenterAction::SetScreenshotDelay(secs) => {
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    cc.view.set_screenshot_delay(secs);
+                                                    if let Some((w, h)) = cc.configured {
+                                                        let audio_state = audio.state();
+                                                        present_control_center(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            cc,
+                                                            &config,
+                                                            &audio_state,
+                                                            &dbus_snap,
+                                                            tema_ipc.state(),
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            cc.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                            ControlCenterAction::TakeScreenshot {
+                                                mode,
+                                                delay_secs,
+                                            } => {
+                                                let output_id = control_center
+                                                    .as_ref()
+                                                    .and_then(|cc| cc.output_id)
+                                                    .or_else(|| bars.first().map(|b| b.output_id))
+                                                    .or_else(|| {
+                                                        client
+                                                            .outputs()
+                                                            .first()
+                                                            .map(|o| o.wl_output_id)
+                                                    });
+                                                let audio_state = audio.state();
+                                                let click_now = Instant::now();
+                                                request_close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &audio_state,
+                                                    &dbus_snap,
+                                                    tema_ipc.state(),
+                                                    click_now,
+                                                )?;
+                                                let delay =
+                                                    Duration::from_secs(u64::from(delay_secs))
+                                                        .max(Duration::from_millis(220));
+                                                pending_screenshot = Some(PendingScreenshot {
+                                                    mode,
+                                                    output_id,
+                                                    run_at: click_now + delay,
+                                                });
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(
@@ -5874,6 +6499,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
+                        if screenshot_overlay.is_some() {
+                            cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                            continue;
+                        }
                         let esc_now = Instant::now();
                         let audio_state = audio.state();
                         request_close_backdrop_popups(
@@ -6128,6 +6757,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.frame_pending = false;
+                        if ov.dirty {
+                            if let Some((w, h)) = ov.configured {
+                                present_screenshot_overlay(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    ov,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     }
                 }
                 ShellEvent::ToplevelClosed { identifier, .. } => {
@@ -6145,125 +6792,218 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::CaptureConstraints { session_id, constraints } => {
-                    if let Some(preview) = preview_popup.as_mut() {
-                        if let Some(pos) = preview
-                            .capture_jobs
+                    if let Some(pos) = preview_popup.as_ref().and_then(|p| {
+                        p.capture_jobs
                             .iter()
                             .position(|job| job.session_id == session_id)
-                        {
-                            if preview.capture_jobs[pos].frame_id.is_some() {
-                                continue;
+                    }) {
+                        let preview = preview_popup.as_mut().expect("checked");
+                        if preview.capture_jobs[pos].frame_id.is_some() {
+                            continue;
+                        }
+                        let format = if constraints.width == 0 || constraints.height == 0 {
+                            None
+                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
+                            Some(wl_shm::FORMAT_XRGB8888)
+                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
+                            Some(wl_shm::FORMAT_ARGB8888)
+                        } else {
+                            None
+                        };
+                        let Some(fmt) = format else {
+                            log::debug!(
+                                "unsupported or empty capture constraints for session={session_id}: {:?}",
+                                constraints
+                            );
+                            let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                            continue;
+                        };
+                        match client.create_capture_shm_buffer(
+                            constraints.width,
+                            constraints.height,
+                            fmt,
+                        ) {
+                            Ok(buf) => {
+                                let frame_id = client.start_capture_frame(
+                                    session_id,
+                                    buf.buffer_id,
+                                    constraints.width,
+                                    constraints.height,
+                                );
+                                preview.capture_jobs[pos].frame_id = Some(frame_id);
+                                preview.capture_jobs[pos].shm_buf = Some(buf);
                             }
-                            let format = if constraints.width == 0 || constraints.height == 0 {
-                                None
-                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
-                                Some(wl_shm::FORMAT_XRGB8888)
-                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
-                                Some(wl_shm::FORMAT_ARGB8888)
-                            } else {
-                                None
-                            };
-                            let Some(fmt) = format else {
+                            Err(err) => {
                                 log::debug!(
-                                    "unsupported or empty capture constraints for session={session_id}: {:?}",
-                                    constraints
+                                    "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
+                                    constraints.width,
+                                    constraints.height
                                 );
                                 let job = preview.capture_jobs.remove(pos);
                                 cleanup_capture_job(job, &mut client);
-                                continue;
-                            };
-                            match client.create_capture_shm_buffer(
-                                constraints.width,
-                                constraints.height,
-                                fmt,
-                            ) {
-                                Ok(buf) => {
-                                    let frame_id = client.start_capture_frame(
-                                        session_id,
-                                        buf.buffer_id,
-                                        constraints.width,
-                                        constraints.height,
-                                    );
-                                    preview.capture_jobs[pos].frame_id = Some(frame_id);
-                                    preview.capture_jobs[pos].shm_buf = Some(buf);
+                            }
+                        }
+                    } else if active_screenshot_capture
+                        .as_ref()
+                        .is_some_and(|cap| cap.session_id == session_id)
+                    {
+                        if active_screenshot_capture
+                            .as_ref()
+                            .is_some_and(|cap| cap.frame_id.is_some())
+                        {
+                            continue;
+                        }
+                        let format = if constraints.width == 0 || constraints.height == 0 {
+                            None
+                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
+                            Some(wl_shm::FORMAT_XRGB8888)
+                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
+                            Some(wl_shm::FORMAT_ARGB8888)
+                        } else {
+                            None
+                        };
+                        let Some(fmt) = format else {
+                            log::warn!(
+                                "unsupported or empty screenshot capture constraints for session={session_id}: {:?}",
+                                constraints
+                            );
+                            cleanup_active_screenshot_capture(
+                                &mut active_screenshot_capture,
+                                &mut client,
+                            );
+                            continue;
+                        };
+                        match client.create_capture_shm_buffer(
+                            constraints.width,
+                            constraints.height,
+                            fmt,
+                        ) {
+                            Ok(buf) => {
+                                let frame_id = client.start_capture_frame(
+                                    session_id,
+                                    buf.buffer_id,
+                                    constraints.width,
+                                    constraints.height,
+                                );
+                                if let Some(cap) = active_screenshot_capture.as_mut() {
+                                    cap.frame_id = Some(frame_id);
+                                    cap.shm_buf = Some(buf);
                                 }
-                                Err(err) => {
-                                    log::debug!(
-                                        "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
-                                        constraints.width,
-                                        constraints.height
-                                    );
-                                    let job = preview.capture_jobs.remove(pos);
-                                    cleanup_capture_job(job, &mut client);
-                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "screenshot create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
+                                    constraints.width,
+                                    constraints.height
+                                );
+                                cleanup_active_screenshot_capture(
+                                    &mut active_screenshot_capture,
+                                    &mut client,
+                                );
                             }
                         }
                     }
                 }
                 ShellEvent::CaptureFrameReady { frame_id } => {
-                    if let Some(preview) = preview_popup.as_mut() {
-                        if let Some(pos) = preview
-                            .capture_jobs
+                    if let Some(pos) = preview_popup.as_ref().and_then(|p| {
+                        p.capture_jobs
                             .iter()
                             .position(|job| job.frame_id == Some(frame_id))
-                        {
-                            let job = preview.capture_jobs.remove(pos);
-                            if let Some(buf) = job.shm_buf.as_ref() {
-                                let aspect = buf.width as f32 / buf.height.max(1) as f32;
-                                preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
-                                for card in &mut preview.cards {
-                                    if card.foreign_toplevel_id.as_deref()
-                                        == Some(job.toplevel_id.as_str())
-                                    {
-                                        card.aspect_ratio = Some(aspect);
-                                    }
+                    }) {
+                        let preview = preview_popup.as_mut().expect("checked");
+                        let job = preview.capture_jobs.remove(pos);
+                        if let Some(buf) = job.shm_buf.as_ref() {
+                            let aspect = buf.width as f32 / buf.height.max(1) as f32;
+                            preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
+                            for card in &mut preview.cards {
+                                if card.foreign_toplevel_id.as_deref()
+                                    == Some(job.toplevel_id.as_str())
+                                {
+                                    card.aspect_ratio = Some(aspect);
                                 }
-                                if let Some(gpu_state) = gpu.as_mut() {
-                                    let rgba = buf.read_rgba();
-                                    match gpu_state
-                                        .renderer
-                                        .upload_rgba_texture(buf.width, buf.height, &rgba)
-                                    {
-                                        Ok(tex) => {
-                                            preview.textures.insert(job.toplevel_id.clone(), tex);
-                                        }
-                                        Err(err) => {
-                                            log::debug!(
-                                                "upload_rgba_texture({}) failed: {err}",
-                                                job.toplevel_id
-                                            );
-                                        }
+                            }
+                            if let Some(gpu_state) = gpu.as_mut() {
+                                let rgba = buf.read_rgba();
+                                match gpu_state
+                                    .renderer
+                                    .upload_rgba_texture(buf.width, buf.height, &rgba)
+                                {
+                                    Ok(tex) => {
+                                        preview.textures.insert(job.toplevel_id.clone(), tex);
                                     }
-                                }
-                                let (new_w, new_h) = WorkspacePreviewView::preferred_size_for_cards(
-                                    &preview.cards,
-                                    preview.card_width,
-                                );
-                                if (new_w, new_h) != preview.logical_size {
-                                    preview.logical_size = (new_w, new_h);
-                                    client.set_layer_size(
-                                        preview.ids.layer_surface_id,
-                                        new_w,
-                                        new_h,
-                                    );
-                                    if preview.configured.is_some() {
-                                        preview.configured = Some((new_w, new_h));
+                                    Err(err) => {
+                                        log::debug!(
+                                            "upload_rgba_texture({}) failed: {err}",
+                                            job.toplevel_id
+                                        );
                                     }
                                 }
                             }
-                            cleanup_capture_job(job, &mut client);
-                            if let Some((w, h)) = preview.configured {
-                                sync_preview_margins(preview, &mut client);
-                                present_preview(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    preview,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    preview.view.has_active_animations(),
-                                )?;
+                            let (new_w, new_h) = WorkspacePreviewView::preferred_size_for_cards(
+                                &preview.cards,
+                                preview.card_width,
+                            );
+                            if (new_w, new_h) != preview.logical_size {
+                                preview.logical_size = (new_w, new_h);
+                                client.set_layer_size(preview.ids.layer_surface_id, new_w, new_h);
+                                if preview.configured.is_some() {
+                                    preview.configured = Some((new_w, new_h));
+                                }
+                            }
+                        }
+                        cleanup_capture_job(job, &mut client);
+                        if let Some((w, h)) = preview.configured {
+                            sync_preview_margins(preview, &mut client);
+                            present_preview(
+                                &mut client,
+                                gpu.as_mut(),
+                                preview,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                preview.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if active_screenshot_capture
+                        .as_ref()
+                        .is_some_and(|cap| cap.frame_id == Some(frame_id))
+                    {
+                        let cap = active_screenshot_capture.take().expect("checked");
+                        let captured = cap
+                            .shm_buf
+                            .as_ref()
+                            .map(|buf| (buf.read_rgba(), buf.width, buf.height));
+                        client.destroy_capture_frame(frame_id);
+                        client.destroy_capture_session(cap.source_id, cap.session_id);
+                        if let Some(buf) = cap.shm_buf {
+                            client.destroy_buffer(buf.buffer_id);
+                            drop(buf);
+                        }
+                        if let Some((rgba, w, h)) = captured {
+                            match cap.mode {
+                                ScreenshotMode::Full | ScreenshotMode::Window => {
+                                    match screenshot::save_and_copy_screenshot(&rgba, w, h, None) {
+                                        Ok(path) => {
+                                            log::info!("saved screenshot to {}", path.display());
+                                        }
+                                        Err(err) => {
+                                            log::error!("failed to save screenshot: {err}");
+                                        }
+                                    }
+                                }
+                                ScreenshotMode::Zone => {
+                                    open_screenshot_overlay(
+                                        &mut screenshot_overlay,
+                                        &mut client,
+                                        &bars,
+                                        cap.output_id,
+                                        rgba,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -6278,7 +7018,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             log::debug!("capture frame failed: frame={frame_id} reason={reason}");
                             let job = preview.capture_jobs.remove(pos);
                             cleanup_capture_job(job, &mut client);
+                            continue;
                         }
+                    }
+                    if active_screenshot_capture
+                        .as_ref()
+                        .is_some_and(|cap| cap.frame_id == Some(frame_id))
+                    {
+                        log::warn!(
+                            "screenshot capture frame failed: frame={frame_id} reason={reason}"
+                        );
+                        cleanup_active_screenshot_capture(
+                            &mut active_screenshot_capture,
+                            &mut client,
+                        );
                     }
                 }
                 ShellEvent::CaptureSessionStopped { session_id } => {
@@ -6291,7 +7044,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             log::debug!("capture session stopped: session={session_id}");
                             let job = preview.capture_jobs.remove(pos);
                             cleanup_capture_job(job, &mut client);
+                            continue;
                         }
+                    }
+                    if active_screenshot_capture
+                        .as_ref()
+                        .is_some_and(|cap| cap.session_id == session_id)
+                    {
+                        log::warn!("screenshot capture session stopped: session={session_id}");
+                        cleanup_active_screenshot_capture(
+                            &mut active_screenshot_capture,
+                            &mut client,
+                        );
                     }
                 }
                 ShellEvent::SessionLocked
@@ -6302,6 +7066,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let grace_now = Instant::now();
+        if pending_screenshot
+            .as_ref()
+            .is_some_and(|p| grace_now >= p.run_at)
+        {
+            if let Some(pending) = pending_screenshot.take() {
+                start_screenshot_capture(
+                    pending,
+                    &mut active_screenshot_capture,
+                    &mut screenshot_overlay,
+                    &mut client,
+                    &bars,
+                    &tema_ipc,
+                );
+            }
+        }
         if preview_popup
             .as_ref()
             .and_then(|p| p.close_at)
@@ -6680,6 +7459,82 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         Instant::now(),
                     )?;
                 }
+                CtlRequest::Screenshot { mode, delay_secs } => {
+                    if polkit_modal.is_some() {
+                        log::debug!("ignoring ctl screenshot while polkit modal is open");
+                        continue;
+                    }
+                    let ctl_now = Instant::now();
+                    let had_open_popup = control_center.is_some()
+                        || tray_menu_popup.is_some()
+                        || pending_tray_menu_anchor.is_some()
+                        || monitor_popup.is_some()
+                        || preview_popup.is_some();
+                    if had_open_popup {
+                        let audio_state = audio.state();
+                        request_close_backdrop_popups(
+                            &mut control_center,
+                            &mut tray_menu_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &audio_state,
+                            &dbus,
+                            &dbus_snap,
+                            tema_ipc.state(),
+                            &mut pending_tray_menu_anchor,
+                            ctl_now,
+                        )?;
+                        if monitor_popup.is_some() {
+                            request_close_monitor(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                ctl_now,
+                            )?;
+                        }
+                        if preview_popup.is_some() {
+                            request_close_preview(
+                                &mut preview_popup,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                ctl_now,
+                            )?;
+                        }
+                    }
+                    let focused_output_id = tema_ipc
+                        .state()
+                        .focused_window
+                        .as_ref()
+                        .and_then(|w| w.output.as_deref())
+                        .and_then(|name| {
+                            client
+                                .outputs()
+                                .iter()
+                                .find(|o| o.name.as_deref() == Some(name))
+                                .map(|o| o.wl_output_id)
+                        });
+                    let output_id = focused_output_id
+                        .or_else(|| bars.first().map(|b| b.output_id))
+                        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+                    let base_delay = Duration::from_secs(u64::from(delay_secs));
+                    let effective_delay = if had_open_popup {
+                        base_delay.max(Duration::from_millis(220))
+                    } else {
+                        base_delay
+                    };
+                    pending_screenshot = Some(PendingScreenshot {
+                        mode,
+                        output_id,
+                        run_at: ctl_now + effective_delay,
+                    });
+                }
                 CtlRequest::Quit => {
                     log::info!("ctl quit requested");
                     break 'main_loop;
@@ -6735,6 +7590,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         false,
     );
     close_notification_surface(&mut notif_surface, &mut client);
+    cleanup_active_screenshot_capture(&mut active_screenshot_capture, &mut client);
+    cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     tray_icon_textures.clear();
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
@@ -6744,6 +7601,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
     let _ = client.flush();
     drop(tray_icon_textures);
+    drop(screenshot_overlay);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(preview_popup);
@@ -7090,5 +7948,17 @@ mod tests {
         assert!(!hover.pinned);
         assert!(!hover.hovered_popup);
         assert_eq!(hover.grace, None);
+    }
+
+    #[test]
+    fn screenshot_crop_scaling_maps_overlay_pixels_to_captured_buffer() {
+        assert_eq!(
+            scale_crop_rect((100, 200, 300, 400), 1920, 1080, 1920, 1080),
+            CropRect { x: 100, y: 200, width: 300, height: 400 }
+        );
+        assert_eq!(
+            scale_crop_rect((100, 50, 200, 100), 1280, 720, 2560, 1440),
+            CropRect { x: 200, y: 100, width: 400, height: 200 }
+        );
     }
 }

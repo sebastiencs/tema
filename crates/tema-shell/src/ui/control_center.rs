@@ -17,6 +17,7 @@ use crate::{
     network::WifiState,
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    screenshot::ScreenshotMode,
     system::PowerAction,
     ui::{
         anim::MotionFloat,
@@ -45,6 +46,7 @@ pub enum ControlCenterDrawer {
     Wifi,
     Bluetooth,
     Audio,
+    Screenshot,
 }
 
 /// Interactive action emitted when clicking inside [`ControlCenterView`].
@@ -67,6 +69,8 @@ pub enum ControlCenterAction {
     SelectSink(String),
     SelectSource(String),
     SetBrightnessPct(u8),
+    SetScreenshotDelay(u8),
+    TakeScreenshot { mode: ScreenshotMode, delay_secs: u8 },
     Power(PowerAction),
 }
 
@@ -75,6 +79,7 @@ pub struct ControlCenterView {
     opened: bool,
     open_anim: MotionFloat,
     expanded: Option<ControlCenterDrawer>,
+    screenshot_delay_secs: u8,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, ControlCenterAction>,
     volume_track_rect: Option<RectF>,
@@ -94,11 +99,22 @@ impl ControlCenterView {
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             expanded: None,
+            screenshot_delay_secs: 0,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             volume_track_rect: None,
             brightness_track_rect: None,
         }
+    }
+
+    /// Update the configured screenshot delay in seconds.
+    pub fn set_screenshot_delay(&mut self, secs: u8) {
+        self.screenshot_delay_secs = secs;
+    }
+
+    /// Currently configured screenshot delay in seconds.
+    pub fn screenshot_delay(&self) -> u8 {
+        self.screenshot_delay_secs
     }
 
     /// Toggle `drawer` open or closed; opening one drawer closes any other open drawer.
@@ -145,6 +161,9 @@ impl ControlCenterView {
                     }
                     h += audio_h;
                 }
+            }
+            Some(ControlCenterDrawer::Screenshot) => {
+                h += 92;
             }
             _ => {}
         }
@@ -225,7 +244,26 @@ impl ControlCenterView {
         let border_w = (1.0 * s).max(1.0);
         let mut next_hit_id = FIRST_BUTTON_HIT_ID;
 
-        let header = build_header(theme, dbus, s);
+        let header = build_header(
+            theme,
+            dbus,
+            self.expanded,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        );
+        let mut sections = vec![header];
+        if self.expanded == Some(ControlCenterDrawer::Screenshot) {
+            sections.push(build_screenshot_drawer(
+                theme,
+                self.screenshot_delay_secs,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                s,
+                border_w,
+            ));
+        }
         let tiles_grid = build_bento_tiles_grid(
             theme,
             tema,
@@ -236,8 +274,7 @@ impl ControlCenterView {
             s,
             border_w,
         );
-
-        let mut sections = vec![header, tiles_grid];
+        sections.push(tiles_grid);
 
         match self.expanded {
             Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
@@ -476,7 +513,15 @@ fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn build_header(theme: &ThemeConfig, dbus: &DbusSnapshot, s: f32) -> UiNode {
+fn build_header(
+    theme: &ThemeConfig,
+    dbus: &DbusSnapshot,
+    expanded: Option<ControlCenterDrawer>,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
     let dot = UiNode {
         style: Style {
             size: Size {
@@ -526,6 +571,67 @@ fn build_header(theme: &ThemeConfig, dbus: &DbusSnapshot, s: f32) -> UiNode {
         .to_string()
     };
 
+    let camera_active = expanded == Some(ControlCenterDrawer::Screenshot);
+    let camera_hit = alloc_hit_id(
+        next_hit_id,
+        hit_actions,
+        ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot),
+    );
+    let (cam_fill, cam_border, cam_icon_color) = if camera_active {
+        (theme.highlight, theme.highlight, theme.background)
+    } else {
+        (theme.surface, theme.accent, theme.text)
+    };
+    let camera_pill = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(26.0 * s),
+                height: Dimension::length(22.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            cam_fill,
+            8.0 * s,
+            border_w,
+            cam_border,
+        )),
+        hit_id: Some(camera_hit),
+        content: UiContent::Container(vec![text_node(
+            "\u{f0100}",
+            theme,
+            12.0 * s,
+            false,
+            cam_icon_color,
+        )]),
+    };
+
+    let right = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(7.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(right_text, theme, 10.0 * s, false, theme.muted),
+            camera_pill,
+        ]),
+    };
+
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -546,11 +652,160 @@ fn build_header(theme: &ThemeConfig, dbus: &DbusSnapshot, s: f32) -> UiNode {
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![
-            left,
-            text_node(right_text, theme, 10.0 * s, false, theme.muted),
-        ]),
+        content: UiContent::Container(vec![left, right]),
     }
+}
+
+fn build_screenshot_drawer(
+    theme: &ThemeConfig,
+    delay_secs: u8,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let mut delay_pills = Vec::with_capacity(5);
+    delay_pills.push(text_node("Delay", theme, 9.5 * s, false, theme.muted));
+    for secs in [0_u8, 3, 5, 10] {
+        let active = delay_secs == secs;
+        let hit_id =
+            alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::SetScreenshotDelay(secs));
+        let (fill, border, text_color) = if active {
+            (theme.highlight, theme.highlight, theme.background)
+        } else {
+            (theme.background, theme.accent, theme.secondary_text)
+        };
+        delay_pills.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size {
+                    width: Dimension::auto(),
+                    height: Dimension::length(18.0 * s),
+                },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(6.0 * s),
+                    right: LengthPercentage::length(6.0 * s),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
+            hit_id: Some(hit_id),
+            content: UiContent::Container(vec![text_node(
+                format!("{secs}s"),
+                theme,
+                9.0 * s,
+                active,
+                text_color,
+            )]),
+        });
+    }
+
+    let delay_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(delay_pills),
+    };
+
+    let top_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(22.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("SCREENSHOT", theme, 9.5 * s, true, theme.muted),
+            delay_row,
+        ]),
+    };
+
+    let mode_buttons = [
+        ("\u{f0e51}  Full", ScreenshotMode::Full),
+        ("\u{f0489}  Zone", ScreenshotMode::Zone),
+        ("\u{f05af}  Window", ScreenshotMode::Window),
+    ]
+    .into_iter()
+    .map(|(label, mode)| {
+        let hit_id = alloc_hit_id(
+            next_hit_id,
+            hit_actions,
+            ControlCenterAction::TakeScreenshot { mode, delay_secs },
+        );
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                box_sizing: BoxSizing::BorderBox,
+                size: Size {
+                    width: Dimension::auto(),
+                    height: Dimension::length(40.0 * s),
+                },
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                with_alpha(theme.background, 160),
+                8.0 * s,
+                border_w,
+                theme.accent,
+            )),
+            hit_id: Some(hit_id),
+            content: UiContent::Container(vec![text_node(
+                label,
+                theme,
+                10.5 * s,
+                true,
+                theme.text,
+            )]),
+        }
+    })
+    .collect();
+
+    let modes_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(mode_buttons),
+    };
+
+    drawer_card(theme, vec![top_row, modes_row], s, border_w)
 }
 
 fn build_tile_icon_box(
@@ -2637,5 +2892,73 @@ mod tests {
             }
         }
         assert!(view.is_fully_closed());
+    }
+
+    #[test]
+    fn control_center_screenshot_header_button_and_drawer_delay_and_modes() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true, false);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+
+        assert_eq!(view.screenshot_delay(), 0);
+        let collapsed_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(collapsed_h, 292 + 56 + 24);
+
+        // Header camera pill is present while collapsed and adds 0 px height.
+        view.layout(&config, &audio, &dbus, &tema, phys_w, collapsed_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, collapsed_h as f32);
+        let (cam_x, cam_y) = hit_center_for(
+            &view,
+            &ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot),
+        );
+        assert_eq!(
+            view.hit_test(cam_x, cam_y),
+            Some(ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot))
+        );
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::SetScreenshotDelay(_) | ControlCenterAction::TakeScreenshot { .. }
+        )));
+
+        // Expanding Screenshot drawer increases preferred_height by 92 px.
+        view.toggle_drawer(ControlCenterDrawer::Screenshot);
+        assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Screenshot));
+        let expanded_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(expanded_h, collapsed_h + 92);
+
+        view.set_screenshot_delay(5);
+        assert_eq!(view.screenshot_delay(), 5);
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, expanded_h as f32);
+
+        for secs in [0_u8, 3, 5, 10] {
+            let act = ControlCenterAction::SetScreenshotDelay(secs);
+            let (cx, cy) = hit_center_for(&view, &act);
+            assert_eq!(view.hit_test(cx, cy), Some(act));
+        }
+
+        for mode in [ScreenshotMode::Full, ScreenshotMode::Zone, ScreenshotMode::Window] {
+            let act = ControlCenterAction::TakeScreenshot { mode, delay_secs: 5 };
+            let (cx, cy) = hit_center_for(&view, &act);
+            assert_eq!(view.hit_test(cx, cy), Some(act));
+        }
+
+        // Verify HiDPI layout fits cleanly in bounds too.
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &tema,
+            phys_w * 2.0,
+            (expanded_h * 2) as f32,
+            2.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w * 2.0, (expanded_h * 2) as f32);
     }
 }
