@@ -260,11 +260,6 @@ fn value_as_u64(value: &KdlValue, ctx: &str) -> anyhow::Result<u64> {
     u64::try_from(int).map_err(|_| anyhow::anyhow!("integer {int} out of range for u64 in `{ctx}`"))
 }
 
-fn single_u64(node: &KdlNode, ctx: &str) -> anyhow::Result<u64> {
-    let value = single_value(node, ctx)?;
-    value_as_u64(value, ctx)
-}
-
 fn value_as_f64(value: &KdlValue, ctx: &str) -> anyhow::Result<f64> {
     match value {
         KdlValue::Float(f) => Ok(*f),
@@ -852,17 +847,18 @@ fn parse_device_match_properties(node: &KdlNode, ctx: &str) -> anyhow::Result<De
         };
         let key = prop.value();
         mark_seen(&mut seen_props, key, ctx)?;
+        let target = match key {
+            "name" => &mut matched.name,
+            "sysname" => &mut matched.sysname,
+            "id-path" => &mut matched.id_path,
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        };
         let value = entry
             .value()
             .as_string()
             .map(str::to_string)
             .ok_or_else(|| anyhow::anyhow!("expected string for property `{key}` in `{ctx}`"))?;
-        match key {
-            "name" => matched.name = Some(value),
-            "sysname" => matched.sysname = Some(value),
-            "id-path" => matched.id_path = Some(value),
-            other => bail!("unknown property `{other}` in `{ctx}`"),
-        }
+        *target = Some(value);
     }
 
     Ok(matched)
@@ -1647,6 +1643,8 @@ mod tests {
         assert!(parse_config_file("input { touchpad { tap #true; tap #false; } }").is_err());
         assert!(parse_config_file("input { device \"pos\" {} }").is_err());
         assert!(parse_config_file("input { device unknown=\"x\" {} }").is_err());
+        let unknown_non_string = parse_config_file("input { device unknown=1 {} }").unwrap_err();
+        assert!(unknown_non_string.to_string().contains("unknown property"));
         assert!(parse_config_file("input { device name=\"a\" name=\"b\" {} }").is_err());
         assert!(parse_config_file("input { device name=1 {} }").is_err());
         assert!(parse_config_file("input { device name=\"a\" { unknown #true; } }").is_err());
@@ -2224,5 +2222,40 @@ mod tests {
             compiled.seats[0].devices[1].id_path.as_deref(),
             Some("pci-0000:00:14.0-usb-0:1")
         );
+    }
+
+    #[test]
+    fn rejects_f32_overflow_and_coerces_integer_dim_brightness() {
+        let night_overflow = parse_config_file("night-light { night-brightness 1e300; }")
+            .expect_err("1e300 night-brightness should overflow f32");
+        assert!(night_overflow.to_string().contains("overflows f32"));
+
+        let dim_overflow = parse_config_file("binds { Super+D { dim 1e300; }; }")
+            .expect_err("1e300 dim brightness should overflow f32");
+        assert!(dim_overflow.to_string().contains("overflows f32"));
+
+        let dim_int =
+            parse_config_file("binds { Super+D { dim 1; }; }").expect("dim 1 should coerce to f32");
+        assert_eq!(dim_int.bindings["Super+D"].brightness, Some(1.0));
+    }
+
+    #[test]
+    fn example_kdl_config_parses_and_compiles() {
+        use std::path::PathBuf;
+
+        use crate::{
+            config::{RuntimeConfig, TilingDragConfig},
+            xkb::Xkb,
+        };
+
+        let input = include_str!("../config.kdl.example");
+        let parsed = parse_config_file(input).expect("config.kdl.example should parse");
+        let compiled =
+            RuntimeConfig::compile(PathBuf::from("config.kdl.example"), parsed, &Xkb::new())
+                .expect("config.kdl.example should compile");
+        assert_eq!(compiled.tiling.drag, TilingDragConfig::default());
+        assert_eq!(compiled.bindings.len(), 19);
+        assert_eq!(compiled.mouse_bindings.len(), 2);
+        assert_eq!(compiled.gesture_bindings.len(), 2);
     }
 }
