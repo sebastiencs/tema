@@ -243,6 +243,28 @@ impl IpcConnection {
             dispatcher.dispatch(IpcServerAction::ToggleNightLight);
             return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
         }
+        if let Ok(Request::SwitchWorkspace { index }) = serde_json::from_str::<Request>(line) {
+            let reply = if index == 0 {
+                Reply::Error("workspace index must be >= 1".to_string())
+            } else {
+                dispatcher.dispatch(IpcServerAction::SwitchWorkspace { index });
+                Reply::Ok(Response::Done)
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
+        if let Ok(Request::FocusWindow { id }) = serde_json::from_str::<Request>(line) {
+            let reply = match state
+                .window_from_ipc_id(id)
+                .and_then(|window| crate::capture::toplevel_key_for_window(state, window))
+            {
+                Some(_) => {
+                    dispatcher.dispatch(IpcServerAction::FocusWindow { id });
+                    Reply::Ok(Response::Done)
+                }
+                None => Reply::Error("no such window".to_string()),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -327,6 +349,7 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::Workspaces) => {
             Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces))
         }
+        Ok(Request::Windows) => Reply::Ok(Response::Windows(snapshot::build(state).windows)),
         Ok(Request::FocusedWindow { seat: None }) => {
             Reply::Ok(Response::FocusedWindow(snapshot::build(state).focused_window))
         }
@@ -356,6 +379,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         }
         Ok(Request::ToggleNightLight) => {
             Reply::Error("toggle_night_light needs a connection".to_string())
+        }
+        Ok(Request::SwitchWorkspace { .. }) => {
+            Reply::Error("switch_workspace needs a connection".to_string())
+        }
+        Ok(Request::FocusWindow { .. }) => {
+            Reply::Error("focus_window needs a connection".to_string())
         }
         Err(_) => Reply::Error(request_error(line)),
     };
@@ -389,9 +418,11 @@ fn request_error(line: &str) -> String {
         return "malformed request".to_string();
     };
     match name {
-        "version" | "outputs" | "workspaces" | "focused_window" | "subscribe" | "window_icon"
-        | "set_output_power" | "seats" | "move_device" | "get_night_light" | "set_night_light"
-        | "toggle_night_light" => "malformed request".to_string(),
+        "version" | "outputs" | "workspaces" | "windows" | "focused_window" | "subscribe"
+        | "window_icon" | "set_output_power" | "seats" | "move_device" | "get_night_light"
+        | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window" => {
+            "malformed request".to_string()
+        }
         other => format!("unknown request `{other}`"),
     }
 }
@@ -514,6 +545,10 @@ mod tests {
             "{\"ok\":{\"workspaces\":[]}}\n",
         );
         assert_eq!(
+            text(&handle_line(&state, r#"{"request":"windows"}"#)),
+            "{\"ok\":{\"windows\":[]}}\n",
+        );
+        assert_eq!(
             text(&handle_line(&state, r#"{"request":"focused_window"}"#)),
             "{\"ok\":{\"focused_window\":null}}\n",
         );
@@ -549,6 +584,10 @@ mod tests {
         assert_eq!(
             handle_line(&state, r#"{"request":"workspaces"}"#),
             proto::encode_line(&Reply::Ok(Response::Workspaces(snapshot.workspaces))),
+        );
+        assert_eq!(
+            handle_line(&state, r#"{"request":"windows"}"#),
+            proto::encode_line(&Reply::Ok(Response::Windows(snapshot.windows))),
         );
         assert_eq!(
             handle_line(&state, r#"{"request":"focused_window"}"#),
@@ -843,6 +882,125 @@ mod tests {
                 .test_take_queued_actions::<IpcServerAction>()
                 .as_slice(),
             [IpcServerAction::ToggleNightLight]
+        ));
+    }
+
+    #[test]
+    fn windows_switch_workspace_and_focus_window_requests() {
+        use crate::{
+            clients::Resolved,
+            protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            state::ObjectId,
+            test_support::{get_toplevel_request, test_client_and_dispatcher},
+            wayland_objects::{
+                wl_surface::{Role, WlSurface},
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm1(0, 0, 800, 600));
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"switch_workspace\",\"index\":0}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"error\":\"workspace index must be >= 1\"}\n",
+        );
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"switch_workspace\",\"index\":2}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::SwitchWorkspace { index: 2 }]
+        ));
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"focus_window\",\"id\":999}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no such window\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        let (mut client, mut wl_dispatcher) = test_client_and_dispatcher(1);
+        let window = {
+            let mut client_dispatcher = client.test_dispatcher(&mut wl_dispatcher);
+            let (root, _) = client.insert_object(
+                &mut state,
+                WlSurface::new(WlSurfaceId::from(20), client.client_id(), 6),
+            );
+            root.ref_mut(&mut state)
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .unwrap();
+            state.register_root_surface(root);
+            let xdg_surface_id = XdgSurfaceId::from(21);
+            let (xdg_surface, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
+                    xdg_surface_id,
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(1),
+                        ObjectId::from(1_000_000usize),
+                    ),
+                    root,
+                    7,
+                ),
+            );
+            root.ref_mut(&mut state).set_xdg_surface_impl(xdg_surface);
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
+                    &mut state,
+                    get_toplevel_request(xdg_surface_id, XdgToplevelId::from(22)),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+            let window = state.window_for_root(root).unwrap();
+            let role = state.window_role_object(window).unwrap();
+            state
+                .objects
+                .try_ref_object_mut::<XdgToplevel>(role)
+                .unwrap()
+                .test_set_identity("nvim", "Alacritty");
+            window
+        };
+        crate::capture::map_window(&mut state, &mut wl_dispatcher, window);
+
+        let reply = handle_line(&state, r#"{"request":"windows"}"#);
+        let expected_id = window.as_u64();
+        let expected_ft_id = crate::capture::toplevel_key_for_window(&state, window)
+            .unwrap()
+            .identifier();
+        assert!(text(&reply).contains(&format!("\"id\":{expected_id}")));
+        assert!(text(&reply).contains(&format!("\"foreign_toplevel_id\":\"{expected_ft_id}\"")));
+        assert!(text(&reply).contains("\"workspace_index\":1"));
+
+        let focus_req = format!("{{\"request\":\"focus_window\",\"id\":{expected_id}}}\n");
+        assert!(connection.ingest(&state, focus_req.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::FocusWindow { id }] if *id == expected_id
         ));
     }
 }

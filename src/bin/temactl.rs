@@ -24,7 +24,10 @@ Commands:
   outputs [-j]
   output-power on|off [NAME]
   workspaces [-j]
+  workspace INDEX
+  windows [-j]
   focused-window [-j] [--seat NAME]
+  focus-window ID
   seats [-j]
   move-device DEVICE SEAT
   window-icon ID [--size N] [--scale S] [-o FILE] [-j]
@@ -36,7 +39,7 @@ Commands:
                 [--no-escape] [--once]
   -h, --help
 
-TOPIC is focused_window, workspaces, outputs, night_light, or bell. With no topic, subscribe
+TOPIC is focused_window, windows, workspaces, outputs, night_light, or bell. With no topic, subscribe
 to all of them.
 
 -j prints the ok value as one line of compact JSON.
@@ -56,7 +59,10 @@ enum Command {
     Outputs { json: bool },
     OutputPower { on: bool, output: Option<String> },
     Workspaces { json: bool },
+    Workspace { index: u32 },
+    Windows { json: bool },
     FocusedWindow { json: bool, seat: Option<String> },
+    FocusWindow { id: u64 },
     Seats { json: bool },
     MoveDevice { device: String, seat: String },
     WindowIcon(WindowIconCommand),
@@ -145,6 +151,15 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         }
         ["workspaces"] => Ok(Command::Workspaces { json: false }),
         ["workspaces", "-j"] => Ok(Command::Workspaces { json: true }),
+        ["workspace", index] => {
+            let index: u32 = index.parse().map_err(|_| ())?;
+            if index == 0 {
+                return Err(());
+            }
+            Ok(Command::Workspace { index })
+        }
+        ["windows"] => Ok(Command::Windows { json: false }),
+        ["windows", "-j"] => Ok(Command::Windows { json: true }),
         ["focused-window"] => Ok(Command::FocusedWindow { json: false, seat: None }),
         ["focused-window", "-j"] => Ok(Command::FocusedWindow { json: true, seat: None }),
         ["focused-window", "--seat", seat] => {
@@ -152,6 +167,10 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         }
         ["focused-window", "-j", "--seat", seat] => {
             Ok(Command::FocusedWindow { json: true, seat: Some(seat.to_string()) })
+        }
+        ["focus-window", id] => {
+            let id: u64 = id.parse().map_err(|_| ())?;
+            Ok(Command::FocusWindow { id })
         }
         ["seats"] => Ok(Command::Seats { json: false }),
         ["seats", "-j"] => Ok(Command::Seats { json: true }),
@@ -272,6 +291,16 @@ fn execute(command: Command) -> Result<(), Failure> {
                 _ => None,
             })
         }
+        Command::Workspace { index } => {
+            ok_response(request(&proto::Request::SwitchWorkspace { index })?)?;
+            Ok(())
+        }
+        Command::Windows { json } => {
+            show(request(&proto::Request::Windows)?, json, |response| match response {
+                proto::Response::Windows(windows) => Some(format_windows(windows)),
+                _ => None,
+            })
+        }
         Command::FocusedWindow { json, seat } => {
             show(request(&proto::Request::FocusedWindow { seat })?, json, |response| match response
             {
@@ -280,6 +309,10 @@ fn execute(command: Command) -> Result<(), Failure> {
                 }
                 _ => None,
             })
+        }
+        Command::FocusWindow { id } => {
+            ok_response(request(&proto::Request::FocusWindow { id })?)?;
+            Ok(())
         }
         Command::Seats { json } => {
             show(request(&proto::Request::Seats)?, json, |response| match response {
@@ -452,6 +485,20 @@ fn format_workspaces(workspaces: &[proto::Workspace]) -> String {
     let mut text = String::new();
     for (index, workspace) in workspaces.iter().enumerate() {
         push_block(&mut text, index, &format_workspace(workspace));
+    }
+    text
+}
+
+fn format_windows(windows: &[proto::Window]) -> String {
+    if windows.is_empty() {
+        return "No windows\n".to_string();
+    }
+    let mut text = String::new();
+    for window in windows {
+        let ws = window
+            .workspace_index
+            .map_or_else(|| "-".to_string(), |index| index.to_string());
+        text.push_str(&format!("{}\tws:{ws}\t{}\t{}\n", window.id, window.app_id, window.title));
     }
     text
 }
@@ -1049,6 +1096,7 @@ mod tests {
     fn protocol_name(topic: proto::Topic) -> &'static str {
         match topic {
             proto::Topic::FocusedWindow => "focused_window",
+            proto::Topic::Windows => "windows",
             proto::Topic::Workspaces => "workspaces",
             proto::Topic::Outputs => "outputs",
             proto::Topic::NightLight => "night_light",
@@ -1071,6 +1119,8 @@ mod tests {
             modal: false,
             sandbox: None,
             content_type: "none".to_string(),
+            workspace_index: None,
+            foreign_toplevel_id: None,
         }
     }
 
@@ -1207,6 +1257,17 @@ Seat transient-1
         assert_eq!(parse_args(["outputs"]).unwrap(), Command::Outputs { json: false });
         assert_eq!(parse_args(["outputs", "-j"]).unwrap(), Command::Outputs { json: true });
         assert_eq!(parse_args(["workspaces", "-j"]).unwrap(), Command::Workspaces { json: true });
+        assert_eq!(parse_args(["windows"]).unwrap(), Command::Windows { json: false });
+        assert_eq!(parse_args(["windows", "-j"]).unwrap(), Command::Windows { json: true });
+        assert_eq!(parse_args(["workspace", "2"]).unwrap(), Command::Workspace { index: 2 });
+        assert!(parse_args(["workspace", "0"]).is_err());
+        assert!(parse_args(["workspace", "nope"]).is_err());
+        assert_eq!(parse_args(["focus-window", "42"]).unwrap(), Command::FocusWindow { id: 42 });
+        assert!(parse_args(["focus-window", "nope"]).is_err());
+        assert_eq!(
+            parse_args(["subscribe", "windows"]).unwrap(),
+            Command::Subscribe { topics: vec![proto::Topic::Windows] }
+        );
         assert_eq!(
             parse_args(["focused-window", "-j"]).unwrap(),
             Command::FocusedWindow { json: true, seat: None }
@@ -1403,6 +1464,7 @@ Seat transient-1
     fn subscribe_accepts_every_topic_name() {
         for topic in [
             proto::Topic::FocusedWindow,
+            proto::Topic::Windows,
             proto::Topic::Workspaces,
             proto::Topic::Outputs,
             proto::Topic::NightLight,
@@ -1528,6 +1590,14 @@ Workspace 3
 "
         );
         assert_eq!(format_workspaces(&[]), "No workspaces\n");
+        assert_eq!(format_windows(&[]), "No windows\n");
+        let mut ws_window = window();
+        ws_window.workspace_index = Some(2);
+        let ungrouped = window();
+        assert_eq!(
+            format_windows(&[ws_window, ungrouped]),
+            "12\tws:2\tAlacritty\tnvim — ~/src\n12\tws:-\tAlacritty\tnvim — ~/src\n"
+        );
 
         assert_eq!(
             format_focused_window(Some(&window())),

@@ -27,10 +27,17 @@ pub enum Request {
     Version,
     Outputs,
     Workspaces,
+    Windows,
     FocusedWindow {
         /// Seat name. Absent or null is seat0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seat: Option<String>,
+    },
+    SwitchWorkspace {
+        index: u32,
+    },
+    FocusWindow {
+        id: u64,
     },
     Subscribe {
         events: Vec<Topic>,
@@ -87,6 +94,7 @@ fn default_content_type() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
     FocusedWindow,
+    Windows,
     Workspaces,
     Outputs,
     NightLight,
@@ -108,6 +116,7 @@ pub enum Response {
     Version(Version),
     Outputs(Vec<Output>),
     Workspaces(Vec<Workspace>),
+    Windows(Vec<Window>),
     FocusedWindow(Option<Window>),
     Seats(Vec<Seat>),
     WindowIcon(WindowIcon),
@@ -121,6 +130,7 @@ pub enum Response {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     FocusedWindow { window: Option<Window> },
+    Windows { windows: Vec<Window> },
     Workspaces { workspaces: Vec<Workspace> },
     Outputs { outputs: Vec<Output> },
     NightLight(NightLightInfo),
@@ -221,6 +231,12 @@ pub struct Window {
     /// Absent on older clients.
     #[serde(default = "default_content_type")]
     pub content_type: String,
+    /// 1-based workspace index on the window's output group, if managed on a grouped workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_index: Option<u32>,
+    /// `ext_foreign_toplevel_list_v1` stable identifier for this mapped window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_toplevel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -477,6 +493,8 @@ mod tests {
             modal: false,
             sandbox: None,
             content_type: "none".to_string(),
+            workspace_index: None,
+            foreign_toplevel_id: None,
         }
     }
 
@@ -537,6 +555,12 @@ mod tests {
         assert_json(&Request::Version, r#"{"request":"version"}"#);
         assert_json(&Request::Outputs, r#"{"request":"outputs"}"#);
         assert_json(&Request::Workspaces, r#"{"request":"workspaces"}"#);
+        assert_json(&Request::Windows, r#"{"request":"windows"}"#);
+        assert_json(
+            &Request::SwitchWorkspace { index: 2 },
+            r#"{"request":"switch_workspace","index":2}"#,
+        );
+        assert_json(&Request::FocusWindow { id: 12 }, r#"{"request":"focus_window","id":12}"#);
         assert_json(&Request::FocusedWindow { seat: None }, r#"{"request":"focused_window"}"#);
         assert_json(
             &Request::FocusedWindow { seat: Some("seat1".into()) },
@@ -598,6 +622,10 @@ mod tests {
             r#"{"ok":{"workspaces":[{"id":"ws-1-2","name":"2","index":2,"coordinates":[1],"outputs":["DP-1"],"active":true,"focused":true,"windows":3}]}}"#,
         );
         assert_json(
+            &Reply::Ok(Response::Windows(vec![window()])),
+            r#"{"ok":{"windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}]}}"#,
+        );
+        assert_json(
             &Reply::Ok(Response::FocusedWindow(Some(window()))),
             r#"{"ok":{"focused_window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}}}"#,
         );
@@ -627,6 +655,11 @@ mod tests {
             &Event::FocusedWindow { window: None },
             r#"{"event":"focused_window","window":null}"#,
         );
+        assert_json(
+            &Event::Windows { windows: vec![window()] },
+            r#"{"event":"windows","windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}]}"#,
+        );
+        assert_eq!(serde_json::from_str::<Topic>(r#""windows""#).unwrap(), Topic::Windows);
         assert_json(
             &Event::Workspaces { workspaces: vec![workspace()] },
             r#"{"event":"workspaces","workspaces":[{"id":"ws-1-2","name":"2","index":2,"coordinates":[1],"outputs":["DP-1"],"active":true,"focused":true,"windows":3}]}"#,

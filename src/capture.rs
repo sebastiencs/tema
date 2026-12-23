@@ -3579,6 +3579,7 @@ pub(crate) struct ToplevelInfo<'a> {
     pub tag: Option<&'a str>,
     pub description: Option<&'a str>,
     pub icon: Option<&'a IconSummary>,
+    pub identifier: String,
 }
 
 pub(crate) fn toplevel_info(state: &State, window: WindowId) -> Option<ToplevelInfo<'_>> {
@@ -3594,7 +3595,28 @@ pub(crate) fn toplevel_info(state: &State, window: WindowId) -> Option<ToplevelI
         tag: record.tag.as_deref(),
         description: record.description.as_deref(),
         icon: record.icon.as_ref(),
+        identifier: key.identifier(),
     })
+}
+
+pub(crate) fn toplevel_key_for_window(state: &State, window: WindowId) -> Option<ToplevelKey> {
+    let key = state.capture.by_window.get(&window).copied()?;
+    let record = state.capture.toplevels.get(&key)?;
+    (!record.closed).then_some(key)
+}
+
+pub(crate) fn mapped_window_ids(state: &State) -> Vec<WindowId> {
+    let mut ids: Vec<WindowId> = state
+        .capture
+        .by_window
+        .iter()
+        .filter_map(|(&window, &key)| {
+            let record = state.capture.toplevels.get(&key)?;
+            (!record.closed).then_some(window)
+        })
+        .collect();
+    ids.sort_by_key(|id| id.as_u64());
+    ids
 }
 
 pub(crate) fn note_window_metadata(

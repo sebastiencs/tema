@@ -2714,7 +2714,7 @@ fn publish_workspace_outputs(
     kick_visual_animation_pump(dispatcher);
 }
 
-fn select_workspace_index(
+pub(crate) fn select_workspace_index(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,

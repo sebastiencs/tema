@@ -13,6 +13,7 @@ use super::proto;
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct IpcSnapshot {
     pub focused_window: Option<proto::Window>,
+    pub windows: Vec<proto::Window>,
     pub workspaces: Vec<proto::Workspace>,
     pub outputs: Vec<proto::Output>,
     pub night_light: proto::NightLightInfo,
@@ -21,6 +22,7 @@ pub(crate) struct IpcSnapshot {
 pub(crate) fn build(state: &State) -> IpcSnapshot {
     IpcSnapshot {
         focused_window: focused_window(state),
+        windows: windows(state),
         workspaces: workspaces(state),
         outputs: outputs(state),
         night_light: night_light(state),
@@ -40,6 +42,7 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::FocusedWindow => {
             Some(proto::Event::FocusedWindow { window: snapshot.focused_window.clone() })
         }
+        proto::Topic::Windows => Some(proto::Event::Windows { windows: snapshot.windows.clone() }),
         proto::Topic::Workspaces => {
             Some(proto::Event::Workspaces { workspaces: snapshot.workspaces.clone() })
         }
@@ -52,6 +55,13 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
 /// `None` when nothing has keyboard focus, or the focused window has no open toplevel record.
 fn focused_window(state: &State) -> Option<proto::Window> {
     window_info(state, state.focused_window()?)
+}
+
+fn windows(state: &State) -> Vec<proto::Window> {
+    capture::mapped_window_ids(state)
+        .into_iter()
+        .filter_map(|window| window_info(state, window))
+        .collect()
 }
 
 /// `focused_window` request with a seat name. `Err` for an unknown seat.
@@ -135,6 +145,10 @@ fn window_info(state: &State, window: WindowId) -> Option<proto::Window> {
                 instance_id: metadata.instance_id.clone(),
             }),
         content_type: window_content_type(state, window),
+        workspace_index: workspace_id
+            .map(|id| workspace_index(state, id))
+            .filter(|&index| index > 0),
+        foreign_toplevel_id: Some(info.identifier),
     })
 }
 
@@ -327,6 +341,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::FocusedWindow),
             Some(proto::Event::FocusedWindow { window: None })
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::Windows),
+            Some(proto::Event::Windows { windows: Vec::new() })
         );
         assert_eq!(
             topic(&snapshot, proto::Topic::Workspaces),

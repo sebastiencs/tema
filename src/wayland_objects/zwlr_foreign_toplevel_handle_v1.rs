@@ -140,10 +140,10 @@ impl ZwlrForeignToplevelHandleV1 {
         client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 
-    fn activate(
+    pub(crate) fn activate(
         key: ToplevelKey,
         state: &mut State,
-        dispatcher: &mut ClientDispatcher,
+        dispatcher: &mut crate::runner::Dispatcher,
         seat: SeatId,
     ) {
         // A dead seat activates nothing.

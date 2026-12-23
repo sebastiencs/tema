@@ -99,6 +99,12 @@ pub(crate) enum IpcServerAction {
         brightness: Option<crate::night_light::NightBrightness>,
     },
     ToggleNightLight,
+    SwitchWorkspace {
+        index: u32,
+    },
+    FocusWindow {
+        id: u64,
+    },
     Stop,
 }
 
@@ -281,6 +287,27 @@ impl Model for IpcServer {
             IpcServerAction::ToggleNightLight => {
                 state.toggle_night_light(dispatcher);
             }
+            IpcServerAction::SwitchWorkspace { index } => {
+                crate::config::select_workspace_index(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                    index,
+                );
+            }
+            IpcServerAction::FocusWindow { id } => {
+                if let Some(key) = state
+                    .window_from_ipc_id(id)
+                    .and_then(|window| crate::capture::toplevel_key_for_window(state, window))
+                {
+                    crate::wayland_objects::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1::activate(
+                        key,
+                        state,
+                        dispatcher,
+                        crate::seats::SeatId::SEAT0,
+                    );
+                }
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);
@@ -304,7 +331,9 @@ impl IpcServer {
             let event = snapshot::topic(&self.last, topic).expect("bell is not a snapshot topic");
             let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
             for (id, subscribed) in &self.subscribers {
-                if subscribed.is_empty() || subscribed.contains(&topic) {
+                if (subscribed.is_empty() && topic != proto::Topic::Windows)
+                    || subscribed.contains(&topic)
+                {
                     dispatcher.dispatch_to(*id, IpcConnectionAction::Send(Rc::clone(&bytes)));
                 }
             }
@@ -338,6 +367,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.night_light != next.night_light {
         topics.push(proto::Topic::NightLight);
+    }
+    if previous.windows != next.windows {
+        topics.push(proto::Topic::Windows);
     }
     topics
 }
@@ -492,7 +524,10 @@ mod tests {
                 .unwrap();
         }
         let after = snapshot::build(&fixture.state);
-        assert_eq!(super::changed_topics(&before, &after), vec![proto::Topic::FocusedWindow]);
+        assert_eq!(
+            super::changed_topics(&before, &after),
+            vec![proto::Topic::FocusedWindow, proto::Topic::Windows]
+        );
         assert_eq!(
             sent_lines(&mut fixture.dispatcher, id),
             vec![encoded_event(&after, proto::Topic::FocusedWindow)]
@@ -558,7 +593,10 @@ mod tests {
         );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         let after = snapshot::build(&fixture.state);
-        assert_eq!(super::changed_topics(&before, &after), vec![proto::Topic::FocusedWindow]);
+        assert_eq!(
+            super::changed_topics(&before, &after),
+            vec![proto::Topic::FocusedWindow, proto::Topic::Windows]
+        );
         expect_diff(&mut fixture.dispatcher, id, &before, &after);
 
         let group_id = fixture
@@ -616,6 +654,7 @@ mod tests {
     ) {
         let expected = super::changed_topics(before, after)
             .into_iter()
+            .filter(|topic| *topic != proto::Topic::Windows)
             .map(|topic| encoded_event(after, topic))
             .collect::<Vec<_>>();
         assert_eq!(sent_lines(dispatcher, id), expected);
@@ -791,6 +830,64 @@ mod tests {
             sent_lines(&mut dispatcher, id),
             vec!["{\"event\":\"night_light\",\"enabled\":false,\"temperature\":3200,\"brightness\":0.8}\n"]
         );
+    }
+
+    #[test]
+    fn windows_topic_reaches_explicit_subscribers_only() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut manager = ClientManager::bind(dir.path.join("wl")).unwrap();
+        let mut fixture = open_toplevel();
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        fixture.state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::Windows]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+        server.last = snapshot::build(&fixture.state);
+
+        capture::map_window(&mut fixture.state, &mut fixture.dispatcher, fixture.window);
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        let mapped = snapshot::build(&fixture.state);
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&mapped, proto::Topic::Windows)]
+        );
+        let all_mapped = sent_lines(&mut fixture.dispatcher, all_id);
+        assert!(!all_mapped
+            .iter()
+            .any(|line| line.contains("\"event\":\"windows\"")));
+
+        capture::retitle_window(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            fixture.window,
+            "renamed".to_string(),
+        );
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        let retitled = snapshot::build(&fixture.state);
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&retitled, proto::Topic::Windows)]
+        );
+        assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
+
+        capture::unmap_window(&mut fixture.state, &mut fixture.dispatcher, fixture.window);
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        let unmapped = snapshot::build(&fixture.state);
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&unmapped, proto::Topic::Windows)]
+        );
+        let all_unmapped = sent_lines(&mut fixture.dispatcher, all_id);
+        assert!(!all_unmapped
+            .iter()
+            .any(|line| line.contains("\"event\":\"windows\"")));
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {
