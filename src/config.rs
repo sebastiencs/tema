@@ -174,7 +174,140 @@ pub struct RuntimeConfig {
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
     pub idle: IdleConfig,
+    pub input: InputConfig,
     pub seats: Vec<SeatConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapButtonMapConfig {
+    Lrm,
+    Lmr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMethodConfig {
+    ButtonAreas,
+    Clickfinger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMethodConfig {
+    NoScroll,
+    TwoFinger,
+    Edge,
+    OnButtonDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccelProfileConfig {
+    Adaptive,
+    Flat,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PointerDeviceConfig {
+    pub tap: Option<bool>,
+    pub tap_button_map: Option<TapButtonMapConfig>,
+    pub tap_and_drag: Option<bool>,
+    pub drag_lock: Option<bool>,
+    pub natural_scroll: Option<bool>,
+    pub dwt: Option<bool>,
+    pub dwtp: Option<bool>,
+    pub click_method: Option<ClickMethodConfig>,
+    pub scroll_method: Option<ScrollMethodConfig>,
+    pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
+    pub accel_speed: Option<f64>,
+    pub accel_profile: Option<AccelProfileConfig>,
+    pub left_handed: Option<bool>,
+    pub middle_emulation: Option<bool>,
+}
+
+impl PointerDeviceConfig {
+    pub fn overlay(&self, overrides: &Self) -> Self {
+        Self {
+            tap: overrides.tap.or(self.tap),
+            tap_button_map: overrides.tap_button_map.or(self.tap_button_map),
+            tap_and_drag: overrides.tap_and_drag.or(self.tap_and_drag),
+            drag_lock: overrides.drag_lock.or(self.drag_lock),
+            natural_scroll: overrides.natural_scroll.or(self.natural_scroll),
+            dwt: overrides.dwt.or(self.dwt),
+            dwtp: overrides.dwtp.or(self.dwtp),
+            click_method: overrides.click_method.or(self.click_method),
+            scroll_method: overrides.scroll_method.or(self.scroll_method),
+            scroll_button: overrides.scroll_button.or(self.scroll_button),
+            scroll_button_lock: overrides.scroll_button_lock.or(self.scroll_button_lock),
+            accel_speed: overrides.accel_speed.or(self.accel_speed),
+            accel_profile: overrides.accel_profile.or(self.accel_profile),
+            left_handed: overrides.left_handed.or(self.left_handed),
+            middle_emulation: overrides.middle_emulation.or(self.middle_emulation),
+        }
+    }
+}
+
+impl PartialEq for PointerDeviceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.tap == other.tap
+            && self.tap_button_map == other.tap_button_map
+            && self.tap_and_drag == other.tap_and_drag
+            && self.drag_lock == other.drag_lock
+            && self.natural_scroll == other.natural_scroll
+            && self.dwt == other.dwt
+            && self.dwtp == other.dwtp
+            && self.click_method == other.click_method
+            && self.scroll_method == other.scroll_method
+            && self.scroll_button == other.scroll_button
+            && self.scroll_button_lock == other.scroll_button_lock
+            && optional_bits(self.accel_speed) == optional_bits(other.accel_speed)
+            && self.accel_profile == other.accel_profile
+            && self.left_handed == other.left_handed
+            && self.middle_emulation == other.middle_emulation
+    }
+}
+
+impl Eq for PointerDeviceConfig {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDeviceConfig {
+    pub match_rule: DeviceMatch,
+    pub settings: PointerDeviceConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputConfig {
+    pub touchpad: PointerDeviceConfig,
+    pub mouse: PointerDeviceConfig,
+    pub devices: Vec<InputDeviceConfig>,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            touchpad: PointerDeviceConfig { tap: Some(true), ..PointerDeviceConfig::default() },
+            mouse: PointerDeviceConfig::default(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+impl InputConfig {
+    pub fn resolve_for_device(
+        &self,
+        info: &InputDeviceInfo,
+        is_touchpad: bool,
+    ) -> PointerDeviceConfig {
+        let mut resolved = if is_touchpad { self.touchpad.clone() } else { self.mouse.clone() };
+        for device in &self.devices {
+            if device.match_rule.matches(info) {
+                resolved = resolved.overlay(&device.settings);
+            }
+        }
+        resolved
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -725,7 +858,47 @@ struct ConfigFile {
     color_management: ColorManagementConfigFile,
     night_light: NightLightConfigFile,
     idle: IdleConfigFile,
+    input: InputConfigFile,
     seat: Vec<SeatConfigFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct InputConfigFile {
+    touchpad: PointerDeviceConfigFile,
+    mouse: PointerDeviceConfigFile,
+    #[serde(rename = "device")]
+    devices: Vec<InputDeviceConfigFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PointerDeviceConfigFile {
+    tap: Option<bool>,
+    tap_button_map: Option<TapButtonMapConfig>,
+    tap_and_drag: Option<bool>,
+    drag_lock: Option<bool>,
+    natural_scroll: Option<bool>,
+    dwt: Option<bool>,
+    dwtp: Option<bool>,
+    click_method: Option<ClickMethodConfig>,
+    scroll_method: Option<ScrollMethodConfig>,
+    scroll_button: Option<u32>,
+    scroll_button_lock: Option<bool>,
+    accel_speed: Option<f64>,
+    accel_profile: Option<AccelProfileConfig>,
+    left_handed: Option<bool>,
+    middle_emulation: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct InputDeviceConfigFile {
+    name: Option<String>,
+    sysname: Option<String>,
+    id_path: Option<String>,
+    #[serde(flatten)]
+    settings: PointerDeviceConfigFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1180,6 +1353,7 @@ impl RuntimeConfig {
                 .unwrap_or_default(),
         };
         let idle = parse_idle_config(parsed.idle)?;
+        let input = parse_input_config(parsed.input)?;
         let mut seats = Vec::with_capacity(parsed.seat.len());
         let mut seen_seats = BTreeSet::new();
         for seat in parsed.seat {
@@ -1263,6 +1437,7 @@ impl RuntimeConfig {
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
+            input,
             seats,
         })
     }
@@ -1299,6 +1474,7 @@ impl RuntimeConfig {
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
             idle: IdleConfig::default(),
+            input: InputConfig::default(),
             seats: Vec::new(),
         }
     }
@@ -2000,6 +2176,7 @@ pub fn reload_from_disk(
     let idle_timeouts_changed = state.config.idle.timeouts != next.idle.timeouts;
     let before_sleep_presence_changed =
         state.config.idle.before_sleep.is_some() != next.idle.before_sleep.is_some();
+    let input_changed = state.config.input != next.input;
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
@@ -2035,6 +2212,9 @@ pub fn reload_from_disk(
         dispatcher.dispatch(crate::dbus::DbusAction::SyncSleepInhibitor);
     }
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
+    if input_changed {
+        crate::libinput::apply_input_config(state);
+    }
     if fullscreen_layer_changed {
         for seat in state.seats.ids() {
             crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
@@ -2422,6 +2602,59 @@ fn parse_idle_config(file: IdleConfigFile) -> anyhow::Result<IdleConfig> {
         });
     }
     Ok(IdleConfig { before_sleep, after_sleep, on_lock, on_unlock, timeouts })
+}
+
+fn parse_pointer_device_config(
+    section: &str,
+    file: PointerDeviceConfigFile,
+) -> anyhow::Result<PointerDeviceConfig> {
+    if let Some(speed) = file.accel_speed {
+        if !speed.is_finite() || !(-1.0..=1.0).contains(&speed) {
+            bail!("{section}.accel_speed must be a finite number in -1.0..=1.0, got {speed}");
+        }
+    }
+    Ok(PointerDeviceConfig {
+        tap: file.tap,
+        tap_button_map: file.tap_button_map,
+        tap_and_drag: file.tap_and_drag,
+        drag_lock: file.drag_lock,
+        natural_scroll: file.natural_scroll,
+        dwt: file.dwt,
+        dwtp: file.dwtp,
+        click_method: file.click_method,
+        scroll_method: file.scroll_method,
+        scroll_button: file.scroll_button,
+        scroll_button_lock: file.scroll_button_lock,
+        accel_speed: file.accel_speed,
+        accel_profile: file.accel_profile,
+        left_handed: file.left_handed,
+        middle_emulation: file.middle_emulation,
+    })
+}
+
+fn parse_input_config(file: InputConfigFile) -> anyhow::Result<InputConfig> {
+    let mut touchpad = parse_pointer_device_config("input.touchpad", file.touchpad)?;
+    if touchpad.tap.is_none() {
+        touchpad.tap = Some(true);
+    }
+    let mouse = parse_pointer_device_config("input.mouse", file.mouse)?;
+    let mut devices = Vec::with_capacity(file.devices.len());
+    for (idx, device) in file.devices.into_iter().enumerate() {
+        if device.name.is_none() && device.sysname.is_none() && device.id_path.is_none() {
+            bail!("input.device[{idx}] must set at least one of `name`, `sysname`, or `id_path`");
+        }
+        let settings =
+            parse_pointer_device_config(&format!("input.device[{idx}]"), device.settings)?;
+        devices.push(InputDeviceConfig {
+            match_rule: DeviceMatch {
+                name: device.name,
+                sysname: device.sysname,
+                id_path: device.id_path,
+            },
+            settings,
+        });
+    }
+    Ok(InputConfig { touchpad, mouse, devices })
 }
 
 fn unit_action(
@@ -6435,5 +6668,90 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn input_config_defaults_and_device_override_resolution() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.input, InputConfig::default());
+        assert_eq!(defaults.input.touchpad.tap, Some(true));
+        assert_eq!(defaults.input.mouse.tap, None);
+
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            [input.touchpad]
+            tap = false
+            tap_button_map = "lmr"
+            tap_and_drag = true
+            drag_lock = true
+            natural_scroll = true
+            dwt = true
+            dwtp = false
+            click_method = "clickfinger"
+            scroll_method = "two_finger"
+            accel_speed = 0.25
+            accel_profile = "adaptive"
+            middle_emulation = false
+
+            [input.mouse]
+            natural_scroll = false
+            accel_speed = -0.5
+            accel_profile = "flat"
+            left_handed = true
+            scroll_method = "on_button_down"
+            scroll_button = 274
+            scroll_button_lock = true
+
+            [[input.device]]
+            name = "SynPS/2 Synaptics TouchPad"
+            tap = true
+            accel_speed = 0.5
+            "#,
+            &xkb,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.input.touchpad.tap, Some(false));
+        assert_eq!(parsed.input.touchpad.tap_button_map, Some(TapButtonMapConfig::Lmr));
+        assert_eq!(parsed.input.touchpad.click_method, Some(ClickMethodConfig::Clickfinger));
+        assert_eq!(parsed.input.touchpad.scroll_method, Some(ScrollMethodConfig::TwoFinger));
+        assert_eq!(parsed.input.mouse.accel_profile, Some(AccelProfileConfig::Flat));
+        assert_eq!(parsed.input.mouse.scroll_button, Some(274));
+        assert_eq!(parsed.input.mouse.scroll_button_lock, Some(true));
+
+        let touchpad_info = InputDeviceInfo {
+            name: "SynPS/2 Synaptics TouchPad".into(),
+            sysname: "event7".into(),
+            id_path: None,
+        };
+        let resolved_tp = parsed.input.resolve_for_device(&touchpad_info, true);
+        assert_eq!(resolved_tp.tap, Some(true));
+        assert_eq!(resolved_tp.accel_speed, Some(0.5));
+        assert_eq!(resolved_tp.natural_scroll, Some(true));
+        assert_eq!(resolved_tp.tap_button_map, Some(TapButtonMapConfig::Lmr));
+
+        let mouse_info = InputDeviceInfo {
+            name: "Logitech G Pro".into(),
+            sysname: "event4".into(),
+            id_path: None,
+        };
+        let resolved_mouse = parsed.input.resolve_for_device(&mouse_info, false);
+        assert_eq!(resolved_mouse.accel_speed, Some(-0.5));
+        assert_eq!(resolved_mouse.accel_profile, Some(AccelProfileConfig::Flat));
+        assert_eq!(resolved_mouse.left_handed, Some(true));
+        assert_eq!(resolved_mouse.tap, None);
+    }
+
+    #[test]
+    fn input_config_rejects_invalid_accel_speed_and_empty_device_match() {
+        let xkb = Xkb::new();
+        let err = RuntimeConfig::parse_for_test("[input.touchpad]\naccel_speed = 1.5\n", &xkb)
+            .unwrap_err();
+        assert!(err.to_string().contains("accel_speed"), "{err:#}");
+
+        let err =
+            RuntimeConfig::parse_for_test("[[input.device]]\ntap = false\n", &xkb).unwrap_err();
+        assert!(err.to_string().contains("input.device[0]"), "{err:#}");
     }
 }
