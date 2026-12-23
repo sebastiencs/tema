@@ -16,6 +16,7 @@ macro_rules! define_kms_id {
                 }
             }
 
+            #[allow(dead_code)]
             pub const fn from_non_zero(id: core::num::NonZeroU32) -> Self {
                 Self(id)
             }
@@ -24,6 +25,7 @@ macro_rules! define_kms_id {
                 self.0.get()
             }
 
+            #[allow(dead_code)]
             pub const fn as_non_zero(self) -> core::num::NonZeroU32 {
                 self.0
             }
@@ -171,6 +173,7 @@ impl Mode {
         &self.0
     }
 
+    #[allow(dead_code)]
     pub fn as_raw_bytes(&self) -> &[u8] {
         unsafe {
             core::slice::from_raw_parts(
@@ -204,6 +207,7 @@ impl Mode {
         self.0.vscan
     }
 
+    #[allow(dead_code)]
     pub const fn vrefresh(&self) -> u32 {
         self.0.vrefresh
     }
@@ -216,6 +220,7 @@ impl Mode {
         ModeTypeFlags::from_bits_retain(self.0.type_)
     }
 
+    #[allow(dead_code)]
     pub fn name(&self) -> &CStr {
         let bytes = unsafe {
             core::slice::from_raw_parts(self.0.name.as_ptr().cast::<u8>(), self.0.name.len())
@@ -338,6 +343,7 @@ pub fn connector_type_name(connector_type: u32) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverInfo {
     pub version_major: i32,
@@ -348,6 +354,7 @@ pub struct DriverInfo {
     pub desc: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceHandles {
     pub crtcs: Vec<CrtcId>,
@@ -360,6 +367,7 @@ pub struct ResourceHandles {
     pub max_height: u32,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorInfo {
     pub id: ConnectorId,
@@ -378,6 +386,7 @@ impl ConnectorInfo {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EncoderInfo {
     pub id: EncoderId,
@@ -387,6 +396,7 @@ pub struct EncoderInfo {
     pub possible_clones: u32,
 }
 
+#[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CrtcInfo {
     pub id: CrtcId,
@@ -396,6 +406,7 @@ pub struct CrtcInfo {
     pub mode: Option<Mode>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaneInfo {
     pub id: PlaneId,
@@ -411,6 +422,7 @@ pub struct EnumValue {
     pub name: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyValueType {
     Range(u64, u64),
@@ -422,6 +434,7 @@ pub enum PropertyValueType {
     Unknown(u32),
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyInfo {
     pub id: PropId,
@@ -443,6 +456,7 @@ pub struct FbParams {
     pub flags: FbCmd2Flags,
 }
 
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DumbBufferInfo {
     pub handle: GemHandle,

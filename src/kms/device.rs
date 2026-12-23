@@ -3,14 +3,16 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
 };
 
+#[cfg(test)]
+use crate::kms::types::DumbBufferInfo;
 use crate::kms::{
     abi,
     atomic::AtomicReq,
     types::{
         AtomicCommitFlags, BlobId, ClientCap, ConnectorId, ConnectorInfo, ConnectorState, CrtcId,
-        CrtcInfo, DriverCap, DriverInfo, DumbBufferInfo, EncoderId, EncoderInfo, EnumValue,
-        FbCmd2Flags, FbId, FbParams, GemHandle, KmsBlobElement, KmsObject, Mode, PlaneId,
-        PlaneInfo, PropId, PropertyInfo, PropertyValueType, ResourceHandles,
+        CrtcInfo, DriverCap, DriverInfo, EncoderId, EncoderInfo, EnumValue, FbCmd2Flags, FbId,
+        FbParams, GemHandle, KmsBlobElement, KmsObject, Mode, PlaneId, PlaneInfo, PropId,
+        PropertyInfo, PropertyValueType, ResourceHandles,
     },
 };
 
@@ -624,6 +626,7 @@ impl<'a> KmsFd<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "zero gem handle"))
     }
 
+    #[allow(dead_code)]
     pub fn prime_handle_to_fd(self, handle: GemHandle, flags: u32) -> io::Result<OwnedFd> {
         let mut arg = abi::drm_prime_handle { handle: handle.raw(), flags, fd: -1 };
         abi::ioctl_result(unsafe {
@@ -640,6 +643,7 @@ impl<'a> KmsFd<'a> {
         abi::ioctl_result(unsafe { abi::drm_ioctl_gem_close(self.as_raw_fd(), &arg) })
     }
 
+    #[cfg(test)]
     pub fn create_dumb(self, width: u32, height: u32, bpp: u32) -> io::Result<DumbBufferInfo> {
         let mut arg = abi::drm_mode_create_dumb {
             height,
@@ -656,12 +660,14 @@ impl<'a> KmsFd<'a> {
         Ok(DumbBufferInfo { handle, pitch: arg.pitch, size: arg.size })
     }
 
+    #[cfg(test)]
     pub fn map_dumb(self, handle: GemHandle) -> io::Result<u64> {
         let mut arg = abi::drm_mode_map_dumb { handle: handle.raw(), pad: 0, offset: 0 };
         abi::ioctl_result(unsafe { abi::drm_ioctl_mode_map_dumb(self.as_raw_fd(), &mut arg) })?;
         Ok(arg.offset)
     }
 
+    #[cfg(test)]
     pub fn destroy_dumb(self, handle: GemHandle) -> io::Result<()> {
         let mut arg = abi::drm_mode_destroy_dumb { handle: handle.raw() };
         abi::ioctl_result(unsafe { abi::drm_ioctl_mode_destroy_dumb(self.as_raw_fd(), &mut arg) })

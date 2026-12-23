@@ -52,6 +52,7 @@ impl<'a> KmsFd<'a> {
 
     /// Import a `sync_file` FD (`DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE`)
     /// into an existing `SyncobjId`.
+    #[allow(dead_code)]
     pub fn syncobj_import_sync_file(self, id: SyncobjId, fd: BorrowedFd<'_>) -> io::Result<()> {
         let mut arg = abi::drm_syncobj_handle {
             handle: id.raw(),
