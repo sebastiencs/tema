@@ -189,8 +189,9 @@ mod tests {
         let id = state.insert_output(test_output_drm1(0, 0, 800, 600));
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "F1" = { action = "power-off-outputs" }
+            binds {
+                "F1" { power-off-outputs; }
+            }
             "#,
             &state.xkb,
         )

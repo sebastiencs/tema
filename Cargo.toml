@@ -17,6 +17,7 @@ bitflags = "2.3"
 derive_more = { version = "0.99.17", default-features = false, features = ["into", "from", "deref", "deref_mut"] }
 heck = "0.4.1"
 input = { version = "0.9", features = ["log"] }
+kdl = "6.7.1"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
 rand = "0.8"
@@ -25,7 +26,6 @@ serde_json = "1"
 static_assertions = "1.1"
 tema-ipc = { path = "crates/tema-ipc" }
 thiserror = "1.0"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 udev = "0.8"
 xkbcommon = { version = "0.7", default-features = false }
 
@@ -34,11 +34,8 @@ itertools = "0.12"
 wayland-scanner = { git = "https://github.com/sebastiencs/wayland-rs.git", branch = "my_wayland" }
 nix = { version = "0.31", features = ["time", "fs", "user", "ioctl", "signal", "socket", "process", "uio", "poll"] }
 owo-colors = "4"
-drm = { git = "https://github.com/sebastiencs/drm-rs.git", branch = "my_wayland" }
-drm-ffi = "0.7.1"
 edid-rs = { git = "https://gitlab.com/sebastiencs/edid-rs.git" }
 khronos-types = { git = "https://github.com/sebastiencs/khronos-types.git" }
-drm-fourcc = { version = "2.2.0", features = ["build_bindings"] }
 xcursor = "0.3.10"
 inotify = { version = "0.11.1", default-features = false }
 ash = "0.38"

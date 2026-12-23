@@ -379,7 +379,7 @@ mod tests {
         assert!(!state.output_vrr_allowed(output));
 
         state.config =
-            RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"off\"\n", &state.xkb)
+            RuntimeConfig::parse_for_test("output \"DP-1\" { vrr \"off\"; }\n", &state.xkb)
                 .unwrap();
         assert!(!state.output_vrr_allowed(output));
     }

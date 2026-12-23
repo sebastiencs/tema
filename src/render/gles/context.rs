@@ -5,10 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use {
-    drm::buffer::DrmFourcc,
-    khronos_types::{egl, gl},
-};
+use khronos_types::{egl, gl};
 
 use {
     super::{
@@ -21,6 +18,7 @@ use {
         dmabuf::DmaBuf,
         drm::{known_format, Format, Modifier},
         gbm::GbmDevice,
+        kms::DrmFourcc,
         render::{RenderDeviceId, RendererError},
     },
 };
@@ -638,7 +636,7 @@ impl EglContext {
             egl.get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID)
                 .ok()
                 .and_then(|attr| DrmFourcc::try_from(attr as u32).ok())
-                == Some(drm::buffer::DrmFourcc::Xrgb8888)
+                == Some(DrmFourcc::Xrgb8888)
         }))
     }
 

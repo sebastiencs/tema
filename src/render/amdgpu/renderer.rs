@@ -8,11 +8,10 @@ use std::{
     time::Duration,
 };
 
-use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
-
 use crate::{
     color::{ColorRepresentation, ColorTransform, TransferFunction, YuvConversion},
     dmabuf::{DmaBuf, DmaBufId, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         blend::{create_regions, encode_from_linear, intersect_damage, retarget_elements},
@@ -1228,7 +1227,14 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
             })?;
             timeline
                 .drm()
-                .syncobj_timeline_wait(&[timeline.handle()], &[*point], deadline, true, true, false)
+                .kms()
+                .syncobj_timeline_wait(
+                    &[timeline.handle()],
+                    &[*point],
+                    deadline,
+                    crate::kms::SyncobjWaitFlags::WAIT_ALL
+                        | crate::kms::SyncobjWaitFlags::WAIT_FOR_SUBMIT,
+                )
                 .map(|_| ())
                 .map_err(|error| {
                     log::warn!("amdgpu acquire timeline wait failed: {error}");

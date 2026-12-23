@@ -65,9 +65,9 @@ Run from a TTY inside a logind session:
 
 ## Configuration
 
-The compositor reads `~/.config/tema/config.toml` and reloads it on
+The compositor reads `~/.config/tema/config.kdl` and reloads it on
 save.  
-See [config.toml.example](config.toml.example) for all options
+See [config.kdl.example](config.kdl.example) for all options
 
 ## License
 

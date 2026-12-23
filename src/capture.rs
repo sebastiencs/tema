@@ -4085,7 +4085,7 @@ mod tests {
             event,
         );
         assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 5, 6]);
-        assert!(test_sent_arg(&dispatcher, 9, 5, drm::buffer::DrmFourcc::Xrgb8888 as u32));
+        assert!(test_sent_arg(&dispatcher, 9, 5, crate::kms::DrmFourcc::Xrgb8888 as u32));
     }
 
     #[test]
@@ -4346,8 +4346,8 @@ mod tests {
         screencopy_device(
             &mut state,
             crate::capture_dmabuf::test_constraints(&[
-                (drm::buffer::DrmFourcc::Argb8888, &[0]),
-                (drm::buffer::DrmFourcc::Xrgb8888, &[0]),
+                (crate::kms::DrmFourcc::Argb8888, &[0]),
+                (crate::kms::DrmFourcc::Xrgb8888, &[0]),
             ]),
         );
         screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
@@ -5412,7 +5412,7 @@ mod tests {
         ext_session_2x2(&mut client, &mut state, &mut dispatcher);
         assert_eq!(test_sent_opcodes(&dispatcher, 33), vec![1, 1, 2, 3, 0, 4]);
         assert!(test_sent_arg(&dispatcher, 33, 2, 8));
-        assert!(test_sent_arg(&dispatcher, 33, 3, drm::buffer::DrmFourcc::Xrgb8888 as u32));
+        assert!(test_sent_arg(&dispatcher, 33, 3, crate::kms::DrmFourcc::Xrgb8888 as u32));
     }
 
     #[test]
@@ -5591,7 +5591,7 @@ mod tests {
         state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
         ext_session_2x2(&mut client, &mut state, &mut dispatcher);
         state.capture_dmabuf_override = Some(crate::capture_dmabuf::test_constraints(&[(
-            drm::buffer::DrmFourcc::Argb8888,
+            crate::kms::DrmFourcc::Argb8888,
             &[0],
         )]));
         insert_dmabuf_buffer(
@@ -6154,7 +6154,7 @@ mod tests {
     }
 
     fn xrgb_constraints(modifiers: &[u64]) -> crate::capture_dmabuf::CaptureDmabufConstraints {
-        crate::capture_dmabuf::test_constraints(&[(drm::buffer::DrmFourcc::Xrgb8888, modifiers)])
+        crate::capture_dmabuf::test_constraints(&[(crate::kms::DrmFourcc::Xrgb8888, modifiers)])
     }
 
     fn screencopy_device(
@@ -6191,7 +6191,7 @@ mod tests {
             Err(CaptureQueueError::Dmabuf(CaptureDmabufError::NoDevice))
         );
         state.capture_dmabuf_override = Some(crate::capture_dmabuf::test_constraints(&[(
-            drm::buffer::DrmFourcc::Argb8888,
+            crate::kms::DrmFourcc::Argb8888,
             &[0],
         )]));
         assert_eq!(
@@ -6910,7 +6910,7 @@ mod tests {
         }
         assert!(tight.try_ref(&state).is_none());
         let format = Box::leak(Box::new(crate::drm::Format {
-            drm: drm::buffer::DrmFourcc::Abgr8888,
+            drm: crate::kms::DrmFourcc::Abgr8888,
             ..*crate::drm::ARGB8888
         }));
         let foreign = shm_capture_buffer(&mut client, &mut state, 73, 1, 1, 4, vec![0; 4], format);

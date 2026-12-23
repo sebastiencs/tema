@@ -5,15 +5,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use {
-    drm::control::{syncobj, Device},
-    nix::unistd::dup,
-};
+use nix::unistd::dup;
 
 use crate::{
     clients::{ClientDispatcher, Resolved},
     drm::DrmFd,
     io_uring::{model::IoUringAction, ring::RingId},
+    kms::{SyncobjHandleFlags, SyncobjId, SyncobjWaitFlags},
     protocol_generated::{WlBufferId, WlSurfaceId},
     runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
@@ -22,12 +20,12 @@ use crate::{
 #[derive(Debug)]
 struct SyncTimelineInner {
     drm: DrmFd,
-    handle: syncobj::Handle,
+    handle: SyncobjId,
 }
 
 impl Drop for SyncTimelineInner {
     fn drop(&mut self) {
-        if let Err(error) = self.drm.destroy_syncobj(self.handle) {
+        if let Err(error) = self.drm.kms().destroy_syncobj(self.handle) {
             log::warn!(
                 "failed to destroy imported syncobj timeline handle={:?}: {:?}",
                 self.handle,
@@ -43,11 +41,11 @@ pub struct SyncTimeline {
 }
 
 impl SyncTimeline {
-    pub fn new(drm: DrmFd, handle: syncobj::Handle) -> Self {
+    pub fn new(drm: DrmFd, handle: SyncobjId) -> Self {
         Self { inner: Rc::new(SyncTimelineInner { drm, handle }) }
     }
 
-    pub fn handle(&self) -> syncobj::Handle {
+    pub fn handle(&self) -> SyncobjId {
         self.inner.handle
     }
 
@@ -123,33 +121,33 @@ impl AcquireSync {
         match self {
             Self::None => true,
             Self::SyncFile(fd) => poll_fd_ready(fd.as_fd(), 0),
-            Self::TimelinePoint { timeline, point } => match timeline.drm().syncobj_timeline_wait(
-                &[timeline.handle()],
-                &[*point],
-                0,
-                false,
-                false,
-                false,
-            ) {
-                Ok(_) => true,
-                Err(error) => {
-                    let raw = error.raw_os_error();
-                    #[cfg(target_os = "linux")]
-                    let is_timeout = raw == Some(libc::ETIME) || raw == Some(libc::ETIMEDOUT);
-                    #[cfg(not(target_os = "linux"))]
-                    let is_timeout = raw == Some(libc::ETIMEDOUT);
+            Self::TimelinePoint { timeline, point } => {
+                match timeline.drm().kms().syncobj_timeline_wait(
+                    &[timeline.handle()],
+                    &[*point],
+                    0,
+                    SyncobjWaitFlags::empty(),
+                ) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        let raw = error.raw_os_error();
+                        #[cfg(target_os = "linux")]
+                        let is_timeout = raw == Some(libc::ETIME) || raw == Some(libc::ETIMEDOUT);
+                        #[cfg(not(target_os = "linux"))]
+                        let is_timeout = raw == Some(libc::ETIMEDOUT);
 
-                    if is_timeout {
-                        false
-                    } else {
-                        log::warn!(
+                        if is_timeout {
+                            false
+                        } else {
+                            log::warn!(
                             "explicit acquire readiness check failed for syncobj timeline: {:?}",
                             error
                         );
-                        false
+                            false
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -172,11 +170,11 @@ impl AcquireSync {
                     return Err(io::Error::last_os_error());
                 }
                 let eventfd = unsafe { OwnedFd::from_raw_fd(raw) };
-                timeline.drm().syncobj_eventfd(
+                timeline.drm().kms().syncobj_eventfd(
                     timeline.handle(),
                     *point,
                     eventfd.as_fd(),
-                    false,
+                    0,
                 )?;
                 Ok(Some(AcquireWaitFd::Eventfd(eventfd)))
             }
@@ -205,6 +203,7 @@ impl ReleasePoint {
             Self::TimelinePoint { timeline, point } => {
                 if let Err(error) = timeline
                     .drm()
+                    .kms()
                     .syncobj_timeline_signal(&[timeline.handle()], &[*point])
                 {
                     log::warn!(
@@ -325,15 +324,17 @@ impl DeferredRelease {
 /// resulting sync file through `IN_FENCE_FD` and never receives this syncobj handle.
 fn export_timeline_point_sync_file(
     drm: &DrmFd,
-    handle: syncobj::Handle,
+    handle: SyncobjId,
     point: u64,
 ) -> io::Result<OwnedFd> {
-    let tmp = drm.create_syncobj(false)?;
+    let tmp = drm.kms().create_syncobj(false)?;
     let result = (|| {
-        drm.syncobj_timeline_transfer(handle, tmp, point, 0)?;
-        drm.syncobj_to_fd(tmp, true)
+        drm.kms()
+            .syncobj_timeline_transfer(tmp, 0, handle, point, 0)?;
+        drm.kms()
+            .syncobj_to_fd(tmp, SyncobjHandleFlags::EXPORT_SYNC_FILE)
     })();
-    if let Err(error) = drm.destroy_syncobj(tmp) {
+    if let Err(error) = drm.kms().destroy_syncobj(tmp) {
         log::warn!("failed to destroy temporary syncobj {:?}: {:?}", tmp, error);
     }
     result

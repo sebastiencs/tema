@@ -72,7 +72,7 @@ impl ZwpLinuxBufferParamsV1 {
         if width <= 0 || height <= 0 {
             return Err(zwp_linux_buffer_params_v1::Error::InvalidDimensions);
         }
-        let drm_format = drm::buffer::DrmFourcc::try_from(format)
+        let drm_format = crate::kms::DrmFourcc::try_from(format)
             .map_err(|_| zwp_linux_buffer_params_v1::Error::InvalidFormat)?;
         let format =
             client_format(drm_format).ok_or(zwp_linux_buffer_params_v1::Error::InvalidFormat)?;
@@ -499,7 +499,7 @@ mod tests {
             &[0, 0, 4, 0, 0],
             VecDeque::from([fd]),
         );
-        let format = drm::buffer::DrmFourcc::Argb8888 as u32;
+        let format = crate::kms::DrmFourcc::Argb8888 as u32;
         dispatch(&mut client, &mut state, &mut dispatcher, 2, &[1, 1, format, 0], VecDeque::new());
         dispatch(
             &mut client,
@@ -590,7 +590,7 @@ mod tests {
     }
 
     fn create_buffer(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {
-        let format = drm::buffer::DrmFourcc::Argb8888 as u32;
+        let format = crate::kms::DrmFourcc::Argb8888 as u32;
         dispatch(client, state, dispatcher, 2, &[1, 1, format, 0], VecDeque::new());
     }
 
@@ -722,7 +722,7 @@ mod tests {
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
         add_plane(&mut client, &mut state, &mut dispatcher);
-        let format = drm::buffer::DrmFourcc::Argb8888 as u32;
+        let format = crate::kms::DrmFourcc::Argb8888 as u32;
         dispatch(
             &mut client,
             &mut state,

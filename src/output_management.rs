@@ -939,7 +939,7 @@ mod tests {
     fn enable_in_layout_creates_a_group_publishes_a_global_and_rescales() {
         let xkb = crate::xkb::Xkb::new();
         let config =
-            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 2.0\n", &xkb)
+            crate::config::RuntimeConfig::parse_for_test("output \"DP-1\" { scale 2.0; }\n", &xkb)
                 .unwrap();
         let mut state = crate::test_support::state_for_tests_with_config(config);
         let backend = BackendOutputRef::new(DrmId::from(0usize));
@@ -992,7 +992,7 @@ mod tests {
     fn adaptive_sync_override_beats_the_config() {
         let xkb = crate::xkb::Xkb::new();
         let config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.vrr]\n\"DP-1\" = \"off\"\n",
+            "output \"DP-1\" { vrr \"off\"; }\n",
             &xkb,
         )
         .unwrap();
@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn forget_config_overrides_is_per_table() {
         let xkb = crate::xkb::Xkb::new();
-        let scales_1_5 = "[output.scales]\n\"DP-1\" = 1.5\n";
+        let scales_1_5 = "output \"DP-1\" { scale 1.5; }\n";
         let mut state = crate::test_support::state_for_tests_with_config(
             crate::config::RuntimeConfig::parse_for_test(scales_1_5, &xkb).unwrap(),
         );
@@ -1052,16 +1052,16 @@ mod tests {
 
         // Only the scale section changed: the scale override goes, adaptive sync stays.
         let previous =
-            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+            crate::config::RuntimeConfig::parse_for_test("output \"DP-1\" { scale 1.0; }\n", &xkb)
                 .unwrap();
         assert!(forget_config_overrides(&mut state, &mut dispatcher, &previous).is_empty());
         assert_eq!(state.outputs[first].management.scale_override, None);
         assert_eq!(state.outputs[first].management.adaptive_sync, Some(true));
 
-        // Only the [output.vrr] entry changed: the adaptive sync override goes.
+        // Only the vrr entry changed: the adaptive sync override goes.
         let previous = crate::config::RuntimeConfig::parse_for_test(scales_1_5, &xkb).unwrap();
         state.config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\n\"DP-1\" = 1.5\n[output.vrr]\n\"DP-1\" = \"on\"\n",
+            "output \"DP-1\" { scale 1.5; vrr \"on\"; }\n",
             &xkb,
         )
         .unwrap();

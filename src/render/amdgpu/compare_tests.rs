@@ -7,8 +7,6 @@ use std::{
     time::Duration,
 };
 
-use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
-
 use crate::{
     color::{
         yuv::{apply_rows, bt709_limited_rgb, encode_byte, CoefficientKind, VideoRange},
@@ -21,6 +19,7 @@ use crate::{
     },
     drm::{node::open_matching_render_node, DrmFd, Modifier},
     gbm::{BufferObject, GbmDevice, UseFlags},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         inert_texture, vulkan::VulkanRenderer, BlurRegion, BlurVisualStyle, BorderGradient,
@@ -44,9 +43,8 @@ use super::{
     },
     device::AmdGpuDevice,
     ioctl::{
-        amdgpu_cs, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_hw_ip, syncobj_import_sync_file,
-        AmdGpuCsChunk, AmdGpuCsChunkIb, AmdGpuCsChunkSem, AMDGPU_CHUNK_ID_IB,
-        AMDGPU_CHUNK_ID_SYNCOBJ_OUT,
+        amdgpu_cs, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_hw_ip, AmdGpuCsChunk,
+        AmdGpuCsChunkIb, AmdGpuCsChunkSem, AMDGPU_CHUNK_ID_IB, AMDGPU_CHUNK_ID_SYNCOBJ_OUT,
     },
     memory::{BoDomain, GpuBo},
     open_test_navi31,
@@ -562,18 +560,21 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
         .vulkan
         .open_blocked_sync_file()
         .expect("unsignaled timeline sync file");
-    let imported = rig.drm.create_syncobj(false).expect("binary syncobj");
-    syncobj_import_sync_file(
-        rig.drm.as_fd().as_raw_fd(),
-        u32::from(imported),
-        blocked.fd().as_raw_fd(),
-    )
-    .expect("import sync file into syncobj");
-    let timeline_handle = rig.drm.create_syncobj(false).expect("timeline syncobj");
+    let imported = rig.drm.kms().create_syncobj(false).expect("binary syncobj");
     rig.drm
-        .syncobj_timeline_transfer(imported, timeline_handle, 0, 1)
+        .kms()
+        .syncobj_import_sync_file(imported, blocked.fd().as_fd())
+        .expect("import sync file into syncobj");
+    let timeline_handle = rig
+        .drm
+        .kms()
+        .create_syncobj(false)
+        .expect("timeline syncobj");
+    rig.drm
+        .kms()
+        .syncobj_timeline_transfer(timeline_handle, 1, imported, 0, 0)
         .expect("transfer fence onto timeline point");
-    rig.drm.destroy_syncobj(imported).ok();
+    rig.drm.kms().destroy_syncobj(imported).ok();
     let timeline = SyncTimeline::new(rig.drm.clone(), timeline_handle);
     rig.amdgpu
         .wait_acquire(&AcquireSync::TimelinePoint { timeline, point: 1 })

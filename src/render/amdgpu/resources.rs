@@ -10,14 +10,13 @@ use std::{
     rc::Rc,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     dmabuf::{
         export_sync_file, import_sync_file, sync_file_export_unsupported, DmaBuf, DmaBufPlane,
         DMA_BUF_SYNC_READ,
     },
     drm::Modifier,
+    kms::DrmFourcc,
     region::RectI,
     render::{
         color_pipeline::{YUV_BT709_LIMITED_10, YUV_BT709_LIMITED_8},
@@ -1292,7 +1291,7 @@ fn alloc_exportable_gtt_bo(
     bo_size: u64,
     write_fn: impl FnOnce(&mut [u8]),
 ) -> Result<OwnedFd, String> {
-    use std::os::fd::{BorrowedFd, FromRawFd};
+    use std::os::fd::BorrowedFd;
     let map_len =
         usize::try_from(bo_size).map_err(|_| format!("bo_size {bo_size} overflows usize"))?;
     let handle = super::ioctl::gem_create(
@@ -1336,18 +1335,12 @@ fn alloc_exportable_gtt_bo(
             ));
         }
 
-        let prime = unsafe {
-            drm_ffi::gem::handle_to_fd(
-                BorrowedFd::borrow_raw(drm_fd),
-                handle,
-                libc::O_CLOEXEC as u32,
-            )
-        }
-        .map_err(|e| format!("drm_ffi::gem::handle_to_fd failed (handle={handle}): {e}"))?;
-        if prime.fd < 0 {
-            return Err(format!("handle_to_fd returned invalid fd {}", prime.fd));
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+        let gem = crate::kms::GemHandle::new(handle)
+            .ok_or_else(|| "gem_create returned zero handle".to_string())?;
+        let borrowed = unsafe { BorrowedFd::borrow_raw(drm_fd) };
+        crate::kms::KmsFd::new(&borrowed)
+            .prime_handle_to_fd(gem, libc::O_CLOEXEC as u32)
+            .map_err(|e| format!("prime_handle_to_fd failed (handle={handle}): {e}"))
     })();
 
     let _ = super::ioctl::gem_close(drm_fd, handle);

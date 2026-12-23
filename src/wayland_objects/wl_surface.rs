@@ -414,7 +414,7 @@ impl Default for LatestCommitted {
 
 #[derive(Clone, Debug, Default)]
 struct SurfaceShmUploadState {
-    format_key: Option<(i32, i32, drm::buffer::DrmFourcc)>,
+    format_key: Option<(i32, i32, crate::kms::DrmFourcc)>,
     revision: u64,
     damage_history: VecDeque<(u64, DamageRegion)>,
     evicted_revision: u64,
@@ -10816,18 +10816,18 @@ mod tests {
 
     #[test]
     fn a_single_pixel_buffer_accepts_explicit_sync_and_signals_its_release() {
-        use drm::control::Device as _;
         let Some(drm) = render_node_for_sync_tests() else {
             eprintln!("skipping single-pixel explicit sync: no DRM render node");
             return;
         };
         let (Ok(acquire_handle), Ok(release_handle)) =
-            (drm.create_syncobj(false), drm.create_syncobj(false))
+            (drm.kms().create_syncobj(false), drm.kms().create_syncobj(false))
         else {
             eprintln!("skipping single-pixel explicit sync: no syncobj support");
             return;
         };
         if drm
+            .kms()
             .syncobj_timeline_signal(&[acquire_handle], &[2])
             .is_err()
         {
@@ -10837,7 +10837,13 @@ mod tests {
         let acquire = crate::sync::SyncTimeline::new(drm.clone(), acquire_handle);
         let release = crate::sync::SyncTimeline::new(drm.clone(), release_handle);
         let release_signaled = |point: u64| {
-            drm.syncobj_timeline_wait(&[release_handle], &[point], 0, false, false, true)
+            drm.kms()
+                .syncobj_timeline_wait(
+                    &[release_handle],
+                    &[point],
+                    0,
+                    crate::kms::SyncobjWaitFlags::WAIT_AVAILABLE,
+                )
                 .is_ok()
         };
 

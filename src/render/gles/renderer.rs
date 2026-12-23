@@ -4,15 +4,13 @@ use std::{
     rc::Rc,
 };
 
-use {
-    drm::{buffer::DrmFourcc, control::Device as _},
-    khronos_types::{egl, gl},
-};
+use khronos_types::{egl, gl};
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
     drm::{client_format, output_format, FormatKind},
     gbm::GbmDevice,
+    kms::DrmFourcc,
     region::RectI,
     render::{
         BoundedLruCache, FormatSupport, FrameElement, GraphicsApi, OffscreenTarget,
@@ -231,7 +229,7 @@ impl Renderer for GlesRenderer {
         self.context.render_node_dev()
     }
 
-    fn accepts_shm_format(&self, fourcc: drm::buffer::DrmFourcc) -> bool {
+    fn accepts_shm_format(&self, fourcc: DrmFourcc) -> bool {
         match client_format(fourcc).map(|format| format.kind) {
             Some(crate::drm::FormatKind::Rgb8) => true,
             Some(crate::drm::FormatKind::Rgb10 | crate::drm::FormatKind::Fp16) => {
@@ -250,7 +248,7 @@ impl Renderer for GlesRenderer {
             let planes = self.context.import_yuv_dmabuf(source);
             let (luma, chroma) = self.clear_cache_on_device_lost(planes)?;
             let mode = match source.format.drm {
-                drm::buffer::DrmFourcc::P010 => crate::render::color_pipeline::YUV_BT709_LIMITED_10,
+                DrmFourcc::P010 => crate::render::color_pipeline::YUV_BT709_LIMITED_10,
                 _ => crate::render::color_pipeline::YUV_BT709_LIMITED_8,
             };
             GlTexture::from_yuv_planes(
@@ -647,7 +645,14 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
             let deadline = monotonic_deadline_nsec(std::time::Duration::from_secs(1))?;
             timeline
                 .drm()
-                .syncobj_timeline_wait(&[timeline.handle()], &[*point], deadline, true, true, false)
+                .kms()
+                .syncobj_timeline_wait(
+                    &[timeline.handle()],
+                    &[*point],
+                    deadline,
+                    crate::kms::SyncobjWaitFlags::WAIT_ALL
+                        | crate::kms::SyncobjWaitFlags::WAIT_FOR_SUBMIT,
+                )
                 .map(|_| ())
                 .map_err(|error| {
                     log::warn!("gles acquire timeline wait failed: {error}");

@@ -1,7 +1,5 @@
 use std::{fs::OpenOptions, os::fd::OwnedFd, path::PathBuf, rc::Rc};
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     color::{
         ColorManager, ColorTransform, ImageDescriptionParams, Luminances, NamedPrimaries,
@@ -10,6 +8,7 @@ use crate::{
     config::{RendererSelection, RgbaColor, RoundingPower, ShadowPower},
     drm::DrmFd,
     gbm::{GbmDevice, UseFlags},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         create_renderer, BlurVisualStyle, BorderGradient, EffectElement, FrameElement, FramePhase,
@@ -2102,7 +2101,7 @@ fn dumb_create(
     width: u32,
     height: u32,
     bpp: u32,
-) -> Option<(std::os::fd::OwnedFd, drm_ffi::drm_sys::drm_mode_create_dumb)> {
+) -> Option<(std::os::fd::OwnedFd, crate::kms::DumbBufferInfo)> {
     use std::os::fd::{AsFd, OwnedFd};
     let mut devices = Vec::new();
     if let Ok(fd) = gbm.as_fd().try_clone_to_owned() {
@@ -2130,7 +2129,7 @@ fn dumb_create(
         }
     }
     for fd in devices {
-        match drm_ffi::mode::dumbbuffer::create(fd.as_fd(), width, height, bpp, 0) {
+        match crate::kms::KmsFd::new(&fd).create_dumb(width, height, bpp) {
             Ok(created) => return Some((fd, created)),
             Err(_) => {}
         }
@@ -2148,7 +2147,7 @@ fn dumb_yuv(
     ten_bit: bool,
     sample: impl Fn(usize, usize, usize) -> u16,
 ) -> Option<crate::dmabuf::DmaBuf> {
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
     let bpp = if ten_bit { 16 } else { 8 };
     let (device, created) = match dumb_create(gbm, width, height + height / 2, bpp) {
         Some(created) => created,
@@ -2162,7 +2161,7 @@ fn dumb_yuv(
     let luma_bytes = pitch * height as usize;
     let total = pitch * (height as usize + height as usize / 2);
     if created.size < total as u64 || pitch < width as usize * sample_bpp {
-        let _ = drm_ffi::mode::dumbbuffer::destroy(device.as_fd(), created.handle);
+        let _ = crate::kms::KmsFd::new(&device).destroy_dumb(created.handle);
         yuv_note(&format!("dumb {fourcc:?} pitch {pitch} size {} is short", created.size));
         return None;
     }
@@ -2182,10 +2181,10 @@ fn dumb_yuv(
             );
         }
     }
-    let mapped = match drm_ffi::mode::dumbbuffer::map(device.as_fd(), created.handle, 0, 0) {
-        Ok(mapped) => mapped,
+    let offset = match crate::kms::KmsFd::new(&device).map_dumb(created.handle) {
+        Ok(offset) => offset,
         Err(error) => {
-            let _ = drm_ffi::mode::dumbbuffer::destroy(device.as_fd(), created.handle);
+            let _ = crate::kms::KmsFd::new(&device).destroy_dumb(created.handle);
             yuv_note(&format!("dumb map {fourcc:?}: {error}"));
             return None;
         }
@@ -2197,11 +2196,11 @@ fn dumb_yuv(
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             device.as_raw_fd(),
-            mapped.offset as libc::off_t,
+            offset as libc::off_t,
         )
     };
     if ptr == libc::MAP_FAILED {
-        let _ = drm_ffi::mode::dumbbuffer::destroy(device.as_fd(), created.handle);
+        let _ = crate::kms::KmsFd::new(&device).destroy_dumb(created.handle);
         yuv_note(&format!("dumb mmap {fourcc:?} failed"));
         return None;
     }
@@ -2209,17 +2208,17 @@ fn dumb_yuv(
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
         libc::munmap(ptr, created.size as libc::size_t);
     }
-    let prime =
-        match drm_ffi::gem::handle_to_fd(device.as_fd(), created.handle, libc::O_CLOEXEC as u32) {
-            Ok(prime) => prime,
-            Err(error) => {
-                let _ = drm_ffi::mode::dumbbuffer::destroy(device.as_fd(), created.handle);
-                yuv_note(&format!("dumb prime {fourcc:?}: {error}"));
-                return None;
-            }
-        };
-    let _ = drm_ffi::mode::dumbbuffer::destroy(device.as_fd(), created.handle);
-    let fd = unsafe { OwnedFd::from_raw_fd(prime.fd) };
+    let fd = match crate::kms::KmsFd::new(&device)
+        .prime_handle_to_fd(created.handle, libc::O_CLOEXEC as u32)
+    {
+        Ok(fd) => fd,
+        Err(error) => {
+            let _ = crate::kms::KmsFd::new(&device).destroy_dumb(created.handle);
+            yuv_note(&format!("dumb prime {fourcc:?}: {error}"));
+            return None;
+        }
+    };
+    let _ = crate::kms::KmsFd::new(&device).destroy_dumb(created.handle);
     let Ok(dup) = fd.try_clone() else {
         return None;
     };

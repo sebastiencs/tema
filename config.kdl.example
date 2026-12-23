@@ -1,0 +1,322 @@
+// Example configuration for tema (KDL v2).
+// Copy to:  ~/.config/tema/config.kdl
+//     or:  $XDG_CONFIG_HOME/tema/config.kdl
+
+// Optional top-level includes (supports relative paths, ~/..., and absolute paths):
+// include "/path/to/base.kdl"
+// include optional=#true "local.kdl"
+
+general {
+    cursor-theme "default"
+    cursor-size 24
+
+    // Renderer used for each DRM device. Omitted means "opengl".
+    // "auto" tries OpenGL, then Vulkan, on that device.
+    // "vulkan" uses Vulkan and fails that device when the node lacks a required extension.
+    // Changing this requires a restart; a running compositor keeps its current renderer.
+    renderer "opengl"
+
+    // Publish WAYLAND_DISPLAY, DISPLAY, XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE and
+    // TEMA_SOCK to D-Bus activation and systemd --user, so portals and user
+    // services find the session. There is no IPC section: the socket path is fixed.
+    // Turn off when a session manager does this already. Ignored when nested. Applies on reload.
+    import-environment #false
+
+    // Allow a fullscreen window to tear when it asks through wp_tearing_control_v1.
+    // A per-output `tearing` setting inside `output "<name>"` replaces this for that connector.
+    allow-tearing #true
+
+    // Send the content type of each output's fullscreen window (wp_content_type_v1) to the
+    // display through the connector "content type" property, so a TV can switch to its game
+    // or cinema mode. A change needs a modeset-capable commit; turn this off if the screen
+    // blanks when a game or a video goes fullscreen. Applies on reload.
+    send-content-type #true
+
+    // Variable refresh rate on outputs that support it. "on" keeps it on, "off" never uses
+    // it, "auto" uses it only while the output shows a fullscreen window whose content type
+    // (wp_content_type_v1) is video or game. A per-output `vrr` setting inside
+    // `output "<name>"` replaces this for that connector. Applies on reload.
+    // The value must be a quoted string: "on", "off" or "auto".
+    vrr "on"
+
+    // Hide Top-layer surfaces (such as panels and bars) behind a mapped fullscreen window
+    // on the same output, sizing fullscreen windows to the full output bounds so direct
+    // scanout can engage. Overlay-layer surfaces stay visible above fullscreen. Applies on reload.
+    fullscreen-hides-top-layer #true
+
+    // Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;
+    // inner gap is space between sibling tiles. Fullscreen ignores gaps.
+    outer-gap 10
+    inner-gap 10
+
+    // Startup commands. Each positional argument (and each repeated `exec-once` node) is
+    // executed as a separate shell command via `sh -c` on startup.
+    // exec-once "quickshell"
+}
+
+// Advertise wp_color_manager_v1. Changing this requires a restart.
+color-management {
+    enabled #true
+}
+
+// Xwayland starts lazily on the first X connection.
+// Changes apply on reload; disabling lets running X apps finish.
+xwayland {
+    enabled #true
+
+    // "downscaled" lets X apps render at full resolution on HiDPI outputs.
+    // They must scale themselves (set GDK_SCALE=2 for GTK).
+    scaling-mode "default"
+}
+
+// xdg-session-management: apps can ask tema to remember where their windows were.
+// The file is $XDG_STATE_HOME/tema/sessions.json when that variable is set and
+// not empty, otherwise $HOME/.local/state/tema/sessions.json. If neither is
+// usable, the protocol is not advertised. Disabling hides it from new clients;
+// stored data is kept. Applies on reload.
+session-management {
+    enabled #true
+}
+
+// Mouse move of a tiled window.
+// threshold is logical pixels before the window is picked up; 0 picks it up immediately.
+// precise-mouse-move #false splits a wide tile left/right and a tall tile top/bottom.
+// #true uses the pointer quadrant. split-ratio 1.0 is an even split, clamped to 0.1..=1.9.
+// preview-scale is the visual scale of the dragged tiled preview, clamped to 0.1..=1.0;
+// 1.0 keeps full size.
+tiling {
+    drag {
+        threshold 0
+        precise-mouse-move #false
+        split-ratio 1.0
+        preview-scale 0.85
+    }
+}
+
+// Corner radius of the window content, in logical pixels. This is independent of
+// who draws the decorations. 0 disables rounding.
+// resize-grab-extent is the extra logical pixels outside a floating frame where a
+// resize can start. Tiled windows resize through the borders and gap of a split;
+// edges with no neighbour do not. 0 disables that extra extent.
+decorations {
+    rounding 20
+    rounding-power 2.0
+    resize-grab-extent 10
+
+    // Width of the compositor frame on every edge, in logical pixels. This is also
+    // the drawn border width. Every non-fullscreen window gets this frame, including
+    // clients that draw their own decorations. A client that asks for client-side
+    // mode is still told to use server-side mode. 0 reserves no frame and draws no border.
+    border {
+        size 1
+        active-start-color "#5078c8ff"
+        active-end-color "#6b9df6ff"
+        inactive-start-color "#333844ff"
+        inactive-end-color "#434854ff"
+        gradient-angle-degrees 0
+    }
+
+    // Simple compositor-owned shadow around the root window.
+    shadow {
+        radius 0
+        offset-x 0
+        offset-y 8
+        color "#00000090"
+        power 2.0
+    }
+}
+
+effects {
+    blur {
+        enabled #false
+        radius 12
+        passes 2
+    }
+
+    opacity {
+        active-alpha 255
+        inactive-alpha 230
+        inactive-dim 24
+    }
+}
+
+// Speed is Hyprland's unit: the animation lasts speed * 100 milliseconds.
+// A field you omit keeps the value below. windows-move is absent, so it inherits windows.
+// Built-in curves include default, linear, easeOutQuint, easeInOutCubic, almostLinear, and quick.
+animations {
+    bezier "easeOutQuint" 0.23 1.0 0.32 1.0
+    bezier "almostLinear" 0.5 0.5 0.75 1.0
+    bezier "quick" 0.15 0.0 0.1 1.0
+
+    global enabled=#true speed=10.0 bezier="default"
+    windows enabled=#true speed=4.79 bezier="easeOutQuint"
+    windows-in enabled=#true speed=4.1 bezier="easeOutQuint" style="popin 87%"
+    windows-out enabled=#true speed=1.49 bezier="linear" style="popin 87%"
+    fade enabled=#true speed=3.03 bezier="quick"
+    fade-in enabled=#true speed=1.73 bezier="almostLinear"
+    fade-out enabled=#true speed=1.46 bezier="almostLinear"
+    // fade crossfades in place without sliding; slide slides horizontally without fading; slidefade slides and fades.
+    workspaces enabled=#true speed=1.94 bezier="almostLinear" style="fade"
+    workspaces-in enabled=#true speed=1.21 bezier="almostLinear" style="fade"
+    workspaces-out enabled=#true speed=1.94 bezier="almostLinear" style="fade"
+}
+
+binds {
+    // Key names follow xkb (e.g. Super, Ctrl, Alt, Shift). Last segment is the key.
+    // Ctrl+Alt+F1..F12 switch VT (built in); bindings on those chords never fire.
+    "Super+Escape" { quit; }
+    "Super+Shift+C" { reload-config; }
+    "Super+Return" { spawn "alacritty"; }
+    "Super+Q" { close; }
+    "Super+Left" { focus-previous; }
+    "Super+Right" { focus-next; }
+    "Super+Space" { toggle-floating; }
+    "Super+F" { toggle-fullscreen; }
+    // Restore (or give back) compositor shortcuts when a VM or remote desktop grabbed them.
+    "Super+Shift+Escape" { toggle-shortcuts-inhibit; }
+    // Turn every output off. A key press, click, scroll, touch or pointer motion
+    // turns them back on; releasing the binding's keys does not.
+    // "Super+Shift+P" { power-off-outputs; }
+    // Each output starts with four workspaces. Page Up and Page Down wrap through that list.
+    "Super+Page_Up" { workspace-next; }
+    "Super+Page_Down" { workspace-previous; }
+    // Number keys select a workspace by its one-based index. Shift moves the focused window there.
+    "Super+1" { workspace-index 1; }
+    "Super+2" { workspace-index 2; }
+    "Super+3" { workspace-index 3; }
+    "Super+4" { workspace-index 4; }
+    "Super+Shift+1" { move-to-workspace 1; }
+    "Super+Shift+2" { move-to-workspace 2; }
+    "Super+Shift+3" { move-to-workspace 3; }
+    "Super+Shift+4" { move-to-workspace 4; }
+}
+
+mouse-binds {
+    // Mouse bindings use modifier names plus `mouse:<button>`.
+    // Supported button aliases: left, right, middle. Raw Linux button codes also work.
+    "Ctrl+mouse:left" { move-window; }
+    "Ctrl+mouse:right" { resize-window; }
+}
+
+gestures {
+    // Touchpad swipes. Keys are swipe:<fingers>:<direction>, fingers 3 to 5,
+    // direction left, right, up or down. A finger count with any binding here is
+    // reserved: those swipes never reach applications. Pinch and hold always do.
+    // Horizontal swipes bound to workspace-next / workspace-previous follow the
+    // fingers; every other binding runs when the fingers lift.
+    "swipe:3:left" { workspace-next; }
+    "swipe:3:right" { workspace-previous; }
+}
+
+// Optional per-output overrides. Connector names match wl_output.name and are case-sensitive.
+// - scale: fixed scale per DRM output name, or "auto".
+// - tearing: replace general.allow-tearing for one connector.
+// - vrr: replace general.vrr for one connector ("on", "off", or "auto").
+// - color: SDR/HDR image description per connector. Omitted connectors use tf "gamma22",
+//   primaries "srgb", sdr-white 80, and bitdepth 8. tf "srgb" is the IEC 61966-2-1 piecewise
+//   curve. primaries "edid" reads the base-block chromaticities and falls back to sRGB when
+//   the EDID has none or they are unusable. Luminance minimum stays 0.2; maximum and
+//   reference white are both sdr-white. bitdepth 10 prefers an XRGB2101010 scanout buffer,
+//   then XBGR2101010, and sets the connector max bpc to 10. Allocation or modeset failure
+//   falls back to 8-bit. mode "hdr" asks for PQ with BT.2020 primaries. It stays SDR unless
+//   the EDID reports PQ and BT.2020 RGB and the connector has Colorspace=BT2020_RGB and
+//   HDR_OUTPUT_METADATA. An omitted sdr-white is 203 while that HDR mode is active.
+//   min-luminance, max-luminance, and max-fall replace the EDID mastering range when set.
+// output "DP-1" {
+//     scale "auto"
+//     tearing #false
+//     vrr "auto"
+//     color {
+//         tf "gamma22"
+//         primaries "edid"
+//         sdr-white 80
+//         bitdepth 8
+//     }
+// }
+//
+// output "eDP-1" {
+//     scale 1.25
+//     tearing #true
+//     vrr "off"
+//     color {
+//         mode "hdr"
+//         bitdepth 10
+//         min-luminance 0.0
+//         max-luminance 1000.0
+//         max-fall 400.0
+//     }
+// }
+
+// Optional night-light gamma ramp / color temperature.
+// night-light {
+//     enabled #true
+//     temperature 4050        // 1000..=10000 Kelvin
+//     night-brightness 1.0    // 0.1..=1.0
+// }
+
+// Optional idle hooks and timeouts (seconds).
+// idle {
+//     before-sleep { spawn "swaylock -f"; }
+//     after-sleep { power-on-outputs; }
+//     on-lock { dim 0.3; }
+//     on-unlock { undim; }
+//     timeout 180 {
+//         on-timeout { dim 0.3; }
+//         on-resume { undim; }
+//     }
+//     timeout 300 ignore-inhibitors=#false {
+//         on-timeout { power-off-outputs; }
+//         on-resume { power-on-outputs; }
+//     }
+// }
+
+// Optional libinput pointer/touchpad configuration and per-device overrides.
+// input {
+//     touchpad {
+//         tap #true
+//         tap-button-map "lrm"        // "lrm" | "lmr"
+//         tap-and-drag #true
+//         drag-lock #false
+//         natural-scroll #true
+//         dwt #true
+//         dwtp #true
+//         click-method "clickfinger"  // "button-areas" | "clickfinger"
+//         scroll-method "two-finger"  // "no-scroll" | "two-finger" | "edge" | "on-button-down"
+//         accel-speed 0.0             // -1.0..=1.0
+//         accel-profile "adaptive"    // "adaptive" | "flat"
+//         left-handed #false
+//         middle-emulation #false
+//     }
+//     mouse {
+//         natural-scroll #false
+//         accel-speed 0.0
+//         accel-profile "flat"
+//         left-handed #false
+//         middle-emulation #false
+//         scroll-method "no-scroll"
+//         scroll-button 274
+//         scroll-button-lock #false
+//     }
+//     device name="Logitech G Pro" {
+//         accel-speed -0.4
+//     }
+// }
+
+// Seats. Every seat has its own wl_seat, cursor, keyboard focus, clipboard and
+// primary selection; all seats share the windows and workspaces. A device goes
+// to the first `seat` (in file order) with a matching rule, or to "seat0".
+// A rule matches when every property it names equals the device's value exactly:
+//   name    - libinput device name (`libinput list-devices`, `temactl seats`)
+//   sysname - kernel node name under /dev/input, for example "event7"
+//   id-path - udev ID_PATH (`udevadm info /dev/input/event7 | grep ID_PATH`)
+// A seat listed here exists even with no device. Removing it and reloading
+// removes it. `temactl move-device DEVICE SEAT` moves a device at runtime.
+// An IPC move is remembered per (sysname, name) across device re-open and
+// reloads; a change to `seat` clears it and the rules win.
+// Names: 1 to 32 characters from A-Z a-z 0-9 _ -.
+// Names starting with "transient-" are reserved for remote-desktop seats.
+// seat "seat1" {
+//     device name="Logitech USB Receiver"
+//     device sysname="event7"
+//     device id-path="pci-0000:00:14.0-usb-0:3:1.0"
+// }

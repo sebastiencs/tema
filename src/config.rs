@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
-    ffi::OsStr,
+    ffi::OsString,
     fmt, fs,
     io::ErrorKind,
     os::fd::AsRawFd,
@@ -11,7 +11,6 @@ use std::{
 use {
     anyhow::{anyhow, bail, Context},
     inotify::{EventMask, Inotify, WatchDescriptor, WatchMask},
-    serde::Deserialize,
     xkbcommon::xkb,
 };
 
@@ -33,7 +32,7 @@ use crate::{
 };
 
 const CONFIG_DIR_NAME: &str = "tema";
-const CONFIG_FILE_NAME: &str = "config.toml";
+const CONFIG_FILE_NAME: &str = "config.kdl";
 const DEFAULT_CURSOR_THEME: &str = "default";
 const DEFAULT_CURSOR_SIZE: u32 = 24;
 const INOTIFY_BUFFER_SIZE: usize = 4096;
@@ -157,6 +156,7 @@ fn optional_bits(value: Option<f64>) -> Option<u64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     path: PathBuf,
+    included_paths: Vec<PathBuf>,
     pub general: GeneralConfig,
     pub xwayland: XwaylandConfig,
     pub session_management: SessionManagementConfig,
@@ -174,7 +174,136 @@ pub struct RuntimeConfig {
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
     pub idle: IdleConfig,
+    pub input: InputConfig,
     pub seats: Vec<SeatConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapButtonMapConfig {
+    Lrm,
+    Lmr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickMethodConfig {
+    ButtonAreas,
+    Clickfinger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollMethodConfig {
+    NoScroll,
+    TwoFinger,
+    Edge,
+    OnButtonDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccelProfileConfig {
+    Adaptive,
+    Flat,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PointerDeviceConfig {
+    pub tap: Option<bool>,
+    pub tap_button_map: Option<TapButtonMapConfig>,
+    pub tap_and_drag: Option<bool>,
+    pub drag_lock: Option<bool>,
+    pub natural_scroll: Option<bool>,
+    pub dwt: Option<bool>,
+    pub dwtp: Option<bool>,
+    pub click_method: Option<ClickMethodConfig>,
+    pub scroll_method: Option<ScrollMethodConfig>,
+    pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
+    pub accel_speed: Option<f64>,
+    pub accel_profile: Option<AccelProfileConfig>,
+    pub left_handed: Option<bool>,
+    pub middle_emulation: Option<bool>,
+}
+
+impl PointerDeviceConfig {
+    pub fn overlay(&self, overrides: &Self) -> Self {
+        Self {
+            tap: overrides.tap.or(self.tap),
+            tap_button_map: overrides.tap_button_map.or(self.tap_button_map),
+            tap_and_drag: overrides.tap_and_drag.or(self.tap_and_drag),
+            drag_lock: overrides.drag_lock.or(self.drag_lock),
+            natural_scroll: overrides.natural_scroll.or(self.natural_scroll),
+            dwt: overrides.dwt.or(self.dwt),
+            dwtp: overrides.dwtp.or(self.dwtp),
+            click_method: overrides.click_method.or(self.click_method),
+            scroll_method: overrides.scroll_method.or(self.scroll_method),
+            scroll_button: overrides.scroll_button.or(self.scroll_button),
+            scroll_button_lock: overrides.scroll_button_lock.or(self.scroll_button_lock),
+            accel_speed: overrides.accel_speed.or(self.accel_speed),
+            accel_profile: overrides.accel_profile.or(self.accel_profile),
+            left_handed: overrides.left_handed.or(self.left_handed),
+            middle_emulation: overrides.middle_emulation.or(self.middle_emulation),
+        }
+    }
+}
+
+impl PartialEq for PointerDeviceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.tap == other.tap
+            && self.tap_button_map == other.tap_button_map
+            && self.tap_and_drag == other.tap_and_drag
+            && self.drag_lock == other.drag_lock
+            && self.natural_scroll == other.natural_scroll
+            && self.dwt == other.dwt
+            && self.dwtp == other.dwtp
+            && self.click_method == other.click_method
+            && self.scroll_method == other.scroll_method
+            && self.scroll_button == other.scroll_button
+            && self.scroll_button_lock == other.scroll_button_lock
+            && optional_bits(self.accel_speed) == optional_bits(other.accel_speed)
+            && self.accel_profile == other.accel_profile
+            && self.left_handed == other.left_handed
+            && self.middle_emulation == other.middle_emulation
+    }
+}
+
+impl Eq for PointerDeviceConfig {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDeviceConfig {
+    pub match_rule: DeviceMatch,
+    pub settings: PointerDeviceConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputConfig {
+    pub touchpad: PointerDeviceConfig,
+    pub mouse: PointerDeviceConfig,
+    pub devices: Vec<InputDeviceConfig>,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            touchpad: PointerDeviceConfig { tap: Some(true), ..PointerDeviceConfig::default() },
+            mouse: PointerDeviceConfig::default(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+impl InputConfig {
+    pub fn resolve_for_device(
+        &self,
+        info: &InputDeviceInfo,
+        is_touchpad: bool,
+    ) -> PointerDeviceConfig {
+        let mut resolved = if is_touchpad { self.touchpad.clone() } else { self.mouse.clone() };
+        for device in &self.devices {
+            if device.match_rule.matches(info) {
+                resolved = resolved.overlay(&device.settings);
+            }
+        }
+        resolved
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -233,20 +362,17 @@ impl DeviceMatch {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeatConfigFile {
-    name: String,
-    #[serde(default)]
-    devices: Vec<DeviceMatchFile>,
+#[derive(Debug)]
+pub(crate) struct SeatConfigFile {
+    pub(crate) name: String,
+    pub(crate) devices: Vec<DeviceMatchFile>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct DeviceMatchFile {
-    name: Option<String>,
-    sysname: Option<String>,
-    id_path: Option<String>,
+#[derive(Debug, Default)]
+pub(crate) struct DeviceMatchFile {
+    pub(crate) name: Option<String>,
+    pub(crate) sysname: Option<String>,
+    pub(crate) id_path: Option<String>,
 }
 
 /// `wp_color_manager_v1` is advertised when `enabled` is true.
@@ -475,8 +601,7 @@ pub struct OpacityConfig {
     pub inactive_dim: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecorationInsets {
     pub top: i32,
     pub right: i32,
@@ -653,23 +778,17 @@ pub enum CompositorAction {
     },
 }
 
-/// Tagged binding table. The TOML shape stays `{ action = "...", ... }`. A struct is stricter
-/// than serde's internally tagged enums, which ignore fields the selected variant does not
-/// declare.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ActionFile {
-    action: String,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    index: Option<u32>,
-    #[serde(default)]
-    brightness: Option<f32>,
+/// Intermediate action representation populated by `kdl_config::parse_action_block` (KDL shape
+/// `{ <action> [arg]; }`). Kept as a flat struct for compilation into `CompositorAction`.
+#[derive(Debug)]
+pub(crate) struct ActionFile {
+    pub(crate) action: String,
+    pub(crate) command: Option<String>,
+    pub(crate) index: Option<u32>,
+    pub(crate) brightness: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseBindingAction {
     MoveWindow,
     ResizeWindow,
@@ -684,83 +803,107 @@ pub struct ConfigWatcher {
     stopped: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ConfigWatchSlot {
-    /// `config_path` without following symlinks (Hyprland-style `IN_DONT_FOLLOW`).
-    LogicalFile,
-    /// Symlink target from `canonicalize`, when distinct from the logical path.
-    ResolvedTarget,
-    /// Ancestor directory used to observe create/delete/rename of the config entry.
-    ParentDirectory,
-    /// Ancestor directory of a symlink target when it lives in another directory,
-    /// so unlinking and recreating the target (e.g. during `git` or atomic saves)
-    /// still triggers a resync and reload.
-    TargetParentDirectory,
+    /// Direct file watch (root or included file, logical or symlink target).
+    File,
+    /// Directory watch; reloads when an event matches any tracked filename
+    /// (or when the directory itself is deleted/moved/unmounted).
+    Directory { file_names: BTreeSet<OsString> },
 }
 
 #[derive(Debug)]
 pub enum ConfigWatcherAction {
     Start,
     Event,
+    Resync,
     Failed { error: std::io::Error },
     Stop,
 }
 
 impl ModelAction for ConfigWatcherAction {}
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ConfigFile {
-    general: GeneralConfigFile,
-    xwayland: XwaylandConfigFile,
-    session_management: SessionManagementConfigFile,
-    tiling: TilingConfigFile,
-    decorations: DecorationsConfigFile,
-    effects: EffectsConfigFile,
-    animations: AnimationsConfigFile,
-    bindings: BTreeMap<String, ActionFile>,
-    mouse_bindings: BTreeMap<String, MouseBindingAction>,
-    gestures: BTreeMap<String, ActionFile>,
-    output: OutputConfigFile,
-    color_management: ColorManagementConfigFile,
-    night_light: NightLightConfigFile,
-    idle: IdleConfigFile,
-    seat: Vec<SeatConfigFile>,
+#[derive(Debug, Default)]
+pub(crate) struct ConfigFile {
+    pub(crate) general: GeneralConfigFile,
+    pub(crate) xwayland: XwaylandConfigFile,
+    pub(crate) session_management: SessionManagementConfigFile,
+    pub(crate) tiling: TilingConfigFile,
+    pub(crate) decorations: DecorationsConfigFile,
+    pub(crate) effects: EffectsConfigFile,
+    pub(crate) animations: AnimationsConfigFile,
+    pub(crate) bindings: BTreeMap<String, ActionFile>,
+    pub(crate) mouse_bindings: BTreeMap<String, MouseBindingAction>,
+    pub(crate) gestures: BTreeMap<String, ActionFile>,
+    pub(crate) output: OutputConfigFile,
+    pub(crate) color_management: ColorManagementConfigFile,
+    pub(crate) night_light: NightLightConfigFile,
+    pub(crate) idle: IdleConfigFile,
+    pub(crate) input: InputConfigFile,
+    pub(crate) seat: Vec<SeatConfigFile>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct IdleConfigFile {
-    before_sleep: Option<ActionFile>,
-    after_sleep: Option<ActionFile>,
-    on_lock: Option<ActionFile>,
-    on_unlock: Option<ActionFile>,
-    timeouts: Vec<IdleTimeoutFile>,
+#[derive(Debug, Default)]
+pub(crate) struct InputConfigFile {
+    pub(crate) touchpad: PointerDeviceConfigFile,
+    pub(crate) mouse: PointerDeviceConfigFile,
+    pub(crate) devices: Vec<InputDeviceConfigFile>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IdleTimeoutFile {
-    timeout: u64,
-    on_timeout: ActionFile,
-    #[serde(default)]
-    on_resume: Option<ActionFile>,
-    #[serde(default)]
-    ignore_inhibitors: bool,
+#[derive(Debug, Default)]
+pub(crate) struct PointerDeviceConfigFile {
+    pub(crate) tap: Option<bool>,
+    pub(crate) tap_button_map: Option<TapButtonMapConfig>,
+    pub(crate) tap_and_drag: Option<bool>,
+    pub(crate) drag_lock: Option<bool>,
+    pub(crate) natural_scroll: Option<bool>,
+    pub(crate) dwt: Option<bool>,
+    pub(crate) dwtp: Option<bool>,
+    pub(crate) click_method: Option<ClickMethodConfig>,
+    pub(crate) scroll_method: Option<ScrollMethodConfig>,
+    pub(crate) scroll_button: Option<u32>,
+    pub(crate) scroll_button_lock: Option<bool>,
+    pub(crate) accel_speed: Option<f64>,
+    pub(crate) accel_profile: Option<AccelProfileConfig>,
+    pub(crate) left_handed: Option<bool>,
+    pub(crate) middle_emulation: Option<bool>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct NightLightConfigFile {
-    enabled: Option<bool>,
-    temperature: Option<u32>,
-    night_brightness: Option<f32>,
+#[derive(Debug, Default)]
+pub(crate) struct InputDeviceConfigFile {
+    pub(crate) name: Option<String>,
+    pub(crate) sysname: Option<String>,
+    pub(crate) id_path: Option<String>,
+    pub(crate) settings: PointerDeviceConfigFile,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ColorManagementConfigFile {
-    enabled: bool,
+#[derive(Debug, Default)]
+pub(crate) struct IdleConfigFile {
+    pub(crate) before_sleep: Option<ActionFile>,
+    pub(crate) after_sleep: Option<ActionFile>,
+    pub(crate) on_lock: Option<ActionFile>,
+    pub(crate) on_unlock: Option<ActionFile>,
+    pub(crate) timeouts: Vec<IdleTimeoutFile>,
+}
+
+#[derive(Debug)]
+pub(crate) struct IdleTimeoutFile {
+    pub(crate) timeout: u64,
+    pub(crate) on_timeout: ActionFile,
+    pub(crate) on_resume: Option<ActionFile>,
+    pub(crate) ignore_inhibitors: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NightLightConfigFile {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) temperature: Option<u32>,
+    pub(crate) night_brightness: Option<f32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ColorManagementConfigFile {
+    pub(crate) enabled: bool,
 }
 
 impl Default for ColorManagementConfigFile {
@@ -769,100 +912,85 @@ impl Default for ColorManagementConfigFile {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct TilingConfigFile {
-    drag: TilingDragConfigFile,
+#[derive(Debug, Default)]
+pub(crate) struct TilingConfigFile {
+    pub(crate) drag: TilingDragConfigFile,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct TilingDragConfigFile {
-    threshold: i32,
-    precise_mouse_move: bool,
-    split_ratio: f32,
-    preview_scale: f32,
+#[derive(Debug)]
+pub(crate) struct TilingDragConfigFile {
+    pub(crate) threshold: i32,
+    pub(crate) precise_mouse_move: bool,
+    pub(crate) split_ratio: f32,
+    pub(crate) preview_scale: f32,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct DecorationsConfigFile {
-    rounding: i32,
-    rounding_power: f32,
-    resize_grab_extent: i32,
-    border: BorderDecorationConfigFile,
-    shadow: ShadowDecorationConfigFile,
+#[derive(Debug)]
+pub(crate) struct DecorationsConfigFile {
+    pub(crate) rounding: i32,
+    pub(crate) rounding_power: f32,
+    pub(crate) resize_grab_extent: i32,
+    pub(crate) border: BorderDecorationConfigFile,
+    pub(crate) shadow: ShadowDecorationConfigFile,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct BorderDecorationConfigFile {
-    size: i32,
-    active_start_color: String,
-    active_end_color: String,
-    inactive_start_color: String,
-    inactive_end_color: String,
-    gradient_angle_degrees: i32,
+#[derive(Debug)]
+pub(crate) struct BorderDecorationConfigFile {
+    pub(crate) size: i32,
+    pub(crate) active_start_color: String,
+    pub(crate) active_end_color: String,
+    pub(crate) inactive_start_color: String,
+    pub(crate) inactive_end_color: String,
+    pub(crate) gradient_angle_degrees: i32,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ShadowDecorationConfigFile {
-    radius: i32,
-    offset_x: i32,
-    offset_y: i32,
-    color: String,
-    power: f32,
+#[derive(Debug)]
+pub(crate) struct ShadowDecorationConfigFile {
+    pub(crate) radius: i32,
+    pub(crate) offset_x: i32,
+    pub(crate) offset_y: i32,
+    pub(crate) color: String,
+    pub(crate) power: f32,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct EffectsConfigFile {
-    blur: BlurConfigFile,
-    opacity: OpacityConfigFile,
+#[derive(Debug, Default)]
+pub(crate) struct EffectsConfigFile {
+    pub(crate) blur: BlurConfigFile,
+    pub(crate) opacity: OpacityConfigFile,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct BlurConfigFile {
-    enabled: bool,
-    radius: i32,
-    passes: u8,
+#[derive(Debug)]
+pub(crate) struct BlurConfigFile {
+    pub(crate) enabled: bool,
+    pub(crate) radius: i32,
+    pub(crate) passes: u8,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct OpacityConfigFile {
-    active_alpha: u8,
-    inactive_alpha: u8,
-    inactive_dim: u8,
+#[derive(Debug)]
+pub(crate) struct OpacityConfigFile {
+    pub(crate) active_alpha: u8,
+    pub(crate) inactive_alpha: u8,
+    pub(crate) inactive_dim: u8,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct OutputConfigFile {
-    #[serde(default)]
-    scales: BTreeMap<String, OutputScaleSettingFile>,
-    #[serde(default)]
-    tearing: BTreeMap<String, bool>,
-    #[serde(default)]
-    vrr: BTreeMap<String, String>,
-    #[serde(default)]
-    color: BTreeMap<String, OutputColorFile>,
+#[derive(Debug, Default)]
+pub(crate) struct OutputConfigFile {
+    pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
+    pub(crate) tearing: BTreeMap<String, bool>,
+    pub(crate) vrr: BTreeMap<String, String>,
+    pub(crate) color: BTreeMap<String, OutputColorFile>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct OutputColorFile {
-    tf: String,
-    primaries: String,
-    mode: String,
-    sdr_white: Option<f64>,
-    #[serde(default = "default_output_bitdepth")]
-    bitdepth: u8,
-    min_luminance: Option<f64>,
-    max_luminance: Option<f64>,
-    max_fall: Option<f64>,
+#[derive(Debug)]
+pub(crate) struct OutputColorFile {
+    pub(crate) tf: String,
+    pub(crate) primaries: String,
+    pub(crate) mode: String,
+    pub(crate) sdr_white: Option<f64>,
+    pub(crate) bitdepth: u8,
+    pub(crate) min_luminance: Option<f64>,
+    pub(crate) max_luminance: Option<f64>,
+    pub(crate) max_fall: Option<f64>,
 }
 
 fn default_output_bitdepth() -> u8 {
@@ -884,9 +1012,8 @@ impl Default for OutputColorFile {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum OutputScaleSettingFile {
+#[derive(Debug)]
+pub(crate) enum OutputScaleSettingFile {
     Text(String),
     Number(f64),
 }
@@ -1003,34 +1130,30 @@ fn output_scale_setting_from_f64(scale: f64) -> anyhow::Result<OutputScaleSettin
     Ok(OutputScaleSetting::Fixed(scale))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct XwaylandConfigFile {
-    enabled: bool,
-    scaling_mode: String,
+#[derive(Debug)]
+pub(crate) struct XwaylandConfigFile {
+    pub(crate) enabled: bool,
+    pub(crate) scaling_mode: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SessionManagementConfigFile {
-    enabled: bool,
+#[derive(Debug)]
+pub(crate) struct SessionManagementConfigFile {
+    pub(crate) enabled: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct GeneralConfigFile {
-    cursor_theme: String,
-    cursor_size: u32,
-    outer_gap: i32,
-    inner_gap: i32,
-    renderer: String,
-    import_environment: bool,
-    allow_tearing: bool,
-    send_content_type: bool,
-    #[serde(default = "GeneralConfig::default_fullscreen_hides_top_layer")]
-    fullscreen_hides_top_layer: bool,
-    vrr: String,
-    exec_once: Vec<String>,
+#[derive(Debug)]
+pub(crate) struct GeneralConfigFile {
+    pub(crate) cursor_theme: String,
+    pub(crate) cursor_size: u32,
+    pub(crate) outer_gap: i32,
+    pub(crate) inner_gap: i32,
+    pub(crate) renderer: String,
+    pub(crate) import_environment: bool,
+    pub(crate) allow_tearing: bool,
+    pub(crate) send_content_type: bool,
+    pub(crate) fullscreen_hides_top_layer: bool,
+    pub(crate) vrr: String,
+    pub(crate) exec_once: Vec<String>,
 }
 
 impl RuntimeConfig {
@@ -1062,9 +1185,11 @@ impl RuntimeConfig {
             }
         };
 
-        let parsed: ConfigFile =
-            toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
-        Self::compile(path.to_path_buf(), parsed, xkb)
+        let (parsed, included_paths) = crate::kdl_config::parse_config_file_from_path(path, &file)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut config = Self::compile(path.to_path_buf(), parsed, xkb)?;
+        config.included_paths = included_paths;
+        Ok(config)
     }
 
     /// Strict loader for hot-reload: missing or momentarily empty/truncated files
@@ -1076,12 +1201,14 @@ impl RuntimeConfig {
             anyhow::bail!("config file {} is empty; keeping previous config", path.display());
         }
 
-        let parsed: ConfigFile =
-            toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
-        Self::compile(path.to_path_buf(), parsed, xkb)
+        let (parsed, included_paths) = crate::kdl_config::parse_config_file_from_path(path, &file)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut config = Self::compile(path.to_path_buf(), parsed, xkb)?;
+        config.included_paths = included_paths;
+        Ok(config)
     }
 
-    fn compile(path: PathBuf, parsed: ConfigFile, xkb: &Xkb) -> anyhow::Result<Self> {
+    pub(crate) fn compile(path: PathBuf, parsed: ConfigFile, xkb: &Xkb) -> anyhow::Result<Self> {
         let mut bindings = Vec::with_capacity(parsed.bindings.len());
         let mut seen = BTreeSet::new();
         for (description, action) in parsed.bindings {
@@ -1180,6 +1307,7 @@ impl RuntimeConfig {
                 .unwrap_or_default(),
         };
         let idle = parse_idle_config(parsed.idle)?;
+        let input = parse_input_config(parsed.input)?;
         let mut seats = Vec::with_capacity(parsed.seat.len());
         let mut seen_seats = BTreeSet::new();
         for seat in parsed.seat {
@@ -1214,6 +1342,7 @@ impl RuntimeConfig {
 
         Ok(Self {
             path,
+            included_paths: Vec::new(),
             general: GeneralConfig {
                 cursor_theme: sanitize_cursor_theme(parsed.general.cursor_theme),
                 cursor_size: sanitize_cursor_size(parsed.general.cursor_size),
@@ -1263,6 +1392,7 @@ impl RuntimeConfig {
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
+            input,
             seats,
         })
     }
@@ -1270,6 +1400,7 @@ impl RuntimeConfig {
     fn defaults_with_path(path: PathBuf) -> Self {
         Self {
             path,
+            included_paths: Vec::new(),
             general: GeneralConfig {
                 cursor_theme: DEFAULT_CURSOR_THEME.to_string(),
                 cursor_size: DEFAULT_CURSOR_SIZE,
@@ -1299,12 +1430,17 @@ impl RuntimeConfig {
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
             idle: IdleConfig::default(),
+            input: InputConfig::default(),
             seats: Vec::new(),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn included_paths(&self) -> &[PathBuf] {
+        &self.included_paths
     }
 
     pub fn output_scale(&self, output_name: &str) -> Option<OutputScaleSetting> {
@@ -1387,8 +1523,8 @@ impl RuntimeConfig {
 
     #[cfg(test)]
     pub(crate) fn parse_for_test(input: &str, xkb: &Xkb) -> anyhow::Result<Self> {
-        let parsed: ConfigFile = toml::from_str(input)?;
-        Self::compile(PathBuf::from("config.toml"), parsed, xkb)
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(input)?;
+        Self::compile(PathBuf::from("config.kdl"), parsed, xkb)
     }
 }
 
@@ -1716,7 +1852,7 @@ impl ConfigWatcher {
             watches: HashMap::new(),
             stopped: false,
         };
-        watcher.sync_watches(initial_state.path())?;
+        watcher.sync_watches(initial_state.path(), initial_state.included_paths())?;
         Ok(watcher)
     }
 
@@ -1742,17 +1878,18 @@ impl ConfigWatcher {
         });
     }
 
-    /// Drop every watch and subscribe again from `config_path` (logical path).
-    fn sync_watches(&mut self, config_path: &Path) -> std::io::Result<()> {
+    /// Drop every watch and subscribe again from `config_path` (logical path)
+    /// and `included_paths`.
+    fn sync_watches(
+        &mut self,
+        config_path: &Path,
+        included_paths: &[PathBuf],
+    ) -> std::io::Result<()> {
         for descriptor in self.watches.keys().cloned().collect::<Vec<_>>() {
             let _ = self.inotify.watches().remove(descriptor);
         }
         self.watches.clear();
 
-        let Some(config_dir) = config_path.parent() else {
-            return Ok(());
-        };
-        let parent_watch_path = nearest_existing_directory(config_dir);
         let parent_mask = WatchMask::CREATE
             | WatchMask::DELETE
             | WatchMask::CLOSE_WRITE
@@ -1761,16 +1898,55 @@ impl ConfigWatcher {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF
             | WatchMask::ATTRIB;
-        let descriptor = self
-            .inotify
-            .watches()
-            .add(&parent_watch_path, parent_mask)?;
-        self.watches
-            .insert(descriptor, ConfigWatchSlot::ParentDirectory);
 
-        let Ok(meta) = fs::symlink_metadata(config_path) else {
-            return Ok(());
+        let mut dir_watches: BTreeMap<PathBuf, (bool, BTreeSet<OsString>)> = BTreeMap::new();
+        let mut record_dir = |path: &Path, is_root: bool| {
+            if let Some((dir, name)) = nearest_existing_directory_and_entry(path) {
+                let entry = dir_watches
+                    .entry(dir)
+                    .or_insert_with(|| (false, BTreeSet::new()));
+                entry.0 |= is_root;
+                entry.1.insert(name);
+            }
         };
+
+        let watched_paths = std::iter::once((config_path, true))
+            .chain(included_paths.iter().map(|path| (path.as_path(), false)));
+
+        for (path, is_root) in watched_paths.clone() {
+            record_dir(path, is_root);
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    if let Some(target_path) = symlink_target_path(path) {
+                        record_dir(&target_path, is_root);
+                    }
+                }
+            }
+        }
+
+        for (dir, (is_root, file_names)) in dir_watches {
+            match self.inotify.watches().add(&dir, parent_mask) {
+                Ok(descriptor) => match self.watches.get_mut(&descriptor) {
+                    Some(ConfigWatchSlot::Directory { file_names: existing }) => {
+                        existing.extend(file_names);
+                    }
+                    _ => {
+                        self.watches
+                            .insert(descriptor, ConfigWatchSlot::Directory { file_names });
+                    }
+                },
+                Err(error) => {
+                    if is_root {
+                        return Err(error);
+                    }
+                    log::warn!(
+                        "failed to watch directory {} for included config: {:?}",
+                        dir.display(),
+                        error
+                    );
+                }
+            }
+        }
 
         let logical_mask = WatchMask::MODIFY
             | WatchMask::CLOSE_WRITE
@@ -1778,34 +1954,51 @@ impl ConfigWatcher {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF
             | WatchMask::DONT_FOLLOW;
-        let descriptor = self.inotify.watches().add(config_path, logical_mask)?;
-        self.watches
-            .insert(descriptor, ConfigWatchSlot::LogicalFile);
+        let target_mask = WatchMask::MODIFY
+            | WatchMask::CLOSE_WRITE
+            | WatchMask::ATTRIB
+            | WatchMask::DELETE_SELF
+            | WatchMask::MOVE_SELF;
 
-        if meta.file_type().is_symlink() {
-            if let Some(target_path) = symlink_target_path(config_path) {
-                if let Some(target_dir) = target_path.parent() {
-                    let target_parent = nearest_existing_directory(target_dir);
-                    if target_parent != parent_watch_path {
-                        if let Ok(descriptor) =
-                            self.inotify.watches().add(&target_parent, parent_mask)
-                        {
-                            self.watches
-                                .insert(descriptor, ConfigWatchSlot::TargetParentDirectory);
-                        }
+        for (path, is_root) in watched_paths {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            match self.inotify.watches().add(path, logical_mask) {
+                Ok(descriptor) => {
+                    self.watches
+                        .entry(descriptor)
+                        .or_insert(ConfigWatchSlot::File);
+                }
+                Err(error) => {
+                    if is_root {
+                        return Err(error);
                     }
+                    log::warn!("failed to watch included config {}: {:?}", path.display(), error);
                 }
             }
-            if let Ok(canonical) = fs::canonicalize(config_path) {
-                if canonical != config_path {
-                    let target_mask = WatchMask::MODIFY
-                        | WatchMask::CLOSE_WRITE
-                        | WatchMask::ATTRIB
-                        | WatchMask::DELETE_SELF
-                        | WatchMask::MOVE_SELF;
-                    let descriptor = self.inotify.watches().add(&canonical, target_mask)?;
-                    self.watches
-                        .insert(descriptor, ConfigWatchSlot::ResolvedTarget);
+
+            if meta.file_type().is_symlink() {
+                if let Ok(canonical) = fs::canonicalize(path) {
+                    if canonical != path {
+                        match self.inotify.watches().add(&canonical, target_mask) {
+                            Ok(descriptor) => {
+                                self.watches
+                                    .entry(descriptor)
+                                    .or_insert(ConfigWatchSlot::File);
+                            }
+                            Err(error) => {
+                                if is_root {
+                                    return Err(error);
+                                }
+                                log::warn!(
+                                    "failed to watch included config target {}: {:?}",
+                                    canonical.display(),
+                                    error
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1814,11 +2007,6 @@ impl ConfigWatcher {
     }
 
     fn on_event(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        let config_path = state.config.path().to_path_buf();
-        let config_file_name = config_path.file_name().map(|name| name.to_owned());
-        let target_file_name = symlink_target_path(&config_path)
-            .and_then(|target| target.file_name().map(|name| name.to_owned()));
-
         let mut should_reload = false;
         let mut should_resync = false;
 
@@ -1840,12 +2028,12 @@ impl ConfigWatcher {
                             continue;
                         }
 
-                        let Some(slot) = self.watches.get(&event.wd).copied() else {
+                        let Some(slot) = self.watches.get(&event.wd) else {
                             continue;
                         };
 
                         match slot {
-                            ConfigWatchSlot::LogicalFile | ConfigWatchSlot::ResolvedTarget => {
+                            ConfigWatchSlot::File => {
                                 if event.mask.intersects(
                                     EventMask::MODIFY
                                         | EventMask::CLOSE_WRITE
@@ -1862,20 +2050,27 @@ impl ConfigWatcher {
                                     should_resync = true;
                                 }
                             }
-                            ConfigWatchSlot::ParentDirectory => {
-                                if parent_directory_event_affects_config(
-                                    &event,
-                                    config_file_name.as_deref(),
-                                ) {
-                                    should_reload = true;
+                            ConfigWatchSlot::Directory { file_names } => {
+                                if event
+                                    .mask
+                                    .intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF)
+                                {
                                     should_resync = true;
                                 }
-                            }
-                            ConfigWatchSlot::TargetParentDirectory => {
-                                if parent_directory_event_affects_config(
-                                    &event,
-                                    target_file_name.as_deref(),
-                                ) {
+                                if event.name.is_none() && event.mask.contains(EventMask::ATTRIB) {
+                                    should_reload = true;
+                                    should_resync = true;
+                                } else if event.name.is_some_and(|name| file_names.contains(name))
+                                    && event.mask.intersects(
+                                        EventMask::CREATE
+                                            | EventMask::DELETE
+                                            | EventMask::MODIFY
+                                            | EventMask::CLOSE_WRITE
+                                            | EventMask::MOVED_FROM
+                                            | EventMask::MOVED_TO
+                                            | EventMask::ATTRIB,
+                                    )
+                                {
                                     should_reload = true;
                                     should_resync = true;
                                 }
@@ -1891,15 +2086,25 @@ impl ConfigWatcher {
             }
         }
 
-        if should_resync {
-            if let Err(error) = self.sync_watches(&config_path) {
-                log::warn!("failed to resync config watcher: {:?}", error);
+        if should_reload {
+            let prev_included = state.config.included_paths().to_vec();
+            match reload_from_disk(state, dispatcher, ReloadTrigger::AutomaticWatch) {
+                Ok(_) => {
+                    if state.config.included_paths() != prev_included {
+                        should_resync = true;
+                    }
+                }
+                Err(error) => {
+                    log::warn!("failed to reload config after inotify event: {:#}", error);
+                }
             }
         }
 
-        if should_reload {
-            if let Err(error) = reload_from_disk(state, dispatcher, ReloadTrigger::AutomaticWatch) {
-                log::warn!("failed to reload config after inotify event: {:#}", error);
+        if should_resync {
+            if let Err(error) =
+                self.sync_watches(state.config.path(), state.config.included_paths())
+            {
+                log::warn!("failed to resync config watcher: {:?}", error);
             }
         }
     }
@@ -1930,6 +2135,13 @@ impl Model for ConfigWatcher {
             ConfigWatcherAction::Event if !self.stopped => {
                 self.on_event(state, dispatcher);
             }
+            ConfigWatcherAction::Resync if !self.stopped => {
+                if let Err(error) =
+                    self.sync_watches(state.config.path(), state.config.included_paths())
+                {
+                    log::warn!("failed to resync config watcher: {:?}", error);
+                }
+            }
             ConfigWatcherAction::Failed { error } if !self.stopped => {
                 self.poll_op_id = None;
                 log::warn!("config watcher poll failed: {:?}", error);
@@ -1947,6 +2159,7 @@ impl Model for ConfigWatcher {
             }
             ConfigWatcherAction::Start
             | ConfigWatcherAction::Event
+            | ConfigWatcherAction::Resync
             | ConfigWatcherAction::Failed { .. } => {}
         }
         Ok(())
@@ -2000,9 +2213,15 @@ pub fn reload_from_disk(
     let idle_timeouts_changed = state.config.idle.timeouts != next.idle.timeouts;
     let before_sleep_presence_changed =
         state.config.idle.before_sleep.is_some() != next.idle.before_sleep.is_some();
+    let input_changed = state.config.input != next.input;
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
+    if matches!(trigger, ReloadTrigger::ManualBinding)
+        && previous_config.included_paths != state.config.included_paths
+    {
+        dispatcher.dispatch(ConfigWatcherAction::Resync);
+    }
     let _ = crate::output_management::forget_config_overrides(state, dispatcher, &previous_config);
     if import_changed {
         let import_environment = state.config.general.import_environment;
@@ -2035,6 +2254,9 @@ pub fn reload_from_disk(
         dispatcher.dispatch(crate::dbus::DbusAction::SyncSleepInhibitor);
     }
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
+    if input_changed {
+        crate::libinput::apply_input_config(state);
+    }
     if fullscreen_layer_changed {
         for seat in state.seats.ids() {
             crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
@@ -2422,6 +2644,59 @@ fn parse_idle_config(file: IdleConfigFile) -> anyhow::Result<IdleConfig> {
         });
     }
     Ok(IdleConfig { before_sleep, after_sleep, on_lock, on_unlock, timeouts })
+}
+
+fn parse_pointer_device_config(
+    section: &str,
+    file: PointerDeviceConfigFile,
+) -> anyhow::Result<PointerDeviceConfig> {
+    if let Some(speed) = file.accel_speed {
+        if !speed.is_finite() || !(-1.0..=1.0).contains(&speed) {
+            bail!("{section}.accel_speed must be a finite number in -1.0..=1.0, got {speed}");
+        }
+    }
+    Ok(PointerDeviceConfig {
+        tap: file.tap,
+        tap_button_map: file.tap_button_map,
+        tap_and_drag: file.tap_and_drag,
+        drag_lock: file.drag_lock,
+        natural_scroll: file.natural_scroll,
+        dwt: file.dwt,
+        dwtp: file.dwtp,
+        click_method: file.click_method,
+        scroll_method: file.scroll_method,
+        scroll_button: file.scroll_button,
+        scroll_button_lock: file.scroll_button_lock,
+        accel_speed: file.accel_speed,
+        accel_profile: file.accel_profile,
+        left_handed: file.left_handed,
+        middle_emulation: file.middle_emulation,
+    })
+}
+
+fn parse_input_config(file: InputConfigFile) -> anyhow::Result<InputConfig> {
+    let mut touchpad = parse_pointer_device_config("input.touchpad", file.touchpad)?;
+    if touchpad.tap.is_none() {
+        touchpad.tap = Some(true);
+    }
+    let mouse = parse_pointer_device_config("input.mouse", file.mouse)?;
+    let mut devices = Vec::with_capacity(file.devices.len());
+    for (idx, device) in file.devices.into_iter().enumerate() {
+        if device.name.is_none() && device.sysname.is_none() && device.id_path.is_none() {
+            bail!("input.device[{idx}] must set at least one of `name`, `sysname`, or `id_path`");
+        }
+        let settings =
+            parse_pointer_device_config(&format!("input.device[{idx}]"), device.settings)?;
+        devices.push(InputDeviceConfig {
+            match_rule: DeviceMatch {
+                name: device.name,
+                sysname: device.sysname,
+                id_path: device.id_path,
+            },
+            settings,
+        });
+    }
+    Ok(InputConfig { touchpad, mouse, devices })
 }
 
 fn unit_action(
@@ -3056,34 +3331,6 @@ impl fmt::Display for RgbaColor {
     }
 }
 
-fn parent_directory_event_affects_config(
-    event: &inotify::Event<&OsStr>,
-    config_file_name: Option<&OsStr>,
-) -> bool {
-    match event.name {
-        None => event
-            .mask
-            .intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF | EventMask::ATTRIB),
-        Some(name) => {
-            let Some(base) = config_file_name else {
-                return false;
-            };
-            if name != base {
-                return false;
-            }
-            event.mask.intersects(
-                EventMask::CLOSE_WRITE
-                    | EventMask::CREATE
-                    | EventMask::DELETE
-                    | EventMask::MOVED_FROM
-                    | EventMask::MOVED_TO
-                    | EventMask::MODIFY
-                    | EventMask::ATTRIB,
-            )
-        }
-    }
-}
-
 /// Resolve the immediate target path of a symlink (works even if the target is
 /// momentarily missing/unlinked).
 fn symlink_target_path(path: &Path) -> Option<PathBuf> {
@@ -3095,15 +3342,21 @@ fn symlink_target_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn nearest_existing_directory(path: &Path) -> PathBuf {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if candidate.is_dir() {
-            return candidate.to_path_buf();
+fn nearest_existing_directory_and_entry(path: &Path) -> Option<(PathBuf, OsString)> {
+    let mut entry = path;
+    while let Some(raw_parent) = entry.parent() {
+        let parent = if raw_parent.as_os_str().is_empty() { Path::new(".") } else { raw_parent };
+        if parent.is_dir() {
+            let dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let name = entry.file_name()?.to_os_string();
+            return Some((dir, name));
         }
-        current = candidate.parent();
+        if parent == Path::new(".") {
+            break;
+        }
+        entry = parent;
     }
-    PathBuf::from(".")
+    None
 }
 
 #[cfg(test)]
@@ -3125,43 +3378,48 @@ mod tests {
     };
 
     #[test]
-    fn parses_toml_binding_with_aliases() {
+    fn parses_kdl_binding_with_aliases() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r##"
-            [general]
-            cursor_theme = "Adwaita"
-            cursor_size = 32
-            outer_gap = 12
-            inner_gap = 6
+            general {
+                cursor-theme "Adwaita"
+                cursor-size 32
+                outer-gap 12
+                inner-gap 6
+            }
 
-            [decorations]
-            rounding = 7
-            rounding_power = 3.5
+            decorations {
+                rounding 7
+                rounding-power 3.5
 
-            [decorations.border]
-            size = 4
-            active_start_color = "#11223344"
-            active_end_color = "#22334455"
-            inactive_start_color = "rgba(55667788)"
-            inactive_end_color = "#66778899"
-            gradient_angle_degrees = 15
+                border {
+                    size 4
+                    active-start-color "#11223344"
+                    active-end-color "#22334455"
+                    inactive-start-color "rgba(55667788)"
+                    inactive-end-color "#66778899"
+                    gradient-angle-degrees 15
+                }
 
-            [decorations.shadow]
-            radius = 18
-            offset_x = 2
-            offset_y = 9
-            color = "#01020380"
-            power = 2.5
+                shadow {
+                    radius 18
+                    offset-x 2
+                    offset-y 9
+                    color "#01020380"
+                    power 2.5
+                }
+            }
 
-            [bindings]
-            "Super+Enter" = { action = "spawn", command = "alacritty" }
-            "Ctrl+Shift+Esc" = { action = "reload-config" }
+            binds {
+                "Super+Enter" { spawn "alacritty"; }
+                "Ctrl+Shift+Esc" { reload-config; }
+            }
             "##,
         )
         .unwrap();
 
-        let config = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap();
+        let config = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap();
         assert_eq!(config.general.cursor_theme, "Adwaita");
         assert_eq!(config.general.cursor_size, 32);
         assert_eq!(config.general.outer_gap, 12);
@@ -3209,17 +3467,20 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [general]
-            outer_gap = -5
-            inner_gap = -7
+            general {
+                outer-gap -5
+                inner-gap -7
+            }
 
-            [decorations]
-            rounding = -5
-            rounding_power = 0.0
-            resize_grab_extent = -4
+            decorations {
+                rounding -5
+                rounding-power 0.0
+                resize-grab-extent -4
 
-            [decorations.border]
-            size = -9
+                border {
+                    size -9
+                }
+            }
             "#,
             &xkb,
         )
@@ -3259,14 +3520,14 @@ mod tests {
     fn rejects_removed_decoration_config_keys() {
         let xkb = Xkb::new();
         for source in [
-            "[decorations.xdg]\nno_protocol = \"client\"\n",
-            "[decorations.border]\nthickness = 2\n",
-            "[general.decoration_insets]\ntop = 5\n",
-            "[decorations.border]\nrounding = 8\n",
+            "decorations {\n    xdg {\n        no-protocol \"client\"\n    }\n}\n",
+            "decorations {\n    border {\n        thickness 2\n    }\n}\n",
+            "general {\n    decoration-insets {\n        top 5\n    }\n}\n",
+            "decorations {\n    border {\n        rounding 8\n    }\n}\n",
         ] {
             let error = RuntimeConfig::parse_for_test(source, &xkb).unwrap_err();
             assert!(
-                error.to_string().contains("unknown field"),
+                error.to_string().contains("unknown node"),
                 "expected `{source}` to be rejected, got {error:#}"
             );
         }
@@ -3287,9 +3548,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [decorations]
-            rounding = 8
-            rounding_power = -1.0
+            decorations {
+                rounding 8
+                rounding-power -1.0
+            }
             "#,
             &xkb,
         )
@@ -3304,8 +3566,11 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [decorations.shadow]
-            power = 0.0
+            decorations {
+                shadow {
+                    power 0.0
+                }
+            }
             "#,
             &xkb,
         )
@@ -3317,32 +3582,33 @@ mod tests {
     #[test]
     fn rejects_duplicate_compiled_bindings() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r#"
-            [bindings]
-            "Super+Enter" = { action = "reload-config" }
-            "Mod4+Return" = { action = "spawn", command = "alacritty" }
+            binds {
+                "Super+Enter" { reload-config; }
+                "Mod4+Return" { spawn "alacritty"; }
+            }
             "#,
         )
         .unwrap();
 
-        let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
+        let error = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap_err();
         assert!(error.to_string().contains("duplicate binding"));
     }
 
     #[test]
     fn seat_rules_reject_reserved_transient_names() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r#"
-            [[seat]]
-            name = "transient-1"
-            devices = [{ sysname = "event7" }]
+            seat "transient-1" {
+                device sysname="event7"
+            }
             "#,
         )
         .unwrap();
 
-        let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
+        let error = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap_err();
         assert!(error.to_string().contains("reserved for transient seats"), "{error}");
     }
 
@@ -3377,9 +3643,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Ctrl+Alt+F1" = { action = "quit" }
-            "Ctrl+Alt+XF86Switch_VT_2" = { action = "close" }
+            binds {
+                "Ctrl+Alt+F1" { quit; }
+                "Ctrl+Alt+XF86Switch_VT_2" { close; }
+            }
             "#,
             &xkb,
         )
@@ -3392,9 +3659,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
-            "Alt+mouse:273" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+                "Alt+mouse:273" { resize-window; }
+            }
             "#,
             &xkb,
         )
@@ -3422,8 +3690,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &xkb,
         )
@@ -3443,9 +3712,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
-            "Mod4+mouse:272" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+                "Mod4+mouse:272" { resize-window; }
+            }
             "#,
             &xkb,
         );
@@ -3459,9 +3729,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "workspace-next" }
-            " Swipe : 4 : UP " = { action = "spawn", command = "foo" }
+            gestures {
+                "swipe:3:left" { workspace-next; }
+                " Swipe : 4 : UP " { spawn "foo"; }
+            }
             "#,
             &xkb,
         )
@@ -3484,7 +3755,7 @@ mod tests {
     fn rejects_pinch_and_hold_gesture_bindings() {
         let xkb = Xkb::new();
         for key in ["pinch:3:in", "hold:3:left"] {
-            let input = format!("[gestures]\n\"{key}\" = {{ action = \"quit\" }}\n");
+            let input = format!("gestures {{\n    \"{key}\" {{ quit; }}\n}}\n");
             let error = RuntimeConfig::parse_for_test(&input, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains("only swipe gestures can be bound"), "{key}");
         }
@@ -3502,7 +3773,7 @@ mod tests {
             ("swipe:3:left:extra", "must look like swipe:<fingers>:<direction>"),
         ];
         for (key, message) in cases {
-            let input = format!("[gestures]\n\"{key}\" = {{ action = \"quit\" }}\n");
+            let input = format!("gestures {{\n    \"{key}\" {{ quit; }}\n}}\n");
             let error = RuntimeConfig::parse_for_test(&input, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{key}: {error:#}");
         }
@@ -3513,9 +3784,10 @@ mod tests {
         let xkb = Xkb::new();
         let error = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "quit" }
-            "swipe:3:LEFT" = { action = "close" }
+            gestures {
+                "swipe:3:left" { quit; }
+                "swipe:3:LEFT" { close; }
+            }
             "#,
             &xkb,
         )
@@ -3526,7 +3798,7 @@ mod tests {
     #[test]
     fn example_config_ships_three_finger_workspace_swipes() {
         let xkb = Xkb::new();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.kdl.example");
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let gestures: Vec<_> = config
             .gesture_bindings
@@ -3547,13 +3819,13 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ sysname = "event7" }]
+            seat "seat1" {
+                device sysname="event7"
+            }
 
-            [[seat]]
-            name = "seat2"
-            devices = [{ name = "Kbd" }]
+            seat "seat2" {
+                device name="Kbd"
+            }
             "#,
             &xkb,
         )
@@ -3574,9 +3846,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ name = "Kbd", sysname = "event7" }]
+            seat "seat1" {
+                device name="Kbd" sysname="event7"
+            }
             "#,
             &xkb,
         )
@@ -3596,9 +3868,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ id_path = "x" }]
+            seat "seat1" {
+                device id-path="x"
+            }
             "#,
             &xkb,
         )
@@ -3614,12 +3886,9 @@ mod tests {
     fn seat_rules_reject_bad_names_empty_rules_and_duplicates() {
         let xkb = Xkb::new();
         for (source, message) in [
-            ("[[seat]]\nname = \"a b\"\n", "invalid seat name"),
-            ("[[seat]]\nname = \"seat1\"\ndevices = [{}]\n", "names no name, sysname or id_path"),
-            (
-                "[[seat]]\nname = \"seat1\"\n[[seat]]\nname = \"seat1\"\n",
-                "duplicate [[seat]] `seat1`",
-            ),
+            ("seat \"a b\" {}\n", "invalid seat name"),
+            ("seat \"seat1\" {\n    device\n}\n", "names no name, sysname or id_path"),
+            ("seat \"seat1\"\nseat \"seat1\"\n", "duplicate [[seat]] `seat1`"),
         ] {
             let error = RuntimeConfig::parse_for_test(source, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{source}: {error:#}");
@@ -3631,9 +3900,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "workspace-next" }
-            "swipe:3:right" = { action = "workspace-previous" }
+            gestures {
+                "swipe:3:left" { workspace-next; }
+                "swipe:3:right" { workspace-previous; }
+            }
             "#,
             &xkb,
         )
@@ -3651,39 +3921,42 @@ mod tests {
     #[test]
     fn renderer_defaults_to_opengl_and_accepts_auto_and_vulkan() {
         let xkb = Xkb::new();
-        let omitted = RuntimeConfig::parse_for_test("[general]\ncursor_size = 24\n", &xkb).unwrap();
+        let omitted =
+            RuntimeConfig::parse_for_test("general {\n    cursor-size 24\n}\n", &xkb).unwrap();
         assert_eq!(omitted.general.renderer, RendererSelection::OpenGl);
 
-        let auto = RuntimeConfig::parse_for_test("[general]\nrenderer = \"AuTo\"\n", &xkb).unwrap();
+        let auto =
+            RuntimeConfig::parse_for_test("general {\n    renderer \"AuTo\"\n}\n", &xkb).unwrap();
         assert_eq!(auto.general.renderer, RendererSelection::Auto);
 
         let vulkan =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"vulkan\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"vulkan\"\n}\n", &xkb).unwrap();
         assert_eq!(vulkan.general.renderer, RendererSelection::Vulkan);
 
         let amdgpu =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"amdgpu\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"amdgpu\"\n}\n", &xkb).unwrap();
         assert_eq!(amdgpu.general.renderer, RendererSelection::AmdGpu);
 
         let amdgpu_mixed =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"AmDgPu\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"AmDgPu\"\n}\n", &xkb).unwrap();
         assert_eq!(amdgpu_mixed.general.renderer, RendererSelection::AmdGpu);
 
-        let error =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"metal\"\n", &xkb).unwrap_err();
+        let error = RuntimeConfig::parse_for_test("general {\n    renderer \"metal\"\n}\n", &xkb)
+            .unwrap_err();
         assert!(error.to_string().contains("general.renderer"));
     }
 
     #[test]
     fn reload_keeps_running_renderer_and_applies_other_settings() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            renderer = "opengl"
-            outer_gap = 4
+            general {
+                renderer "opengl"
+                outer-gap 4
+            }
             "#,
         )
         .unwrap();
@@ -3697,9 +3970,10 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            renderer = "vulkan"
-            outer_gap = 16
+            general {
+                renderer "vulkan"
+                outer-gap 16
+            }
             "#,
         )
         .unwrap();
@@ -3715,8 +3989,8 @@ mod tests {
     #[test]
     fn reload_ignores_a_renderer_only_change() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nrenderer = \"auto\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    renderer \"auto\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3724,7 +3998,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nrenderer = \"vulkan\"\n").unwrap();
+        fs::write(&path, "general {\n    renderer \"vulkan\"\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -3744,19 +4018,20 @@ mod tests {
                 .import_environment
         );
         assert!(
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = true\n", &xkb)
+            RuntimeConfig::parse_for_test("general {\n    import-environment #true\n}\n", &xkb)
                 .unwrap()
                 .general
                 .import_environment
         );
         let disabled =
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    import-environment #false\n}\n", &xkb)
+                .unwrap();
         assert!(!disabled.general.import_environment);
 
         let error =
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = \"yes\"\n", &xkb)
+            RuntimeConfig::parse_for_test("general {\n    import-environment \"yes\"\n}\n", &xkb)
                 .unwrap_err();
-        assert!(error.to_string().contains("import_environment"), "{error:#}");
+        assert!(error.to_string().contains("import-environment"), "{error:#}");
     }
 
     #[test]
@@ -3769,7 +4044,7 @@ mod tests {
             .exec_once
             .is_empty());
         let parsed = RuntimeConfig::parse_for_test(
-            "[general]\nexec_once = [\"quickshell\", \"wl-paste --watch cliphist store\"]\n",
+            "general {\n    exec-once \"quickshell\" \"wl-paste --watch cliphist store\"\n}\n",
             &xkb,
         )
         .unwrap();
@@ -3778,8 +4053,8 @@ mod tests {
             vec!["quickshell".to_string(), "wl-paste --watch cliphist store".to_string()]
         );
 
-        let err =
-            RuntimeConfig::parse_for_test("[general]\nexec_once = [\"  \"]\n", &xkb).unwrap_err();
+        let err = RuntimeConfig::parse_for_test("general {\n    exec-once \"  \"\n}\n", &xkb)
+            .unwrap_err();
         assert!(err.to_string().contains("general.exec_once"), "{err:#}");
     }
 
@@ -3809,8 +4084,8 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_import_environment() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3818,7 +4093,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = false\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #false\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -3835,8 +4110,8 @@ mod tests {
     #[test]
     fn reload_enables_import_environment() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = false\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #false\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3844,7 +4119,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = true\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #true\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -3861,8 +4136,8 @@ mod tests {
     #[test]
     fn reload_leaves_an_unchanged_import_environment_alone() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #true\n    outer-gap 4\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3870,7 +4145,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = true\nouter_gap = 16\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #true\n    outer-gap 16\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -3888,9 +4163,12 @@ mod tests {
     #[test]
     fn reload_dispatches_import_environment_before_xwayland_enabled() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\n\n[xwayland]\nenabled = true\n")
-            .unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "general {\n    import-environment #true\n}\n\nxwayland {\n    enabled #true\n}\n",
+        )
+        .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3898,8 +4176,11 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = false\n\n[xwayland]\nenabled = false\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "general {\n    import-environment #false\n}\n\nxwayland {\n    enabled #false\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -3928,14 +4209,14 @@ mod tests {
                 .enabled
         );
         assert!(
-            RuntimeConfig::parse_for_test("[xwayland]\nenabled = true\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    enabled #true\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .enabled
         );
 
         let disabled =
-            RuntimeConfig::parse_for_test("[xwayland]\nenabled = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("xwayland {\n    enabled #false\n}\n", &xkb).unwrap();
         assert!(!disabled.xwayland.enabled);
     }
 
@@ -3952,21 +4233,21 @@ mod tests {
             XwaylandScalingMode::Default,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"default\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"default\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
             XwaylandScalingMode::Default,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"downscaled\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"downscaled\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
             XwaylandScalingMode::Downscaled,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"Downscaled\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"Downscaled\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
@@ -3977,17 +4258,19 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_xwayland_scaling_mode() {
-        let error =
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"blurry\"\n", &Xkb::new())
-                .unwrap_err();
+        let error = RuntimeConfig::parse_for_test(
+            "xwayland {\n    scaling-mode \"blurry\"\n}\n",
+            &Xkb::new(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("invalid xwayland.scaling_mode"), "{error:#}");
     }
 
     #[test]
     fn rejects_unknown_xwayland_keys() {
         let error =
-            RuntimeConfig::parse_for_test("[xwayland]\nbogus = 1\n", &Xkb::new()).unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error:#}");
+            RuntimeConfig::parse_for_test("xwayland {\n    bogus 1\n}\n", &Xkb::new()).unwrap_err();
+        assert!(error.to_string().contains("unknown node"), "{error:#}");
     }
 
     #[test]
@@ -4001,27 +4284,27 @@ mod tests {
                 .enabled
         );
         assert!(
-            RuntimeConfig::parse_for_test("[session_management]\nenabled = true\n", &xkb)
+            RuntimeConfig::parse_for_test("session-management {\n    enabled #true\n}\n", &xkb)
                 .unwrap()
                 .session_management
                 .enabled
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[session_management]\nenabled = false\n", &xkb)
+            !RuntimeConfig::parse_for_test("session-management {\n    enabled #false\n}\n", &xkb)
                 .unwrap()
                 .session_management
                 .enabled
         );
-        let error =
-            RuntimeConfig::parse_for_test("[session_management]\nbogus = 1\n", &xkb).unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error:#}");
+        let error = RuntimeConfig::parse_for_test("session-management {\n    bogus 1\n}\n", &xkb)
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown node"), "{error:#}");
     }
 
     #[test]
     fn reload_toggles_the_session_manager_global() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[session_management]\nenabled = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "session-management {\n    enabled #true\n}\n").unwrap();
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4033,7 +4316,7 @@ mod tests {
         crate::session::sync_session_manager_global(&mut state, &mut dispatcher);
         let name = state.session_manager_global.unwrap();
 
-        fs::write(&path, "[session_management]\nenabled = false\n").unwrap();
+        fs::write(&path, "session-management {\n    enabled #false\n}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(state.session_manager_global.is_none());
         assert!(dispatcher.test_has_queued_action(
@@ -4046,7 +4329,7 @@ mod tests {
             }
         ));
 
-        fs::write(&path, "[session_management]\nenabled = true\n").unwrap();
+        fs::write(&path, "session-management {\n    enabled #true\n}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         let added = state.session_manager_global.unwrap();
         assert!(dispatcher.test_has_queued_action(
@@ -4067,15 +4350,17 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_xwayland_enabled() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4089,11 +4374,13 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 16
+            general {
+                outer-gap 16
+            }
 
-            [xwayland]
-            enabled = false
+            xwayland {
+                enabled #false
+            }
             "#,
         )
         .unwrap();
@@ -4115,8 +4402,9 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_scaling_mode_and_enabled() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nenabled = false\nscaling_mode = \"default\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    enabled #false\n    scaling-mode \"default\"\n}\n")
+            .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4124,7 +4412,8 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[xwayland]\nenabled = true\nscaling_mode = \"downscaled\"\n").unwrap();
+        fs::write(&path, "xwayland {\n    enabled #true\n    scaling-mode \"downscaled\"\n}\n")
+            .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4158,8 +4447,8 @@ mod tests {
         };
 
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nscaling_mode = \"default\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    scaling-mode \"default\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4188,7 +4477,7 @@ mod tests {
 
         fs::write(
             &path,
-            "[output.scales]\ntest-output = 2\n\n[xwayland]\nscaling_mode = \"downscaled\"\n",
+            "output \"test-output\" {\n    scale 2\n}\n\nxwayland {\n    scaling-mode \"downscaled\"\n}\n",
         )
         .unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4228,8 +4517,8 @@ mod tests {
     #[test]
     fn reload_applies_an_xwayland_only_change() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nenabled = false\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    enabled #false\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4237,7 +4526,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[xwayland]\nenabled = true\n").unwrap();
+        fs::write(&path, "xwayland {\n    enabled #true\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4255,15 +4544,17 @@ mod tests {
     #[test]
     fn reload_leaves_an_unchanged_xwayland_enabled_alone() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4277,11 +4568,13 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 16
+            general {
+                outer-gap 16
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4303,15 +4596,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_new_file_is_invalid() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4322,7 +4617,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[bindings\n").unwrap();
+        fs::write(&path, "binds {\n").unwrap();
 
         let error = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding)
             .unwrap_err();
@@ -4339,7 +4634,7 @@ mod tests {
         };
         let xkb = Xkb::new();
         let mut state = state_for_tests_with_config(
-            RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb).unwrap(),
+            RuntimeConfig::parse_for_test("output \"DP-1\" {\n    scale 1.0\n}\n", &xkb).unwrap(),
         );
         let output_id = state.insert_output(test_output(
             BackendOutputRef::new(DrmId::from(0usize)),
@@ -4374,8 +4669,12 @@ mod tests {
             test_support::test_output,
         };
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.0\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "output \"DP-1\" {\n    scale 1.0\n}\noutput \"HDMI-A-1\" {\n    scale 1.0\n}\n",
+        )
+        .unwrap();
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4387,7 +4686,11 @@ mod tests {
             state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
             state.outputs[output_id].scale = FractionalScale::TWO;
         }
-        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.5\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        fs::write(
+            &path,
+            "output \"DP-1\" {\n    scale 1.5\n}\noutput \"HDMI-A-1\" {\n    scale 1.0\n}\n",
+        )
+        .unwrap();
         let mut dispatcher = Dispatcher::default();
 
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4411,11 +4714,13 @@ mod tests {
 
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [general]
-            allow_tearing = false
+            general {
+                allow-tearing #false
+            }
 
-            [output.tearing]
-            "DP-1" = true
+            output "DP-1" {
+                tearing #true
+            }
             "#,
             &xkb,
         )
@@ -4440,9 +4745,18 @@ mod tests {
 
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { tf = "srgb", primaries = "edid", sdr_white = 100 }
-            "DP-2" = { tf = "gamma22" }
+            output "DP-1" {
+                color {
+                    tf "srgb"
+                    primaries "edid"
+                    sdr-white 100
+                }
+            }
+            output "DP-2" {
+                color {
+                    tf "gamma22"
+                }
+            }
             "#,
             &xkb,
         )
@@ -4480,8 +4794,11 @@ mod tests {
 
         let ten_bit = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { bitdepth = 10 }
+            output "DP-1" {
+                color {
+                    bitdepth 10
+                }
+            }
             "#,
             &xkb,
         )
@@ -4493,9 +4810,20 @@ mod tests {
 
         let hdr = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { mode = "hdr" }
-            "DP-2" = { mode = "hdr", sdr_white = 120, min_luminance = 0.01, max_luminance = 600, max_fall = 200 }
+            output "DP-1" {
+                color {
+                    mode "hdr"
+                }
+            }
+            output "DP-2" {
+                color {
+                    mode "hdr"
+                    sdr-white 120
+                    min-luminance 0.01
+                    max-luminance 600
+                    max-fall 200
+                }
+            }
             "#,
             &xkb,
         )
@@ -4515,20 +4843,13 @@ mod tests {
 
         let xkb = Xkb::new();
         for source in [
-            r#"[output.color]
-            "DP-1" = { tf = "pq" }"#,
-            r#"[output.color]
-            "DP-1" = { primaries = "bt2020" }"#,
-            r#"[output.color]
-            "DP-1" = { sdr_white = 0.2 }"#,
-            r#"[output.color]
-            "DP-1" = { hdr = true }"#,
-            r#"[output.color]
-            "DP-1" = { mode = "pq" }"#,
-            r#"[output.color]
-            "DP-1" = { bitdepth = 12 }"#,
-            r#"[output.color]
-            "DP-1" = { mode = "hdr", max_luminance = 10, max_fall = 20 }"#,
+            r#"output "DP-1" { color { tf "pq"; }; }"#,
+            r#"output "DP-1" { color { primaries "bt2020"; }; }"#,
+            r#"output "DP-1" { color { sdr-white 0.2; }; }"#,
+            r#"output "DP-1" { color { hdr #true; }; }"#,
+            r#"output "DP-1" { color { mode "pq"; }; }"#,
+            r#"output "DP-1" { color { bitdepth 12; }; }"#,
+            r#"output "DP-1" { color { mode "hdr"; max-luminance 10; max-fall 20; }; }"#,
         ] {
             assert!(RuntimeConfig::parse_for_test(source, &xkb).is_err(), "{source}");
         }
@@ -4541,19 +4862,24 @@ mod tests {
         assert!(defaults.color_management.enabled);
 
         let disabled =
-            RuntimeConfig::parse_for_test("[color_management]\nenabled = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("color-management {\n    enabled #false\n}\n", &xkb)
+                .unwrap();
         assert!(!disabled.color_management.enabled);
 
-        let error =
-            RuntimeConfig::parse_for_test("[color_management]\nicc = true\n", &xkb).unwrap_err();
+        let error = RuntimeConfig::parse_for_test("color-management {\n    icc #true\n}\n", &xkb)
+            .unwrap_err();
         assert!(error.to_string().contains("icc"), "{error}");
     }
 
     #[test]
     fn reload_keeps_the_running_color_management_switch() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[color_management]\nenabled = true\n[general]\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "color-management {\n    enabled #true\n}\ngeneral {\n    outer-gap 4\n}\n",
+        )
+        .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4561,15 +4887,21 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[color_management]\nenabled = false\n[general]\nouter_gap = 4\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "color-management {\n    enabled #false\n}\ngeneral {\n    outer-gap 4\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(!changed);
         assert!(state.config.color_management.enabled);
 
-        fs::write(&path, "[color_management]\nenabled = false\n[general]\nouter_gap = 12\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "color-management {\n    enabled #false\n}\ngeneral {\n    outer-gap 12\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(changed);
@@ -4580,15 +4912,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_tearing_value_has_the_wrong_type() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            allow_tearing = false
+            general {
+                allow-tearing #false
+            }
 
-            [output.tearing]
-            "DP-1" = true
+            output "DP-1" {
+                tearing #true
+            }
             "#,
         )
         .unwrap();
@@ -4599,7 +4933,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[output.tearing]\n\"DP-1\" = \"yes\"\n").unwrap();
+        fs::write(&path, "output \"DP-1\" {\n    tearing \"yes\"\n}\n").unwrap();
 
         let error = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding)
             .unwrap_err();
@@ -4611,8 +4945,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_tearing_changes() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nallow_tearing = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    allow-tearing #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4622,8 +4956,11 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nallow_tearing = true\n\n[output.tearing]\n\"DP-1\" = false\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "general {\n    allow-tearing #true\n}\n\noutput \"DP-1\" {\n    tearing #false\n}\n",
+        )
+        .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4643,7 +4980,7 @@ mod tests {
                 .send_content_type
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[general]\nsend_content_type = false\n", &xkb)
+            !RuntimeConfig::parse_for_test("general {\n    send-content-type #false\n}\n", &xkb)
                 .unwrap()
                 .general
                 .send_content_type
@@ -4653,8 +4990,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_send_content_type_changes() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nsend_content_type = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    send-content-type #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4664,7 +5001,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nsend_content_type = false\n").unwrap();
+        fs::write(&path, "general {\n    send-content-type #false\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4684,21 +5021,27 @@ mod tests {
                 .fullscreen_hides_top_layer
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = false\n", &xkb)
-                .unwrap()
-                .general
-                .fullscreen_hides_top_layer
+            !RuntimeConfig::parse_for_test(
+                "general {\n    fullscreen-hides-top-layer #false\n}\n",
+                &xkb,
+            )
+            .unwrap()
+            .general
+            .fullscreen_hides_top_layer
         );
         assert!(
-            RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = true\n", &xkb)
-                .unwrap()
-                .general
-                .fullscreen_hides_top_layer
+            RuntimeConfig::parse_for_test(
+                "general {\n    fullscreen-hides-top-layer #true\n}\n",
+                &xkb,
+            )
+            .unwrap()
+            .general
+            .fullscreen_hides_top_layer
         );
 
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nfullscreen_hides_top_layer = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    fullscreen-hides-top-layer #true\n}\n").unwrap();
 
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4707,7 +5050,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nfullscreen_hides_top_layer = false\n").unwrap();
+        fs::write(&path, "general {\n    fullscreen-hides-top-layer #false\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -4724,7 +5067,7 @@ mod tests {
         assert_eq!(defaults.output_vrr("DP-1"), VrrMode::On);
 
         let config = RuntimeConfig::parse_for_test(
-            "[general]\nvrr = \"auto\"\n\n[output.vrr]\n\"DP-1\" = \"OFF\"\n",
+            "general {\n    vrr \"auto\"\n}\n\noutput \"DP-1\" {\n    vrr \"OFF\"\n}\n",
             &xkb,
         )
         .unwrap();
@@ -4737,12 +5080,12 @@ mod tests {
     #[test]
     fn an_unknown_vrr_value_is_an_error() {
         let xkb = Xkb::new();
-        let error = RuntimeConfig::parse_for_test("[general]\nvrr = \"maybe\"\n", &xkb)
+        let error = RuntimeConfig::parse_for_test("general {\n    vrr \"maybe\"\n}\n", &xkb)
             .err()
             .expect("unknown general.vrr");
         assert!(format!("{error:#}").contains("invalid general.vrr `maybe`"));
 
-        let error = RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"fast\"\n", &xkb)
+        let error = RuntimeConfig::parse_for_test("output \"DP-1\" {\n    vrr \"fast\"\n}\n", &xkb)
             .err()
             .expect("unknown output.vrr");
         assert!(format!("{error:#}").contains("`DP-1`"));
@@ -4751,8 +5094,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_vrr_changes() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"on\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4762,7 +5105,11 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nvrr = \"on\"\n\n[output.vrr]\n\"DP-1\" = \"auto\"\n").unwrap();
+        fs::write(
+            &path,
+            "general {\n    vrr \"on\"\n}\n\noutput \"DP-1\" {\n    vrr \"auto\"\n}\n",
+        )
+        .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4775,8 +5122,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_general_vrr_changes_alone() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"on\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4786,7 +5133,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+        fs::write(&path, "general {\n    vrr \"auto\"\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4799,8 +5146,8 @@ mod tests {
     #[test]
     fn reload_with_unchanged_vrr_requests_no_frame() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"auto\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4820,16 +5167,18 @@ mod tests {
     #[test]
     fn reload_dispatches_workspace_state_changed_when_config_changes() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 4
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 4
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4843,12 +5192,14 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 16
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 16
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4867,16 +5218,18 @@ mod tests {
     #[test]
     fn reload_marks_all_workspaces_dirty_when_config_changes() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 4
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 4
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4904,12 +5257,14 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 16
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 16
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4939,7 +5294,7 @@ mod tests {
     #[test]
     fn config_watcher_missing_file_installs_parent_watch_only() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("missing.toml");
+        let path = temp_dir.to_path_buf().join("missing.kdl");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let watcher = ConfigWatcher::new(&config);
@@ -4949,7 +5304,7 @@ mod tests {
     #[test]
     fn config_watcher_stop_drops_watches_and_ignores_later_events() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("missing.toml");
+        let path = temp_dir.to_path_buf().join("missing.kdl");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut watcher = ConfigWatcher::new(&config);
@@ -4974,15 +5329,17 @@ mod tests {
     #[test]
     fn config_watcher_regular_file_installs_parent_and_logical_watches() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4997,16 +5354,18 @@ mod tests {
     fn config_watcher_symlink_installs_parent_logical_and_resolved_watches() {
         use std::os::unix::fs::symlink;
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let real = temp_dir.to_path_buf().join("real.toml");
-        let logical = temp_dir.to_path_buf().join("config.toml");
+        let real = temp_dir.to_path_buf().join("real.kdl");
+        let logical = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &real,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5020,15 +5379,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_file_is_missing_or_empty() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [bindings]
-            "Super+Escape" = { action = "quit" }
+            binds {
+                "Super+Escape" { quit; }
+            }
             "#,
         )
         .unwrap();
@@ -5064,13 +5425,14 @@ mod tests {
         use std::os::unix::fs::symlink;
         let link_dir = crate::test_support::Temp::new_dir().unwrap();
         let target_dir = crate::test_support::Temp::new_dir().unwrap();
-        let real = target_dir.to_path_buf().join("config.toml.example");
-        let logical = link_dir.to_path_buf().join("config.toml");
+        let real = target_dir.to_path_buf().join("config.kdl.example");
+        let logical = link_dir.to_path_buf().join("config.kdl");
         fs::write(
             &real,
             r#"
-            [bindings]
-            "Super+Escape" = { action = "quit" }
+            binds {
+                "Super+Escape" { quit; }
+            }
             "#,
         )
         .unwrap();
@@ -5084,8 +5446,162 @@ mod tests {
 
         // Even while the symlink target is unlinked, TargetParentDirectory stays watched.
         fs::remove_file(&real).unwrap();
-        watcher.sync_watches(&logical).unwrap();
+        watcher.sync_watches(&logical, &[]).unwrap();
         assert_eq!(watcher.watch_slot_count(), 3);
+    }
+
+    #[test]
+    fn config_watcher_watches_included_file_and_reloads_on_save() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let base_path = temp_dir.to_path_buf().join("base.kdl");
+        let root_path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &base_path,
+            r#"
+            general {
+                outer-gap 8
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &root_path,
+            r#"
+            include "base.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&root_path, &xkb).unwrap();
+        assert_eq!(config.general.outer_gap, 8);
+        assert_eq!(config.included_paths(), &[base_path.clone()]);
+
+        let mut watcher = ConfigWatcher::new(&config);
+        let mut state = state_for_tests_with_config(config);
+        let mut dispatcher = Dispatcher::default();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Start, &mut dispatcher)
+            .unwrap();
+
+        fs::write(
+            &base_path,
+            r#"
+            general {
+                outer-gap 24
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+
+        assert_eq!(state.config.general.outer_gap, 24);
+    }
+
+    #[test]
+    fn config_watcher_resyncs_when_included_files_change_and_optional_subdir_appears() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let root_path = temp_dir.to_path_buf().join("config.kdl");
+        let sub_dir = temp_dir.to_path_buf().join("sub");
+        let extra_path = sub_dir.join("extra.kdl");
+
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&root_path, &xkb).unwrap();
+        let mut watcher = ConfigWatcher::new(&config);
+        let mut state = state_for_tests_with_config(config);
+        let mut dispatcher = Dispatcher::default();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Start, &mut dispatcher)
+            .unwrap();
+
+        // Adding an optional include in a not-yet-existing subdirectory must
+        // reload and resync watches onto the existing parent directory for "sub".
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            include optional=#true "sub/extra.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.included_paths(), &[extra_path.clone()]);
+        assert_eq!(state.config.general.outer_gap, 5);
+
+        // Creating `sub/` triggers a resync onto `sub/`, then creating `sub/extra.kdl`
+        // triggers a reload applying its settings.
+        fs::create_dir(&sub_dir).unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.outer_gap, 5);
+
+        fs::write(
+            &extra_path,
+            r#"
+            general {
+                outer-gap 32
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.outer_gap, 32);
+
+        // Manual reload that changes `included_paths` must dispatch `ConfigWatcherAction::Resync`,
+        // and processing `Resync` updates the watcher's slots.
+        let second_path = temp_dir.to_path_buf().join("second.kdl");
+        fs::write(&second_path, "general { inner-gap 14; }\n").unwrap();
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            include optional=#true "sub/extra.kdl"
+            include "second.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+        let mut manual_dispatcher = Dispatcher::default();
+        reload_from_disk(&mut state, &mut manual_dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert!(manual_dispatcher.test_has_queued_action(|action: &ConfigWatcherAction| {
+            matches!(action, ConfigWatcherAction::Resync)
+        }));
+        watcher
+            .process(&mut state, ConfigWatcherAction::Resync, &mut manual_dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.inner_gap, 14);
     }
 
     #[test]
@@ -5100,15 +5616,11 @@ mod tests {
 
         let configured = RuntimeConfig::parse_for_test(
             r#"
-            [animations.windowsIn]
-            enabled = false
-
-            [animations.windowsOut]
-            enabled = false
-
-            [animations.workspaces]
-            enabled = false
-            style = "slide"
+            animations {
+                windows-in enabled=#false
+                windows-out enabled=#false
+                workspaces enabled=#false style="slide"
+            }
             "#,
             &xkb,
         )
@@ -5122,7 +5634,7 @@ mod tests {
     #[test]
     fn example_config_keeps_the_daily_bindings() {
         let xkb = Xkb::new();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.kdl.example");
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut actions: Vec<_> = config
             .bindings
@@ -5173,7 +5685,8 @@ mod tests {
     fn omitted_tiling_drag_uses_hyprland_defaults() {
         let xkb = Xkb::new();
         let config =
-            RuntimeConfig::parse_for_test("[general]\ncursor_theme = \"default\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    cursor-theme \"default\"\n}\n", &xkb)
+                .unwrap();
         assert_eq!(config.tiling.drag, TilingDragConfig::default());
         assert_eq!(config.tiling.drag.threshold, 0);
         assert!(!config.tiling.drag.precise_mouse_move);
@@ -5187,11 +5700,14 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [tiling.drag]
-            threshold = 12
-            precise_mouse_move = true
-            split_ratio = 1.4
-            preview_scale = 0.6
+            tiling {
+                drag {
+                    threshold 12
+                    precise-mouse-move #true
+                    split-ratio 1.4
+                    preview-scale 0.6
+                }
+            }
             "#,
             &xkb,
         )
@@ -5203,10 +5719,13 @@ mod tests {
 
         let clamped = RuntimeConfig::parse_for_test(
             r#"
-            [tiling.drag]
-            threshold = -4
-            split_ratio = 4.0
-            preview_scale = 2.5
+            tiling {
+                drag {
+                    threshold -4
+                    split-ratio 4.0
+                    preview-scale 2.5
+                }
+            }
             "#,
             &xkb,
         )
@@ -5217,7 +5736,7 @@ mod tests {
         assert_eq!(clamped.tiling.drag.preview_scale.get(), PreviewScale::MAX);
 
         let low_ratio = RuntimeConfig::parse_for_test(
-            "[tiling.drag]\nsplit_ratio = 0.0\npreview_scale = 0.0\n",
+            "tiling {\n    drag {\n        split-ratio 0.0\n        preview-scale 0.0\n    }\n}\n",
             &xkb,
         )
         .unwrap();
@@ -5242,14 +5761,15 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close" }
-            "Super+Left" = { action = "focus-previous" }
-            "Super+Right" = { action = "focus-next" }
-            "Super+Space" = { action = "toggle-floating" }
-            "Super+F" = { action = "toggle-fullscreen" }
-            "Super+1" = { action = "workspace-index", index = 1 }
-            "Super+Shift+1" = { action = "move-to-workspace", index = 4 }
+            binds {
+                "Super+Q" { close; }
+                "Super+Left" { focus-previous; }
+                "Super+Right" { focus-next; }
+                "Super+Space" { toggle-floating; }
+                "Super+F" { toggle-fullscreen; }
+                "Super+1" { workspace-index 1; }
+                "Super+Shift+1" { move-to-workspace 4; }
+            }
             "#,
             &xkb,
         )
@@ -5279,8 +5799,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+X" = { action = "toggle-shortcuts-inhibit" }
+            binds {
+                "Super+X" { toggle-shortcuts-inhibit; }
+            }
             "#,
             &xkb,
         )
@@ -5292,12 +5813,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::ToggleShortcutsInhibit]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+X" = {{ action = "toggle-shortcuts-inhibit", {extra} }}
+                    binds {{
+                        "Super+X" {{ toggle-shortcuts-inhibit {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5311,8 +5833,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+P" = { action = "power-off-outputs" }
+            binds {
+                "Super+P" { power-off-outputs; }
+            }
             "#,
             &xkb,
         )
@@ -5324,12 +5847,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::PowerOffOutputs]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+P" = {{ action = "power-off-outputs", {extra} }}
+                    binds {{
+                        "Super+P" {{ power-off-outputs {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5343,8 +5867,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+P" = { action = "power-on-outputs" }
+            binds {
+                "Super+P" { power-on-outputs; }
+            }
             "#,
             &xkb,
         )
@@ -5356,12 +5881,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::PowerOnOutputs]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+P" = {{ action = "power-on-outputs", {extra} }}
+                    binds {{
+                        "Super+P" {{ power-on-outputs {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5377,8 +5903,9 @@ mod tests {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+1" = {{ action = "{action}", index = 0 }}
+                    binds {{
+                        "Super+1" {{ {action} 0; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5396,23 +5923,27 @@ mod tests {
         let xkb = Xkb::new();
         let wrong_index = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close", index = 1 }
+            binds {
+                "Super+Q" { close index=1; }
+            }
             "#,
             &xkb,
         )
         .unwrap_err();
-        assert!(wrong_index.to_string().contains("does not take `index`"));
+        assert!(wrong_index
+            .to_string()
+            .contains("unexpected property `index`"));
 
         let unknown = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close", extra = 1 }
+            binds {
+                "Super+Q" { close extra="x"; }
+            }
             "#,
             &xkb,
         )
         .unwrap_err();
-        assert!(unknown.to_string().contains("unknown field"));
+        assert!(unknown.to_string().contains("unexpected property `extra`"));
     }
 
     fn insert_managed_root(state: &mut State) -> (OutputId, Resolved<WlSurfaceId>) {
@@ -6120,10 +6651,11 @@ mod tests {
 
         let custom = RuntimeConfig::parse_for_test(
             r#"
-            [night_light]
-            enabled = true
-            temperature = 4200
-            night_brightness = 0.75
+            night-light {
+                enabled #true
+                temperature 4200
+                night-brightness 0.75
+            }
             "#,
             &xkb,
         )
@@ -6133,14 +6665,14 @@ mod tests {
         assert_eq!(custom.night_light.night_brightness.as_per_mille(), 750);
 
         for bad_temp in [500, 15000] {
-            let toml = format!("[night_light]\ntemperature = {bad_temp}\n");
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let kdl = format!("night-light {{\n    temperature {bad_temp}\n}}\n");
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("temperature"), "{err:#}");
         }
 
         for bad_brightness in [0.0, 1.5] {
-            let toml = format!("[night_light]\nnight_brightness = {bad_brightness}\n");
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let kdl = format!("night-light {{\n    night-brightness {bad_brightness}\n}}\n");
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("night_brightness"), "{err:#}");
         }
     }
@@ -6150,8 +6682,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+N" = { action = "toggle-night-light" }
+            binds {
+                "Super+N" { toggle-night-light; }
+            }
             "#,
             &xkb,
         )
@@ -6184,17 +6717,19 @@ mod tests {
     #[test]
     fn reload_applies_night_light_changes_and_preserves_runtime_toggle_when_unchanged() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [night_light]
-            enabled = false
-            temperature = 3500
-            night_brightness = 1.0
+            night-light {
+                enabled #false
+                temperature 3500
+                night-brightness 1.0
+            }
             "#,
         )
         .unwrap();
@@ -6217,13 +6752,15 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [night_light]
-            enabled = false
-            temperature = 3500
-            night_brightness = 1.0
+            night-light {
+                enabled #false
+                temperature 3500
+                night-brightness 1.0
+            }
             "#,
         )
         .unwrap();
@@ -6238,13 +6775,15 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [night_light]
-            enabled = true
-            temperature = 3000
-            night_brightness = 0.7
+            night-light {
+                enabled #true
+                temperature 3000
+                night-brightness 0.7
+            }
             "#,
         )
         .unwrap();
@@ -6274,22 +6813,22 @@ mod tests {
 
         let parsed = RuntimeConfig::parse_for_test(
             r#"
-            [idle]
-            before_sleep = { action = "spawn", command = "swaylock -f" }
-            after_sleep = { action = "power-on-outputs" }
-            on_lock = { action = "dim", brightness = 0.25 }
-            on_unlock = { action = "undim" }
+            idle {
+                before-sleep { spawn "swaylock -f"; }
+                after-sleep { power-on-outputs; }
+                on-lock { dim 0.25; }
+                on-unlock { undim; }
 
-            [[idle.timeouts]]
-            timeout = 180
-            on_timeout = { action = "dim" }
-            on_resume = { action = "undim" }
+                timeout 180 {
+                    on-timeout { dim; }
+                    on-resume { undim; }
+                }
 
-            [[idle.timeouts]]
-            timeout = 300
-            on_timeout = { action = "power-off-outputs" }
-            on_resume = { action = "power-on-outputs" }
-            ignore_inhibitors = true
+                timeout 300 ignore-inhibitors=#true {
+                    on-timeout { power-off-outputs; }
+                    on-resume { power-on-outputs; }
+                }
+            }
             "#,
             &xkb,
         )
@@ -6335,46 +6874,50 @@ mod tests {
         let xkb = Xkb::new();
 
         let zero_timeout = r#"
-            [[idle.timeouts]]
-            timeout = 0
-            on_timeout = { action = "dim" }
+            idle {
+                timeout 0 {
+                    on-timeout { dim; }
+                }
+            }
         "#;
         let err = RuntimeConfig::parse_for_test(zero_timeout, &xkb).unwrap_err();
         assert!(err.to_string().contains("idle.timeouts[0].timeout"), "{err:#}");
 
         for bad_brightness in [0.05, 1.5] {
-            let toml = format!(
+            let kdl = format!(
                 r#"
-                [[idle.timeouts]]
-                timeout = 60
-                on_timeout = {{ action = "dim", brightness = {bad_brightness} }}
+                idle {{
+                    timeout 60 {{
+                        on-timeout {{ dim {bad_brightness}; }}
+                    }}
+                }}
                 "#
             );
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("brightness"), "{err:#}");
         }
 
         let unknown_idle_field = r#"
-            [idle]
-            bogus = true
+            idle {
+                bogus #true
+            }
         "#;
         assert!(RuntimeConfig::parse_for_test(unknown_idle_field, &xkb).is_err());
 
         let unknown_timeout_field = r#"
-            [[idle.timeouts]]
-            timeout = 60
-            on_timeout = { action = "dim" }
-            bogus = true
+            idle {
+                timeout 60 {
+                    on-timeout { dim; }
+                    bogus #true
+                }
+            }
         "#;
         assert!(RuntimeConfig::parse_for_test(unknown_timeout_field, &xkb).is_err());
 
         for non_dim in [
-            r#"[bindings]
-               "Super+A" = { action = "undim", brightness = 0.5 }"#,
-            r#"[bindings]
-               "Super+B" = { action = "spawn", command = "true", brightness = 0.5 }"#,
-            r#"[bindings]
-               "Super+C" = { action = "workspace-index", index = 1, brightness = 0.5 }"#,
+            r#"binds { "Super+A" { undim brightness=0.5; } }"#,
+            r#"binds { "Super+B" { spawn "true" brightness=0.5; } }"#,
+            r#"binds { "Super+C" { workspace-index 1 brightness=0.5; } }"#,
         ] {
             let err = RuntimeConfig::parse_for_test(non_dim, &xkb).unwrap_err();
             assert!(err.to_string().contains("brightness"), "{err:#}");
@@ -6384,8 +6927,8 @@ mod tests {
     #[test]
     fn idle_config_reload_dispatches_sync_sleep_inhibitor_on_presence_change() {
         let temp_dir = crate::test_support::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    outer-gap 4\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -6396,8 +6939,9 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [idle]
-            before_sleep = { action = "spawn", command = "swaylock -f" }
+            idle {
+                before-sleep { spawn "swaylock -f"; }
+            }
             "#,
         )
         .unwrap();
@@ -6413,8 +6957,9 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [idle]
-            before_sleep = { action = "power-off-outputs" }
+            idle {
+                before-sleep { power-off-outputs; }
+            }
             "#,
         )
         .unwrap();
@@ -6427,7 +6972,7 @@ mod tests {
         );
 
         let _ = dispatcher.test_take_queued_actions::<crate::dbus::DbusAction>();
-        fs::write(&path, "[idle]\n").unwrap();
+        fs::write(&path, "idle {}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert_eq!(
             dispatcher.test_count_queued_action::<crate::dbus::DbusAction>(|action| {
@@ -6435,5 +6980,100 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn input_config_defaults_and_device_override_resolution() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.input, InputConfig::default());
+        assert_eq!(defaults.input.touchpad.tap, Some(true));
+        assert_eq!(defaults.input.mouse.tap, None);
+
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            input {
+                touchpad {
+                    tap #false
+                    tap-button-map "lmr"
+                    tap-and-drag #true
+                    drag-lock #true
+                    natural-scroll #true
+                    dwt #true
+                    dwtp #false
+                    click-method "clickfinger"
+                    scroll-method "two-finger"
+                    accel-speed 0.25
+                    accel-profile "adaptive"
+                    middle-emulation #false
+                }
+
+                mouse {
+                    natural-scroll #false
+                    accel-speed -0.5
+                    accel-profile "flat"
+                    left-handed #true
+                    scroll-method "on-button-down"
+                    scroll-button 274
+                    scroll-button-lock #true
+                }
+
+                device name="SynPS/2 Synaptics TouchPad" {
+                    tap #true
+                    accel-speed 0.5
+                }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.input.touchpad.tap, Some(false));
+        assert_eq!(parsed.input.touchpad.tap_button_map, Some(TapButtonMapConfig::Lmr));
+        assert_eq!(parsed.input.touchpad.click_method, Some(ClickMethodConfig::Clickfinger));
+        assert_eq!(parsed.input.touchpad.scroll_method, Some(ScrollMethodConfig::TwoFinger));
+        assert_eq!(parsed.input.mouse.accel_profile, Some(AccelProfileConfig::Flat));
+        assert_eq!(parsed.input.mouse.scroll_button, Some(274));
+        assert_eq!(parsed.input.mouse.scroll_button_lock, Some(true));
+
+        let touchpad_info = InputDeviceInfo {
+            name: "SynPS/2 Synaptics TouchPad".into(),
+            sysname: "event7".into(),
+            id_path: None,
+        };
+        let resolved_tp = parsed.input.resolve_for_device(&touchpad_info, true);
+        assert_eq!(resolved_tp.tap, Some(true));
+        assert_eq!(resolved_tp.accel_speed, Some(0.5));
+        assert_eq!(resolved_tp.natural_scroll, Some(true));
+        assert_eq!(resolved_tp.tap_button_map, Some(TapButtonMapConfig::Lmr));
+
+        let mouse_info = InputDeviceInfo {
+            name: "Logitech G Pro".into(),
+            sysname: "event4".into(),
+            id_path: None,
+        };
+        let resolved_mouse = parsed.input.resolve_for_device(&mouse_info, false);
+        assert_eq!(resolved_mouse.accel_speed, Some(-0.5));
+        assert_eq!(resolved_mouse.accel_profile, Some(AccelProfileConfig::Flat));
+        assert_eq!(resolved_mouse.left_handed, Some(true));
+        assert_eq!(resolved_mouse.tap, None);
+    }
+
+    #[test]
+    fn input_config_rejects_invalid_accel_speed_and_empty_device_match() {
+        let xkb = Xkb::new();
+        let err = RuntimeConfig::parse_for_test(
+            "input {\n    touchpad {\n        accel-speed 1.5\n    }\n}\n",
+            &xkb,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("accel_speed"), "{err:#}");
+
+        let err = RuntimeConfig::parse_for_test(
+            "input {\n    device {\n        tap #false\n    }\n}\n",
+            &xkb,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("input.device[0]"), "{err:#}");
     }
 }

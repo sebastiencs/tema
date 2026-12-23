@@ -134,7 +134,7 @@ pub(crate) struct ShmSample<'a> {
     pub width: i32,
     pub height: i32,
     pub stride: usize,
-    pub fourcc: drm::buffer::DrmFourcc,
+    pub fourcc: crate::kms::DrmFourcc,
 }
 
 #[derive(Clone, Debug)]

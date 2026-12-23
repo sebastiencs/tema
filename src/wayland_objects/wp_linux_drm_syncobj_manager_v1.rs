@@ -1,7 +1,5 @@
 use std::os::fd::{AsRawFd, BorrowedFd};
 
-use drm::control::Device;
-
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
@@ -123,7 +121,7 @@ impl WaylandObject for WpLinuxDrmSyncobjManagerV1 {
                 }
                 let drm_fd = drm.allocator_fd();
                 let borrowed = unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) };
-                let handle = match drm_fd.fd_to_syncobj(borrowed, false) {
+                let handle = match drm_fd.kms().fd_to_syncobj(borrowed) {
                     Ok(handle) => handle,
                     Err(error) => {
                         client.send_protocol_error(

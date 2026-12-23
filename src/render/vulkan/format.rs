@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
-use {ash::vk, drm::buffer::DrmFourcc};
+use ash::vk;
 
 use crate::{
     drm::{client_format, output_format, renderer_query_fourccs, FormatKind},
+    kms::DrmFourcc,
     render::{FormatSupport, RendererCapabilities},
 };
 
@@ -405,9 +406,12 @@ pub(super) fn sampler_ycbcr_conversion(
 
 #[cfg(test)]
 mod tests {
-    use {ash::vk, drm::buffer::DrmFourcc};
+    use ash::vk;
 
-    use super::{expand_packed_readback, vk_format};
+    use {
+        super::{expand_packed_readback, vk_format},
+        crate::kms::DrmFourcc,
+    };
 
     #[test]
     fn ten_bit_formats_use_packed_unorm_with_the_drm_channel_order() {

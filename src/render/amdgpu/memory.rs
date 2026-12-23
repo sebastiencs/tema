@@ -644,7 +644,7 @@ mod tests {
         let gbm_bo = gbm.create_bo_with_size(
             64,
             64,
-            drm::buffer::DrmFourcc::Argb8888,
+            crate::kms::DrmFourcc::Argb8888,
             UseFlags::RENDERING | UseFlags::LINEAR,
             &[Modifier::LINEAR],
         );

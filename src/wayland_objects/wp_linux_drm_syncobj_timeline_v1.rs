@@ -1,5 +1,3 @@
-use drm::control::Device;
-
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     object::{Parser, RequestResult, WaylandObject},

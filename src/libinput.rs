@@ -185,7 +185,7 @@ impl Libinput {
         devnum: u64,
     ) {
         self.pending_open.remove(&devnum);
-        let device = match self.libinput.path_add_device(&devnode) {
+        let mut device = match self.libinput.path_add_device(&devnode) {
             Some(device) => device,
             None => {
                 crate::runner::isolate_session_fault(
@@ -210,6 +210,7 @@ impl Libinput {
                         .map(str::to_string)
                 }),
         };
+        apply_device_config(&mut device, &info, &state.config.input);
         let pointer = device.has_capability(input::DeviceCapability::Pointer);
         let keyboard = device.has_capability(input::DeviceCapability::Keyboard);
         let seat = crate::seats::seat_for_device(state, dispatcher, &info);
@@ -235,6 +236,269 @@ impl Libinput {
             seat,
         });
         self.inputs.insert(input_id);
+    }
+}
+
+pub(crate) fn apply_input_config(state: &mut State) {
+    let config = state.config.input.clone();
+    let input_ids: Vec<_> = state.inputs.iter().map(|(id, _)| id).collect();
+    for input_id in input_ids {
+        let input = &mut state.inputs[input_id];
+        if let Some(device) = input.device.as_mut() {
+            apply_device_config(device, &input.info, &config);
+        }
+    }
+}
+
+fn log_device_config_result(
+    info: &crate::config::InputDeviceInfo,
+    setting: &str,
+    explicit: bool,
+    result: input::DeviceConfigResult,
+) {
+    if let Err(err) = result {
+        if explicit {
+            log::warn!(
+                "libinput {:?} ({}): failed to set {setting}: {err:?}",
+                info.name,
+                info.sysname
+            );
+        } else {
+            log::debug!(
+                "libinput {:?} ({}): failed to reset {setting} to default: {err:?}",
+                info.name,
+                info.sysname
+            );
+        }
+    }
+}
+
+fn apply_device_config(
+    device: &mut input::Device,
+    info: &crate::config::InputDeviceInfo,
+    config: &crate::config::InputConfig,
+) {
+    let is_touchpad = device.config_tap_finger_count() > 0;
+    let resolved = config.resolve_for_device(info, is_touchpad);
+
+    if is_touchpad {
+        let tap = resolved
+            .tap
+            .unwrap_or_else(|| device.config_tap_default_enabled());
+        log_device_config_result(
+            info,
+            "tap",
+            resolved.tap.is_some(),
+            device.config_tap_set_enabled(tap),
+        );
+
+        let tap_map = resolved
+            .tap_button_map
+            .map(|map| match map {
+                crate::config::TapButtonMapConfig::Lrm => input::TapButtonMap::LeftRightMiddle,
+                crate::config::TapButtonMapConfig::Lmr => input::TapButtonMap::LeftMiddleRight,
+            })
+            .or_else(|| device.config_tap_default_button_map());
+        if let Some(tap_map) = tap_map {
+            log_device_config_result(
+                info,
+                "tap_button_map",
+                resolved.tap_button_map.is_some(),
+                device.config_tap_set_button_map(tap_map),
+            );
+        }
+
+        let drag = resolved
+            .tap_and_drag
+            .unwrap_or_else(|| device.config_tap_default_drag_enabled());
+        log_device_config_result(
+            info,
+            "tap_and_drag",
+            resolved.tap_and_drag.is_some(),
+            device.config_tap_set_drag_enabled(drag),
+        );
+
+        let drag_lock = resolved
+            .drag_lock
+            .unwrap_or_else(|| device.config_tap_default_drag_lock_enabled());
+        log_device_config_result(
+            info,
+            "drag_lock",
+            resolved.drag_lock.is_some(),
+            device.config_tap_set_drag_lock_enabled(drag_lock),
+        );
+    }
+
+    if device.config_scroll_has_natural_scroll() {
+        let natural = resolved
+            .natural_scroll
+            .unwrap_or_else(|| device.config_scroll_default_natural_scroll_enabled());
+        log_device_config_result(
+            info,
+            "natural_scroll",
+            resolved.natural_scroll.is_some(),
+            device.config_scroll_set_natural_scroll_enabled(natural),
+        );
+    }
+
+    if device.config_dwt_is_available() {
+        let dwt = resolved
+            .dwt
+            .unwrap_or_else(|| device.config_dwt_default_enabled());
+        log_device_config_result(
+            info,
+            "dwt",
+            resolved.dwt.is_some(),
+            device.config_dwt_set_enabled(dwt),
+        );
+    }
+
+    if device.config_dwtp_is_available() {
+        let dwtp = resolved
+            .dwtp
+            .unwrap_or_else(|| device.config_dwtp_default_enabled());
+        log_device_config_result(
+            info,
+            "dwtp",
+            resolved.dwtp.is_some(),
+            device.config_dwtp_set_enabled(dwtp),
+        );
+    }
+
+    if !device.config_click_methods().is_empty() {
+        let method = resolved
+            .click_method
+            .map(|method| match method {
+                crate::config::ClickMethodConfig::ButtonAreas => input::ClickMethod::ButtonAreas,
+                crate::config::ClickMethodConfig::Clickfinger => input::ClickMethod::Clickfinger,
+            })
+            .or_else(|| device.config_click_default_method());
+        if let Some(method) = method {
+            log_device_config_result(
+                info,
+                "click_method",
+                resolved.click_method.is_some(),
+                device.config_click_set_method(method),
+            );
+        }
+    }
+
+    if !device.config_scroll_methods().is_empty() {
+        let method = resolved
+            .scroll_method
+            .map(|method| match method {
+                crate::config::ScrollMethodConfig::NoScroll => input::ScrollMethod::NoScroll,
+                crate::config::ScrollMethodConfig::TwoFinger => input::ScrollMethod::TwoFinger,
+                crate::config::ScrollMethodConfig::Edge => input::ScrollMethod::Edge,
+                crate::config::ScrollMethodConfig::OnButtonDown => {
+                    input::ScrollMethod::OnButtonDown
+                }
+            })
+            .or_else(|| device.config_scroll_default_method());
+        if let Some(method) = method {
+            log_device_config_result(
+                info,
+                "scroll_method",
+                resolved.scroll_method.is_some(),
+                device.config_scroll_set_method(method),
+            );
+        }
+    }
+
+    if let Some(button) = resolved.scroll_button {
+        log_device_config_result(
+            info,
+            "scroll_button",
+            true,
+            device.config_scroll_set_button(button),
+        );
+    } else if device
+        .config_scroll_methods()
+        .contains(&input::ScrollMethod::OnButtonDown)
+    {
+        let default_button = device.config_scroll_default_button();
+        if default_button != 0 {
+            log_device_config_result(
+                info,
+                "scroll_button",
+                false,
+                device.config_scroll_set_button(default_button),
+            );
+        }
+    }
+
+    if device
+        .config_scroll_methods()
+        .contains(&input::ScrollMethod::OnButtonDown)
+    {
+        let lock = resolved
+            .scroll_button_lock
+            .map(|enabled| {
+                if enabled {
+                    input::ScrollButtonLockState::Enabled
+                } else {
+                    input::ScrollButtonLockState::Disabled
+                }
+            })
+            .unwrap_or_else(|| device.config_scroll_default_button_lock());
+        log_device_config_result(
+            info,
+            "scroll_button_lock",
+            resolved.scroll_button_lock.is_some(),
+            device.config_scroll_set_button_lock(lock),
+        );
+    }
+
+    if device.config_accel_is_available() {
+        let speed = resolved
+            .accel_speed
+            .unwrap_or_else(|| device.config_accel_default_speed());
+        log_device_config_result(
+            info,
+            "accel_speed",
+            resolved.accel_speed.is_some(),
+            device.config_accel_set_speed(speed),
+        );
+
+        let profile = resolved
+            .accel_profile
+            .map(|profile| match profile {
+                crate::config::AccelProfileConfig::Adaptive => input::AccelProfile::Adaptive,
+                crate::config::AccelProfileConfig::Flat => input::AccelProfile::Flat,
+            })
+            .or_else(|| device.config_accel_default_profile());
+        if let Some(profile) = profile {
+            log_device_config_result(
+                info,
+                "accel_profile",
+                resolved.accel_profile.is_some(),
+                device.config_accel_set_profile(profile),
+            );
+        }
+    }
+
+    if device.config_left_handed_is_available() {
+        let left_handed = resolved
+            .left_handed
+            .unwrap_or_else(|| device.config_left_handed_default());
+        log_device_config_result(
+            info,
+            "left_handed",
+            resolved.left_handed.is_some(),
+            device.config_left_handed_set(left_handed),
+        );
+    }
+
+    if device.config_middle_emulation_is_available() {
+        let middle = resolved
+            .middle_emulation
+            .unwrap_or_else(|| device.config_middle_emulation_default_enabled());
+        log_device_config_result(
+            info,
+            "middle_emulation",
+            resolved.middle_emulation.is_some(),
+            device.config_middle_emulation_set_enabled(middle),
+        );
     }
 }
 

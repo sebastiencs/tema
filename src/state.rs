@@ -165,10 +165,10 @@ pub struct OutputMode {
     pub refresh_millihz: i32,
 }
 
-pub(crate) fn drm_mode_is_supported(mode: &drm::control::Mode) -> bool {
+pub(crate) fn drm_mode_is_supported(mode: &crate::kms::Mode) -> bool {
     let flags = mode.flags();
-    !flags.contains(drm::control::ModeFlags::INTERLACE)
-        && !flags.contains(drm::control::ModeFlags::DBLSCAN)
+    !flags.contains(crate::kms::ModeFlags::INTERLACE)
+        && !flags.contains(crate::kms::ModeFlags::DBLSCAN)
         && mode.vscan() <= 1
 }
 
@@ -179,7 +179,7 @@ impl OutputMode {
 
     /// The mode the compositor intends to program. A zero display size or blank
     /// sync totals is not a mode.
-    pub(crate) fn from_drm_mode(mode: &drm::control::Mode) -> Option<Self> {
+    pub(crate) fn from_drm_mode(mode: &crate::kms::Mode) -> Option<Self> {
         if !drm_mode_is_supported(mode) {
             return None;
         }
@@ -6578,7 +6578,7 @@ mod tests {
         let mut state = state_for_tests();
         let xkb = crate::xkb::Xkb::new();
         state.config =
-            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+            crate::config::RuntimeConfig::parse_for_test("output \"DP-1\" { scale 1.0; }\n", &xkb)
                 .unwrap();
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
@@ -6622,8 +6622,13 @@ mod tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { tf = "srgb", primaries = "srgb", sdr_white = 100 }
+            output "DP-1" {
+                color {
+                    tf "srgb"
+                    primaries "srgb"
+                    sdr-white 100
+                }
+            }
             "#,
             &state.xkb,
         )
@@ -6790,8 +6795,11 @@ mod tests {
         state.hdr_rejected_logged.insert(name.clone());
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { mode = "sdr" }
+            output "DP-1" {
+                color {
+                    mode "sdr"
+                }
+            }
             "#,
             &state.xkb,
         )
@@ -6847,7 +6855,7 @@ mod tests {
     #[test]
     fn configured_scale_snaps_and_a_second_apply_is_quiet() {
         let config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\n\"test-output\" = 2\n",
+            "output \"test-output\" { scale 2; }\n",
             &Xkb::new(),
         )
         .unwrap();
@@ -6870,7 +6878,7 @@ mod tests {
             "odd-output",
         );
         let odd_config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\n\"odd-output\" = 2\n",
+            "output \"odd-output\" { scale 2; }\n",
             &Xkb::new(),
         )
         .unwrap();
@@ -6890,7 +6898,7 @@ mod tests {
         auto_output.physical_width = 100;
         auto_output.physical_height = 100;
         let auto_config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\nhidpi = \"auto\"\n",
+            "output \"hidpi\" { scale \"auto\"; }\n",
             &Xkb::new(),
         )
         .unwrap();
@@ -8939,22 +8947,22 @@ mod tests {
 
     #[test]
     fn from_drm_mode_rejects_interlaced_doublescan_and_vscan() {
-        let make_mode = |flags: u32, vscan: u16| -> drm::control::Mode {
-            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-            raw.clock = 148_500;
-            raw.hdisplay = 1920;
-            raw.vdisplay = 1080;
-            raw.htotal = 2200;
-            raw.vtotal = 1125;
-            raw.flags = flags;
-            raw.vscan = vscan;
-            // `Mode` wraps the same C struct from the drm crate's own bindings.
-            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        let make_mode = |flags: u32, vscan: u16| -> crate::kms::Mode {
+            crate::kms::Mode::from_raw(crate::kms::ModeInfo {
+                clock: 148_500,
+                hdisplay: 1920,
+                vdisplay: 1080,
+                htotal: 2200,
+                vtotal: 1125,
+                flags,
+                vscan,
+                ..Default::default()
+            })
         };
 
         let progressive = make_mode(0, 0);
-        let interlaced = make_mode(drm::control::ModeFlags::INTERLACE.bits(), 0);
-        let doublescan = make_mode(drm::control::ModeFlags::DBLSCAN.bits(), 0);
+        let interlaced = make_mode(crate::kms::ModeFlags::INTERLACE.bits(), 0);
+        let doublescan = make_mode(crate::kms::ModeFlags::DBLSCAN.bits(), 0);
         let vscan_two = make_mode(0, 2);
 
         assert!(OutputMode::from_drm_mode(&progressive).is_some());

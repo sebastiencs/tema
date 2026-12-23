@@ -5,12 +5,11 @@ use std::{
     rc::Rc,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     config::{RendererSelection, RoundingPower},
     drm::DrmFd,
     gbm::{GbmDevice, UseFlags},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         color_pipeline::ALPHA_STRAIGHT, create_renderer, gles::GlesRenderer, BlurVisualStyle,

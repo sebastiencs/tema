@@ -15,13 +15,11 @@ mod texture;
 
 use std::{fmt, os::fd::AsFd, rc::Rc};
 
-use {
-    ash::vk,
-    drm::{buffer::DrmFourcc, control::Device},
-};
+use ash::vk;
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         BoundedLruCache, FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
@@ -527,7 +525,14 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
             let deadline = monotonic_deadline_nsec(std::time::Duration::from_secs(1))?;
             timeline
                 .drm()
-                .syncobj_timeline_wait(&[timeline.handle()], &[*point], deadline, true, true, false)
+                .kms()
+                .syncobj_timeline_wait(
+                    &[timeline.handle()],
+                    &[*point],
+                    deadline,
+                    crate::kms::SyncobjWaitFlags::WAIT_ALL
+                        | crate::kms::SyncobjWaitFlags::WAIT_FOR_SUBMIT,
+                )
                 .map(|_| ())
                 .map_err(|error| {
                     log::warn!("vulkan acquire timeline wait failed: {error}");
@@ -567,12 +572,11 @@ mod compare;
 mod tests {
     use std::{fs::OpenOptions, os::fd::OwnedFd, path::PathBuf, rc::Rc};
 
-    use drm::buffer::DrmFourcc;
-
     use crate::{
         config::RendererSelection,
         drm::DrmFd,
         gbm::{GbmDevice, UseFlags},
+        kms::DrmFourcc,
         region::{DamageRegion, RectI},
         render::{create_renderer, OutputFrameRecipe, RenderFrame, RenderSyncMode, Renderer},
         transform::OutputPresentationTransform,
@@ -726,22 +730,9 @@ mod tests {
 
     use std::os::fd::{AsFd, AsRawFd};
 
-    #[repr(C)]
-    struct DrmSyncobjHandle {
-        handle: u32,
-        flags: u32,
-        fd: i32,
-        pad: u32,
-    }
-
-    // drm-rs imports a sync file by passing handle 0, but this kernel installs
-    // the fence into an existing syncobj and returns ENOENT for handle 0.
-    nix::ioctl_readwrite!(drm_syncobj_fd_to_handle, b'd', 0xC2, DrmSyncobjHandle);
-
     use {
         super::{device::BlockedSyncFile, sync, VulkanRenderer},
         ash::vk,
-        drm::control::Device,
     };
 
     use crate::{
@@ -858,22 +849,6 @@ mod tests {
             .expect("wait for the exported fence");
     }
 
-    fn import_sync_file(
-        drm: &DrmFd,
-        handle: drm::control::syncobj::Handle,
-        file: &OwnedFd,
-    ) -> Result<(), String> {
-        let mut args = DrmSyncobjHandle {
-            handle: u32::from(handle),
-            flags: 1,
-            fd: file.as_raw_fd(),
-            pad: 0,
-        };
-        unsafe { drm_syncobj_fd_to_handle(drm.as_fd().as_raw_fd(), &mut args) }
-            .map(|_| ())
-            .map_err(|error| format!("import sync file into syncobj: {error}"))
-    }
-
     fn dup_fd(fd: &OwnedFd) -> OwnedFd {
         nix::unistd::dup(fd).expect("dup sync file")
     }
@@ -909,12 +884,15 @@ mod tests {
 
         let quad = green_quad(&mut renderer);
         let blocked = BlockedSyncFile::open(&renderer.device).expect("timeline sync file");
-        let imported = drm.create_syncobj(false).expect("binary syncobj");
-        import_sync_file(&drm, imported, blocked.fd()).expect("import the sync file");
-        let timeline_handle = drm.create_syncobj(false).expect("timeline syncobj");
-        drm.syncobj_timeline_transfer(imported, timeline_handle, 0, 1)
+        let imported = drm.kms().create_syncobj(false).expect("binary syncobj");
+        drm.kms()
+            .syncobj_import_sync_file(imported, blocked.fd().as_fd())
+            .expect("import the sync file");
+        let timeline_handle = drm.kms().create_syncobj(false).expect("timeline syncobj");
+        drm.kms()
+            .syncobj_timeline_transfer(timeline_handle, 1, imported, 0, 0)
             .expect("move the fence onto a timeline point");
-        drm.destroy_syncobj(imported).ok();
+        drm.kms().destroy_syncobj(imported).ok();
         let timeline = SyncTimeline::new(drm.clone(), timeline_handle);
         renderer
             .wait_acquire(&AcquireSync::TimelinePoint { timeline: timeline.clone(), point: 1 })
