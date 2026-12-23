@@ -5057,8 +5057,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -5283,8 +5284,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:right" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:right" { resize-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -6664,8 +6666,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -6723,8 +6726,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -6801,8 +6805,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -6878,8 +6883,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -6940,8 +6946,9 @@ mod xdg_seat_tests {
     fn enable_move_window_binding(state: &mut State) {
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -8553,8 +8560,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:right" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:right" { resize-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -8660,8 +8668,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:right" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:right" { resize-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -8717,8 +8726,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -8791,8 +8801,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &state.xkb,
         )
@@ -8890,8 +8901,9 @@ mod xdg_seat_tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Return" = { action = "spawn", command = ":" }
+            binds {
+                "Super+Return" { spawn ":"; }
+            }
             "#,
             &state.xkb,
         )
@@ -8984,8 +8996,9 @@ mod xdg_seat_tests {
     fn quit_binding_state(state: &mut State) {
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Return" = { action = "quit" }
+            binds {
+                "Super+Return" { quit; }
+            }
             "#,
             &state.xkb,
         )
@@ -9095,9 +9108,10 @@ mod xdg_seat_tests {
     fn toggle_binding_state(state: &mut State) {
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Return" = { action = "quit" }
-            "Super+Shift+Escape" = { action = "toggle-shortcuts-inhibit" }
+            binds {
+                "Super+Return" { quit; }
+                "Super+Shift+Escape" { toggle-shortcuts-inhibit; }
+            }
             "#,
             &state.xkb,
         )
@@ -9311,8 +9325,9 @@ mod xdg_seat_tests {
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Ctrl+Alt+XF86Switch_VT_1" = { action = "quit" }
+            binds {
+                "Ctrl+Alt+XF86Switch_VT_1" { quit; }
+            }
             "#,
             &state.xkb,
         )
@@ -9433,8 +9448,9 @@ mod xdg_seat_tests {
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Return" = { action = "spawn", command = ":" }
+            binds {
+                "Super+Return" { spawn ":"; }
+            }
             "#,
             &state.xkb,
         )

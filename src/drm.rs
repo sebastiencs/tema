@@ -23305,7 +23305,7 @@ mod tearing_policy_tests {
         let mut state = state_for_tests();
         let (output_id, surface) = async_fullscreen(&mut state);
         state.config =
-            RuntimeConfig::parse_for_test("[output.tearing]\n\"DP-1\" = false\n", &state.xkb)
+            RuntimeConfig::parse_for_test("output \"DP-1\" { tearing #false; }\n", &state.xkb)
                 .unwrap();
         assert_eq!(
             state.classify_tearing_candidate(output_id),

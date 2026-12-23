@@ -33,7 +33,7 @@ use crate::{
 };
 
 const CONFIG_DIR_NAME: &str = "tema";
-const CONFIG_FILE_NAME: &str = "config.toml";
+const CONFIG_FILE_NAME: &str = "config.kdl";
 const DEFAULT_CURSOR_THEME: &str = "default";
 const DEFAULT_CURSOR_SIZE: u32 = 24;
 const INOTIFY_BUFFER_SIZE: usize = 4096;
@@ -786,9 +786,8 @@ pub enum CompositorAction {
     },
 }
 
-/// Tagged binding table. The TOML shape stays `{ action = "...", ... }`. A struct is stricter
-/// than serde's internally tagged enums, which ignore fields the selected variant does not
-/// declare.
+/// Intermediate action representation populated by `kdl_config::parse_action_block` (KDL shape
+/// `{ <action> [arg]; }`). Kept as a flat struct for compilation into `CompositorAction`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActionFile {
@@ -1235,8 +1234,8 @@ impl RuntimeConfig {
             }
         };
 
-        let parsed: ConfigFile =
-            toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(&file)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
         Self::compile(path.to_path_buf(), parsed, xkb)
     }
 
@@ -1249,8 +1248,8 @@ impl RuntimeConfig {
             anyhow::bail!("config file {} is empty; keeping previous config", path.display());
         }
 
-        let parsed: ConfigFile =
-            toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(&file)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
         Self::compile(path.to_path_buf(), parsed, xkb)
     }
 
@@ -1563,8 +1562,8 @@ impl RuntimeConfig {
 
     #[cfg(test)]
     pub(crate) fn parse_for_test(input: &str, xkb: &Xkb) -> anyhow::Result<Self> {
-        let parsed: ConfigFile = toml::from_str(input)?;
-        Self::compile(PathBuf::from("config.toml"), parsed, xkb)
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(input)?;
+        Self::compile(PathBuf::from("config.kdl"), parsed, xkb)
     }
 }
 

@@ -415,21 +415,21 @@ mod tests {
     #[test]
     fn config_reload_replaces_deadlines_and_clears_removed_entries() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [[idle.timeouts]]
-            timeout = 60
-            on_timeout = { action = "dim" }
-
-            [[idle.timeouts]]
-            timeout = 120
-            on_timeout = { action = "power-off-outputs" }
-
-            [[idle.timeouts]]
-            timeout = 300
-            on_timeout = { action = "spawn", command = "true" }
+            idle {
+                timeout 60 {
+                    on-timeout { dim; }
+                }
+                timeout 120 {
+                    on-timeout { power-off-outputs; }
+                }
+                timeout 300 {
+                    on-timeout { spawn "true"; }
+                }
+            }
             "#,
         )
         .unwrap();
@@ -458,9 +458,11 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [[idle.timeouts]]
-            timeout = 45
-            on_timeout = { action = "dim", brightness = 0.5 }
+            idle {
+                timeout 45 {
+                    on-timeout { dim 0.5; }
+                }
+            }
             "#,
         )
         .unwrap();

@@ -6578,7 +6578,7 @@ mod tests {
         let mut state = state_for_tests();
         let xkb = crate::xkb::Xkb::new();
         state.config =
-            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+            crate::config::RuntimeConfig::parse_for_test("output \"DP-1\" { scale 1.0; }\n", &xkb)
                 .unwrap();
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
@@ -6622,8 +6622,13 @@ mod tests {
 
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { tf = "srgb", primaries = "srgb", sdr_white = 100 }
+            output "DP-1" {
+                color {
+                    tf "srgb"
+                    primaries "srgb"
+                    sdr-white 100
+                }
+            }
             "#,
             &state.xkb,
         )
@@ -6790,8 +6795,11 @@ mod tests {
         state.hdr_rejected_logged.insert(name.clone());
         state.config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { mode = "sdr" }
+            output "DP-1" {
+                color {
+                    mode "sdr"
+                }
+            }
             "#,
             &state.xkb,
         )
@@ -6847,7 +6855,7 @@ mod tests {
     #[test]
     fn configured_scale_snaps_and_a_second_apply_is_quiet() {
         let config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\n\"test-output\" = 2\n",
+            "output \"test-output\" { scale 2; }\n",
             &Xkb::new(),
         )
         .unwrap();
@@ -6870,7 +6878,7 @@ mod tests {
             "odd-output",
         );
         let odd_config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\n\"odd-output\" = 2\n",
+            "output \"odd-output\" { scale 2; }\n",
             &Xkb::new(),
         )
         .unwrap();
@@ -6890,7 +6898,7 @@ mod tests {
         auto_output.physical_width = 100;
         auto_output.physical_height = 100;
         let auto_config = crate::config::RuntimeConfig::parse_for_test(
-            "[output.scales]\nhidpi = \"auto\"\n",
+            "output \"hidpi\" { scale \"auto\"; }\n",
             &Xkb::new(),
         )
         .unwrap();
