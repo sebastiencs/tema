@@ -1,6 +1,7 @@
 pub mod anim;
 pub mod backdrop;
 pub mod bar;
+pub mod control_center;
 pub mod layout;
 pub mod monitor;
 pub mod notifications;
@@ -13,6 +14,7 @@ pub use {
     anim::{lerp_rgba, AnimFloat, CubicBezier, SpringFloat},
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
+    control_center::{ControlCenterAction, ControlCenterView, CC_LOGICAL_H, CC_LOGICAL_W},
     layout::{
         compute_layout, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground, UiContent,
         UiNode,

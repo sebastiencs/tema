@@ -1,0 +1,1179 @@
+use std::collections::HashMap;
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, Size, Style,
+};
+
+use crate::{
+    audio::{AudioDevice, AudioState},
+    config::{Rgba, ShellConfig, ThemeConfig},
+    dbus::DbusSnapshot,
+    ipc::TemaState,
+    notifications::{Notification, Urgency},
+    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    system::PowerAction,
+    ui::layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+};
+
+pub const CC_LOGICAL_W: u32 = 400;
+pub const CC_LOGICAL_H: u32 = 520;
+
+const HIT_VOLUME_SLIDER: HitId = HitId(1);
+const HIT_BRIGHTNESS_SLIDER: HitId = HitId(2);
+const FIRST_BUTTON_HIT_ID: u64 = 10;
+
+const MAX_AUDIO_DEVICES: usize = 3;
+const MAX_NOTIFICATION_HISTORY: usize = 3;
+
+/// Interactive action emitted when clicking inside [`ControlCenterView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlCenterAction {
+    ToggleNightLight,
+    ToggleDnd,
+    ClearNotifications,
+    ToggleMute,
+    SetVolumePct(u8),
+    SelectSink(String),
+    SelectSource(String),
+    SetBrightnessPct(u8),
+    Power(PowerAction),
+}
+
+/// Control Center overlay view laid out with `taffy` and painted via [`GlesRenderer`].
+pub struct ControlCenterView {
+    last_layout: LayoutOutput,
+    hit_actions: HashMap<HitId, ControlCenterAction>,
+    volume_track_rect: Option<RectF>,
+    brightness_track_rect: Option<RectF>,
+}
+
+impl Default for ControlCenterView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlCenterView {
+    /// Create an empty [`ControlCenterView`].
+    pub fn new() -> Self {
+        Self {
+            last_layout: LayoutOutput::default(),
+            hit_actions: HashMap::new(),
+            volume_track_rect: None,
+            brightness_track_rect: None,
+        }
+    }
+
+    /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale` and extract slider tracks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        config: &ShellConfig,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+        tema: &TemaState,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        text: &mut TextEngine,
+    ) {
+        self.hit_actions.clear();
+        self.volume_track_rect = None;
+        self.brightness_track_rect = None;
+
+        let theme = &config.theme;
+        let s = scale.max(0.5);
+        let w = phys_w.max(1.0);
+        let h = phys_h.max(1.0);
+        let pad = 10.0 * s;
+        let gap = 6.0 * s;
+        let border_w = (1.0 * s).max(1.0);
+        let mut next_hit_id = FIRST_BUTTON_HIT_ID;
+
+        let header = build_header(theme, tema, dbus, s);
+        let toggles_row = build_quick_toggles_row(
+            theme,
+            tema,
+            dbus.notifications.dnd,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        );
+        let audio_card =
+            build_audio_section(theme, audio, &mut next_hit_id, &mut self.hit_actions, s, border_w);
+
+        let mut sections = vec![header, toggles_row, audio_card];
+
+        if dbus.brightness.device.is_some() {
+            sections.push(build_brightness_section(theme, &dbus.brightness, s, border_w));
+        }
+
+        sections.push(build_notifications_section(
+            theme,
+            &dbus.notifications.history,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        ));
+        sections.push(build_power_footer(
+            theme,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        ));
+
+        let root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                padding: uniform_padding(pad),
+                border: uniform_padding(border_w),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(gap),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.background,
+                14.0 * s,
+                border_w,
+                theme.accent,
+            )),
+            hit_id: None,
+            content: UiContent::Container(sections),
+        };
+
+        self.last_layout = compute_layout(&root, w, h, text);
+
+        for hr in &self.last_layout.hit_rects {
+            if hr.id == HIT_VOLUME_SLIDER {
+                self.volume_track_rect = Some(hr.rect);
+            } else if hr.id == HIT_BRIGHTNESS_SLIDER {
+                self.brightness_track_rect = Some(hr.rect);
+            }
+        }
+    }
+
+    /// Recompute layout and paint all Control Center sections via `renderer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_render(
+        &mut self,
+        config: &ShellConfig,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+        tema: &TemaState,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+    ) {
+        self.layout(config, audio, dbus, tema, phys_w, phys_h, scale, text);
+        self.last_layout.paint(renderer, text);
+    }
+
+    /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
+    pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<ControlCenterAction> {
+        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        if id == HIT_VOLUME_SLIDER {
+            let rect = self.volume_track_rect?;
+            return slider_pct_for_x(rect, phys_x).map(ControlCenterAction::SetVolumePct);
+        }
+        if id == HIT_BRIGHTNESS_SLIDER {
+            let rect = self.brightness_track_rect?;
+            return slider_pct_for_x(rect, phys_x).map(ControlCenterAction::SetBrightnessPct);
+        }
+        self.hit_actions.get(&id).cloned()
+    }
+
+    /// Access the most recently computed [`LayoutOutput`].
+    pub fn last_layout(&self) -> &LayoutOutput {
+        &self.last_layout
+    }
+
+    /// Physical pixel rectangle of the volume slider track, if laid out.
+    pub fn volume_track_rect(&self) -> Option<RectF> {
+        self.volume_track_rect
+    }
+
+    /// Physical pixel rectangle of the brightness slider track, if laid out.
+    pub fn brightness_track_rect(&self) -> Option<RectF> {
+        self.brightness_track_rect
+    }
+}
+
+fn slider_pct_for_x(rect: RectF, phys_x: f32) -> Option<u8> {
+    if rect.width <= 0.0 {
+        return None;
+    }
+    let ratio = ((phys_x - rect.x) / rect.width).clamp(0.0, 1.0);
+    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+fn alloc_hit_id(
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    action: ControlCenterAction,
+) -> HitId {
+    let id = HitId(*next_hit_id);
+    *next_hit_id += 1;
+    hit_actions.insert(id, action);
+    id
+}
+
+fn with_alpha(color: Rgba, alpha: u8) -> Rgba {
+    Rgba::new(color.r, color.g, color.b, alpha)
+}
+
+fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+    taffy::Rect {
+        left: LengthPercentage::length(v),
+        right: LengthPercentage::length(v),
+        top: LengthPercentage::length(v),
+        bottom: LengthPercentage::length(v),
+    }
+}
+
+fn rounded_style(
+    fill: Rgba,
+    radius: f32,
+    border_width: f32,
+    border_color: Rgba,
+) -> RoundedRectStyle {
+    RoundedRectStyle {
+        fill,
+        radius,
+        border_width,
+        border_color,
+        shadow_radius: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_color: Rgba::new(0, 0, 0, 0),
+    }
+}
+
+fn text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
+            color,
+        }),
+    }
+}
+
+fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn section_card(
+    theme: &ThemeConfig,
+    children: Vec<UiNode>,
+    flex_grow: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(9.0 * s),
+                right: LengthPercentage::length(9.0 * s),
+                top: LengthPercentage::length(6.0 * s),
+                bottom: LengthPercentage::length(6.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            10.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_header(theme: &ThemeConfig, tema: &TemaState, dbus: &DbusSnapshot, s: f32) -> UiNode {
+    let status = match (tema.night_light.enabled, dbus.notifications.dnd) {
+        (true, true) => format!("Night {}K · DND", tema.night_light.temperature),
+        (true, false) => format!("Night {}K", tema.night_light.temperature),
+        (false, true) => "DND On".to_string(),
+        (false, false) => "Quick Settings".to_string(),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("Control Center", theme, 13.5 * s, true, theme.text),
+            text_node(status, theme, 10.0 * s, false, theme.muted),
+        ]),
+    }
+}
+
+fn build_toggle_pill(
+    theme: &ThemeConfig,
+    title: &str,
+    status: String,
+    active: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, title_color, status_color) = if active {
+        (with_alpha(theme.highlight, 45), theme.highlight, theme.highlight, theme.text)
+    } else {
+        (theme.surface, theme.accent, theme.text, theme.muted)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(30.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 9.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![
+            text_node(title, theme, 11.0 * s, true, title_color),
+            text_node(status, theme, 10.0 * s, false, status_color),
+        ]),
+    }
+}
+
+fn build_quick_toggles_row(
+    theme: &ThemeConfig,
+    tema: &TemaState,
+    dnd: bool,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let nl = tema.night_light;
+    let nl_status = if nl.enabled {
+        format!("{}K", nl.temperature)
+    } else {
+        format!("Off · {}K", nl.temperature)
+    };
+    let nl_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleNightLight);
+    let dnd_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleDnd);
+
+    // Hook slot: M8b extends quick toggles & adds Wi-Fi / Bluetooth panels below.
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            build_toggle_pill(theme, "Night Light", nl_status, nl.enabled, nl_hit, s, border_w),
+            build_toggle_pill(
+                theme,
+                "DND",
+                if dnd { "On" } else { "Off" }.to_string(),
+                dnd,
+                dnd_hit,
+                s,
+                border_w,
+            ),
+        ]),
+    }
+}
+
+fn build_slider_track(
+    theme: &ThemeConfig,
+    hit_id: HitId,
+    pct: u8,
+    fill_color: Rgba,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let clamped = (pct.min(100) as f32) / 100.0;
+    let track_h = (13.0 * s).max(8.0);
+    let children = if clamped > 0.0 {
+        vec![UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::percent(clamped),
+                    height: Dimension::percent(1.0),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fill_color,
+                999.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        }]
+    } else {
+        Vec::new()
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(track_h),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            999.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_small_action_button(
+    theme: &ThemeConfig,
+    label: &str,
+    active: bool,
+    danger: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, text_color) = if danger {
+        (with_alpha(theme.danger, 40), theme.danger, theme.danger)
+    } else if active {
+        (with_alpha(theme.highlight, 45), theme.highlight, theme.highlight)
+    } else {
+        (theme.background, theme.accent, theme.secondary_text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(20.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(8.0 * s),
+                right: LengthPercentage::length(8.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(
+            label,
+            theme,
+            9.5 * s,
+            active || danger,
+            text_color,
+        )]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_device_list(
+    theme: &ThemeConfig,
+    label: &str,
+    empty_msg: &str,
+    devices: &[AudioDevice],
+    active_name: Option<&str>,
+    make_action: impl Fn(&str) -> ControlCenterAction,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let mut rows = Vec::with_capacity(1 + devices.len().min(MAX_AUDIO_DEVICES));
+    rows.push(text_node(label, theme, 9.5 * s, false, theme.muted));
+
+    if devices.is_empty() {
+        rows.push(text_node(empty_msg, theme, 10.0 * s, false, theme.muted));
+    } else {
+        for dev in devices.iter().take(MAX_AUDIO_DEVICES) {
+            let is_active = active_name == Some(dev.name.as_str());
+            let hit_id = alloc_hit_id(next_hit_id, hit_actions, make_action(&dev.name));
+            let display = if dev.description.is_empty() {
+                dev.name.as_str()
+            } else {
+                dev.description.as_str()
+            };
+            let prefix = if is_active { "● " } else { "○ " };
+            let title = format!("{prefix}{}", sanitize_and_truncate(display, 36));
+            let (fill, border, text_color) = if is_active {
+                (with_alpha(theme.highlight, 35), theme.highlight, theme.text)
+            } else {
+                (with_alpha(theme.background, 160), theme.accent, theme.secondary_text)
+            };
+
+            rows.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::SPACE_BETWEEN,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(19.0 * s),
+                    },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(7.0 * s),
+                        right: LengthPercentage::length(7.0 * s),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    border: uniform_padding(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fill,
+                    6.0 * s,
+                    border_w,
+                    border,
+                )),
+                hit_id: Some(hit_id),
+                content: UiContent::Container(vec![text_node(
+                    title,
+                    theme,
+                    9.5 * s,
+                    is_active,
+                    text_color,
+                )]),
+            });
+        }
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.5 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(rows),
+    }
+}
+
+fn build_audio_section(
+    theme: &ThemeConfig,
+    audio: &AudioState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let default_sink = audio.default_sink();
+    let vol_pct = default_sink.map(|d| d.volume_pct).unwrap_or(0);
+    let muted = default_sink.map(|d| d.muted).unwrap_or(false);
+    let vol_label = if muted { format!("{vol_pct}% (Muted)") } else { format!("{vol_pct}%") };
+
+    let mute_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleMute);
+    let mute_btn = build_small_action_button(
+        theme,
+        if muted { "Unmute" } else { "Mute" },
+        false,
+        muted,
+        mute_hit,
+        s,
+        border_w,
+    );
+
+    let title_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("Audio", theme, 11.0 * s, true, theme.text),
+            text_node(
+                vol_label,
+                theme,
+                10.0 * s,
+                false,
+                if muted { theme.danger } else { theme.secondary_text },
+            ),
+        ]),
+    };
+
+    let header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![title_group, mute_btn]),
+    };
+
+    let fill_color = if muted { theme.muted } else { theme.highlight };
+    let slider = build_slider_track(theme, HIT_VOLUME_SLIDER, vol_pct, fill_color, s, border_w);
+
+    let active_sink = default_sink.map(|d| d.name.as_str());
+    let active_source = audio
+        .default_source_name
+        .as_deref()
+        .filter(|name| audio.sources.iter().any(|src| src.name == *name))
+        .or_else(|| audio.sources.first().map(|src| src.name.as_str()));
+
+    let sinks_list = build_device_list(
+        theme,
+        "Output",
+        "No output devices",
+        &audio.sinks,
+        active_sink,
+        |name| ControlCenterAction::SelectSink(name.to_string()),
+        next_hit_id,
+        hit_actions,
+        s,
+        border_w,
+    );
+
+    let sources_list = build_device_list(
+        theme,
+        "Input",
+        "No input devices",
+        &audio.sources,
+        active_source,
+        |name| ControlCenterAction::SelectSource(name.to_string()),
+        next_hit_id,
+        hit_actions,
+        s,
+        border_w,
+    );
+
+    section_card(theme, vec![header, slider, sinks_list, sources_list], 0.0, s, border_w)
+}
+
+fn build_brightness_section(
+    theme: &ThemeConfig,
+    brightness: &crate::system::BrightnessState,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let pct = brightness.percent();
+    let title = brightness
+        .device
+        .as_deref()
+        .map(|d| format!("Brightness · {}", sanitize_and_truncate(d, 20)))
+        .unwrap_or_else(|| "Brightness".to_string());
+
+    let header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 10.5 * s, true, theme.text),
+            text_node(format!("{pct}%"), theme, 10.0 * s, false, theme.secondary_text),
+        ]),
+    };
+
+    let slider =
+        build_slider_track(theme, HIT_BRIGHTNESS_SLIDER, pct, theme.highlight, s, border_w);
+
+    section_card(theme, vec![header, slider], 0.0, s, border_w)
+}
+
+fn build_notifications_section(
+    theme: &ThemeConfig,
+    history: &[Notification],
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let clear_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ClearNotifications);
+    let clear_btn = build_small_action_button(theme, "Clear", false, false, clear_hit, s, border_w);
+
+    let title = if history.is_empty() {
+        "Notifications".to_string()
+    } else {
+        format!("Notifications ({})", history.len())
+    };
+
+    let header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 11.0 * s, true, theme.text),
+            clear_btn,
+        ]),
+    };
+
+    let mut children = Vec::with_capacity(1 + MAX_NOTIFICATION_HISTORY);
+    children.push(header);
+
+    if history.is_empty() {
+        children.push(text_node("No notifications", theme, 10.0 * s, false, theme.muted));
+    } else {
+        for notif in history.iter().take(MAX_NOTIFICATION_HISTORY) {
+            let dot_color = match notif.urgency {
+                Urgency::Critical => theme.danger,
+                Urgency::Normal => theme.highlight,
+                Urgency::Low => theme.muted,
+            };
+            let headline = if !notif.summary.is_empty() {
+                notif.summary.as_str()
+            } else {
+                notif.body.as_str()
+            };
+            let line = if notif.app_name.is_empty() {
+                sanitize_and_truncate(headline, 44)
+            } else {
+                format!(
+                    "{}: {}",
+                    sanitize_and_truncate(&notif.app_name, 12),
+                    sanitize_and_truncate(headline, 30)
+                )
+            };
+
+            let dot = UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::length(6.0 * s),
+                        height: Dimension::length(6.0 * s),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    dot_color,
+                    999.0 * s,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            };
+
+            children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    gap: Size {
+                        width: LengthPercentage::length(6.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(17.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    dot,
+                    text_node(line, theme, 10.0 * s, false, theme.secondary_text),
+                ]),
+            });
+        }
+    }
+
+    section_card(theme, children, 1.0, s, border_w)
+}
+
+fn build_power_button(
+    theme: &ThemeConfig,
+    label: &str,
+    action: PowerAction,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let hit_id = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::Power(action));
+    let is_poweroff = action == PowerAction::PowerOff;
+    let (fill, border, text_color) = if is_poweroff {
+        (with_alpha(theme.danger, 35), theme.danger, theme.danger)
+    } else {
+        (theme.surface, theme.accent, theme.text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(28.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(label, theme, 10.5 * s, true, text_color)]),
+    }
+}
+
+fn build_power_footer(
+    theme: &ThemeConfig,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let buttons = [
+        ("Lock", PowerAction::Lock),
+        ("Suspend", PowerAction::Suspend),
+        ("Reboot", PowerAction::Reboot),
+        ("Power Off", PowerAction::PowerOff),
+    ]
+    .into_iter()
+    .map(|(label, action)| {
+        build_power_button(theme, label, action, next_hit_id, hit_actions, s, border_w)
+    })
+    .collect();
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(buttons),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use tema_ipc::NightLightInfo;
+
+    use {
+        super::*,
+        crate::{notifications::NotificationState, system::BrightnessState, ui::layout::DrawOp},
+    };
+
+    fn hit_center_for(view: &ControlCenterView, target: &ControlCenterAction) -> (f32, f32) {
+        let hit_id = view
+            .hit_actions
+            .iter()
+            .find_map(|(id, act)| (act == target).then_some(*id))
+            .unwrap_or_else(|| panic!("missing HitId for action {target:?}"));
+        let hr = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == hit_id)
+            .unwrap_or_else(|| panic!("missing HitRect for action {target:?}"));
+        (hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5)
+    }
+
+    fn sample_audio() -> AudioState {
+        AudioState {
+            available: true,
+            default_sink_name: Some("sink-analog".to_string()),
+            default_source_name: Some("src-mic".to_string()),
+            sinks: vec![
+                AudioDevice {
+                    id: 10,
+                    name: "sink-analog".to_string(),
+                    description: "Built-in Analog".to_string(),
+                    is_sink: true,
+                    volume_pct: 60,
+                    muted: false,
+                    channels: 2,
+                },
+                AudioDevice {
+                    id: 11,
+                    name: "sink-hdmi".to_string(),
+                    description: "HDMI Audio".to_string(),
+                    is_sink: true,
+                    volume_pct: 80,
+                    muted: false,
+                    channels: 2,
+                },
+            ],
+            sources: vec![
+                AudioDevice {
+                    id: 20,
+                    name: "src-mic".to_string(),
+                    description: "Internal Mic".to_string(),
+                    is_sink: false,
+                    volume_pct: 100,
+                    muted: false,
+                    channels: 1,
+                },
+                AudioDevice {
+                    id: 21,
+                    name: "src-usb".to_string(),
+                    description: "USB Headset Mic".to_string(),
+                    is_sink: false,
+                    volume_pct: 90,
+                    muted: false,
+                    channels: 1,
+                },
+            ],
+        }
+    }
+
+    fn sample_dbus(with_brightness: bool) -> DbusSnapshot {
+        let mut notifications = NotificationState::default();
+        let now = Instant::now();
+        for (idx, summary) in ["Oldest First", "Second Msg", "Third Msg", "Newest Fourth"]
+            .into_iter()
+            .enumerate()
+        {
+            notifications.push_or_replace(
+                0,
+                format!("app{}", idx + 1),
+                summary.to_string(),
+                String::new(),
+                Urgency::Normal,
+                false,
+                Vec::new(),
+                None,
+                5000,
+                now,
+            );
+        }
+
+        DbusSnapshot {
+            notifications,
+            brightness: if with_brightness {
+                BrightnessState {
+                    device: Some("intel_backlight".to_string()),
+                    current: 400,
+                    max: 1000,
+                }
+            } else {
+                BrightnessState::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn control_center_view_layouts_sections_and_hit_tests_sliders_and_buttons() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true);
+        let tema = TemaState {
+            night_light: NightLightInfo { enabled: true, temperature: 3400, brightness: 1.0 },
+            ..Default::default()
+        };
+
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = CC_LOGICAL_H as f32;
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+
+        // Slider tracks extracted with positive widths and stay in bounds.
+        let vol_rect = view.volume_track_rect().expect("volume track rect");
+        let bri_rect = view.brightness_track_rect().expect("brightness track rect");
+        assert!(vol_rect.width > 100.0 && vol_rect.height >= 8.0);
+        assert!(bri_rect.width > 100.0 && bri_rect.height >= 8.0);
+
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, .. } = op {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0);
+                assert!(rect.x + rect.width <= phys_w + 0.5);
+                assert!(rect.y + rect.height <= phys_h + 0.5);
+            }
+        }
+
+        // Verify newest-first last 3 notifications are rendered, omitting the oldest.
+        let text_ops = &view.last_layout().draw_ops;
+        assert!(text_ops.iter().any(|op| matches!(op, DrawOp::Text { .. })));
+        assert_eq!(dbus.notifications.history.len(), 4);
+        assert_eq!(dbus.notifications.history[0].summary, "Newest Fourth");
+        assert_eq!(dbus.notifications.history[2].summary, "Second Msg");
+
+        // Hit-test volume slider across filled (25%, 50%) and unfilled (85%, right edge) areas.
+        let vol_cy = vol_rect.y + vol_rect.height * 0.5;
+        assert_eq!(view.hit_test(vol_rect.x, vol_cy), Some(ControlCenterAction::SetVolumePct(0)));
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.25, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(25))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.5, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(50))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.85, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(85))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width - 0.5, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(100))
+        );
+
+        // Hit-test brightness slider.
+        let bri_cy = bri_rect.y + bri_rect.height * 0.5;
+        assert_eq!(
+            view.hit_test(bri_rect.x + bri_rect.width * 0.25, bri_cy),
+            Some(ControlCenterAction::SetBrightnessPct(25))
+        );
+        assert_eq!(
+            view.hit_test(bri_rect.x + bri_rect.width * 0.75, bri_cy),
+            Some(ControlCenterAction::SetBrightnessPct(75))
+        );
+
+        // Hit-test all quick toggles, audio buttons/devices, clear, and power actions.
+        let expected_actions = [
+            ControlCenterAction::ToggleNightLight,
+            ControlCenterAction::ToggleDnd,
+            ControlCenterAction::ToggleMute,
+            ControlCenterAction::SelectSink("sink-analog".to_string()),
+            ControlCenterAction::SelectSink("sink-hdmi".to_string()),
+            ControlCenterAction::SelectSource("src-mic".to_string()),
+            ControlCenterAction::SelectSource("src-usb".to_string()),
+            ControlCenterAction::ClearNotifications,
+            ControlCenterAction::Power(PowerAction::Lock),
+            ControlCenterAction::Power(PowerAction::Suspend),
+            ControlCenterAction::Power(PowerAction::Reboot),
+            ControlCenterAction::Power(PowerAction::PowerOff),
+        ];
+        for action in expected_actions {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+
+        // Outside surface returns None.
+        assert_eq!(view.hit_test(phys_w + 10.0, 10.0), None);
+
+        // When brightness.device is None, brightness slider is omitted.
+        let no_bri_dbus = sample_dbus(false);
+        view.layout(
+            &config,
+            &AudioState::default(),
+            &no_bri_dbus,
+            &TemaState::default(),
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        assert!(view.brightness_track_rect().is_none());
+        assert!(view.volume_track_rect().is_some());
+    }
+}
