@@ -1,0 +1,760 @@
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    io::Cursor,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+};
+
+use pipewire::{
+    context::ContextRc,
+    main_loop::MainLoopRc,
+    metadata::{Metadata, MetadataListener},
+    node::{Node, NodeListener},
+    spa::{
+        self,
+        param::ParamType,
+        pod::{
+            deserialize::PodDeserializer, serialize::PodSerializer, Object, Pod, Property, Value,
+            ValueArray,
+        },
+    },
+    types::ObjectType,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioDevice {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub is_sink: bool,
+    pub volume_pct: u8, // 0..=150
+    pub muted: bool,
+    pub channels: usize, // tracked from channelVolumes, defaults to 2
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioState {
+    pub available: bool,
+    pub default_sink_name: Option<String>,
+    pub default_source_name: Option<String>,
+    pub sinks: Vec<AudioDevice>,
+    pub sources: Vec<AudioDevice>,
+}
+
+impl AudioState {
+    pub fn default_sink(&self) -> Option<&AudioDevice> {
+        if let Some(ref name) = self.default_sink_name {
+            if let Some(dev) = self.sinks.iter().find(|d| &d.name == name) {
+                return Some(dev);
+            }
+        }
+        self.sinks.first()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum AudioCommand {
+    SetVolume { node_id: u32, volume_pct: u8 },
+    StepDefaultSinkVolume { delta_pct: i8 },
+    ToggleDefaultSinkMute,
+    SetDefaultSink { name: String },
+    SetDefaultSource { name: String },
+    Shutdown,
+}
+
+/// Converts a linear PipeWire channel volume into perceptual percentage (`0..=150`)
+/// using cubic root scaling matching WirePlumber/PulseAudio.
+pub fn linear_to_pct(linear: f32) -> u8 {
+    (linear.max(0.0).cbrt() * 100.0).round().clamp(0.0, 150.0) as u8
+}
+
+/// Converts a perceptual volume percentage (`0..=150`) into linear PipeWire channel volume.
+pub fn pct_to_linear(pct: u8) -> f32 {
+    let x = (pct.min(150) as f32) / 100.0;
+    x * x * x
+}
+
+/// Parses WirePlumber `"default"` metadata JSON (`{"name":"..."}`) and extracts `"name"`.
+pub fn parse_metadata_node_name(json_val: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(json_val).ok()?;
+    parsed.get("name")?.as_str().map(str::to_string)
+}
+
+/// Extracts `SPA_PROP_mute` and `SPA_PROP_channelVolumes` from a `SPA_TYPE_OBJECT_Props` pod.
+pub fn parse_props_pod(pod: &Pod) -> (Option<bool>, Option<Vec<f32>>) {
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return (None, None);
+    };
+    if obj.type_ != spa::sys::SPA_TYPE_OBJECT_Props {
+        return (None, None);
+    }
+
+    let mut mute = None;
+    let mut channel_volumes = None;
+    for prop in obj.properties {
+        if prop.key == spa::sys::SPA_PROP_mute {
+            if let Value::Bool(m) = prop.value {
+                mute = Some(m);
+            }
+        } else if prop.key == spa::sys::SPA_PROP_channelVolumes {
+            if let Value::ValueArray(ValueArray::Float(vols)) = prop.value {
+                channel_volumes = Some(vols);
+            }
+        }
+    }
+    (mute, channel_volumes)
+}
+
+/// Serializes a `SPA_TYPE_OBJECT_Props` (`ParamType::Props`) pod with `SPA_PROP_mute`
+/// and/or `SPA_PROP_channelVolumes`.
+pub fn build_props_pod(mute: Option<bool>, channel_volumes: Option<&[f32]>) -> Vec<u8> {
+    let mut properties = Vec::new();
+    if let Some(m) = mute {
+        properties.push(Property::new(spa::sys::SPA_PROP_mute, Value::Bool(m)));
+    }
+    if let Some(vols) = channel_volumes {
+        properties.push(Property::new(
+            spa::sys::SPA_PROP_channelVolumes,
+            Value::ValueArray(ValueArray::Float(vols.to_vec())),
+        ));
+    }
+
+    let obj = Value::Object(Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_Props,
+        id: ParamType::Props.as_raw(),
+        properties,
+    });
+
+    match PodSerializer::serialize(Cursor::new(Vec::new()), &obj) {
+        Ok((cursor, _)) => cursor.into_inner(),
+        Err(err) => {
+            log::warn!("failed to serialize SPA Props pod: {err:?}");
+            Vec::new()
+        }
+    }
+}
+
+fn create_nonblocking_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    if rc != 0 {
+        log::warn!("failed to create audio wakeup pipe2: {}", std::io::Error::last_os_error());
+        return None;
+    }
+    // SAFETY: `pipe2` succeeded and returned two valid, distinct open file descriptors.
+    Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn notify_wakeup(fd: Option<&OwnedFd>) {
+    let Some(fd) = fd else {
+        return;
+    };
+    let byte = [1u8];
+    loop {
+        let n = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if n >= 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // Ignore WouldBlock (wakeup already pending) and BrokenPipe (receiver dropped).
+        break;
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ThreadAudioState {
+    state: AudioState,
+    active_sink: Option<String>,
+    configured_sink: Option<String>,
+    active_source: Option<String>,
+    configured_source: Option<String>,
+    shared: Arc<Mutex<AudioState>>,
+    wakeup_write: Option<OwnedFd>,
+}
+
+impl ThreadAudioState {
+    fn new(shared: Arc<Mutex<AudioState>>, wakeup_write: Option<OwnedFd>) -> Self {
+        Self {
+            state: AudioState::default(),
+            active_sink: None,
+            configured_sink: None,
+            active_source: None,
+            configured_source: None,
+            shared,
+            wakeup_write,
+        }
+    }
+
+    fn publish(&self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            *guard = self.state.clone();
+        }
+        notify_wakeup(self.wakeup_write.as_ref());
+    }
+
+    fn find_device(&self, node_id: u32) -> Option<&AudioDevice> {
+        self.state
+            .sinks
+            .iter()
+            .chain(self.state.sources.iter())
+            .find(|d| d.id == node_id)
+    }
+
+    fn upsert_device(&mut self, dev: AudioDevice) {
+        let list = if dev.is_sink { &mut self.state.sinks } else { &mut self.state.sources };
+        if let Some(existing) = list.iter_mut().find(|d| d.id == dev.id) {
+            existing.name = dev.name;
+            existing.description = dev.description;
+        } else {
+            list.push(dev);
+        }
+        self.publish();
+    }
+
+    fn update_device_props(
+        &mut self,
+        id: u32,
+        is_sink: bool,
+        mute: Option<bool>,
+        vols: Option<Vec<f32>>,
+    ) {
+        let list = if is_sink { &mut self.state.sinks } else { &mut self.state.sources };
+        let Some(dev) = list.iter_mut().find(|d| d.id == id) else {
+            return;
+        };
+
+        let mut changed = false;
+        if let Some(m) = mute {
+            if dev.muted != m {
+                dev.muted = m;
+                changed = true;
+            }
+        }
+        if let Some(vols) = vols {
+            if !vols.is_empty() {
+                let channels = vols.len();
+                let max_vol = vols.into_iter().fold(0.0_f32, f32::max);
+                let pct = linear_to_pct(max_vol);
+                if dev.channels != channels || dev.volume_pct != pct {
+                    dev.channels = channels;
+                    dev.volume_pct = pct;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn remove_device(&mut self, id: u32) {
+        let before_sinks = self.state.sinks.len();
+        let before_sources = self.state.sources.len();
+        self.state.sinks.retain(|d| d.id != id);
+        self.state.sources.retain(|d| d.id != id);
+        if self.state.sinks.len() != before_sinks || self.state.sources.len() != before_sources {
+            self.publish();
+        }
+    }
+
+    fn sync_default_names(&mut self) {
+        self.state.default_sink_name = self
+            .active_sink
+            .clone()
+            .or_else(|| self.configured_sink.clone());
+        self.state.default_source_name = self
+            .active_source
+            .clone()
+            .or_else(|| self.configured_source.clone());
+    }
+
+    fn set_metadata_property(&mut self, key: &str, value: Option<&str>) {
+        let name = value.and_then(parse_metadata_node_name);
+        match key {
+            "default.audio.sink" => self.active_sink = name,
+            "default.configured.audio.sink" => self.configured_sink = name,
+            "default.audio.source" => self.active_source = name,
+            "default.configured.audio.source" => self.configured_source = name,
+            _ => return,
+        }
+        self.sync_default_names();
+        self.publish();
+    }
+
+    fn clear_metadata(&mut self) {
+        self.active_sink = None;
+        self.configured_sink = None;
+        self.active_source = None;
+        self.configured_source = None;
+        self.sync_default_names();
+        self.publish();
+    }
+}
+
+pub struct AudioBackend {
+    state: Arc<Mutex<AudioState>>,
+    tx: pipewire::channel::Sender<AudioCommand>,
+    wakeup_read: Option<OwnedFd>,
+    alive: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioBackend {
+    pub fn start() -> Self {
+        let (wakeup_read, wakeup_write) = match create_nonblocking_pipe() {
+            Some((r, w)) => (Some(r), Some(w)),
+            None => (None, None),
+        };
+
+        let state = Arc::new(Mutex::new(AudioState::default()));
+        let (tx, rx) = pipewire::channel::channel();
+        // Set `alive = true` before spawning so Drop cannot race thread startup and skip Shutdown.
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let thread_state_arc = Arc::clone(&state);
+        let thread_alive = Arc::clone(&alive);
+        let thread = thread::Builder::new()
+            .name("tema-audio".into())
+            .spawn(move || {
+                run_pipewire_thread(thread_state_arc, wakeup_write, rx, thread_alive);
+            })
+            .ok();
+
+        if thread.is_none() {
+            log::warn!("failed to spawn tema-audio PipeWire thread");
+            alive.store(false, Ordering::Release);
+        }
+
+        Self { state, tx, wakeup_read, alive, thread }
+    }
+
+    pub fn wakeup_fd(&self) -> Option<RawFd> {
+        self.wakeup_read.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub fn drain_wakeup(&self) -> bool {
+        let Some(ref fd) = self.wakeup_read else {
+            return false;
+        };
+        let mut drained = false;
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                drained = true;
+            } else if n == 0 {
+                break;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        drained
+    }
+
+    pub fn state(&self) -> AudioState {
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn send(&self, cmd: AudioCommand) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        if self.tx.send(cmd).is_err() {
+            log::warn!("failed to send AudioCommand to PipeWire thread");
+        }
+    }
+}
+
+impl Drop for AudioBackend {
+    fn drop(&mut self) {
+        self.send(AudioCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_pipewire_thread(
+    shared_state: Arc<Mutex<AudioState>>,
+    wakeup_write: Option<OwnedFd>,
+    rx: pipewire::channel::Receiver<AudioCommand>,
+    alive: Arc<AtomicBool>,
+) {
+    let _alive_guard = AliveGuard(Arc::clone(&alive));
+
+    let mainloop = match MainLoopRc::new(None) {
+        Ok(ml) => ml,
+        Err(err) => {
+            log::warn!("PipeWire MainLoop init failed: {err}; audio disabled");
+            return;
+        }
+    };
+
+    let context = match ContextRc::new(&mainloop, None) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            log::warn!("PipeWire Context init failed: {err}; audio disabled");
+            return;
+        }
+    };
+
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(err) => {
+            log::warn!("PipeWire daemon unavailable ({err}); audio disabled");
+            return;
+        }
+    };
+
+    let registry = match core.get_registry_rc() {
+        Ok(reg) => reg,
+        Err(err) => {
+            log::warn!("PipeWire get_registry failed: {err}; audio disabled");
+            return;
+        }
+    };
+
+    let thread_state = Rc::new(RefCell::new(ThreadAudioState::new(shared_state, wakeup_write)));
+    thread_state.borrow_mut().state.available = true;
+    thread_state.borrow().publish();
+
+    let nodes: Rc<RefCell<HashMap<u32, (Node, NodeListener)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let default_metadata: Rc<RefCell<Option<(u32, Metadata, MetadataListener)>>> =
+        Rc::new(RefCell::new(None));
+
+    let _core_listener = {
+        let ml = mainloop.clone();
+        let ts = Rc::clone(&thread_state);
+        let alive_err = Arc::clone(&alive);
+        core.add_listener_local()
+            .error(move |id, _seq, res, message| {
+                if id == 0 {
+                    log::warn!("PipeWire core fatal error ({res}): {message}");
+                    alive_err.store(false, Ordering::Release);
+                    let mut st = ts.borrow_mut();
+                    st.state.available = false;
+                    st.publish();
+                    ml.quit();
+                } else {
+                    log::debug!("PipeWire object {id} error ({res}): {message}");
+                }
+            })
+            .register()
+    };
+
+    let _registry_listener = {
+        let registry_weak = registry.downgrade();
+        let nodes_add = Rc::clone(&nodes);
+        let nodes_remove = Rc::clone(&nodes);
+        let meta_add = Rc::clone(&default_metadata);
+        let meta_remove = Rc::clone(&default_metadata);
+        let ts_add = Rc::clone(&thread_state);
+        let ts_remove = Rc::clone(&thread_state);
+
+        registry
+            .add_listener_local()
+            .global(move |global| {
+                let Some(reg) = registry_weak.upgrade() else {
+                    return;
+                };
+                let Some(props) = global.props else {
+                    return;
+                };
+
+                match global.type_ {
+                    ObjectType::Node => {
+                        let Some(media_class) = props.get("media.class") else {
+                            return;
+                        };
+                        let is_sink = match media_class {
+                            "Audio/Sink" => true,
+                            "Audio/Source" => false,
+                            _ => return,
+                        };
+
+                        let name = props.get("node.name").unwrap_or("").to_string();
+                        let description = props
+                            .get("node.description")
+                            .or_else(|| props.get("node.nick"))
+                            .or_else(|| props.get("node.name"))
+                            .unwrap_or("")
+                            .to_string();
+
+                        let node: Node = match reg.bind(global) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                log::warn!("failed to bind PipeWire node {}: {err}", global.id);
+                                return;
+                            }
+                        };
+
+                        ts_add.borrow_mut().upsert_device(AudioDevice {
+                            id: global.id,
+                            name,
+                            description,
+                            is_sink,
+                            volume_pct: 100,
+                            muted: false,
+                            channels: 2,
+                        });
+
+                        let node_id = global.id;
+                        let ts_param = Rc::clone(&ts_add);
+                        let listener = node
+                            .add_listener_local()
+                            .param(move |_seq, param_id, _index, _next, param| {
+                                if param_id != ParamType::Props {
+                                    return;
+                                }
+                                let Some(pod) = param else {
+                                    return;
+                                };
+                                let (mute, vols) = parse_props_pod(pod);
+                                if mute.is_some() || vols.is_some() {
+                                    ts_param
+                                        .borrow_mut()
+                                        .update_device_props(node_id, is_sink, mute, vols);
+                                }
+                            })
+                            .register();
+
+                        node.subscribe_params(&[ParamType::Props]);
+                        node.enum_params(0, Some(ParamType::Props), 0, u32::MAX);
+                        nodes_add.borrow_mut().insert(global.id, (node, listener));
+                    }
+                    ObjectType::Metadata => {
+                        if props.get("metadata.name") != Some("default") {
+                            return;
+                        }
+                        let metadata: Metadata = match reg.bind(global) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                log::warn!(
+                                    "failed to bind PipeWire default metadata {}: {err}",
+                                    global.id
+                                );
+                                return;
+                            }
+                        };
+
+                        let ts_meta = Rc::clone(&ts_add);
+                        let listener = metadata
+                            .add_listener_local()
+                            .property(move |_subject, key, _type_, value| {
+                                if let Some(key) = key {
+                                    ts_meta.borrow_mut().set_metadata_property(key, value);
+                                } else {
+                                    ts_meta.borrow_mut().clear_metadata();
+                                }
+                                0
+                            })
+                            .register();
+
+                        *meta_add.borrow_mut() = Some((global.id, metadata, listener));
+                    }
+                    _ => {}
+                }
+            })
+            .global_remove(move |id| {
+                if nodes_remove.borrow_mut().remove(&id).is_some() {
+                    ts_remove.borrow_mut().remove_device(id);
+                }
+                let remove_meta = meta_remove
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(mid, _, _)| *mid == id);
+                if remove_meta {
+                    *meta_remove.borrow_mut() = None;
+                    ts_remove.borrow_mut().clear_metadata();
+                }
+            })
+            .register()
+    };
+
+    let _cmd_receiver = {
+        let ml = mainloop.clone();
+        let ts = Rc::clone(&thread_state);
+        let nodes = Rc::clone(&nodes);
+        let meta = Rc::clone(&default_metadata);
+
+        rx.attach(mainloop.loop_(), move |cmd| match cmd {
+            AudioCommand::SetVolume { node_id, volume_pct } => {
+                let channels = ts
+                    .borrow()
+                    .find_device(node_id)
+                    .map(|d| d.channels)
+                    .unwrap_or(2);
+                if let Some((node, _)) = nodes.borrow().get(&node_id) {
+                    let vols = vec![pct_to_linear(volume_pct); channels.max(1)];
+                    let bytes = build_props_pod(None, Some(&vols));
+                    if let Some(pod) = Pod::from_bytes(&bytes) {
+                        node.set_param(ParamType::Props, 0, pod);
+                    }
+                }
+            }
+            AudioCommand::StepDefaultSinkVolume { delta_pct } => {
+                let target = ts.borrow().state.default_sink().cloned();
+                if let Some(dev) = target {
+                    if let Some((node, _)) = nodes.borrow().get(&dev.id) {
+                        let new_pct =
+                            (dev.volume_pct as i16 + delta_pct as i16).clamp(0, 150) as u8;
+                        let vols = vec![pct_to_linear(new_pct); dev.channels.max(1)];
+                        let bytes = build_props_pod(None, Some(&vols));
+                        if let Some(pod) = Pod::from_bytes(&bytes) {
+                            node.set_param(ParamType::Props, 0, pod);
+                        }
+                    }
+                }
+            }
+            AudioCommand::ToggleDefaultSinkMute => {
+                let target = ts.borrow().state.default_sink().cloned();
+                if let Some(dev) = target {
+                    if let Some((node, _)) = nodes.borrow().get(&dev.id) {
+                        let bytes = build_props_pod(Some(!dev.muted), None);
+                        if let Some(pod) = Pod::from_bytes(&bytes) {
+                            node.set_param(ParamType::Props, 0, pod);
+                        }
+                    }
+                }
+            }
+            AudioCommand::SetDefaultSink { name } => {
+                if let Some((_, ref metadata, _)) = *meta.borrow() {
+                    let json = serde_json::json!({ "name": name }).to_string();
+                    metadata.set_property(
+                        0,
+                        "default.configured.audio.sink",
+                        Some("Spa:String:JSON"),
+                        Some(&json),
+                    );
+                }
+            }
+            AudioCommand::SetDefaultSource { name } => {
+                if let Some((_, ref metadata, _)) = *meta.borrow() {
+                    let json = serde_json::json!({ "name": name }).to_string();
+                    metadata.set_property(
+                        0,
+                        "default.configured.audio.source",
+                        Some("Spa:String:JSON"),
+                        Some(&json),
+                    );
+                }
+            }
+            AudioCommand::Shutdown => {
+                ml.quit();
+            }
+        })
+    };
+
+    mainloop.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_cubic_volume_conversion_round_trips_and_clamps() {
+        assert_eq!(linear_to_pct(-0.5), 0);
+        assert_eq!(linear_to_pct(0.0), 0);
+        assert_eq!(linear_to_pct(1.0), 100);
+        assert_eq!(linear_to_pct(10.0), 150);
+
+        assert!((pct_to_linear(0) - 0.0).abs() < 1e-6);
+        assert!((pct_to_linear(100) - 1.0).abs() < 1e-6);
+        assert!((pct_to_linear(200) - pct_to_linear(150)).abs() < 1e-6);
+
+        for pct in 0..=150 {
+            let linear = pct_to_linear(pct);
+            assert_eq!(linear_to_pct(linear), pct, "round-trip failed for {pct}%");
+        }
+    }
+
+    #[test]
+    fn audio_state_default_sink_prefers_named_sink_and_falls_back_to_first() {
+        let sink1 = AudioDevice {
+            id: 10,
+            name: "alsa_output.pci-1".into(),
+            description: "Speakers".into(),
+            is_sink: true,
+            volume_pct: 50,
+            muted: false,
+            channels: 2,
+        };
+        let sink2 = AudioDevice {
+            id: 20,
+            name: "alsa_output.usb-2".into(),
+            description: "Headphones".into(),
+            is_sink: true,
+            volume_pct: 80,
+            muted: true,
+            channels: 2,
+        };
+
+        let mut state = AudioState {
+            available: true,
+            default_sink_name: Some("alsa_output.usb-2".into()),
+            default_source_name: None,
+            sinks: vec![sink1.clone(), sink2.clone()],
+            sources: Vec::new(),
+        };
+        assert_eq!(state.default_sink(), Some(&sink2));
+
+        state.default_sink_name = Some("nonexistent".into());
+        assert_eq!(state.default_sink(), Some(&sink1));
+
+        state.default_sink_name = None;
+        assert_eq!(state.default_sink(), Some(&sink1));
+
+        state.sinks.clear();
+        assert_eq!(state.default_sink(), None);
+    }
+
+    #[test]
+    fn audio_parses_metadata_json_and_round_trips_props_pod() {
+        assert_eq!(
+            parse_metadata_node_name(r#"{"name":"alsa_output.pci-0000_00_1f.3.analog-stereo"}"#),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into())
+        );
+        assert_eq!(parse_metadata_node_name(r#"{"other":"value"}"#), None);
+        assert_eq!(parse_metadata_node_name("not-json"), None);
+
+        let vols = [0.25_f32, 0.5_f32, 0.75_f32];
+        let bytes = build_props_pod(Some(true), Some(&vols));
+        let pod = Pod::from_bytes(&bytes).expect("serialized Props pod must parse");
+        let (mute, parsed_vols) = parse_props_pod(pod);
+        assert_eq!(mute, Some(true));
+        let parsed_vols = parsed_vols.expect("channelVolumes must be present");
+        assert_eq!(parsed_vols.len(), 3);
+        for (a, b) in parsed_vols.iter().zip(vols.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        let mute_only = build_props_pod(Some(false), None);
+        let pod = Pod::from_bytes(&mute_only).expect("mute-only Props pod must parse");
+        assert_eq!(parse_props_pod(pod), (Some(false), None));
+
+        assert_eq!(Pod::from_bytes(&[1, 2, 3]).map(parse_props_pod), None);
+    }
+}

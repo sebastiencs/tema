@@ -958,6 +958,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         backdrop.close(&mut client);
                     }
                 }
+                ShellEvent::PointerAxis { .. } => {}
                 ShellEvent::Key { keysym, utf8, pressed } => {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {

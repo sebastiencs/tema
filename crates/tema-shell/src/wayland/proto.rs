@@ -546,6 +546,8 @@ pub mod wl_pointer {
     pub const INTERFACE: &str = "wl_pointer";
     pub const BUTTON_RELEASED: u32 = 0;
     pub const BUTTON_PRESSED: u32 = 1;
+    pub const AXIS_VERTICAL_SCROLL: u32 = 0;
+    pub const BTN_LEFT: u32 = 0x110;
 
     pub mod req {
         pub const SET_CURSOR: u16 = 0;

@@ -190,6 +190,7 @@ pub enum ShellEvent {
     PointerLeave { surface_id: u32 },
     PointerMotion { surface_id: u32, x: f64, y: f64 },
     PointerButton { surface_id: u32, button: u32, pressed: bool },
+    PointerAxis { surface_id: u32, axis: u32, value: f64 },
     Key { keysym: u32, utf8: String, pressed: bool },
     BufferReleased { buffer_id: u32 },
     FrameDone { surface_id: u32 },
@@ -840,7 +841,16 @@ impl WaylandClient {
                                     pressed: state == wl_pointer::BUTTON_PRESSED,
                                 });
                             }
-                            wl_pointer::Event::Axis { .. } | wl_pointer::Event::Frame => {}
+                            wl_pointer::Event::Axis { axis, value, .. } => {
+                                if let Some(surface_id) = self.pointer_surface_id {
+                                    events.push(ShellEvent::PointerAxis {
+                                        surface_id,
+                                        axis,
+                                        value,
+                                    });
+                                }
+                            }
+                            wl_pointer::Event::Frame => {}
                         }
                     }
                 }
@@ -1824,5 +1834,120 @@ mod tests {
         assert!(!client.objects.contains_key(&ids.layer_surface_id));
         assert!(!client.objects.contains_key(&ids.surface_id));
         assert_eq!(client.pointer_surface_id, None);
+    }
+
+    #[test]
+    fn client_decodes_wl_pointer_axis_event() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, seat_id) = server_thread.join().unwrap();
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "tema-shell-bar",
+                0,
+                32,
+                Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                32,
+                zwlr_layer_surface_v1::KB_NONE,
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        let ptr_id = msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        // Axis without an entered surface should not emit PointerAxis.
+        let mut axis_before = MsgBuilder::new();
+        axis_before
+            .u32(1)
+            .u32(wl_pointer::AXIS_VERTICAL_SCROLL)
+            .fixed(3840);
+        send_evt(&mut server, axis_before.finish(ptr_id, wl_pointer::evt::AXIS));
+        let events = client.dispatch_pending().unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ShellEvent::PointerAxis { .. })));
+
+        // Enter surface, then emit vertical scroll axis event.
+        let mut enter = MsgBuilder::new();
+        enter.u32(10).u32(ids.surface_id).fixed(0).fixed(0);
+        send_evt(&mut server, enter.finish(ptr_id, wl_pointer::evt::ENTER));
+
+        let mut axis = MsgBuilder::new();
+        axis.u32(20)
+            .u32(wl_pointer::AXIS_VERTICAL_SCROLL)
+            .fixed(-3840); // -15.0 in 24.8 fixed
+        send_evt(&mut server, axis.finish(ptr_id, wl_pointer::evt::AXIS));
+        send_evt(&mut server, MsgBuilder::new().finish(ptr_id, wl_pointer::evt::FRAME));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShellEvent::PointerAxis { surface_id, axis, value }
+                if *surface_id == ids.surface_id
+                    && *axis == wl_pointer::AXIS_VERTICAL_SCROLL
+                    && (*value - (-15.0)).abs() < f64::EPSILON
+        )));
     }
 }
