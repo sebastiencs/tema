@@ -613,12 +613,9 @@ mod tests {
 
     #[test]
     fn user_field_replaces_only_that_example_field() {
-        let config = compile(toml(
-            r#"
-            [windowsIn]
-            style = "slide left"
-            "#,
-        ))
+        let config = compile(kdl(r#"
+            windows-in style="slide left"
+            "#))
         .unwrap();
         assert_eq!(config.opening().duration_msec(), 410);
         assert_eq!(config.opening().style(), AnimationStyle::Slide { edge: Some(SlideEdge::Left) });
@@ -627,20 +624,14 @@ mod tests {
 
     #[test]
     fn unknown_bezier_and_malformed_controls_fail() {
-        let unknown = compile(toml(
-            r#"
-            [windows]
-            bezier = "missing"
-            "#,
-        ));
+        let unknown = compile(kdl(r#"
+            windows bezier="missing"
+            "#));
         assert!(unknown.unwrap_err().to_string().contains("unknown bezier"));
 
-        let points = compile(toml(
-            r#"
-            [bezier.overshoot]
-            points = [1.2, 0.0, 0.2, 1.0]
-            "#,
-        ));
+        let points = compile(kdl(r#"
+            bezier "overshoot" 1.2 0.0 0.2 1.0
+            "#));
         assert!(points.unwrap_err().to_string().contains("within 0..=1"));
 
         let infinite = super::validate_bezier("broken", [0.0, f64::NAN, 1.0, 1.0]);
@@ -649,63 +640,47 @@ mod tests {
 
     #[test]
     fn invalid_speed_style_and_unknown_node_fail() {
-        let speed = compile(toml(
-            r#"
-            [fade]
-            speed = 0
-            "#,
-        ));
+        let speed = compile(kdl(r#"
+            fade speed=0
+            "#));
         assert!(speed.unwrap_err().to_string().contains("speed"));
 
-        let style = compile(toml(
-            r#"
-            [windowsOut]
-            style = "popin 140%"
-            "#,
-        ));
+        let style = compile(kdl(r#"
+            windows-out style="popin 140%"
+            "#));
         assert!(style.unwrap_err().to_string().contains("0..=100"));
 
-        let node = toml::from_str::<AnimationsConfigFile>(
+        let node = crate::kdl_config::parse_animations_config_file(
             r#"
-            [layers]
-            enabled = true
+            layers enabled=#true
             "#,
         );
         assert!(node.is_err());
     }
 
-    fn toml(input: &str) -> AnimationsConfigFile {
-        toml::from_str(input).unwrap()
+    fn kdl(input: &str) -> AnimationsConfigFile {
+        crate::kdl_config::parse_animations_config_file(input).unwrap()
     }
 
     #[test]
     fn speed_above_max_is_rejected_and_duration_is_clamped() {
-        let max_ok = compile(toml(
-            r#"
-            [windows]
-            speed = 100.0
-            "#,
-        ))
+        let max_ok = compile(kdl(r#"
+            windows speed=100.0
+            "#))
         .unwrap();
         assert_eq!(max_ok.node(AnimationNode::Windows).duration(), super::MAX_ANIMATION_DURATION);
 
-        let slightly_over = compile(toml(
-            r#"
-            [windows]
-            speed = 100.1
-            "#,
-        ));
+        let slightly_over = compile(kdl(r#"
+            windows speed=100.1
+            "#));
         assert!(slightly_over
             .unwrap_err()
             .to_string()
             .contains("at most 100"));
 
-        let way_over = compile(toml(
-            r#"
-            [windows]
-            speed = 100000.0
-            "#,
-        ));
+        let way_over = compile(kdl(r#"
+            windows speed=100000.0
+            "#));
         assert!(way_over.unwrap_err().to_string().contains("at most 100"));
 
         let mut clamped = compile(AnimationsConfigFile::default()).unwrap();
