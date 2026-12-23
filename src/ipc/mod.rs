@@ -6,7 +6,7 @@
 //! one client.
 
 pub(crate) mod connection;
-pub(crate) mod proto;
+pub(crate) use tema_ipc as proto;
 pub(crate) mod server;
 pub(crate) mod snapshot;
 

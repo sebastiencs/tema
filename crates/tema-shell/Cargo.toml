@@ -1,0 +1,16 @@
+[package]
+name = "tema-shell"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[dependencies]
+bitflags = "2.3"
+inotify = { version = "0.11.1", default-features = false }
+kdl = "6.7.1"
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+nix = { version = "0.31", features = ["fs", "poll", "signal", "socket", "uio"] }
+tema-ipc = { path = "../tema-ipc" }
+thiserror = "1.0"
+xkbcommon = { version = "0.7", default-features = false }

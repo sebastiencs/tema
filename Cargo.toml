@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/tema-ipc", "crates/tema-shell"]
+resolver = "2"
+
 [package]
 name = "tema"
 version = "0.1.0"
@@ -19,6 +23,7 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 static_assertions = "1.1"
+tema-ipc = { path = "crates/tema-ipc" }
 thiserror = "1.0"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 udev = "0.8"

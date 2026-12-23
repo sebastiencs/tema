@@ -1,9 +1,7 @@
 //! Query a running tema. This file is its own crate: it includes
 //! [`proto`] by path and does not build the compositor.
 
-#[allow(dead_code)]
-#[path = "../ipc/proto.rs"]
-mod proto;
+use tema_ipc as proto;
 
 use std::{
     io::{self, BufRead, BufReader, Write},
