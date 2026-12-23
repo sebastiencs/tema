@@ -1360,7 +1360,13 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                 | ShellEvent::LockSurfaceConfigured { .. }
                 | ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
-                | ShellEvent::FrameDone { .. } => {}
+                | ShellEvent::FrameDone { .. }
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::ToplevelClosed { .. }
+                | ShellEvent::CaptureConstraints { .. }
+                | ShellEvent::CaptureFrameReady { .. }
+                | ShellEvent::CaptureFrameFailed { .. }
+                | ShellEvent::CaptureSessionStopped { .. } => {}
             }
         }
 
