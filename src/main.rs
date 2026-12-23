@@ -379,6 +379,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
         Box::new(config::ConfigWatcher::try_new(&state.config).map_err(StartupError::Config)?);
 
     let import_environment = state.config.general.import_environment;
+    let exec_once = state.config.general.exec_once.clone();
     state.ipc_enabled = ipc_server.is_some();
     state.session_store =
         session_store::SessionStore::default_path().map(session_store::SessionStore::load);
@@ -432,6 +433,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     dispatcher.start::<config::ConfigWatcher>();
     dispatcher.start::<drm::VisualAnimationPump>();
     dispatcher.start::<signals::SignalHandler>();
+    config::dispatch_exec_once(&exec_once, &mut dispatcher);
 
     // let timer = make_timer(Duration::from_secs(10));
 

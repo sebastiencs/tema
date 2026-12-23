@@ -310,6 +310,7 @@ pub struct GeneralConfig {
     pub send_content_type: bool,
     pub fullscreen_hides_top_layer: bool,
     pub vrr: VrrMode,
+    pub exec_once: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -983,6 +984,7 @@ struct GeneralConfigFile {
     #[serde(default = "GeneralConfig::default_fullscreen_hides_top_layer")]
     fullscreen_hides_top_layer: bool,
     vrr: String,
+    exec_once: Vec<String>,
 }
 
 impl RuntimeConfig {
@@ -1176,6 +1178,7 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
+                exec_once: parse_exec_once(parsed.general.exec_once)?,
             },
             xwayland: XwaylandConfig {
                 enabled: parsed.xwayland.enabled,
@@ -1230,6 +1233,7 @@ impl RuntimeConfig {
                 send_content_type: GeneralConfig::default_send_content_type(),
                 fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
                 vrr: GeneralConfig::default_vrr(),
+                exec_once: Vec::new(),
             },
             xwayland: XwaylandConfig::default(),
             session_management: SessionManagementConfig::default(),
@@ -1554,8 +1558,18 @@ impl Default for GeneralConfigFile {
             send_content_type: GeneralConfig::default_send_content_type(),
             fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
             vrr: "on".to_string(),
+            exec_once: Vec::new(),
         }
     }
+}
+
+fn parse_exec_once(raw: Vec<String>) -> anyhow::Result<Vec<String>> {
+    for command in &raw {
+        if command.trim().is_empty() {
+            bail!("general.exec_once entries must not be empty");
+        }
+    }
+    Ok(raw)
 }
 
 fn parse_vrr_mode(raw: &str, key: &str) -> anyhow::Result<VrrMode> {
@@ -2046,6 +2060,26 @@ fn log_spawn(command: &str, event: &ProcessEvent) {
     }
 }
 
+fn spawn_shell_command(command: String, dispatcher: &mut Dispatcher) {
+    let logged = command.clone();
+    dispatcher.dispatch(ProcessManagerAction::Spawn(SpawnRequest {
+        program: "sh".into(),
+        args: vec!["-lc".into(), command],
+        env: Vec::new(),
+        fds: Vec::new(),
+        notify: Some(Redispatcher::to::<ProcessManager>(move |event| {
+            log_spawn(&logged, &event);
+            ProcessManagerAction::Logged
+        })),
+    }));
+}
+
+pub fn dispatch_exec_once(commands: &[String], dispatcher: &mut Dispatcher) {
+    for command in commands {
+        spawn_shell_command(command.clone(), dispatcher);
+    }
+}
+
 pub fn execute_action(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -2054,17 +2088,7 @@ pub fn execute_action(
 ) {
     match action {
         CompositorAction::Spawn { command } => {
-            let logged = command.clone();
-            dispatcher.dispatch(ProcessManagerAction::Spawn(SpawnRequest {
-                program: "sh".into(),
-                args: vec!["-lc".into(), command],
-                env: Vec::new(),
-                fds: Vec::new(),
-                notify: Some(Redispatcher::to::<ProcessManager>(move |event| {
-                    log_spawn(&logged, &event);
-                    ProcessManagerAction::Logged
-                })),
-            }));
+            spawn_shell_command(command, dispatcher);
         }
         CompositorAction::Quit => {
             log::info!("quitting compositor from keybinding");
@@ -3538,6 +3562,53 @@ mod tests {
             RuntimeConfig::parse_for_test("[general]\nimport_environment = \"yes\"\n", &xkb)
                 .unwrap_err();
         assert!(error.to_string().contains("import_environment"), "{error:#}");
+    }
+
+    #[test]
+    fn exec_once_defaults_to_empty_and_parses_commands() {
+        let xkb = Xkb::new();
+        assert!(RuntimeConfig::default().general.exec_once.is_empty());
+        assert!(RuntimeConfig::parse_for_test("", &xkb)
+            .unwrap()
+            .general
+            .exec_once
+            .is_empty());
+        let parsed = RuntimeConfig::parse_for_test(
+            "[general]\nexec_once = [\"quickshell\", \"wl-paste --watch cliphist store\"]\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.general.exec_once,
+            vec!["quickshell".to_string(), "wl-paste --watch cliphist store".to_string()]
+        );
+
+        let err =
+            RuntimeConfig::parse_for_test("[general]\nexec_once = [\"  \"]\n", &xkb).unwrap_err();
+        assert!(err.to_string().contains("general.exec_once"), "{err:#}");
+    }
+
+    #[test]
+    fn dispatch_exec_once_queues_shell_commands_in_order() {
+        let commands = vec!["quickshell".to_string(), "mako".to_string()];
+        let mut dispatcher = Dispatcher::default();
+        dispatch_exec_once(&commands, &mut dispatcher);
+
+        assert_eq!(dispatcher.test_count_queued_action::<ProcessManagerAction>(|_| true), 2);
+        for expected in &commands {
+            assert!(dispatcher.test_has_queued_action::<ProcessManagerAction>(|action| {
+                let ProcessManagerAction::Spawn(request) = action else {
+                    return false;
+                };
+                request.program == "sh"
+                    && request.args.len() == 2
+                    && request.args[0] == "-lc"
+                    && request.args[1] == *expected
+                    && request.env.is_empty()
+                    && request.fds.is_empty()
+                    && request.notify.is_some()
+            }));
+        }
     }
 
     #[test]
