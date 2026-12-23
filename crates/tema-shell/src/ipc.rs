@@ -9,8 +9,8 @@ use std::{
 };
 
 use tema_ipc::{
-    encode_line, socket_path, Event, LineBuffer, LineError, Output, Reply, Request, Response,
-    Topic, Window, Workspace, MAX_LINE,
+    encode_line, socket_path, Event, LineBuffer, LineError, NightLightInfo, Output, Reply, Request,
+    Response, Topic, Window, Workspace, MAX_LINE,
 };
 
 const INITIAL_BACKOFF_MS: u64 = 250;
@@ -18,8 +18,8 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-const SUBSCRIBED_TOPICS: [Topic; 4] =
-    [Topic::Workspaces, Topic::FocusedWindow, Topic::Windows, Topic::Outputs];
+const SUBSCRIBED_TOPICS: [Topic; 5] =
+    [Topic::Workspaces, Topic::FocusedWindow, Topic::Windows, Topic::Outputs, Topic::NightLight];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TemaState {
@@ -27,6 +27,7 @@ pub struct TemaState {
     pub windows: Vec<Window>,
     pub focused_window: Option<Window>,
     pub outputs: Vec<Output>,
+    pub night_light: NightLightInfo,
 }
 
 pub struct TemaIpcClient {
@@ -205,6 +206,20 @@ impl TemaIpcClient {
         self.send_request(&Request::FocusWindow { id }).map(|_| ())
     }
 
+    pub fn toggle_night_light(&self) -> Result<(), String> {
+        self.send_request(&Request::ToggleNightLight).map(|_| ())
+    }
+
+    pub fn set_night_light(
+        &self,
+        enabled: Option<bool>,
+        temperature: Option<u32>,
+        brightness: Option<f32>,
+    ) -> Result<(), String> {
+        self.send_request(&Request::SetNightLight { enabled, temperature, brightness })
+            .map(|_| ())
+    }
+
     fn connect_and_subscribe(&mut self) -> Result<UnixStream, String> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .map_err(|err| format!("connect failed: {err}"))?;
@@ -267,6 +282,10 @@ impl TemaIpcClient {
         match self.send_request(&Request::Outputs)? {
             Response::Outputs(outputs) => self.state.outputs = outputs,
             other => return Err(format!("unexpected Outputs reply: {other:?}")),
+        }
+        match self.send_request(&Request::GetNightLight)? {
+            Response::NightLight(info) => self.state.night_light = info,
+            other => return Err(format!("unexpected GetNightLight reply: {other:?}")),
         }
         Ok(())
     }
@@ -349,7 +368,15 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
                 false
             }
         }
-        Event::NightLight(_) | Event::Bell { .. } => false,
+        Event::NightLight(info) => {
+            if state.night_light != info {
+                state.night_light = info;
+                true
+            } else {
+                false
+            }
+        }
+        Event::Bell { .. } => false,
     }
 }
 
@@ -361,10 +388,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use {
-        nix::poll::{poll, PollFd, PollFlags, PollTimeout},
-        tema_ipc::NightLightInfo,
-    };
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
     use super::*;
 
@@ -471,8 +495,8 @@ mod tests {
                 .expect("write combined subscribe + event");
             event_stream.flush().expect("flush combined");
 
-            // 2. Snapshot connections (Workspaces, Windows, FocusedWindow, Outputs).
-            for _ in 0..4 {
+            // 2. Snapshot connections (Workspaces, Windows, FocusedWindow, Outputs, GetNightLight).
+            for _ in 0..5 {
                 let (mut cmd_stream, _) = listener.accept().expect("accept snapshot cmd");
                 let req = read_json_line(&mut cmd_stream);
                 let reply = match req {
@@ -487,6 +511,9 @@ mod tests {
                         Reply::Ok(Response::FocusedWindow(Some(sample_window(42, "vim"))))
                     }
                     Request::Outputs => Reply::Ok(Response::Outputs(vec![sample_output("DP-1")])),
+                    Request::GetNightLight => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
                     other => panic!("unexpected snapshot request: {other:?}"),
                 };
                 cmd_stream
@@ -499,7 +526,11 @@ mod tests {
             push_rx.recv().expect("wait for push trigger");
             let mut batch = Vec::new();
             batch.extend_from_slice(b"{\"not\":\"an_event\"}\n");
-            batch.extend_from_slice(&encode_line(&Event::NightLight(NightLightInfo::default())));
+            batch.extend_from_slice(&encode_line(&Event::NightLight(NightLightInfo {
+                enabled: true,
+                temperature: 4_000,
+                brightness: 0.9,
+            })));
             batch.extend_from_slice(&encode_line(&Event::Workspaces {
                 workspaces: vec![sample_workspace(1, false, 1), sample_workspace(2, true, 1)],
             }));
@@ -511,14 +542,22 @@ mod tests {
                 .expect("write streamed events");
             event_stream.flush().expect("flush streamed events");
 
-            // 3. SwitchWorkspace command connection.
-            let (mut cmd_stream, _) = listener.accept().expect("accept switch_workspace");
-            let req = read_json_line(&mut cmd_stream);
-            cmd_stream
-                .write_all(&encode_line(&Reply::Ok(Response::Done)))
-                .expect("write done reply");
-            cmd_stream.flush().expect("flush done reply");
-            done_tx.send(req).expect("send recorded switch request");
+            // 3. SwitchWorkspace, ToggleNightLight, SetNightLight command connections.
+            for _ in 0..3 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept cmd");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = match req {
+                    Request::ToggleNightLight | Request::SetNightLight { .. } => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
+                    _ => Reply::Ok(Response::Done),
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write cmd reply");
+                cmd_stream.flush().expect("flush cmd reply");
+                done_tx.send(req).expect("send recorded request");
+            }
         });
 
         let mut client = TemaIpcClient::new(sock_path.clone());
@@ -558,11 +597,28 @@ mod tests {
                 .map(|w| w.title.as_str()),
             Some("firefox")
         );
+        assert_eq!(
+            client.state().night_light,
+            NightLightInfo { enabled: true, temperature: 4_000, brightness: 0.9 }
+        );
         // Draining again with no pending bytes changes nothing.
         assert!(!client.drain_events(Instant::now()));
 
         client.switch_workspace(2).expect("switch_workspace(2)");
         assert_eq!(done_rx.recv().expect("switch request"), Request::SwitchWorkspace { index: 2 });
+        client.toggle_night_light().expect("toggle_night_light");
+        assert_eq!(done_rx.recv().expect("toggle night light"), Request::ToggleNightLight);
+        client
+            .set_night_light(Some(false), Some(3_200), Some(0.8))
+            .expect("set_night_light");
+        assert_eq!(
+            done_rx.recv().expect("set night light"),
+            Request::SetNightLight {
+                enabled: Some(false),
+                temperature: Some(3_200),
+                brightness: Some(0.8),
+            }
+        );
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
@@ -612,7 +668,7 @@ mod tests {
                     .expect("write subscribed");
                 event_stream.flush().expect("flush subscribed");
 
-                for _ in 0..4 {
+                for _ in 0..5 {
                     let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
                     let req = read_json_line(&mut cmd_stream);
                     let reply = match req {
@@ -620,6 +676,9 @@ mod tests {
                         Request::Windows => Reply::Ok(Response::Windows(vec![])),
                         Request::FocusedWindow { .. } => Reply::Ok(Response::FocusedWindow(None)),
                         Request::Outputs => Reply::Ok(Response::Outputs(vec![])),
+                        Request::GetNightLight => {
+                            Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                        }
                         other => panic!("unexpected req: {other:?}"),
                     };
                     cmd_stream

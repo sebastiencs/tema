@@ -45,6 +45,10 @@ use crate::{
         find_helper_binary, resolve_session_id, run_helper_auth, PolkitCommand, PolkitRequest,
         PolkitState,
     },
+    system::{
+        read_system_backlight, BrightnessState, SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE,
+        LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE,
+    },
 };
 
 const UPOWER_IFACE_NAME: InterfaceName<'static> =
@@ -85,12 +89,14 @@ pub struct DbusSnapshot {
     pub media: MediaState,
     pub notifications: NotificationState,
     pub polkit: PolkitState,
+    pub brightness: BrightnessState,
 }
 
 enum RuntimeCommand {
     Media(MediaCommand),
     Notifications(NotificationCommand),
     Polkit(PolkitCommand),
+    System(SystemCommand),
     Shutdown,
 }
 
@@ -201,6 +207,11 @@ impl DbusRuntime {
     /// Queue a Polkit authentication command for the active Polkit request.
     pub fn send_polkit(&self, cmd: PolkitCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Polkit(cmd));
+    }
+
+    /// Queue a system brightness or power command.
+    pub fn send_system(&self, cmd: SystemCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::System(cmd));
     }
 }
 
@@ -817,6 +828,8 @@ async fn run_dbus_loop(
             _ => None,
         };
 
+    refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
+
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -841,6 +854,15 @@ async fn run_dbus_loop(
                         &polkit_helper_tx,
                         &mut polkit_cmd,
                     );
+                }
+                RuntimeCommand::System(sys_cmd) => {
+                    handle_system_command(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        sys_cmd,
+                    )
+                    .await;
                 }
             }
         }
@@ -892,6 +914,15 @@ async fn run_dbus_loop(
                     &polkit_helper_tx,
                     &mut polkit_cmd,
                 );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
+                handle_system_command(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    sys_cmd,
+                )
+                .await;
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
                 handle_polkit_helper_result(
@@ -1222,6 +1253,79 @@ async fn handle_media_command(
     }
 }
 
+fn refresh_brightness(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+    let next = read_system_backlight();
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.brightness != next {
+            snap.brightness = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+async fn handle_system_command(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: SystemCommand,
+) {
+    match cmd {
+        SystemCommand::RefreshBrightness => {
+            refresh_brightness(snapshot, wakeup_write_fd);
+        }
+        SystemCommand::SetBrightnessPct(pct) => {
+            let current_brightness = snapshot
+                .lock()
+                .map(|s| s.brightness.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().brightness.clone());
+            let Some(device) = current_brightness.device.as_deref() else {
+                return;
+            };
+            let value = current_brightness.value_for_percent(pct);
+            if let Some(conn) = system_conn {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(LOGIN1_DEST),
+                        LOGIN1_SESSION_AUTO_PATH,
+                        Some(LOGIN1_SESSION_IFACE),
+                        "SetBrightness",
+                        &("backlight", device, value),
+                    )
+                    .await
+                {
+                    log::warn!("login1 SetBrightness({device}, {value}) failed: {err}");
+                }
+            } else {
+                log::warn!("login1 SetBrightness skipped: system D-Bus unavailable");
+            }
+            refresh_brightness(snapshot, wakeup_write_fd);
+        }
+        SystemCommand::Power(action) => {
+            let Some(method) = action.login1_method() else {
+                return;
+            };
+            let Some(conn) = system_conn else {
+                log::warn!("login1 {method} skipped: system D-Bus unavailable");
+                return;
+            };
+            if let Err(err) = conn
+                .call_method(
+                    Some(LOGIN1_DEST),
+                    LOGIN1_MANAGER_PATH,
+                    Some(LOGIN1_MANAGER_IFACE),
+                    method,
+                    &(false,),
+                )
+                .await
+            {
+                log::warn!("login1 Manager.{method}(false) failed: {err}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::battery::BatteryStatus};
@@ -1240,6 +1344,7 @@ mod tests {
         assert!(snap.notifications.history.is_empty());
         assert!(!snap.notifications.dnd);
         assert_eq!(snap.polkit, PolkitState::default());
+        assert_eq!(snap.brightness, BrightnessState::default());
     }
 
     #[test]
