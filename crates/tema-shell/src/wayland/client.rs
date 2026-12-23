@@ -15,12 +15,13 @@ use {
             ext_foreign_toplevel_image_capture_source_manager_v1, ext_foreign_toplevel_list_v1,
             ext_image_capture_source_v1, ext_image_copy_capture_frame_v1,
             ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1,
-            ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
-            wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
-            wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
-            wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
-            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
+            ext_output_image_capture_source_manager_v1, ext_session_lock_manager_v1,
+            ext_session_lock_surface_v1, ext_session_lock_v1, wl_buffer, wl_callback, wl_display,
+            wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
+            wp_cursor_shape_manager_v1, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+            wp_viewport, wp_viewporter, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+            zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor,
+            SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -269,6 +270,7 @@ enum ObjectKind {
     ForeignToplevelList,
     ForeignToplevelHandle,
     ForeignToplevelCaptureSourceManager,
+    OutputCaptureSourceManager,
     ImageCaptureSource,
     ImageCopyCaptureManager,
     ImageCopyCaptureSession,
@@ -302,6 +304,7 @@ pub struct WaylandClient {
     dmabuf_feedback: Option<DmabufFeedback>,
     foreign_toplevel_list_id: Option<u32>,
     foreign_toplevel_source_manager_id: Option<u32>,
+    output_capture_source_manager_id: Option<u32>,
     image_copy_capture_manager_id: Option<u32>,
     foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
     toplevel_by_identifier: HashMap<String, u32>,
@@ -345,6 +348,7 @@ impl WaylandClient {
             dmabuf_feedback: None,
             foreign_toplevel_list_id: None,
             foreign_toplevel_source_manager_id: None,
+            output_capture_source_manager_id: None,
             image_copy_capture_manager_id: None,
             foreign_toplevels: HashMap::new(),
             toplevel_by_identifier: HashMap::new(),
@@ -663,6 +667,46 @@ impl WaylandClient {
 
     pub fn toplevel_handle_by_identifier(&self, identifier: &str) -> Option<u32> {
         self.toplevel_by_identifier.get(identifier).copied()
+    }
+
+    pub fn can_capture_outputs(&self) -> bool {
+        self.output_capture_source_manager_id.is_some()
+            && self.image_copy_capture_manager_id.is_some()
+    }
+
+    pub fn create_output_capture_session(
+        &mut self,
+        output_id: u32,
+    ) -> Result<(u32, u32), WireError> {
+        let source_mgr_id = self.output_capture_source_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_output_image_capture_source_manager_v1".into())
+        })?;
+        let capture_mgr_id = self.image_copy_capture_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_image_copy_capture_manager_v1".into())
+        })?;
+
+        let source_id = self.socket.alloc_id();
+        self.objects
+            .insert(source_id, ObjectKind::ImageCaptureSource);
+        self.socket
+            .send(ext_output_image_capture_source_manager_v1::create_source(
+                source_mgr_id,
+                source_id,
+                output_id,
+            ));
+
+        let session_id = self.socket.alloc_id();
+        self.objects
+            .insert(session_id, ObjectKind::ImageCopyCaptureSession);
+        self.socket
+            .send(ext_image_copy_capture_manager_v1::create_session(
+                capture_mgr_id,
+                session_id,
+                source_id,
+                0,
+            ));
+
+        Ok((source_id, session_id))
     }
 
     pub fn can_capture_toplevels(&self) -> bool {
@@ -1585,6 +1629,7 @@ impl WaylandClient {
                 | ObjectKind::LayerShell
                 | ObjectKind::SessionLockManager
                 | ObjectKind::ForeignToplevelCaptureSourceManager
+                | ObjectKind::OutputCaptureSourceManager
                 | ObjectKind::ImageCaptureSource
                 | ObjectKind::ImageCopyCaptureManager => {}
             }
@@ -1717,6 +1762,17 @@ impl WaylandClient {
                 self.socket
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.foreign_toplevel_source_manager_id = Some(id);
+            }
+            ext_output_image_capture_source_manager_v1::INTERFACE
+                if self.output_capture_source_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects
+                    .insert(id, ObjectKind::OutputCaptureSourceManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.output_capture_source_manager_id = Some(id);
             }
             ext_image_copy_capture_manager_v1::INTERFACE
                 if self.image_copy_capture_manager_id.is_none() =>
