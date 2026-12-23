@@ -5815,7 +5815,7 @@ impl Drm {
         let name = mode.name().to_bytes();
         let len = name.len().min(raw.name.len().saturating_sub(1));
         for (slot, byte) in raw.name[..len].iter_mut().zip(name[..len].iter()) {
-            *slot = *byte as i8;
+            *slot = *byte as std::ffi::c_char;
         }
         raw
     }
