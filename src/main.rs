@@ -189,6 +189,7 @@ mod indexmap;
 mod input;
 mod io_uring;
 mod ipc;
+mod kms;
 mod libinput;
 mod logger;
 mod night_light;
