@@ -16,6 +16,7 @@ use nix::{
 };
 
 use tema_shell::{
+    audio::{AudioBackend, AudioCommand},
     config::{self, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
     ctl::{self, CtlReply, CtlRequest, CtlServer},
     render::{
@@ -26,8 +27,8 @@ use tema_shell::{
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
-            wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor,
-            DRM_FORMAT_ARGB8888,
+            wl_pointer, wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+            Anchor, DRM_FORMAT_ARGB8888,
         },
         shm::ShmBuffer,
     },
@@ -306,6 +307,7 @@ fn map_bar_for_output(
     config: &ShellConfig,
     output_id: u32,
     output_name: Option<String>,
+    audio: &AudioBackend,
 ) -> Result<BarSurface, String> {
     let bar_cfg = config.bar_for_output(output_name.as_deref());
     let anchor = bar_anchor(bar_cfg.position);
@@ -333,6 +335,8 @@ fn map_bar_for_output(
 
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
+    let mut view = BarView::new();
+    view.set_audio_state(audio.state());
     Ok(BarSurface {
         output_id,
         output_name,
@@ -343,7 +347,7 @@ fn map_bar_for_output(
         targets: Vec::new(),
         swapchain,
         swapchain_generation,
-        view: BarView::new(),
+        view,
         pointer_enter_serial: None,
         frame_pending: false,
     })
@@ -608,6 +612,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
     let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
         .map_err(|e| format!("ctl socket bind: {e}"))?;
+    let audio = AudioBackend::start();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -631,7 +636,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             output.wl_output_id,
             output.name.as_deref(),
         )?);
-        bars.push(map_bar_for_output(&mut client, &config, output.wl_output_id, output.name)?);
+        bars.push(map_bar_for_output(
+            &mut client,
+            &config,
+            output.wl_output_id,
+            output.name,
+            &audio,
+        )?);
     }
 
     'main_loop: while RUNNING.load(Ordering::SeqCst) {
@@ -645,11 +656,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
         let inotify_fd = unsafe { BorrowedFd::borrow_raw(watcher.as_raw_fd()) };
         let ctl_fd = unsafe { BorrowedFd::borrow_raw(ctl_server.as_raw_fd()) };
-        let mut pollfds = [
+        let mut pollfds = vec![
             PollFd::new(wl_fd, wl_events),
             PollFd::new(inotify_fd, PollFlags::POLLIN),
             PollFd::new(ctl_fd, PollFlags::POLLIN),
         ];
+        if let Some(fd) = audio.wakeup_fd() {
+            let audio_fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            pollfds.push(PollFd::new(audio_fd, PollFlags::POLLIN));
+        }
 
         match poll(&mut pollfds, PollTimeout::NONE) {
             Ok(_) => {}
@@ -684,6 +699,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             info.wl_output_id,
                             info.name,
+                            &audio,
                         )?);
                     }
                 }
@@ -956,9 +972,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     );
                     if pressed && backdrop.surface_id() == Some(surface_id) {
                         backdrop.close(&mut client);
+                    } else if pressed && button == wl_pointer::BTN_LEFT {
+                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
+                            if let Some(hit) = bar.view.hovered() {
+                                if bar.view.audio_step_for_hit(hit).is_some() {
+                                    audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                }
+                            }
+                        }
                     }
                 }
-                ShellEvent::PointerAxis { .. } => {}
+                ShellEvent::PointerAxis { surface_id, axis, value } => {
+                    if axis == wl_pointer::AXIS_VERTICAL_SCROLL && value != 0.0 {
+                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
+                            if let Some(hit) = bar.view.hovered() {
+                                if let Some(step) = bar.view.audio_step_for_hit(hit) {
+                                    let delta_pct =
+                                        if value < 0.0 { step as i8 } else { -(step as i8) };
+                                    audio.send(AudioCommand::StepDefaultSinkVolume { delta_pct });
+                                }
+                            }
+                        }
+                    }
+                }
                 ShellEvent::Key { keysym, utf8, pressed } => {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
@@ -986,6 +1022,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if audio.drain_wakeup() {
+            let state = audio.state();
+            for bar in &mut bars {
+                bar.view.set_audio_state(state.clone());
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
                 }
             }
         }
@@ -1040,6 +1095,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(wallpapers);
     drop(ctl_server);
     drop(gpu);
+    drop(audio);
     Ok(())
 }
 
