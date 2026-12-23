@@ -28,7 +28,7 @@ pub use {
     password::{PasswordEvent, PasswordInput},
     polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
-    screenshot_overlay::ScreenshotOverlayView,
+    screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };

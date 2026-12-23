@@ -1119,6 +1119,7 @@ mod tests {
             content_type: "none".to_string(),
             workspace_index: None,
             foreign_toplevel_id: None,
+            rect: None,
         }
     }
 

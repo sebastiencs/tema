@@ -149,6 +149,29 @@ fn window_info(state: &State, window: WindowId) -> Option<proto::Window> {
             .map(|id| workspace_index(state, id))
             .filter(|&index| index > 0),
         foreign_toplevel_id: Some(info.identifier),
+        rect: window_rect(state, window, workspace_id),
+    })
+}
+
+fn window_rect(
+    state: &State,
+    window: WindowId,
+    workspace_id: Option<WorkspaceId>,
+) -> Option<proto::WindowRect> {
+    let root = state.window_root_surface(window)?;
+    let geometry = state.committed_root_geometry(root)?;
+    let r = geometry.content_rect_global();
+    if r.width <= 0 || r.height <= 0 {
+        return None;
+    }
+    let (out_x, out_y) = workspace_id
+        .and_then(|id| first_output_origin(state, id))
+        .unwrap_or((0, 0));
+    Some(proto::WindowRect {
+        x: r.x - out_x,
+        y: r.y - out_y,
+        width: u32::try_from(r.width).ok()?,
+        height: u32::try_from(r.height).ok()?,
     })
 }
 
@@ -276,8 +299,22 @@ fn first_output_name(state: &State, workspace_id: WorkspaceId) -> Option<String>
     group_output_names(state, group).into_iter().next()
 }
 
+fn first_output_origin(state: &State, workspace_id: WorkspaceId) -> Option<(i32, i32)> {
+    let group = state.workspaces.try_get(workspace_id)?.group?;
+    let output_id = group_outputs_sorted(state, group).into_iter().next()?.1;
+    let output = state.outputs.try_get(output_id)?;
+    Some((output.x, output.y))
+}
+
 /// Names of the group's outputs, sorted by name. Empty when the group is gone.
 fn group_output_names(state: &State, group_id: WorkspaceGroupId) -> Vec<String> {
+    group_outputs_sorted(state, group_id)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn group_outputs_sorted(state: &State, group_id: WorkspaceGroupId) -> Vec<(String, OutputId)> {
     let Some(group) = state.workspace_groups.try_get(group_id) else {
         return Vec::new();
     };
@@ -290,7 +327,7 @@ fn group_output_names(state: &State, group_id: WorkspaceGroupId) -> Vec<String> 
         })
         .collect();
     named.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    named.into_iter().map(|(name, _)| name).collect()
+    named
 }
 
 /// 1-based position in the group's workspace list. `0` when the workspace has no group.
@@ -784,5 +821,26 @@ mod tests {
         assert!(listed
             .iter()
             .any(|seat| seat.name == "seat0" && seat.devices.is_empty()));
+    }
+
+    #[test]
+    fn focused_window_reports_output_local_rect_relative_to_output_origin() {
+        let mut fixture = mapped_window("nvim — ~/src", "Alacritty");
+        let root = fixture.state.window_root_surface(fixture.window).unwrap();
+        {
+            let surface = fixture
+                .state
+                .objects
+                .try_ref_object_mut::<WlSurface>(root.object_id())
+                .unwrap();
+            surface.test_map(ObjectId::from(0usize), 0, 0, 640, 480);
+            surface.set_root_position(50, 80);
+        }
+        fixture.state.mark_root_geometry_dirty(root);
+
+        let win = build(&fixture.state)
+            .focused_window
+            .expect("focused window");
+        assert_eq!(win.rect, Some(proto::WindowRect { x: 40, y: 60, width: 640, height: 480 }));
     }
 }

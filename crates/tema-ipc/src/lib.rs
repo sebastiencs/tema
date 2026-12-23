@@ -237,6 +237,18 @@ pub struct Window {
     /// `ext_foreign_toplevel_list_v1` stable identifier for this mapped window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_toplevel_id: Option<String>,
+    /// Output-local logical content rectangle `(x, y, width, height)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<WindowRect>,
+}
+
+/// Output-local logical rectangle of a mapped window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +506,7 @@ mod tests {
             content_type: "none".to_string(),
             workspace_index: None,
             foreign_toplevel_id: None,
+            rect: None,
         }
     }
 
@@ -884,5 +897,23 @@ mod tests {
         let _runtime = EnvRestore::set("XDG_RUNTIME_DIR", None);
         assert_eq!(socket_path(), PathBuf::from("/tmp/tema-0.ipc.sock"));
         assert_eq!(default_socket_path(), PathBuf::from("/tmp/tema-0.ipc.sock"));
+    }
+
+    #[test]
+    fn window_rect_serializes_and_deserializes_cleanly() {
+        let mut win = window();
+        let rect = WindowRect { x: -12, y: 40, width: 1280, height: 720 };
+        win.rect = Some(rect);
+
+        let json = serde_json::to_string(&win).unwrap();
+        assert!(json.contains(r#""rect":{"x":-12,"y":40,"width":1280,"height":720}"#), "{json}");
+        let round_tripped: Window = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.rect, Some(rect));
+
+        let without_rect: Window = serde_json::from_str(
+            r#"{"id":1,"title":"","app_id":"","workspace":null,"output":null,"floating":false,"fullscreen":false}"#,
+        )
+        .unwrap();
+        assert_eq!(without_rect.rect, None);
     }
 }

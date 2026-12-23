@@ -45,8 +45,8 @@ use tema_shell::{
         ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
         PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
         PreviewAction, PreviewCardData, ScreenshotOverlayView, ToastAction, TrayMenuAction,
-        TrayMenuView, WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
-        CC_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        TrayMenuView, WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
+        BENTO_LOGICAL_W, CC_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -543,6 +543,8 @@ struct PendingScreenshot {
     mode: ScreenshotMode,
     output_id: Option<u32>,
     run_at: Instant,
+    delay_secs: u8,
+    target_toplevel_id: Option<String>,
 }
 
 struct ActiveScreenshotCapture {
@@ -568,6 +570,7 @@ struct ScreenshotOverlaySurface {
     captured_w: u32,
     captured_h: u32,
     view: ScreenshotOverlayView,
+    pick_delay_secs: u8,
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
@@ -751,14 +754,18 @@ fn present_screenshot_overlay(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_screenshot_overlay(
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     client: &mut WaylandClient,
     bars: &[BarSurface],
+    tema: &TemaState,
     output_id: Option<u32>,
     captured_rgba: Vec<u8>,
     captured_w: u32,
     captured_h: u32,
+    view: ScreenshotOverlayView,
+    pick_delay_secs: u8,
 ) -> Result<(), String> {
     cleanup_screenshot_overlay(screenshot_overlay, client);
 
@@ -780,10 +787,7 @@ fn open_screenshot_overlay(
         )
         .map_err(|e| format!("create_layer_surface screenshot overlay: {e}"))?;
 
-    let initial_scale_120 = resolved_output_id
-        .and_then(|id| bars.iter().find(|b| b.output_id == id))
-        .map(|b| b.scale_120)
-        .unwrap_or(120);
+    let initial_scale_120 = resolved_output_scale_120(resolved_output_id, None, bars, tema, client);
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
     *screenshot_overlay = Some(ScreenshotOverlaySurface {
@@ -798,7 +802,8 @@ fn open_screenshot_overlay(
         captured_rgba,
         captured_w,
         captured_h,
-        view: ScreenshotOverlayView::new(),
+        view,
+        pick_delay_secs,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
@@ -806,6 +811,128 @@ fn open_screenshot_overlay(
         dirty: false,
     });
     Ok(())
+}
+
+fn resolved_output_name(
+    output_id: Option<u32>,
+    bars: &[BarSurface],
+    client: &WaylandClient,
+) -> Option<String> {
+    let id = output_id?;
+    client
+        .outputs()
+        .iter()
+        .find(|o| o.wl_output_id == id)
+        .and_then(|o| o.name.clone())
+        .or_else(|| {
+            bars.iter()
+                .find(|b| b.output_id == id)
+                .and_then(|b| b.output_name.clone())
+        })
+}
+
+fn resolved_output_scale_120(
+    output_id: Option<u32>,
+    output_name: Option<&str>,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    client: &WaylandClient,
+) -> u32 {
+    if let Some(bar) = output_id.and_then(|id| bars.iter().find(|b| b.output_id == id)) {
+        return bar.scale_120.max(1);
+    }
+    let resolved_name = output_name
+        .map(str::to_owned)
+        .or_else(|| resolved_output_name(output_id, bars, client));
+    resolved_name
+        .as_deref()
+        .and_then(|name| tema.outputs.iter().find(|o| o.name == name))
+        .map(|o| (o.scale * 120.0).round().max(1.0) as u32)
+        .or_else(|| {
+            output_id
+                .and_then(|id| client.outputs().iter().find(|o| o.wl_output_id == id))
+                .map(|o| o.scale.max(1) as u32 * 120)
+        })
+        .unwrap_or(120)
+}
+
+fn collect_window_pick_targets(
+    tema: &TemaState,
+    output_name: Option<&str>,
+    scale: f32,
+) -> Vec<WindowPickTarget> {
+    let active_ws_id = output_name
+        .and_then(|name| tema.outputs.iter().find(|o| o.name == name))
+        .and_then(|o| o.active_workspace.as_deref())
+        .or_else(|| {
+            tema.workspaces
+                .iter()
+                .find(|ws| {
+                    ws.active
+                        && output_name.is_none_or(|name| ws.outputs.iter().any(|on| on == name))
+                })
+                .map(|ws| ws.id.as_str())
+        });
+    let Some(active_ws_id) = active_ws_id else {
+        return Vec::new();
+    };
+    let s = scale.max(0.5);
+    tema.windows
+        .iter()
+        .filter(|w| {
+            w.workspace.as_deref() == Some(active_ws_id)
+                && (output_name.is_none()
+                    || w.output.is_none()
+                    || w.output.as_deref() == output_name)
+        })
+        .filter_map(|w| {
+            let r = w.rect?;
+            if r.width == 0 || r.height == 0 {
+                return None;
+            }
+            let title = if !w.title.is_empty() { w.title.clone() } else { w.app_id.clone() };
+            Some(WindowPickTarget {
+                window_id: w.id,
+                title,
+                foreign_toplevel_id: w.foreign_toplevel_id.clone(),
+                rect: RectF {
+                    x: r.x as f32 * s,
+                    y: r.y as f32 * s,
+                    width: r.width as f32 * s,
+                    height: r.height as f32 * s,
+                },
+                floating: w.floating,
+            })
+        })
+        .collect()
+}
+
+fn capture_window_output_fallback(
+    output_id: Option<u32>,
+    active_screenshot_capture: &mut Option<ActiveScreenshotCapture>,
+    client: &mut WaylandClient,
+) {
+    if client.can_capture_outputs() {
+        if let Some(out_id) = output_id {
+            match client.create_output_capture_session(out_id) {
+                Ok((source_id, session_id)) => {
+                    *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                        mode: ScreenshotMode::Window,
+                        output_id: Some(out_id),
+                        source_id,
+                        session_id,
+                        frame_id: None,
+                        shm_buf: None,
+                    });
+                }
+                Err(err) => log::warn!("fallback output capture failed: {err}"),
+            }
+        } else {
+            log::warn!("cannot capture window screenshot: no Wayland output available");
+        }
+    } else {
+        log::warn!("cannot capture window screenshot: capture protocols unavailable");
+    }
 }
 
 fn start_screenshot_capture(
@@ -852,6 +979,79 @@ fn start_screenshot_capture(
             }
         }
         ScreenshotMode::Window => {
+            if let Some(target_id) = pending.target_toplevel_id.as_deref() {
+                if let Some(handle) = client.toplevel_handle_by_identifier(target_id) {
+                    if client.can_capture_toplevels() {
+                        match client.create_toplevel_capture_session(handle) {
+                            Ok((source_id, session_id)) => {
+                                *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                                    mode: ScreenshotMode::Window,
+                                    output_id,
+                                    source_id,
+                                    session_id,
+                                    frame_id: None,
+                                    shm_buf: None,
+                                });
+                                return;
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "toplevel capture session failed ({err}), falling back to output capture"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    log::warn!(
+                        "selected window `{target_id}` is no longer available, falling back to output capture"
+                    );
+                }
+                capture_window_output_fallback(output_id, active_screenshot_capture, client);
+                return;
+            }
+
+            let output_name = resolved_output_name(output_id, bars, client);
+            let scale_120 = resolved_output_scale_120(
+                output_id,
+                output_name.as_deref(),
+                bars,
+                tema_ipc.state(),
+                client,
+            );
+            let initial_scale = scale_120 as f32 / 120.0;
+            let targets = collect_window_pick_targets(
+                tema_ipc.state(),
+                output_name.as_deref(),
+                initial_scale,
+            );
+            if !targets.is_empty() {
+                match open_screenshot_overlay(
+                    screenshot_overlay,
+                    client,
+                    bars,
+                    tema_ipc.state(),
+                    output_id,
+                    Vec::new(),
+                    0,
+                    0,
+                    ScreenshotOverlayView::new_window_pick(targets),
+                    pending.delay_secs,
+                ) {
+                    Ok(()) => {
+                        if let Some(ov) = screenshot_overlay.as_mut() {
+                            let actual_scale = effective_scale(&ov.ids, ov.scale_120);
+                            if (actual_scale - initial_scale).abs() > 0.001 {
+                                ov.view.rescale_targets(actual_scale / initial_scale);
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        log::warn!("failed to open window pick overlay ({err}), falling back");
+                    }
+                }
+            }
+
             let toplevel_handle = tema_ipc
                 .state()
                 .focused_window
@@ -880,27 +1080,7 @@ fn start_screenshot_capture(
                     }
                 }
             }
-            if client.can_capture_outputs() {
-                if let Some(out_id) = output_id {
-                    match client.create_output_capture_session(out_id) {
-                        Ok((source_id, session_id)) => {
-                            *active_screenshot_capture = Some(ActiveScreenshotCapture {
-                                mode: ScreenshotMode::Window,
-                                output_id: Some(out_id),
-                                source_id,
-                                session_id,
-                                frame_id: None,
-                                shm_buf: None,
-                            });
-                        }
-                        Err(err) => log::warn!("fallback output capture failed: {err}"),
-                    }
-                } else {
-                    log::warn!("cannot capture window screenshot: no Wayland output available");
-                }
-            } else {
-                log::warn!("cannot capture window screenshot: capture protocols unavailable");
-            }
+            capture_window_output_fallback(output_id, active_screenshot_capture, client);
         }
     }
 }
@@ -2497,7 +2677,12 @@ fn collect_preview_cards(
             aspect_ratio: w
                 .foreign_toplevel_id
                 .as_deref()
-                .and_then(|id| aspect_ratios.get(id).copied()),
+                .and_then(|id| aspect_ratios.get(id).copied())
+                .or_else(|| {
+                    w.rect
+                        .filter(|r| r.width > 0 && r.height > 0)
+                        .map(|r| r.width as f32 / r.height as f32)
+                }),
         })
         .collect()
 }
@@ -4648,7 +4833,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
                     {
+                        let old_scale = effective_scale(&ov.ids, ov.scale_120);
                         ov.scale_120 = scale_120;
+                        let new_scale = effective_scale(&ov.ids, ov.scale_120);
+                        if (new_scale - old_scale).abs() > 0.001 {
+                            ov.view.rescale_targets(new_scale / old_scale);
+                        }
                         if let Some((w, h)) = ov.configured {
                             present_screenshot_overlay(
                                 &mut client,
@@ -5340,9 +5530,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         ov.pointer_enter_serial = Some(serial);
                         ov.pointer_pos = Some((x, y));
-                        let shape = wp_cursor_shape_device_v1::SHAPE_CROSSHAIR;
+                        let shape = if ov.view.is_window_pick() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_CROSSHAIR
+                        };
                         client.set_cursor_shape(serial, shape);
                         ov.last_cursor_shape = Some(shape);
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        if ov.view.on_motion((x as f32) * scale, (y as f32) * scale) {
+                            ov.dirty = true;
+                            if !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_screenshot_overlay(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
@@ -5654,7 +5865,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         ov.pointer_pos = Some((x, y));
                         if let Some(serial) = ov.pointer_enter_serial {
-                            let shape = wp_cursor_shape_device_v1::SHAPE_CROSSHAIR;
+                            let shape = if ov.view.is_window_pick() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_CROSSHAIR
+                            };
                             if ov.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 ov.last_cursor_shape = Some(shape);
@@ -5691,7 +5906,55 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if button == wl_pointer::BTN_RIGHT {
                                 cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             } else if button == wl_pointer::BTN_LEFT {
-                                if let Some(ov) = screenshot_overlay.as_mut() {
+                                let is_window_pick = screenshot_overlay
+                                    .as_ref()
+                                    .is_some_and(|ov| ov.view.is_window_pick());
+                                if is_window_pick {
+                                    let picked = screenshot_overlay.as_mut().and_then(|ov| {
+                                        if let Some((x, y)) = ov.pointer_pos {
+                                            let scale = effective_scale(&ov.ids, ov.scale_120);
+                                            ov.view
+                                                .on_motion((x as f32) * scale, (y as f32) * scale);
+                                        }
+                                        ov.view.hovered_window_target().map(|target| {
+                                            (
+                                                target.foreign_toplevel_id.clone(),
+                                                ov.output_id,
+                                                ov.pick_delay_secs,
+                                            )
+                                        })
+                                    });
+                                    if let Some((target_toplevel_id, output_id, delay_secs)) =
+                                        picked
+                                    {
+                                        cleanup_screenshot_overlay(
+                                            &mut screenshot_overlay,
+                                            &mut client,
+                                        );
+                                        let _ = client.flush();
+                                        let click_now = Instant::now();
+                                        if let Some(toplevel_id) = target_toplevel_id {
+                                            let delay = Duration::from_secs(u64::from(delay_secs))
+                                                .max(Duration::from_millis(120));
+                                            pending_screenshot = Some(PendingScreenshot {
+                                                mode: ScreenshotMode::Window,
+                                                output_id,
+                                                run_at: click_now + delay,
+                                                delay_secs,
+                                                target_toplevel_id: Some(toplevel_id),
+                                            });
+                                        } else {
+                                            log::warn!(
+                                                "clicked window has no foreign_toplevel_id; falling back to output capture"
+                                            );
+                                            capture_window_output_fallback(
+                                                output_id,
+                                                &mut active_screenshot_capture,
+                                                &mut client,
+                                            );
+                                        }
+                                    }
+                                } else if let Some(ov) = screenshot_overlay.as_mut() {
                                     if let Some((x, y)) = ov.pointer_pos {
                                         let scale = effective_scale(&ov.ids, ov.scale_120);
                                         ov.view.on_press((x as f32) * scale, (y as f32) * scale);
@@ -5712,7 +5975,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
-                        } else if button == wl_pointer::BTN_LEFT {
+                        } else if button == wl_pointer::BTN_LEFT
+                            && screenshot_overlay
+                                .as_ref()
+                                .is_some_and(|ov| !ov.view.is_window_pick())
+                        {
                             let selection = screenshot_overlay
                                 .as_mut()
                                 .and_then(|ov| ov.view.on_release());
@@ -5734,6 +6001,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     let captured_h = ov.captured_h;
                                     cleanup_screenshot_overlay_surface(&mut ov, &mut client);
                                     drop(ov);
+                                    let _ = client.flush();
                                     match screenshot::save_and_copy_screenshot(
                                         &captured_rgba,
                                         captured_w,
@@ -6114,13 +6382,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     click_now,
                                                 )?;
-                                                let delay =
+                                                let delay = if mode == ScreenshotMode::Window {
+                                                    Duration::from_millis(220)
+                                                } else {
                                                     Duration::from_secs(u64::from(delay_secs))
-                                                        .max(Duration::from_millis(220));
+                                                        .max(Duration::from_millis(220))
+                                                };
                                                 pending_screenshot = Some(PendingScreenshot {
                                                     mode,
                                                     output_id,
                                                     run_at: click_now + delay,
+                                                    delay_secs,
+                                                    target_toplevel_id: None,
                                                 });
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
@@ -6998,10 +7271,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut screenshot_overlay,
                                         &mut client,
                                         &bars,
+                                        tema_ipc.state(),
                                         cap.output_id,
                                         rgba,
                                         w,
                                         h,
+                                        ScreenshotOverlayView::new(),
+                                        0,
                                     )?;
                                 }
                             }
@@ -7523,16 +7799,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let output_id = focused_output_id
                         .or_else(|| bars.first().map(|b| b.output_id))
                         .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
-                    let base_delay = Duration::from_secs(u64::from(delay_secs));
-                    let effective_delay = if had_open_popup {
-                        base_delay.max(Duration::from_millis(220))
+                    let effective_delay = if mode == ScreenshotMode::Window {
+                        if had_open_popup {
+                            Duration::from_millis(220)
+                        } else {
+                            Duration::ZERO
+                        }
                     } else {
-                        base_delay
+                        let base_delay = Duration::from_secs(u64::from(delay_secs));
+                        if had_open_popup {
+                            base_delay.max(Duration::from_millis(220))
+                        } else {
+                            base_delay
+                        }
                     };
                     pending_screenshot = Some(PendingScreenshot {
                         mode,
                         output_id,
                         run_at: ctl_now + effective_delay,
+                        delay_secs,
+                        target_toplevel_id: None,
                     });
                 }
                 CtlRequest::Quit => {
@@ -7738,6 +8024,7 @@ mod tests {
             content_type: "none".to_string(),
             workspace_index: ws,
             foreign_toplevel_id: Some(format!("tl-{id}")),
+            rect: None,
         };
 
         let state = TemaState {
@@ -7765,6 +8052,113 @@ mod tests {
 
         let unnamed_bar_cards = collect_preview_cards(&state, None, 2, &aspect_ratios);
         assert_eq!(unnamed_bar_cards.len(), 3);
+
+        let mut rect_state = state;
+        rect_state.windows[2].rect =
+            Some(tema_ipc::WindowRect { x: 10, y: 20, width: 800, height: 400 });
+        let cards_with_rect = collect_preview_cards(&rect_state, Some("DP-1"), 2, &aspect_ratios);
+        assert_eq!(cards_with_rect[1].aspect_ratio, Some(2.0));
+    }
+
+    #[test]
+    fn collect_window_pick_targets_filters_active_workspace_and_scales_rects() {
+        use tema_ipc::{Output, Window, WindowRect, Workspace};
+
+        let make_win = |id: u64,
+                        title: &str,
+                        ws: &str,
+                        output: Option<&str>,
+                        floating: bool,
+                        rect: Option<WindowRect>| Window {
+            id,
+            title: title.to_string(),
+            app_id: format!("app-{id}"),
+            workspace: Some(ws.to_string()),
+            output: output.map(str::to_string),
+            floating,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: Some(1),
+            foreign_toplevel_id: Some(format!("tl-{id}")),
+            rect,
+        };
+
+        let state = TemaState {
+            outputs: vec![Output {
+                name: "DP-1".to_string(),
+                make: String::new(),
+                model: String::new(),
+                description: String::new(),
+                enabled: true,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 60_000,
+                scale: 1.5,
+                active_workspace: Some("ws-1".to_string()),
+                powered: true,
+            }],
+            workspaces: vec![Workspace {
+                id: "ws-1".to_string(),
+                name: "1".to_string(),
+                index: 1,
+                coordinates: vec![1],
+                outputs: vec!["DP-1".to_string()],
+                active: true,
+                focused: true,
+                windows: 2,
+            }],
+            windows: vec![
+                make_win(
+                    1,
+                    "Editor",
+                    "ws-1",
+                    Some("DP-1"),
+                    false,
+                    Some(WindowRect { x: 10, y: 20, width: 1000, height: 800 }),
+                ),
+                make_win(
+                    2,
+                    "",
+                    "ws-1",
+                    Some("DP-1"),
+                    true,
+                    Some(WindowRect { x: 100, y: 120, width: 400, height: 300 }),
+                ),
+                make_win(
+                    3,
+                    "Other WS",
+                    "ws-2",
+                    Some("DP-1"),
+                    false,
+                    Some(WindowRect { x: 0, y: 0, width: 500, height: 500 }),
+                ),
+                make_win(4, "No Rect", "ws-1", Some("DP-1"), false, None),
+            ],
+            ..Default::default()
+        };
+
+        let targets = collect_window_pick_targets(&state, Some("DP-1"), 1.5);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].window_id, 1);
+        assert_eq!(targets[0].title, "Editor");
+        assert!(!targets[0].floating);
+        assert_eq!(targets[0].rect.x, 15.0);
+        assert_eq!(targets[0].rect.y, 30.0);
+        assert_eq!(targets[0].rect.width, 1500.0);
+        assert_eq!(targets[0].rect.height, 1200.0);
+
+        assert_eq!(targets[1].window_id, 2);
+        assert_eq!(targets[1].title, "app-2");
+        assert!(targets[1].floating);
+        assert_eq!(targets[1].rect.x, 150.0);
+        assert_eq!(targets[1].rect.y, 180.0);
     }
 
     #[test]
