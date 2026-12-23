@@ -4200,6 +4200,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         let sort = match action {
                                             MonitorAction::SortCpu => ProcessSort::Cpu,
                                             MonitorAction::SortRam => ProcessSort::Memory,
+                                            MonitorAction::TogglePin => continue,
                                         };
                                         let now = Instant::now();
                                         collector.set_process_sort(sort);

@@ -1,19 +1,31 @@
+use std::time::{Duration, Instant};
+
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
     LengthPercentage, Size, Style,
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
-    telemetry::{format_rate_bps, format_uptime, GpuMetrics, ProcessSort, TelemetrySnapshot},
-    ui::layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    telemetry::{
+        format_bytes_mb_gb, format_rate_bps, format_uptime, GpuMetrics, ProcessEntry, ProcessSort,
+        TelemetrySnapshot,
+    },
+    ui::{
+        anim::MotionFloat,
+        layout::{
+            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
+        },
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonitorAction {
     SortCpu,
     SortRam,
+    TogglePin,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,14 +39,20 @@ pub const BENTO_LOGICAL_H: u32 = 440;
 
 const HIT_SORT_CPU: HitId = HitId(1);
 const HIT_SORT_RAM: HitId = HitId(2);
+const HIT_PIN: HitId = HitId(3);
 const HIT_SPARKLINE_CPU: HitId = HitId(u64::MAX - 1);
 const HIT_SPARKLINE_RAM: HitId = HitId(u64::MAX - 2);
 
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const MAX_CORE_BARS: usize = 32;
 const MAX_PROCESS_ROWS: usize = 6;
 
 /// Bento Telemetry Dashboard view laid out with `taffy` and rendered with GLES3 sparklines.
 pub struct BentoMonitorView {
+    opened: bool,
+    open_anim: MotionFloat,
+    pinned: bool,
     last_layout: LayoutOutput,
     sparkline_rects: Vec<(RectF, SparklineKind)>,
 }
@@ -49,9 +67,60 @@ impl BentoMonitorView {
     /// Create an empty [`BentoMonitorView`].
     pub fn new() -> Self {
         Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            pinned: false,
             last_layout: LayoutOutput::default(),
             sparkline_rects: Vec::new(),
         }
+    }
+
+    /// Set whether the System Monitor is pinned open.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    /// Whether the System Monitor is currently pinned open.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Begin or reverse the open/close transition using `style` at `now`.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance active open/close animations to `now`, returning `true` if progress changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether an open/close animation is currently running.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current clamped open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether a close transition has settled completely at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
     }
 
     /// Build the Bento Telemetry Dashboard layout for `(phys_w, phys_h)` at `scale`.
@@ -68,11 +137,13 @@ impl BentoMonitorView {
     ) {
         let theme = &config.theme;
         let s = scale.max(0.5);
+        let w = phys_w.max(1.0);
+        let h = phys_h.max(1.0);
         let pad = 14.0 * s;
         let gap = 8.0 * s;
         let border_w = (1.0 * s).max(1.0);
 
-        let header = build_header(theme, snap, s);
+        let header = build_header(theme, snap, self.pinned, s, border_w);
         let kpi_row = build_kpi_row(theme, snap, s, border_w);
         let sparklines_row = build_sparklines_row(theme, snap, s, border_w);
         let cores_strip = build_cores_strip(theme, snap, s, border_w);
@@ -84,10 +155,7 @@ impl BentoMonitorView {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 box_sizing: BoxSizing::BorderBox,
-                size: Size {
-                    width: Dimension::length(phys_w.max(1.0)),
-                    height: Dimension::length(phys_h.max(1.0)),
-                },
+                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
                 padding: uniform_padding(pad),
                 border: uniform_padding(border_w),
                 gap: Size {
@@ -113,7 +181,24 @@ impl BentoMonitorView {
             ]),
         };
 
-        self.last_layout = compute_layout(&root, phys_w.max(1.0), phys_h.max(1.0), text);
+        self.last_layout = compute_layout(&root, w, h, text);
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let scale_factor = 0.95 + 0.05 * p;
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                scale_factor,
+                p.clamp(0.0, 1.0),
+            );
+        }
         self.sparkline_rects.clear();
         self.last_layout.hit_rects.retain(|hr| {
             if hr.id == HIT_SPARKLINE_CPU {
@@ -144,25 +229,20 @@ impl BentoMonitorView {
         self.layout(config, snap, sort, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
 
+        let opacity = self.open_progress();
         for &(rect, kind) in &self.sparkline_rects {
-            match kind {
-                SparklineKind::Cpu => renderer.draw_sparkline(
-                    rect,
-                    &snap.cpu_history,
-                    100.0,
-                    config.theme.highlight,
-                    with_alpha(config.theme.highlight, 110),
-                    with_alpha(config.theme.highlight, 10),
-                ),
-                SparklineKind::Ram => renderer.draw_sparkline(
-                    rect,
-                    &snap.ram_history,
-                    100.0,
-                    config.theme.success,
-                    with_alpha(config.theme.success, 110),
-                    with_alpha(config.theme.success, 10),
-                ),
-            }
+            let (samples, base) = match kind {
+                SparklineKind::Cpu => (&snap.cpu_history, config.theme.highlight),
+                SparklineKind::Ram => (&snap.ram_history, config.theme.success),
+            };
+            renderer.draw_sparkline(
+                rect,
+                samples,
+                100.0,
+                fade_rgba(base, opacity),
+                fade_rgba(with_alpha(base, 0x90), opacity),
+                fade_rgba(with_alpha(base, 0x10), opacity),
+            );
         }
     }
 
@@ -171,6 +251,7 @@ impl BentoMonitorView {
         match self.last_layout.hit_test(phys_x, phys_y) {
             Some(HIT_SORT_CPU) => Some(MonitorAction::SortCpu),
             Some(HIT_SORT_RAM) => Some(MonitorAction::SortRam),
+            Some(HIT_PIN) => Some(MonitorAction::TogglePin),
             _ => None,
         }
     }
@@ -247,13 +328,65 @@ fn load_color(theme: &ThemeConfig, pct: f32) -> Rgba {
     }
 }
 
-fn build_header(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32) -> UiNode {
+fn build_pin_button(theme: &ThemeConfig, pinned: bool, s: f32, border_w: f32) -> UiNode {
+    let label = if pinned { "Pinned" } else { "Pin" };
+    let fill = if pinned { with_alpha(theme.highlight, 45) } else { theme.surface };
+    let border = if pinned { theme.highlight } else { theme.accent };
+    let text_color = if pinned { theme.highlight } else { theme.secondary_text };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(8.0 * s),
+                right: LengthPercentage::length(8.0 * s),
+                top: LengthPercentage::length(2.0 * s),
+                bottom: LengthPercentage::length(2.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 999.0 * s, border_w, border)),
+        hit_id: Some(HIT_PIN),
+        content: UiContent::Container(vec![text_node(label, theme, 10.0 * s, pinned, text_color)]),
+    }
+}
+
+fn build_header(
+    theme: &ThemeConfig,
+    snap: &TelemetrySnapshot,
+    pinned: bool,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
     let meta = format!(
         "load {:.2} {:.2}  ·  up {}",
         snap.load_avg[0],
         snap.load_avg[1],
         format_uptime(snap.uptime_secs)
     );
+    let right_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(meta, theme, 10.5 * s, false, theme.secondary_text),
+            build_pin_button(theme, pinned, s, border_w),
+        ]),
+    };
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -266,7 +399,7 @@ fn build_header(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32) -> UiNode
         hit_id: None,
         content: UiContent::Container(vec![
             text_node("System Monitor", theme, 14.0 * s, true, theme.text),
-            text_node(meta, theme, 10.5 * s, false, theme.secondary_text),
+            right_group,
         ]),
     }
 }
@@ -274,11 +407,35 @@ fn build_header(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32) -> UiNode
 fn build_kpi_card(
     theme: &ThemeConfig,
     title: &str,
+    subtitle: Option<String>,
     value: String,
     value_color: Rgba,
     s: f32,
     border_w: f32,
 ) -> UiNode {
+    let top_row = match subtitle {
+        Some(sub) => UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                gap: Size {
+                    width: LengthPercentage::length(4.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(title, theme, 10.0 * s, false, theme.muted),
+                text_node(sub, theme, 9.0 * s, false, theme.secondary_text),
+            ]),
+        },
+        None => text_node(title, theme, 10.0 * s, false, theme.muted),
+    };
+
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -307,7 +464,7 @@ fn build_kpi_card(
         )),
         hit_id: None,
         content: UiContent::Container(vec![
-            text_node(title, theme, 10.0 * s, false, theme.muted),
+            top_row,
             text_node(value, theme, 15.0 * s, true, value_color),
         ]),
     }
@@ -331,6 +488,9 @@ fn build_kpi_row(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_w
         })
         .unwrap_or(theme.muted);
     let net_str = format_rate_bps(snap.net_rx_bps.saturating_add(snap.net_tx_bps));
+    let cpu_model = snap.cpu_model.trim();
+    let cpu_sub =
+        (!cpu_model.is_empty() && cpu_model != "CPU").then(|| truncate_name(cpu_model, 12));
 
     UiNode {
         style: Style {
@@ -348,14 +508,23 @@ fn build_kpi_row(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_w
             build_kpi_card(
                 theme,
                 "CPU",
+                cpu_sub,
                 format!("{:.0}%", snap.cpu_pct),
                 load_color(theme, snap.cpu_pct),
                 s,
                 border_w,
             ),
-            build_kpi_card(theme, "RAM", format!("{:.0}%", snap.ram_pct), theme.text, s, border_w),
-            build_kpi_card(theme, "TEMP", temp_str, temp_color, s, border_w),
-            build_kpi_card(theme, "NET", net_str, theme.text, s, border_w),
+            build_kpi_card(
+                theme,
+                "RAM",
+                None,
+                format!("{:.0}%", snap.ram_pct),
+                theme.text,
+                s,
+                border_w,
+            ),
+            build_kpi_card(theme, "TEMP", None, temp_str, temp_color, s, border_w),
+            build_kpi_card(theme, "NET", None, net_str, theme.text, s, border_w),
         ]),
     }
 }
@@ -716,6 +885,33 @@ fn truncate_name(name: &str, max_chars: usize) -> String {
     }
 }
 
+fn process_bar_ratio(
+    proc: &ProcessEntry,
+    sort: ProcessSort,
+    max_cpu: f32,
+    max_rss: u64,
+    max_mem: f32,
+) -> f32 {
+    match sort {
+        ProcessSort::Cpu => {
+            if max_cpu > 0.0 && proc.cpu_pct.is_finite() {
+                (proc.cpu_pct / max_cpu).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        ProcessSort::Memory => {
+            if max_rss > 0 {
+                (proc.rss_bytes as f32 / max_rss as f32).clamp(0.0, 1.0)
+            } else if max_mem > 0.0 && proc.mem_pct.is_finite() {
+                (proc.mem_pct / max_mem).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 fn build_processes_panel(
     theme: &ThemeConfig,
     snap: &TelemetrySnapshot,
@@ -761,23 +957,92 @@ fn build_processes_panel(
     let mut children = Vec::with_capacity(1 + MAX_PROCESS_ROWS);
     children.push(header);
 
-    if snap.top_processes.is_empty() {
+    let visible: Vec<&ProcessEntry> = snap.top_processes.iter().take(MAX_PROCESS_ROWS).collect();
+    if visible.is_empty() {
         children.push(text_node("No process samples yet", theme, 10.5 * s, false, theme.muted));
     } else {
-        for proc in snap.top_processes.iter().take(MAX_PROCESS_ROWS) {
-            let label = format!("{:>6}  {}", proc.pid, truncate_name(&proc.name, 26));
-            let cpu_color =
-                if sort == ProcessSort::Cpu { theme.highlight } else { theme.secondary_text };
-            let ram_color =
-                if sort == ProcessSort::Memory { theme.success } else { theme.secondary_text };
+        let max_cpu = visible.iter().map(|p| p.cpu_pct).fold(0.0_f32, f32::max);
+        let max_rss = visible.iter().map(|p| p.rss_bytes).max().unwrap_or(0);
+        let max_mem = visible.iter().map(|p| p.mem_pct).fold(0.0_f32, f32::max);
+        let bar_color = if sort == ProcessSort::Cpu { theme.highlight } else { theme.success };
+        let cpu_color =
+            if sort == ProcessSort::Cpu { theme.highlight } else { theme.secondary_text };
+        let ram_color =
+            if sort == ProcessSort::Memory { theme.success } else { theme.secondary_text };
+
+        for proc in visible {
+            let name_node = UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::length(138.0 * s),
+                        height: Dimension::auto(),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Text(TextSpec {
+                    text: truncate_name(&proc.name, 18),
+                    font_family: theme.font.clone(),
+                    font_size_px: 10.5 * s,
+                    bold: false,
+                    color: theme.text,
+                }),
+            };
+
+            let ratio = process_bar_ratio(proc, sort, max_cpu, max_rss, max_mem);
+            let bar_fill = if ratio > 0.0 {
+                vec![UiNode {
+                    style: Style {
+                        size: Size {
+                            width: Dimension::percent(ratio.max(0.03)),
+                            height: Dimension::percent(1.0),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(rounded_style(
+                        bar_color,
+                        999.0 * s,
+                        0.0,
+                        Rgba::new(0, 0, 0, 0),
+                    )),
+                    hit_id: None,
+                    content: UiContent::Container(Vec::new()),
+                }]
+            } else {
+                Vec::new()
+            };
+
+            let usage_bar = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::auto(), height: Dimension::length(6.0 * s) },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    with_alpha(theme.background, 180),
+                    999.0 * s,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(bar_fill),
+            };
 
             let metrics = UiNode {
                 style: Style {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::FLEX_END,
+                    flex_shrink: 0.0,
                     gap: Size {
-                        width: LengthPercentage::length(12.0 * s),
+                        width: LengthPercentage::length(10.0 * s),
                         height: LengthPercentage::ZERO,
                     },
                     ..Default::default()
@@ -785,8 +1050,14 @@ fn build_processes_panel(
                 background: UiBackground::None,
                 hit_id: None,
                 content: UiContent::Container(vec![
-                    text_node(format!("{:5.1}%", proc.cpu_pct), theme, 10.5 * s, false, cpu_color),
-                    text_node(format!("{:5.1}%", proc.mem_pct), theme, 10.5 * s, false, ram_color),
+                    text_node(format!("{:4.1}%", proc.cpu_pct), theme, 10.0 * s, false, cpu_color),
+                    text_node(
+                        format!("{:>6}", format_bytes_mb_gb(proc.rss_bytes)),
+                        theme,
+                        10.0 * s,
+                        false,
+                        ram_color,
+                    ),
                 ]),
             };
 
@@ -794,16 +1065,16 @@ fn build_processes_panel(
                 style: Style {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SPACE_BETWEEN,
                     align_items: AlignItems::CENTER,
+                    gap: Size {
+                        width: LengthPercentage::length(10.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
                     ..Default::default()
                 },
                 background: UiBackground::None,
                 hit_id: None,
-                content: UiContent::Container(vec![
-                    text_node(label, theme, 10.5 * s, false, theme.text),
-                    metrics,
-                ]),
+                content: UiContent::Container(vec![name_node, usage_bar, metrics]),
             };
             children.push(row);
         }
@@ -931,8 +1202,12 @@ mod tests {
             None
         );
 
-        // Only CPU and RAM sort buttons remain as hit-testable rects.
-        assert_eq!(hit_rects.len(), 2);
+        // CPU, RAM sort buttons and Pin pill remain as hit-testable rects.
+        assert_eq!(hit_rects.len(), 3);
+        let pin_btn = hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_PIN)
+            .expect("Pin rect");
         let cpu_btn = hit_rects
             .iter()
             .find(|hr| hr.id == HIT_SORT_CPU)
@@ -941,6 +1216,13 @@ mod tests {
             .iter()
             .find(|hr| hr.id == HIT_SORT_RAM)
             .expect("RAM sort rect");
+        assert_eq!(
+            view.hit_test(
+                pin_btn.rect.x + pin_btn.rect.width * 0.5,
+                pin_btn.rect.y + pin_btn.rect.height * 0.5
+            ),
+            Some(MonitorAction::TogglePin)
+        );
         assert_eq!(
             view.hit_test(
                 cpu_btn.rect.x + cpu_btn.rect.width * 0.5,
@@ -974,5 +1256,207 @@ mod tests {
                 assert!(rect.y + rect.height <= phys_h + 0.5);
             }
         }
+    }
+
+    #[test]
+    fn bento_monitor_pin_button_cpu_gpu_labels_and_process_bars() {
+        let config = ShellConfig::default();
+        let mut snap = sample_snapshot();
+        snap.top_processes = (0..6)
+            .map(|i| ProcessEntry {
+                pid: 1000 + i,
+                name: format!("worker-proc-{i}"),
+                cpu_pct: 40.0 - i as f32 * 5.0,
+                mem_pct: 12.0 - i as f32 * 1.5,
+                rss_bytes: (1024 - i as u64 * 128) * 1024 * 1024,
+            })
+            .collect();
+        snap.gpu = Some(GpuMetrics {
+            name: "Apple M4 GPU".to_string(),
+            busy_pct: None,
+            temp_c: None,
+            vram_used_mb: None,
+            vram_total_mb: None,
+        });
+
+        let mut text = TextEngine::new();
+        let mut view = BentoMonitorView::new();
+        assert!(!view.is_pinned());
+
+        let phys_w = BENTO_LOGICAL_W as f32;
+        let phys_h = BENTO_LOGICAL_H as f32;
+        view.layout(&config, &snap, ProcessSort::Memory, phys_w, phys_h, 1.0, &mut text);
+
+        // Pin pill starts unpinned with accent border.
+        let pin_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_PIN)
+            .expect("pin rect")
+            .rect;
+        let unpinned_style = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if (rect.x - pin_rect.x).abs() < 0.5 && (rect.y - pin_rect.y).abs() < 0.5 =>
+                {
+                    Some(*style)
+                }
+                _ => None,
+            })
+            .expect("pin rect draw op");
+        assert_eq!(unpinned_style.border_color, config.theme.accent);
+
+        // Setting pinned highlights the Pin pill border and text.
+        view.set_pinned(true);
+        assert!(view.is_pinned());
+        view.layout(&config, &snap, ProcessSort::Memory, phys_w, phys_h, 1.0, &mut text);
+        let pin_rect_after = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_PIN)
+            .expect("pin rect after")
+            .rect;
+        let pinned_style = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if (rect.x - pin_rect_after.x).abs() < 0.5
+                        && (rect.y - pin_rect_after.y).abs() < 0.5 =>
+                {
+                    Some(*style)
+                }
+                _ => None,
+            })
+            .expect("pinned draw op");
+        assert_eq!(pinned_style.border_color, config.theme.highlight);
+        assert_eq!(
+            view.hit_test(
+                pin_rect_after.x + pin_rect_after.width * 0.5,
+                pin_rect_after.y + pin_rect_after.height * 0.5
+            ),
+            Some(MonitorAction::TogglePin)
+        );
+
+        // All 6 process rows + headers stay inside BENTO_LOGICAL_H.
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, .. } = op {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0, "negative rect: {rect:?}");
+                assert!(rect.x + rect.width <= phys_w + 0.5, "width overflow: {rect:?}");
+                assert!(rect.y + rect.height <= phys_h + 0.5, "height overflow: {rect:?}");
+            }
+        }
+
+        // GPU summary preserves gpu.name when busy_pct is None.
+        assert_eq!(format_gpu_summary(snap.gpu.as_ref().unwrap()), "GPU Apple M4 GPU");
+
+        // Process bar ratio normalizes to max visible CPU/RAM.
+        assert!(
+            (process_bar_ratio(&snap.top_processes[0], ProcessSort::Cpu, 40.0, 1024, 12.0) - 1.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (process_bar_ratio(&snap.top_processes[2], ProcessSort::Cpu, 40.0, 1024, 12.0) - 0.75)
+                .abs()
+                < 1e-4
+        );
+        let max_rss = snap.top_processes[0].rss_bytes;
+        assert!(
+            (process_bar_ratio(&snap.top_processes[0], ProcessSort::Memory, 40.0, max_rss, 12.0)
+                - 1.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (process_bar_ratio(&snap.top_processes[4], ProcessSort::Memory, 40.0, max_rss, 12.0)
+                - 0.5)
+                .abs()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn bento_monitor_motion_float_open_close_transforms_sparklines_and_settles() {
+        let mut config = ShellConfig::default();
+        let snap = sample_snapshot();
+        let mut text = TextEngine::new();
+        let mut view = BentoMonitorView::new();
+        let phys_w = BENTO_LOGICAL_W as f32;
+        let phys_h = BENTO_LOGICAL_H as f32;
+
+        // Default constructed view starts settled at full opacity so standalone layout works.
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+        let settled_cpu_spark = view.sparkline_rects()[0].0;
+
+        // Open animation in Smooth mode starts at 0.0 and transforms sparkline_rects + opacity.
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        config.bar.position = BarPosition::Bottom;
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+        let bottom_start_spark = view.sparkline_rects()[0].0;
+        assert!(bottom_start_spark.width < settled_cpu_spark.width);
+        assert!(bottom_start_spark.y > settled_cpu_spark.y);
+        match &view.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => assert_eq!(style.fill.a, 0),
+            other => panic!("expected root RoundedRect, got {other:?}"),
+        }
+
+        // Top bar slides from negative Y instead of positive Y.
+        config.bar.position = BarPosition::Top;
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+        let top_start_spark = view.sparkline_rects()[0].0;
+        assert!(top_start_spark.y < bottom_start_spark.y);
+
+        // Settle open transition after 180ms.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.open_progress() > 0.0 && view.open_progress() < 1.0);
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        // Close transition settles after 130ms and marks is_fully_closed().
+        let t1 = t0 + Duration::from_millis(250);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+        assert!(view.step_animations(t1 + Duration::from_millis(65)));
+        assert!(view.open_progress() > 0.0 && view.open_progress() < 1.0);
+
+        // Mid-close reversal back to open.
+        view.set_open(true, AnimationStyle::Smooth, t1 + Duration::from_millis(65));
+        assert!(view.has_active_animations());
+        assert!(view.step_animations(t1 + Duration::from_millis(245)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.is_fully_closed());
+
+        // Full close in Spring mode also converges to is_fully_closed().
+        let mut now = t1 + Duration::from_millis(300);
+        view.set_open(false, AnimationStyle::Spring, now);
+        assert!(view.has_active_animations());
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(view.is_fully_closed());
+        assert_eq!(view.open_progress(), 0.0);
     }
 }

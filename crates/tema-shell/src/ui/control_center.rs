@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -8,14 +11,17 @@ use taffy::{
 use crate::{
     audio::{AudioDevice, AudioState},
     bluetooth::{BluetoothDevice, BluetoothState},
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
     dbus::DbusSnapshot,
     ipc::TemaState,
     network::WifiState,
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     system::PowerAction,
-    ui::layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    ui::{
+        anim::MotionFloat,
+        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    },
 };
 
 pub const CC_LOGICAL_W: u32 = 400;
@@ -25,6 +31,8 @@ const HIT_VOLUME_SLIDER: HitId = HitId(1);
 const HIT_BRIGHTNESS_SLIDER: HitId = HitId(2);
 const FIRST_BUTTON_HIT_ID: u64 = 10;
 
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const MAX_AUDIO_DEVICES: usize = 3;
 const MAX_WIFI_APS: usize = 3;
 const MAX_BT_DEVICES: usize = 3;
@@ -54,6 +62,8 @@ pub enum ControlCenterAction {
 
 /// Control Center overlay view laid out with `taffy` and painted via [`GlesRenderer`].
 pub struct ControlCenterView {
+    opened: bool,
+    open_anim: MotionFloat,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, ControlCenterAction>,
     volume_track_rect: Option<RectF>,
@@ -70,11 +80,51 @@ impl ControlCenterView {
     /// Create an empty [`ControlCenterView`].
     pub fn new() -> Self {
         Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             volume_track_rect: None,
             brightness_track_rect: None,
         }
+    }
+
+    /// Begin or reverse the open/close transition using `style` at `now`.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance active open/close animations to `now`, returning `true` if progress changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether an open/close animation is currently running.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current clamped open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether a close transition has settled completely at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
     }
 
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale` and extract slider tracks.
@@ -186,6 +236,23 @@ impl ControlCenterView {
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let scale_factor = 0.95 + 0.05 * p;
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                scale_factor,
+                p.clamp(0.0, 1.0),
+            );
+        }
 
         for hr in &self.last_layout.hit_rects {
             if hr.id == HIT_VOLUME_SLIDER {
@@ -1638,5 +1705,98 @@ mod tests {
                 | ControlCenterAction::ToggleBluetooth(_)
                 | ControlCenterAction::ToggleBtDiscovery
         )));
+    }
+
+    #[test]
+    fn control_center_motion_float_open_close_transforms_sliders_and_settles() {
+        let mut config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = CC_LOGICAL_H as f32;
+
+        // Default constructed view renders settled at 1.0.
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let settled_vol = view.volume_track_rect().expect("settled vol rect");
+        let settled_bri = view.brightness_track_rect().expect("settled bri rect");
+
+        // Smooth open animation starts at 0.0 and scales/slides/fades slider rects.
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+
+        config.bar.position = BarPosition::Bottom;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let bottom_vol = view.volume_track_rect().expect("bottom vol rect");
+        let bottom_bri = view.brightness_track_rect().expect("bottom bri rect");
+        assert!(bottom_vol.width < settled_vol.width);
+        assert!(bottom_bri.width < settled_bri.width);
+        assert!(bottom_vol.y > settled_vol.y);
+        assert_eq!(
+            view.hit_test(
+                bottom_vol.x + bottom_vol.width * 0.5,
+                bottom_vol.y + bottom_vol.height * 0.5
+            ),
+            Some(ControlCenterAction::SetVolumePct(50))
+        );
+        match &view.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => assert_eq!(style.fill.a, 0),
+            other => panic!("expected root RoundedRect, got {other:?}"),
+        }
+
+        // Top bar slides from negative Y.
+        config.bar.position = BarPosition::Top;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let top_vol = view.volume_track_rect().expect("top vol rect");
+        assert!(top_vol.y < bottom_vol.y);
+
+        // Settle open, then close completely.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.open_progress() > 0.0 && view.open_progress() < 1.0);
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+
+        let t1 = t0 + Duration::from_millis(250);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+        assert!(view.step_animations(t1 + Duration::from_millis(130)));
+        assert!(view.is_fully_closed());
+
+        // Spring open + overshoot + close cycle.
+        let mut now = t1 + Duration::from_millis(200);
+        view.set_open(true, AnimationStyle::Spring, now);
+        let mut saw_active = false;
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            if view.step_animations(now) {
+                saw_active = true;
+            }
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(saw_active);
+        assert!(!view.has_active_animations());
+        assert_eq!(view.open_progress(), 1.0);
+
+        view.set_open(false, AnimationStyle::Spring, now);
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(view.is_fully_closed());
     }
 }
