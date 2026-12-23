@@ -8,6 +8,7 @@ pub mod notifications;
 pub mod password;
 pub mod polkit_modal;
 pub mod preview;
+pub mod tray_menu;
 pub mod wallpaper;
 
 pub use {
@@ -24,5 +25,6 @@ pub use {
     password::{PasswordEvent, PasswordInput},
     polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
+    tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };
