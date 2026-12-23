@@ -24,16 +24,16 @@ const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const GLIDE_DURATION: Duration = Duration::from_millis(160);
 const MAX_PREVIEW_CARDS: usize = 5;
-const THUMB_HEIGHT_LOGICAL: u32 = 156;
-const MIN_THUMB_WIDTH_LOGICAL: u32 = 112;
-const MAX_THUMB_WIDTH_LOGICAL: u32 = 280;
-const DEFAULT_THUMB_WIDTH_LOGICAL: u32 = 210;
-const OUTER_PAD_LOGICAL: u32 = 12;
+const THUMB_HEIGHT_LOGICAL: u32 = 200;
+const MIN_THUMB_WIDTH_LOGICAL: u32 = 136;
+const MAX_THUMB_WIDTH_LOGICAL: u32 = 340;
+const DEFAULT_THUMB_WIDTH_LOGICAL: u32 = 250;
+const OUTER_PAD_LOGICAL: u32 = 14;
 const HEADER_HEIGHT_LOGICAL: u32 = 18;
 const HEADER_GAP_LOGICAL: u32 = 8;
-const CARD_GAP_LOGICAL: u32 = 10;
-const CARD_PAD_LOGICAL: u32 = 8;
-const CARD_META_HEIGHT_LOGICAL: u32 = 38;
+const CARD_GAP_LOGICAL: u32 = 14;
+const CARD_PAD_LOGICAL: u32 = 0;
+const CARD_META_HEIGHT_LOGICAL: u32 = 26;
 const THUMB_SENTINEL_BASE: u64 = u64::MAX - 100;
 
 /// Metadata for a single window card rendered inside [`WorkspacePreviewView`].
@@ -231,7 +231,6 @@ impl WorkspacePreviewView {
                     hit_id,
                     sentinel_id,
                     s,
-                    border_w,
                 ));
             }
             UiNode {
@@ -342,22 +341,26 @@ impl WorkspacePreviewView {
         let raw_p = self.open_anim.value();
         let anim_scale = (0.95 + 0.05 * raw_p).max(0.0);
         let s = scale.max(0.5);
-        let thumb_radius = 8.0 * s * anim_scale;
-        let thumb_border_w = (1.0 * s).max(1.0) * anim_scale;
+        let thumb_radius = 10.0 * s * anim_scale;
+        let thumb_border_w = (1.5 * s).max(1.5) * anim_scale;
         let open_p = self.open_progress();
         let tint = fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), open_p);
         if tint.a == 0 {
             return;
         }
-        let thumb_border_color = fade_rgba(config.theme.accent, open_p);
+        let default_border_color = fade_rgba(config.theme.accent, open_p);
+        let focused_border_color = fade_rgba(config.theme.highlight, open_p);
 
-        for (rect, toplevel_id) in &self.thumb_rects {
+        for (idx, (rect, toplevel_id)) in self.thumb_rects.iter().enumerate() {
             let Some(id) = toplevel_id.as_deref() else {
                 continue;
             };
             let Some(tex) = textures.get(id) else {
                 continue;
             };
+            let focused = cards.get(idx).is_some_and(|c| c.focused);
+            let thumb_border_color =
+                if focused { focused_border_color } else { default_border_color };
             let fitted = fit_aspect_rect(*rect, tex.width(), tex.height());
             renderer.draw_texture(fitted, thumb_radius, tex, tint);
             renderer.draw_rounded_rect(
@@ -542,11 +545,11 @@ fn build_card_node(
     hit_id: HitId,
     sentinel_id: HitId,
     s: f32,
-    border_w: f32,
 ) -> UiNode {
-    let card_pad = CARD_PAD_LOGICAL as f32 * s;
-    let inner_w = (card_w - 2.0 * card_pad).max(1.0);
-    let max_chars = ((cw_logical.saturating_sub(CARD_PAD_LOGICAL * 2) as f32) / 7.5)
+    let dot_size = 6.0 * s;
+    let dot_gap = 6.0 * s;
+    let title_max_w = (card_w - dot_size - dot_gap).max(1.0);
+    let max_chars = ((cw_logical.saturating_sub(12) as f32) / 7.5)
         .floor()
         .max(12.0) as usize;
 
@@ -559,15 +562,13 @@ fn build_card_node(
     } else {
         card.title.clone()
     };
-    let app_raw = if card.app_id.is_empty() { "window" } else { card.app_id.as_str() };
 
     let title_text = truncate_chars(&title_raw, max_chars);
-    let app_text = truncate_chars(app_raw, max_chars);
-
-    let (border_color, card_border_w, title_color) = if card.focused {
-        (theme.highlight, (1.5 * s).max(border_w), theme.highlight)
+    let thumb_border_w = (1.5 * s).max(1.5);
+    let (thumb_border_color, dot_color, title_color) = if card.focused {
+        (theme.highlight, theme.highlight, theme.text)
     } else {
-        (theme.accent, border_w, theme.text)
+        (theme.accent, theme.muted, theme.secondary_text)
     };
 
     let thumb_box = UiNode {
@@ -578,34 +579,61 @@ fn build_card_node(
                 width: Dimension::percent(1.0),
                 height: Dimension::length(thumb_h),
             },
-            border: uniform_padding(border_w),
+            border: uniform_padding(thumb_border_w),
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.accent,
-        )),
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: theme.background,
+            radius: 10.0 * s,
+            border_width: thumb_border_w,
+            border_color: thumb_border_color,
+            shadow_radius: 8.0 * s,
+            shadow_offset_y: 2.0 * s,
+            shadow_color: Rgba::new(0, 0, 0, 96),
+        }),
         hit_id: Some(sentinel_id),
         content: UiContent::Container(Vec::new()),
     };
 
-    let meta_col = UiNode {
+    let status_dot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(dot_size),
+                height: Dimension::length(dot_size),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            dot_color,
+            3.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let footer_row = UiNode {
         style: Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Column,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(20.0 * s),
+            },
             gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(2.0 * s),
+                width: LengthPercentage::length(dot_gap),
+                height: LengthPercentage::ZERO,
             },
             ..Default::default()
         },
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(vec![
-            text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(inner_w)),
-            text_node(app_text, theme, 10.0 * s, false, theme.muted, Some(inner_w)),
+            status_dot,
+            text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(title_max_w)),
         ]),
     };
 
@@ -616,22 +644,15 @@ fn build_card_node(
             box_sizing: BoxSizing::BorderBox,
             flex_shrink: 1.0,
             size: Size { width: Dimension::length(card_w), height: Dimension::auto() },
-            padding: uniform_padding(card_pad),
-            border: uniform_padding(card_border_w),
             gap: Size {
                 width: LengthPercentage::ZERO,
                 height: LengthPercentage::length(6.0 * s),
             },
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            10.0 * s,
-            card_border_w,
-            border_color,
-        )),
+        background: UiBackground::None,
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![thumb_box, meta_col]),
+        content: UiContent::Container(vec![thumb_box, footer_row]),
     }
 }
 
@@ -759,7 +780,8 @@ mod tests {
         assert_eq!(view.hit_test(2.0, 2.0), None);
         assert_eq!(view.hit_test(phys_w + 10.0, phys_h * 0.5), None);
 
-        // All RoundedRect draw ops stay strictly inside surface bounds, and focused card uses highlight border.
+        // Borderless cards have no outer card surface box; focused thumbnail uses highlight border
+        // and unfocused uses accent, with subtle drop shadow and 6 px footer status dots.
         let rounded: Vec<_> = view
             .last_layout()
             .draw_ops
@@ -769,14 +791,44 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(rounded
+        assert!(!rounded
             .iter()
-            .any(|(_, style)| style.border_color == config.theme.highlight));
+            .any(|(_, style)| style.fill == config.theme.surface));
+        assert!(rounded.iter().any(|(_, style)| {
+            style.fill == config.theme.background
+                && style.border_color == config.theme.highlight
+                && (style.radius - 10.0).abs() < 1e-3
+                && (style.border_width - 1.5).abs() < 1e-3
+                && (style.shadow_radius - 8.0).abs() < 1e-3
+                && (style.shadow_offset_y - 2.0).abs() < 1e-3
+                && style.shadow_color == Rgba::new(0, 0, 0, 96)
+        }));
+        assert!(rounded.iter().any(|(rect, style)| {
+            style.fill == config.theme.highlight
+                && (rect.width - 6.0).abs() < 1e-3
+                && (rect.height - 6.0).abs() < 1e-3
+                && (style.radius - 3.0).abs() < 1e-3
+        }));
+        assert!(rounded.iter().any(|(rect, style)| {
+            style.fill == config.theme.muted
+                && (rect.width - 6.0).abs() < 1e-3
+                && (rect.height - 6.0).abs() < 1e-3
+                && (style.radius - 3.0).abs() < 1e-3
+        }));
         for (rect, _) in rounded {
             assert!(rect.x >= 0.0 && rect.y >= 0.0);
             assert!(rect.x + rect.width <= phys_w + 0.5);
             assert!(rect.y + rect.height <= phys_h + 0.5);
         }
+
+        // Single-line footer per card (2 header texts + 3 card titles = 5 text ops).
+        let text_ops_count = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { .. }))
+            .count();
+        assert_eq!(text_ops_count, 5);
 
         // Aspect-preserving fit centers portrait and landscape textures inside container.
         let container = RectF { x: 10.0, y: 20.0, width: 200.0, height: 100.0 };
@@ -937,14 +989,17 @@ mod tests {
 
     #[test]
     fn preview_view_sizes_portrait_and_landscape_cards_by_aspect_ratio_without_letterboxing() {
-        assert_eq!(card_thumb_width_logical(None, 248), DEFAULT_THUMB_WIDTH_LOGICAL);
-        assert_eq!(card_thumb_width_logical(None, 140), 124);
+        assert_eq!(card_thumb_width_logical(None, 248), 248);
+        assert_eq!(card_thumb_width_logical(None, 300), DEFAULT_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(None, 140), 140);
         assert_eq!(card_thumb_width_logical(None, 80), MIN_THUMB_WIDTH_LOGICAL);
-        assert_eq!(card_thumb_width_logical(Some(f32::NAN), 248), DEFAULT_THUMB_WIDTH_LOGICAL);
-        assert_eq!(card_thumb_width_logical(Some(0.0), 248), DEFAULT_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(f32::NAN), 248), 248);
+        assert_eq!(card_thumb_width_logical(Some(0.0), 248), 248);
         assert_eq!(card_thumb_width_logical(Some(9.0 / 16.0), 248), MIN_THUMB_WIDTH_LOGICAL);
-        assert_eq!(card_thumb_width_logical(Some(3.0 / 4.0), 248), 117);
-        assert_eq!(card_thumb_width_logical(Some(16.0 / 9.0), 248), 277);
+        assert_eq!(card_thumb_width_logical(Some(3.0 / 4.0), 248), 150);
+        assert_eq!(card_thumb_width_logical(Some(4.0 / 3.0), 248), 267);
+        assert_eq!(card_thumb_width_logical(Some(16.0 / 10.0), 248), 320);
+        assert_eq!(card_thumb_width_logical(Some(16.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
         assert_eq!(card_thumb_width_logical(Some(21.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
 
         let cards = vec![
@@ -958,7 +1013,7 @@ mod tests {
             },
             PreviewCardData {
                 window_id: 2,
-                title: "Default".to_string(),
+                title: "".to_string(),
                 app_id: "term".to_string(),
                 foreign_toplevel_id: Some("tl-d".to_string()),
                 focused: true,
@@ -970,13 +1025,12 @@ mod tests {
                 app_id: "browser".to_string(),
                 foreign_toplevel_id: Some("tl-l".to_string()),
                 focused: false,
-                aspect_ratio: Some(16.0 / 9.0),
+                aspect_ratio: Some(16.0 / 10.0),
             },
         ];
 
         let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, 248);
-        let expected_w =
-            OUTER_PAD_LOGICAL * 2 + (117 + 16) + (210 + 16) + (277 + 16) + CARD_GAP_LOGICAL * 2;
+        let expected_w = OUTER_PAD_LOGICAL * 2 + 150 + 248 + 320 + CARD_GAP_LOGICAL * 2;
         assert_eq!(log_w, expected_w);
 
         let mut text = TextEngine::new();
@@ -997,19 +1051,33 @@ mod tests {
         assert!((fitted_portrait.width - r_portrait.width).abs() < 4.0);
         assert!((fitted_portrait.height - r_portrait.height).abs() < 4.0);
 
-        let fitted_landscape = fit_aspect_rect(r_landscape, 1920, 1080);
+        let fitted_landscape = fit_aspect_rect(r_landscape, 1920, 1200);
         assert!((fitted_landscape.width - r_landscape.width).abs() < 4.0);
         assert!((fitted_landscape.height - r_landscape.height).abs() < 4.0);
 
-        // Verify thumbnail placeholders use thumb_radius = 8.0 and crisp 1 px accent border.
+        // Verify thumbnail placeholders use thumb_radius = 10.0, 1.5 px border, and subtle shadow.
         assert!(view.last_layout().draw_ops.iter().any(|op| {
             matches!(
                 op,
                 DrawOp::RoundedRect { style, .. }
                     if style.fill == config.theme.background
-                        && (style.radius - 8.0).abs() < 1e-3
-                        && (style.border_width - 1.0).abs() < 1e-3
+                        && (style.radius - 10.0).abs() < 1e-3
+                        && (style.border_width - 1.5).abs() < 1e-3
                         && style.border_color == config.theme.accent
+                        && (style.shadow_radius - 8.0).abs() < 1e-3
+                        && (style.shadow_offset_y - 2.0).abs() < 1e-3
+                        && style.shadow_color == Rgba::new(0, 0, 0, 96)
+            )
+        }));
+        assert!(view.last_layout().draw_ops.iter().any(|op| {
+            matches!(
+                op,
+                DrawOp::RoundedRect { style, .. }
+                    if style.fill == config.theme.background
+                        && (style.radius - 10.0).abs() < 1e-3
+                        && (style.border_width - 1.5).abs() < 1e-3
+                        && style.border_color == config.theme.highlight
+                        && (style.shadow_radius - 8.0).abs() < 1e-3
             )
         }));
     }
