@@ -1048,7 +1048,13 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 | ShellEvent::PointerAxis { .. }
                 | ShellEvent::LayerConfigured { .. }
                 | ShellEvent::LayerClosed { .. }
-                | ShellEvent::FrameDone { .. } => {}
+                | ShellEvent::FrameDone { .. }
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::ToplevelClosed { .. }
+                | ShellEvent::CaptureConstraints { .. }
+                | ShellEvent::CaptureFrameReady { .. }
+                | ShellEvent::CaptureFrameFailed { .. }
+                | ShellEvent::CaptureSessionStopped { .. } => {}
             }
         }
 

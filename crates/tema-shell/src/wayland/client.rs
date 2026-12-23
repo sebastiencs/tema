@@ -11,14 +11,18 @@ use nix::{
 use {
     super::{
         proto::{
-            self, ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+            self, ext_foreign_toplevel_handle_v1,
+            ext_foreign_toplevel_image_capture_source_manager_v1, ext_foreign_toplevel_list_v1,
+            ext_image_capture_source_v1, ext_image_copy_capture_frame_v1,
+            ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1,
+            ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
             wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
             wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
             wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
             zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
             zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
         },
-        shm::ShmBuffer,
+        shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
         xkb::ClientXkb,
     },
@@ -189,6 +193,21 @@ fn decode_dmabuf_format_table(fd: OwnedFd, size: u32) -> Result<Vec<(u32, u64)>,
     Ok(entries)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignToplevelInfo {
+    pub handle_id: u32,
+    pub identifier: String,
+    pub title: String,
+    pub app_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureConstraints {
+    pub width: u32,
+    pub height: u32,
+    pub shm_formats: Vec<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellEvent {
     OutputReady(OutputInfo),
@@ -207,6 +226,20 @@ pub enum ShellEvent {
     SessionLocked,
     SessionFinished,
     LockSurfaceConfigured { surface_id: u32, serial: u32, width: u32, height: u32 },
+    ToplevelUpdated(ForeignToplevelInfo),
+    ToplevelClosed { handle_id: u32, identifier: String },
+    CaptureConstraints { session_id: u32, constraints: CaptureConstraints },
+    CaptureFrameReady { frame_id: u32 },
+    CaptureFrameFailed { frame_id: u32, reason: u32 },
+    CaptureSessionStopped { session_id: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct ForeignToplevelEntry {
+    info: ForeignToplevelInfo,
+    pending_title: Option<String>,
+    pending_app_id: Option<String>,
+    pending_identifier: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +266,13 @@ enum ObjectKind {
     LinuxDmabuf,
     LinuxDmabufFeedback,
     LinuxBufferParams,
+    ForeignToplevelList,
+    ForeignToplevelHandle,
+    ForeignToplevelCaptureSourceManager,
+    ImageCaptureSource,
+    ImageCopyCaptureManager,
+    ImageCopyCaptureSession,
+    ImageCopyCaptureFrame,
     Surface,
     LayerSurface { surface_id: u32 },
     LockSurface { surface_id: u32 },
@@ -260,6 +300,12 @@ pub struct WaylandClient {
     dmabuf_format_table: Vec<(u32, u64)>,
     dmabuf_pending_feedback: DmabufFeedbackAccumulator,
     dmabuf_feedback: Option<DmabufFeedback>,
+    foreign_toplevel_list_id: Option<u32>,
+    foreign_toplevel_source_manager_id: Option<u32>,
+    image_copy_capture_manager_id: Option<u32>,
+    foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
+    toplevel_by_identifier: HashMap<String, u32>,
+    pending_capture_constraints: HashMap<u32, CaptureConstraints>,
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
@@ -297,6 +343,12 @@ impl WaylandClient {
             dmabuf_format_table: Vec::new(),
             dmabuf_pending_feedback: DmabufFeedbackAccumulator::default(),
             dmabuf_feedback: None,
+            foreign_toplevel_list_id: None,
+            foreign_toplevel_source_manager_id: None,
+            image_copy_capture_manager_id: None,
+            foreign_toplevels: HashMap::new(),
+            toplevel_by_identifier: HashMap::new(),
+            pending_capture_constraints: HashMap::new(),
             outputs: Vec::new(),
             output_versions: HashMap::new(),
             pointer_surface_id: None,
@@ -604,6 +656,115 @@ impl WaylandClient {
         ));
     }
 
+    pub fn set_layer_size(&mut self, layer_surface_id: u32, width: u32, height: u32) {
+        self.socket
+            .send(zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
+    }
+
+    pub fn toplevel_handle_by_identifier(&self, identifier: &str) -> Option<u32> {
+        self.toplevel_by_identifier.get(identifier).copied()
+    }
+
+    pub fn can_capture_toplevels(&self) -> bool {
+        self.foreign_toplevel_list_id.is_some()
+            && self.foreign_toplevel_source_manager_id.is_some()
+            && self.image_copy_capture_manager_id.is_some()
+    }
+
+    pub fn create_toplevel_capture_session(
+        &mut self,
+        toplevel_handle_id: u32,
+    ) -> Result<(u32, u32), WireError> {
+        let source_mgr_id = self.foreign_toplevel_source_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage(
+                "missing ext_foreign_toplevel_image_capture_source_manager_v1".into(),
+            )
+        })?;
+        let capture_mgr_id = self.image_copy_capture_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_image_copy_capture_manager_v1".into())
+        })?;
+
+        let source_id = self.socket.alloc_id();
+        self.objects
+            .insert(source_id, ObjectKind::ImageCaptureSource);
+        self.socket
+            .send(ext_foreign_toplevel_image_capture_source_manager_v1::create_source(
+                source_mgr_id,
+                source_id,
+                toplevel_handle_id,
+            ));
+
+        let session_id = self.socket.alloc_id();
+        self.objects
+            .insert(session_id, ObjectKind::ImageCopyCaptureSession);
+        self.socket
+            .send(ext_image_copy_capture_manager_v1::create_session(
+                capture_mgr_id,
+                session_id,
+                source_id,
+                0,
+            ));
+
+        Ok((source_id, session_id))
+    }
+
+    pub fn create_capture_shm_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> Result<ShmCaptureBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+        let buffer = ShmCaptureBuffer::create(&mut self.socket, shm_id, width, height, format)?;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+        Ok(buffer)
+    }
+
+    pub fn start_capture_frame(
+        &mut self,
+        session_id: u32,
+        buffer_id: u32,
+        width: u32,
+        height: u32,
+    ) -> u32 {
+        let frame_id = self.socket.alloc_id();
+        self.objects
+            .insert(frame_id, ObjectKind::ImageCopyCaptureFrame);
+        self.socket
+            .send(ext_image_copy_capture_session_v1::create_frame(session_id, frame_id));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::attach_buffer(frame_id, buffer_id));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::damage_buffer(
+                frame_id,
+                0,
+                0,
+                width as i32,
+                height as i32,
+            ));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::capture(frame_id));
+        frame_id
+    }
+
+    pub fn destroy_capture_frame(&mut self, frame_id: u32) {
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::destroy(frame_id));
+        self.objects.remove(&frame_id);
+    }
+
+    pub fn destroy_capture_session(&mut self, source_id: u32, session_id: u32) {
+        self.socket
+            .send(ext_image_copy_capture_session_v1::destroy(session_id));
+        self.objects.remove(&session_id);
+        self.pending_capture_constraints.remove(&session_id);
+        self.socket
+            .send(ext_image_capture_source_v1::destroy(source_id));
+        self.objects.remove(&source_id);
+    }
+
     pub fn set_input_region(&mut self, surface_id: u32, rects: &[(i32, i32, i32, i32)]) {
         let Some(compositor_id) = self.compositor_id else {
             return;
@@ -900,7 +1061,9 @@ impl WaylandClient {
                             }
                             wl_display::Event::DeleteId { id } => {
                                 self.objects.remove(&id);
-                                self.socket.recycle_id(id);
+                                if id < 0xff00_0000 {
+                                    self.socket.recycle_id(id);
+                                }
                             }
                         }
                     }
@@ -1230,6 +1393,189 @@ impl WaylandClient {
                         }
                     }
                 }
+                ObjectKind::ForeignToplevelList => {
+                    if let Some(evt) =
+                        ext_foreign_toplevel_list_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_foreign_toplevel_list_v1::Event::Toplevel { handle_id } => {
+                                self.objects
+                                    .insert(handle_id, ObjectKind::ForeignToplevelHandle);
+                                self.foreign_toplevels.insert(
+                                    handle_id,
+                                    ForeignToplevelEntry {
+                                        info: ForeignToplevelInfo {
+                                            handle_id,
+                                            identifier: String::new(),
+                                            title: String::new(),
+                                            app_id: String::new(),
+                                        },
+                                        pending_title: None,
+                                        pending_app_id: None,
+                                        pending_identifier: None,
+                                    },
+                                );
+                            }
+                            ext_foreign_toplevel_list_v1::Event::Finished => {
+                                self.socket
+                                    .send(ext_foreign_toplevel_list_v1::destroy(msg.object_id));
+                                self.objects.remove(&msg.object_id);
+                                if self.foreign_toplevel_list_id == Some(msg.object_id) {
+                                    self.foreign_toplevel_list_id = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ForeignToplevelHandle => {
+                    if let Some(evt) =
+                        ext_foreign_toplevel_handle_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_title = Some(title.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_app_id = Some(app_id.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_identifier = Some(identifier.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Done => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    if let Some(id) = entry.pending_identifier.take() {
+                                        if !entry.info.identifier.is_empty()
+                                            && self
+                                                .toplevel_by_identifier
+                                                .get(&entry.info.identifier)
+                                                == Some(&msg.object_id)
+                                        {
+                                            self.toplevel_by_identifier
+                                                .remove(&entry.info.identifier);
+                                        }
+                                        if !id.is_empty() {
+                                            self.toplevel_by_identifier
+                                                .insert(id.clone(), msg.object_id);
+                                        }
+                                        entry.info.identifier = id;
+                                    }
+                                    if let Some(title) = entry.pending_title.take() {
+                                        entry.info.title = title;
+                                    }
+                                    if let Some(app_id) = entry.pending_app_id.take() {
+                                        entry.info.app_id = app_id;
+                                    }
+                                    events.push(ShellEvent::ToplevelUpdated(entry.info.clone()));
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Closed => {
+                                let identifier = if let Some(entry) =
+                                    self.foreign_toplevels.remove(&msg.object_id)
+                                {
+                                    let id = if !entry.info.identifier.is_empty() {
+                                        entry.info.identifier
+                                    } else {
+                                        entry.pending_identifier.unwrap_or_default()
+                                    };
+                                    if !id.is_empty()
+                                        && self.toplevel_by_identifier.get(&id)
+                                            == Some(&msg.object_id)
+                                    {
+                                        self.toplevel_by_identifier.remove(&id);
+                                    }
+                                    id
+                                } else {
+                                    String::new()
+                                };
+                                self.socket
+                                    .send(ext_foreign_toplevel_handle_v1::destroy(msg.object_id));
+                                self.objects.remove(&msg.object_id);
+                                events.push(ShellEvent::ToplevelClosed {
+                                    handle_id: msg.object_id,
+                                    identifier,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ImageCopyCaptureSession => {
+                    if let Some(evt) =
+                        ext_image_copy_capture_session_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_image_copy_capture_session_v1::Event::BufferSize {
+                                width,
+                                height,
+                            } => {
+                                let entry = self
+                                    .pending_capture_constraints
+                                    .entry(msg.object_id)
+                                    .or_default();
+                                entry.width = width;
+                                entry.height = height;
+                            }
+                            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                                let entry = self
+                                    .pending_capture_constraints
+                                    .entry(msg.object_id)
+                                    .or_default();
+                                if !entry.shm_formats.contains(&format) {
+                                    entry.shm_formats.push(format);
+                                }
+                            }
+                            ext_image_copy_capture_session_v1::Event::DmabufDevice { .. }
+                            | ext_image_copy_capture_session_v1::Event::DmabufFormat { .. } => {}
+                            ext_image_copy_capture_session_v1::Event::Done => {
+                                let constraints = self
+                                    .pending_capture_constraints
+                                    .remove(&msg.object_id)
+                                    .unwrap_or_default();
+                                events.push(ShellEvent::CaptureConstraints {
+                                    session_id: msg.object_id,
+                                    constraints,
+                                });
+                            }
+                            ext_image_copy_capture_session_v1::Event::Stopped => {
+                                self.pending_capture_constraints.remove(&msg.object_id);
+                                events.push(ShellEvent::CaptureSessionStopped {
+                                    session_id: msg.object_id,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ImageCopyCaptureFrame => {
+                    if let Some(evt) =
+                        ext_image_copy_capture_frame_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_image_copy_capture_frame_v1::Event::Transform { .. }
+                            | ext_image_copy_capture_frame_v1::Event::Damage { .. }
+                            | ext_image_copy_capture_frame_v1::Event::PresentationTime { .. } => {}
+                            ext_image_copy_capture_frame_v1::Event::Ready => {
+                                events.push(ShellEvent::CaptureFrameReady {
+                                    frame_id: msg.object_id,
+                                });
+                            }
+                            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                                events.push(ShellEvent::CaptureFrameFailed {
+                                    frame_id: msg.object_id,
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
                 ObjectKind::Compositor
                 | ObjectKind::CursorShapeManager
                 | ObjectKind::CursorShapeDevice
@@ -1237,7 +1583,10 @@ impl WaylandClient {
                 | ObjectKind::Viewporter
                 | ObjectKind::Viewport
                 | ObjectKind::LayerShell
-                | ObjectKind::SessionLockManager => {}
+                | ObjectKind::SessionLockManager
+                | ObjectKind::ForeignToplevelCaptureSourceManager
+                | ObjectKind::ImageCaptureSource
+                | ObjectKind::ImageCopyCaptureManager => {}
             }
         }
 
@@ -1349,6 +1698,35 @@ impl WaylandClient {
                 self.socket
                     .send(zwp_linux_dmabuf_v1::get_default_feedback(id, fb_id));
                 self.dmabuf_feedback_id = Some(fb_id);
+            }
+            ext_foreign_toplevel_list_v1::INTERFACE if self.foreign_toplevel_list_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::ForeignToplevelList);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.foreign_toplevel_list_id = Some(id);
+            }
+            ext_foreign_toplevel_image_capture_source_manager_v1::INTERFACE
+                if self.foreign_toplevel_source_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects
+                    .insert(id, ObjectKind::ForeignToplevelCaptureSourceManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.foreign_toplevel_source_manager_id = Some(id);
+            }
+            ext_image_copy_capture_manager_v1::INTERFACE
+                if self.image_copy_capture_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::ImageCopyCaptureManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.image_copy_capture_manager_id = Some(id);
             }
             _ => {}
         }
@@ -2348,5 +2726,266 @@ mod tests {
         assert!(!client.objects.contains_key(&ids.lock_surface_id));
         assert!(!client.objects.contains_key(&ids.surface_id));
         assert!(!client.objects.contains_key(&lock_id));
+    }
+
+    #[test]
+    fn client_tracks_foreign_toplevel_identifier_and_capture_session() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_handle_id: u32 = 0xff00_0001;
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "ext_foreign_toplevel_list_v1", 1));
+            send_evt(
+                &mut server,
+                evt_global(
+                    registry_id,
+                    5,
+                    "ext_foreign_toplevel_image_capture_source_manager_v1",
+                    1,
+                ),
+            );
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 6, "ext_image_copy_capture_manager_v1", 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut list_id = None;
+            let mut src_mgr_id = None;
+            let mut cap_mgr_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none()
+                || list_id.is_none()
+                || src_mgr_id.is_none()
+                || cap_mgr_id.is_none()
+            {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == ext_foreign_toplevel_list_v1::INTERFACE {
+                            list_id = Some(new_id);
+                        } else if iface
+                            == ext_foreign_toplevel_image_capture_source_manager_v1::INTERFACE
+                        {
+                            src_mgr_id = Some(new_id);
+                        } else if iface == ext_image_copy_capture_manager_v1::INTERFACE {
+                            cap_mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let list_id = list_id.unwrap();
+            let src_mgr_id = src_mgr_id.unwrap();
+            let cap_mgr_id = cap_mgr_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            // Announce initial toplevel during connect roundtrip 2 so we verify it's retained!
+            let mut b = MsgBuilder::new();
+            b.u32(server_handle_id);
+            send_evt(&mut server, b.finish(list_id, ext_foreign_toplevel_list_v1::evt::TOPLEVEL));
+            let mut b = MsgBuilder::new();
+            b.str("win-initial");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::IDENTIFIER),
+            );
+            let mut b = MsgBuilder::new();
+            b.str("Terminal");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::TITLE),
+            );
+            let mut b = MsgBuilder::new();
+            b.str("foot");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::APP_ID),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::DONE),
+            );
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, src_mgr_id, cap_mgr_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, src_mgr_id, cap_mgr_id) = server_thread.join().unwrap();
+
+        assert!(client.can_capture_toplevels());
+        assert_eq!(client.toplevel_handle_by_identifier("win-initial"), Some(server_handle_id));
+
+        // Create capture session for the initial toplevel.
+        let (source_id, session_id) = client
+            .create_toplevel_capture_session(server_handle_id)
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == src_mgr_id
+                && m.opcode
+                    == ext_foreign_toplevel_image_capture_source_manager_v1::req::CREATE_SOURCE
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == cap_mgr_id
+                && m.opcode == ext_image_copy_capture_manager_v1::req::CREATE_SESSION
+        }));
+
+        // Server sends constraints (two rounds to ensure pending constraints reset on Done).
+        let mut b = MsgBuilder::new();
+        b.u32(320).u32(180);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE),
+        );
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_XRGB8888);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::SHM_FORMAT),
+        );
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_ARGB8888);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::SHM_FORMAT),
+        );
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::DONE),
+        );
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureConstraints {
+            session_id,
+            constraints: CaptureConstraints {
+                width: 320,
+                height: 180,
+                shm_formats: vec![wl_shm::FORMAT_XRGB8888, wl_shm::FORMAT_ARGB8888],
+            },
+        }));
+
+        // Allocate capture buffer and start frame.
+        let cap_buf = client
+            .create_capture_shm_buffer(320, 180, wl_shm::FORMAT_XRGB8888)
+            .unwrap();
+        let frame_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == session_id
+                && m.opcode == ext_image_copy_capture_session_v1::req::CREATE_FRAME
+                && MsgReader::new(&m.payload).u32().unwrap() == frame_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == frame_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::ATTACH_BUFFER
+                && MsgReader::new(&m.payload).u32().unwrap() == cap_buf.buffer_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == frame_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::DAMAGE_BUFFER
+        }));
+        assert!(msgs.iter().any(|m| m.object_id == frame_id
+            && m.opcode == ext_image_copy_capture_frame_v1::req::CAPTURE));
+
+        // Server signals frame ready, then failed on a second frame, then stopped.
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(frame_id, ext_image_copy_capture_frame_v1::evt::READY),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameReady { frame_id }));
+        client.destroy_capture_frame(frame_id);
+        assert!(!client.objects.contains_key(&frame_id));
+
+        let frame2_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS);
+        send_evt(&mut server, b.finish(frame2_id, ext_image_copy_capture_frame_v1::evt::FAILED));
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::STOPPED),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameFailed {
+            frame_id: frame2_id,
+            reason: ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS,
+        }));
+        assert!(events.contains(&ShellEvent::CaptureSessionStopped { session_id }));
+
+        client.destroy_capture_frame(frame2_id);
+        client.destroy_capture_session(source_id, session_id);
+        client.destroy_buffer(cap_buf.buffer_id);
+        assert!(!client.objects.contains_key(&session_id));
+        assert!(!client.objects.contains_key(&source_id));
+
+        // Verify set_layer_size sends zwlr_layer_surface_v1::set_size.
+        client.set_layer_size(99, 400, 220);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            if m.object_id != 99 || m.opcode != zwlr_layer_surface_v1::req::SET_SIZE {
+                return false;
+            }
+            let mut r = MsgReader::new(&m.payload);
+            r.u32().unwrap() == 400 && r.u32().unwrap() == 220
+        }));
+
+        // Verify server-allocated toplevel handle Closed sends destroy, removes object,
+        // clears identifier map, and does NOT recycle the server-allocated ID.
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::CLOSED),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::ToplevelClosed {
+            handle_id: server_handle_id,
+            identifier: "win-initial".to_string(),
+        }));
+        assert_eq!(client.toplevel_handle_by_identifier("win-initial"), None);
+        assert!(!client.objects.contains_key(&server_handle_id));
+        let next_client_id = client.socket.alloc_id();
+        assert!(next_client_id < 0xff00_0000);
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == server_handle_id
+                && m.opcode == ext_foreign_toplevel_handle_v1::req::DESTROY
+        }));
     }
 }

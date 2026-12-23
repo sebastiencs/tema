@@ -1322,6 +1322,284 @@ pub mod ext_session_lock_surface_v1 {
     }
 }
 
+pub mod ext_foreign_toplevel_list_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_foreign_toplevel_list_v1";
+
+    pub mod req {
+        pub const STOP: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const TOPLEVEL: u16 = 0;
+        pub const FINISHED: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Toplevel { handle_id: u32 },
+        Finished,
+    }
+
+    pub fn stop(list_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(list_id, req::STOP)
+    }
+
+    pub fn destroy(list_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(list_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::TOPLEVEL => Ok(Some(Event::Toplevel { handle_id: r.u32()? })),
+            evt::FINISHED => Ok(Some(Event::Finished)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_foreign_toplevel_handle_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_foreign_toplevel_handle_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const CLOSED: u16 = 0;
+        pub const DONE: u16 = 1;
+        pub const TITLE: u16 = 2;
+        pub const APP_ID: u16 = 3;
+        pub const IDENTIFIER: u16 = 4;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event<'a> {
+        Closed,
+        Done,
+        Title { title: &'a str },
+        AppId { app_id: &'a str },
+        Identifier { identifier: &'a str },
+    }
+
+    pub fn destroy(handle_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(handle_id, req::DESTROY)
+    }
+
+    pub fn decode<'a>(opcode: u16, payload: &'a [u8]) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CLOSED => Ok(Some(Event::Closed)),
+            evt::DONE => Ok(Some(Event::Done)),
+            evt::TITLE => Ok(Some(Event::Title { title: r.str()? })),
+            evt::APP_ID => Ok(Some(Event::AppId { app_id: r.str()? })),
+            evt::IDENTIFIER => Ok(Some(Event::Identifier { identifier: r.str()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_image_capture_source_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_image_capture_source_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub fn destroy(source_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(source_id, req::DESTROY)
+    }
+}
+
+pub mod ext_foreign_toplevel_image_capture_source_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_foreign_toplevel_image_capture_source_manager_v1";
+
+    pub mod req {
+        pub const CREATE_SOURCE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub fn create_source(
+        manager_id: u32,
+        source_id: u32,
+        toplevel_handle_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(source_id).u32(toplevel_handle_id);
+        b.finish(manager_id, req::CREATE_SOURCE)
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+}
+
+pub mod ext_image_copy_capture_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_image_copy_capture_manager_v1";
+    pub const OPTION_PAINT_CURSORS: u32 = 1;
+
+    pub mod req {
+        pub const CREATE_SESSION: u16 = 0;
+        pub const CREATE_POINTER_CURSOR_SESSION: u16 = 1;
+        pub const DESTROY: u16 = 2;
+    }
+
+    pub fn create_session(
+        manager_id: u32,
+        session_id: u32,
+        source_id: u32,
+        options: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(session_id).u32(source_id).u32(options);
+        b.finish(manager_id, req::CREATE_SESSION)
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+}
+
+pub mod ext_image_copy_capture_session_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_image_copy_capture_session_v1";
+
+    pub mod req {
+        pub const CREATE_FRAME: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const BUFFER_SIZE: u16 = 0;
+        pub const SHM_FORMAT: u16 = 1;
+        pub const DMABUF_DEVICE: u16 = 2;
+        pub const DMABUF_FORMAT: u16 = 3;
+        pub const DONE: u16 = 4;
+        pub const STOPPED: u16 = 5;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Event {
+        BufferSize { width: u32, height: u32 },
+        ShmFormat { format: u32 },
+        DmabufDevice { device: Vec<u8> },
+        DmabufFormat { format: u32, modifiers: Vec<u8> },
+        Done,
+        Stopped,
+    }
+
+    pub fn create_frame(session_id: u32, frame_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(frame_id);
+        b.finish(session_id, req::CREATE_FRAME)
+    }
+
+    pub fn destroy(session_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(session_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::BUFFER_SIZE => Ok(Some(Event::BufferSize { width: r.u32()?, height: r.u32()? })),
+            evt::SHM_FORMAT => Ok(Some(Event::ShmFormat { format: r.u32()? })),
+            evt::DMABUF_DEVICE => Ok(Some(Event::DmabufDevice { device: r.array()?.to_vec() })),
+            evt::DMABUF_FORMAT => {
+                Ok(Some(Event::DmabufFormat { format: r.u32()?, modifiers: r.array()?.to_vec() }))
+            }
+            evt::DONE => Ok(Some(Event::Done)),
+            evt::STOPPED => Ok(Some(Event::Stopped)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_image_copy_capture_frame_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_image_copy_capture_frame_v1";
+    pub const FAILURE_UNKNOWN: u32 = 0;
+    pub const FAILURE_BUFFER_CONSTRAINTS: u32 = 1;
+    pub const FAILURE_STOPPED: u32 = 2;
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const ATTACH_BUFFER: u16 = 1;
+        pub const DAMAGE_BUFFER: u16 = 2;
+        pub const CAPTURE: u16 = 3;
+    }
+
+    pub mod evt {
+        pub const TRANSFORM: u16 = 0;
+        pub const DAMAGE: u16 = 1;
+        pub const PRESENTATION_TIME: u16 = 2;
+        pub const READY: u16 = 3;
+        pub const FAILED: u16 = 4;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Transform { transform: u32 },
+        Damage { x: i32, y: i32, width: i32, height: i32 },
+        PresentationTime { tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32 },
+        Ready,
+        Failed { reason: u32 },
+    }
+
+    pub fn destroy(frame_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(frame_id, req::DESTROY)
+    }
+
+    pub fn attach_buffer(frame_id: u32, buffer_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(buffer_id);
+        b.finish(frame_id, req::ATTACH_BUFFER)
+    }
+
+    pub fn damage_buffer(frame_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(frame_id, req::DAMAGE_BUFFER)
+    }
+
+    pub fn capture(frame_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(frame_id, req::CAPTURE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::TRANSFORM => Ok(Some(Event::Transform { transform: r.u32()? })),
+            evt::DAMAGE => Ok(Some(Event::Damage {
+                x: r.i32()?,
+                y: r.i32()?,
+                width: r.i32()?,
+                height: r.i32()?,
+            })),
+            evt::PRESENTATION_TIME => Ok(Some(Event::PresentationTime {
+                tv_sec_hi: r.u32()?,
+                tv_sec_lo: r.u32()?,
+                tv_nsec: r.u32()?,
+            })),
+            evt::READY => Ok(Some(Event::Ready)),
+            evt::FAILED => Ok(Some(Event::Failed { reason: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,5 +1881,321 @@ mod tests {
             })
         );
         assert_eq!(ext_session_lock_surface_v1::decode(99, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn proto_encodes_and_decodes_foreign_toplevel_and_copy_capture() {
+        // ext_foreign_toplevel_list_v1 requests & events
+        let stop_msg = ext_foreign_toplevel_list_v1::stop(40);
+        let word1 = u32::from_ne_bytes(stop_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_foreign_toplevel_list_v1::req::STOP);
+        let destroy_list = ext_foreign_toplevel_list_v1::destroy(40);
+        let word1 = u32::from_ne_bytes(destroy_list.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_foreign_toplevel_list_v1::req::DESTROY);
+
+        let mut b = MsgBuilder::new();
+        b.u32(0xff00_0001);
+        let top_evt = b.finish(40, ext_foreign_toplevel_list_v1::evt::TOPLEVEL);
+        assert_eq!(
+            ext_foreign_toplevel_list_v1::decode(
+                ext_foreign_toplevel_list_v1::evt::TOPLEVEL,
+                &top_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_foreign_toplevel_list_v1::Event::Toplevel { handle_id: 0xff00_0001 })
+        );
+        assert_eq!(
+            ext_foreign_toplevel_list_v1::decode(ext_foreign_toplevel_list_v1::evt::FINISHED, &[],)
+                .unwrap(),
+            Some(ext_foreign_toplevel_list_v1::Event::Finished)
+        );
+        assert_eq!(ext_foreign_toplevel_list_v1::decode(99, &[]).unwrap(), None);
+
+        // ext_foreign_toplevel_handle_v1 requests & events
+        let destroy_handle = ext_foreign_toplevel_handle_v1::destroy(0xff00_0001);
+        let word1 = u32::from_ne_bytes(destroy_handle.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_foreign_toplevel_handle_v1::req::DESTROY);
+
+        assert_eq!(
+            ext_foreign_toplevel_handle_v1::decode(
+                ext_foreign_toplevel_handle_v1::evt::CLOSED,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_foreign_toplevel_handle_v1::Event::Closed)
+        );
+        assert_eq!(
+            ext_foreign_toplevel_handle_v1::decode(ext_foreign_toplevel_handle_v1::evt::DONE, &[],)
+                .unwrap(),
+            Some(ext_foreign_toplevel_handle_v1::Event::Done)
+        );
+
+        let mut b = MsgBuilder::new();
+        b.str("Alacritty");
+        let title_evt = b.finish(0xff00_0001, ext_foreign_toplevel_handle_v1::evt::TITLE);
+        assert_eq!(
+            ext_foreign_toplevel_handle_v1::decode(
+                ext_foreign_toplevel_handle_v1::evt::TITLE,
+                &title_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_foreign_toplevel_handle_v1::Event::Title { title: "Alacritty" })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.str("org.alacritty.Alacritty");
+        let app_evt = b.finish(0xff00_0001, ext_foreign_toplevel_handle_v1::evt::APP_ID);
+        assert_eq!(
+            ext_foreign_toplevel_handle_v1::decode(
+                ext_foreign_toplevel_handle_v1::evt::APP_ID,
+                &app_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_foreign_toplevel_handle_v1::Event::AppId {
+                app_id: "org.alacritty.Alacritty",
+            })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.str("win-42-gen-1");
+        let id_evt = b.finish(0xff00_0001, ext_foreign_toplevel_handle_v1::evt::IDENTIFIER);
+        assert_eq!(
+            ext_foreign_toplevel_handle_v1::decode(
+                ext_foreign_toplevel_handle_v1::evt::IDENTIFIER,
+                &id_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_foreign_toplevel_handle_v1::Event::Identifier { identifier: "win-42-gen-1" })
+        );
+        assert_eq!(ext_foreign_toplevel_handle_v1::decode(99, &[]).unwrap(), None);
+
+        // ext_foreign_toplevel_image_capture_source_manager_v1 & ext_image_capture_source_v1
+        let cs_msg = ext_foreign_toplevel_image_capture_source_manager_v1::create_source(
+            41,
+            42,
+            0xff00_0001,
+        );
+        let word1 = u32::from_ne_bytes(cs_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            (word1 & 0xFFFF) as u16,
+            ext_foreign_toplevel_image_capture_source_manager_v1::req::CREATE_SOURCE
+        );
+        let mut r = MsgReader::new(&cs_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 42);
+        assert_eq!(r.u32().unwrap(), 0xff00_0001);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_src_mgr = ext_foreign_toplevel_image_capture_source_manager_v1::destroy(41);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_src_mgr.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_foreign_toplevel_image_capture_source_manager_v1::req::DESTROY
+        );
+        let destroy_src = ext_image_capture_source_v1::destroy(42);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_src.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_capture_source_v1::req::DESTROY
+        );
+
+        // ext_image_copy_capture_manager_v1
+        let sess_msg = ext_image_copy_capture_manager_v1::create_session(43, 44, 42, 0);
+        let word1 = u32::from_ne_bytes(sess_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_image_copy_capture_manager_v1::req::CREATE_SESSION);
+        let mut r = MsgReader::new(&sess_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 44);
+        assert_eq!(r.u32().unwrap(), 42);
+        assert_eq!(r.u32().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_cap_mgr = ext_image_copy_capture_manager_v1::destroy(43);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_cap_mgr.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_manager_v1::req::DESTROY
+        );
+
+        // ext_image_copy_capture_session_v1 requests & events
+        let cf_msg = ext_image_copy_capture_session_v1::create_frame(44, 45);
+        assert_eq!(
+            (u32::from_ne_bytes(cf_msg.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_session_v1::req::CREATE_FRAME
+        );
+        assert_eq!(MsgReader::new(&cf_msg.bytes[8..]).u32().unwrap(), 45);
+
+        let destroy_sess = ext_image_copy_capture_session_v1::destroy(44);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_sess.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_session_v1::req::DESTROY
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(640).u32(360);
+        let bs = b.finish(44, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE);
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::BUFFER_SIZE,
+                &bs.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::BufferSize { width: 640, height: 360 })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_ARGB8888);
+        let sf = b.finish(44, ext_image_copy_capture_session_v1::evt::SHM_FORMAT);
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::SHM_FORMAT,
+                &sf.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::ShmFormat {
+                format: wl_shm::FORMAT_ARGB8888,
+            })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.array(&[1, 2, 3, 4]);
+        let dd = b.finish(44, ext_image_copy_capture_session_v1::evt::DMABUF_DEVICE);
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::DMABUF_DEVICE,
+                &dd.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::DmabufDevice {
+                device: vec![1, 2, 3, 4],
+            })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(DRM_FORMAT_ARGB8888).array(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        let df = b.finish(44, ext_image_copy_capture_session_v1::evt::DMABUF_FORMAT);
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::DMABUF_FORMAT,
+                &df.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::DmabufFormat {
+                format: DRM_FORMAT_ARGB8888,
+                modifiers: vec![0; 8],
+            })
+        );
+
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::DONE,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::Done)
+        );
+        assert_eq!(
+            ext_image_copy_capture_session_v1::decode(
+                ext_image_copy_capture_session_v1::evt::STOPPED,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_session_v1::Event::Stopped)
+        );
+        assert_eq!(ext_image_copy_capture_session_v1::decode(99, &[]).unwrap(), None);
+
+        // ext_image_copy_capture_frame_v1 requests & events
+        let ab = ext_image_copy_capture_frame_v1::attach_buffer(45, 46);
+        assert_eq!(
+            (u32::from_ne_bytes(ab.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_frame_v1::req::ATTACH_BUFFER
+        );
+        assert_eq!(MsgReader::new(&ab.bytes[8..]).u32().unwrap(), 46);
+
+        let db = ext_image_copy_capture_frame_v1::damage_buffer(45, 1, 2, 638, 356);
+        assert_eq!(
+            (u32::from_ne_bytes(db.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_frame_v1::req::DAMAGE_BUFFER
+        );
+        let mut r = MsgReader::new(&db.bytes[8..]);
+        assert_eq!(
+            (r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap()),
+            (1, 2, 638, 356)
+        );
+
+        let cap = ext_image_copy_capture_frame_v1::capture(45);
+        assert_eq!(
+            (u32::from_ne_bytes(cap.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_frame_v1::req::CAPTURE
+        );
+        let destroy_frame = ext_image_copy_capture_frame_v1::destroy(45);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_frame.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_image_copy_capture_frame_v1::req::DESTROY
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(3);
+        let tr = b.finish(45, ext_image_copy_capture_frame_v1::evt::TRANSFORM);
+        assert_eq!(
+            ext_image_copy_capture_frame_v1::decode(
+                ext_image_copy_capture_frame_v1::evt::TRANSFORM,
+                &tr.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_frame_v1::Event::Transform { transform: 3 })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.i32(4).i32(8).i32(100).i32(200);
+        let dmg = b.finish(45, ext_image_copy_capture_frame_v1::evt::DAMAGE);
+        assert_eq!(
+            ext_image_copy_capture_frame_v1::decode(
+                ext_image_copy_capture_frame_v1::evt::DAMAGE,
+                &dmg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_frame_v1::Event::Damage {
+                x: 4,
+                y: 8,
+                width: 100,
+                height: 200,
+            })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(1).u32(2).u32(3456);
+        let pt = b.finish(45, ext_image_copy_capture_frame_v1::evt::PRESENTATION_TIME);
+        assert_eq!(
+            ext_image_copy_capture_frame_v1::decode(
+                ext_image_copy_capture_frame_v1::evt::PRESENTATION_TIME,
+                &pt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                tv_sec_hi: 1,
+                tv_sec_lo: 2,
+                tv_nsec: 3456,
+            })
+        );
+
+        assert_eq!(
+            ext_image_copy_capture_frame_v1::decode(
+                ext_image_copy_capture_frame_v1::evt::READY,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_frame_v1::Event::Ready)
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS);
+        let failed = b.finish(45, ext_image_copy_capture_frame_v1::evt::FAILED);
+        assert_eq!(
+            ext_image_copy_capture_frame_v1::decode(
+                ext_image_copy_capture_frame_v1::evt::FAILED,
+                &failed.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_frame_v1::Event::Failed {
+                reason: ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS,
+            })
+        );
+        assert_eq!(ext_image_copy_capture_frame_v1::decode(99, &[]).unwrap(), None);
     }
 }

@@ -1,4 +1,7 @@
-use std::{ffi::CStr, os::fd::AsRawFd};
+use std::{
+    ffi::CStr,
+    os::fd::{AsRawFd, OwnedFd},
+};
 
 use nix::sys::memfd::{memfd_create, MFdFlags};
 
@@ -39,6 +42,96 @@ pub fn premultiply_argb8888(c: Rgba) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
+struct ShmDimensions {
+    width_i32: i32,
+    height_i32: i32,
+    stride_i32: i32,
+    size_i32: i32,
+    size: usize,
+}
+
+fn validate_shm_dimensions(width: u32, height: u32) -> Result<ShmDimensions, WireError> {
+    if width == 0 || height == 0 {
+        return Err(WireError::InvalidMessage(
+            "shm buffer width and height must be non-zero".into(),
+        ));
+    }
+
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| WireError::InvalidMessage("shm buffer stride overflow".into()))?;
+    let byte_len = stride
+        .checked_mul(height)
+        .ok_or_else(|| WireError::InvalidMessage("shm buffer size overflow".into()))?;
+
+    let width_i32 = i32::try_from(width)
+        .map_err(|_| WireError::InvalidMessage("shm buffer width exceeds i32".into()))?;
+    let height_i32 = i32::try_from(height)
+        .map_err(|_| WireError::InvalidMessage("shm buffer height exceeds i32".into()))?;
+    let stride_i32 = i32::try_from(stride)
+        .map_err(|_| WireError::InvalidMessage("shm buffer stride exceeds i32".into()))?;
+    let size_i32 = i32::try_from(byte_len)
+        .map_err(|_| WireError::InvalidMessage("shm buffer size exceeds i32".into()))?;
+
+    Ok(ShmDimensions {
+        width_i32,
+        height_i32,
+        stride_i32,
+        size_i32,
+        size: byte_len as usize,
+    })
+}
+
+fn alloc_shm_memfd(size: usize) -> Result<(OwnedFd, MmapGuard), WireError> {
+    let fd = memfd_create(
+        CStr::from_bytes_with_nul(b"tema-shell-shm\0").unwrap(),
+        MFdFlags::MFD_CLOEXEC,
+    )
+    .map_err(std::io::Error::from)?;
+    nix::unistd::ftruncate(&fd, size as libc::off_t).map_err(std::io::Error::from)?;
+
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(WireError::Io(std::io::Error::last_os_error()));
+    }
+
+    Ok((fd, MmapGuard { ptr, len: size }))
+}
+
+fn send_shm_buffer(
+    socket: &mut WaylandSocket,
+    wl_shm_id: u32,
+    fd: &OwnedFd,
+    dims: &ShmDimensions,
+    format: u32,
+) -> Result<u32, WireError> {
+    let pool_id = socket.alloc_id();
+    let buffer_id = socket.alloc_id();
+
+    socket.send(proto::wl_shm::create_pool(wl_shm_id, pool_id, fd, dims.size_i32)?);
+    socket.send(proto::wl_shm_pool::create_buffer(
+        pool_id,
+        buffer_id,
+        0,
+        dims.width_i32,
+        dims.height_i32,
+        dims.stride_i32,
+        format,
+    ));
+    socket.send(proto::wl_shm_pool::destroy(pool_id));
+
+    Ok(buffer_id)
+}
+
 impl ShmBuffer {
     pub fn create_solid(
         socket: &mut WaylandSocket,
@@ -47,74 +140,96 @@ impl ShmBuffer {
         height: u32,
         color: Rgba,
     ) -> Result<Self, WireError> {
-        if width == 0 || height == 0 {
-            return Err(WireError::InvalidMessage(
-                "shm buffer width and height must be non-zero".into(),
-            ));
-        }
-
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| WireError::InvalidMessage("shm buffer stride overflow".into()))?;
-        let byte_len = stride
-            .checked_mul(height)
-            .ok_or_else(|| WireError::InvalidMessage("shm buffer size overflow".into()))?;
-
-        let width_i32 = i32::try_from(width)
-            .map_err(|_| WireError::InvalidMessage("shm buffer width exceeds i32".into()))?;
-        let height_i32 = i32::try_from(height)
-            .map_err(|_| WireError::InvalidMessage("shm buffer height exceeds i32".into()))?;
-        let stride_i32 = i32::try_from(stride)
-            .map_err(|_| WireError::InvalidMessage("shm buffer stride exceeds i32".into()))?;
-        let size_i32 = i32::try_from(byte_len)
-            .map_err(|_| WireError::InvalidMessage("shm buffer size exceeds i32".into()))?;
-
-        let fd = memfd_create(
-            CStr::from_bytes_with_nul(b"tema-shell-shm\0").unwrap(),
-            MFdFlags::MFD_CLOEXEC,
-        )
-        .map_err(std::io::Error::from)?;
-        let size = byte_len as usize;
-        nix::unistd::ftruncate(&fd, size as libc::off_t).map_err(std::io::Error::from)?;
-
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(WireError::Io(std::io::Error::last_os_error()));
-        }
+        let dims = validate_shm_dimensions(width, height)?;
+        let (fd, guard) = alloc_shm_memfd(dims.size)?;
 
         {
-            let _guard = MmapGuard { ptr, len: size };
+            let _guard = guard;
             let pixel = premultiply_argb8888(color);
             let pixel_count = (width as usize) * (height as usize);
-            let pixels = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u32>(), pixel_count) };
+            let pixels =
+                unsafe { std::slice::from_raw_parts_mut(_guard.ptr.cast::<u32>(), pixel_count) };
             pixels.fill(pixel);
         }
 
-        let pool_id = socket.alloc_id();
-        let buffer_id = socket.alloc_id();
-
-        socket.send(proto::wl_shm::create_pool(wl_shm_id, pool_id, &fd, size_i32)?);
-        socket.send(proto::wl_shm_pool::create_buffer(
-            pool_id,
-            buffer_id,
-            0,
-            width_i32,
-            height_i32,
-            stride_i32,
-            proto::wl_shm::FORMAT_ARGB8888,
-        ));
-        socket.send(proto::wl_shm_pool::destroy(pool_id));
+        let buffer_id =
+            send_shm_buffer(socket, wl_shm_id, &fd, &dims, proto::wl_shm::FORMAT_ARGB8888)?;
 
         Ok(Self { buffer_id, width, height, busy: false })
+    }
+}
+
+pub struct ShmCaptureBuffer {
+    _fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+    pub buffer_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+}
+
+impl Drop for ShmCaptureBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+impl ShmCaptureBuffer {
+    pub fn create(
+        socket: &mut WaylandSocket,
+        wl_shm_id: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> Result<Self, WireError> {
+        if format != proto::wl_shm::FORMAT_ARGB8888 && format != proto::wl_shm::FORMAT_XRGB8888 {
+            return Err(WireError::InvalidMessage(format!(
+                "unsupported shm capture format {format}"
+            )));
+        }
+
+        let dims = validate_shm_dimensions(width, height)?;
+        let (fd, guard) = alloc_shm_memfd(dims.size)?;
+        let buffer_id = send_shm_buffer(socket, wl_shm_id, &fd, &dims, format)?;
+
+        let ptr = guard.ptr.cast::<u8>();
+        let len = guard.len;
+        std::mem::forget(guard);
+
+        Ok(Self { _fd: fd, ptr, len, buffer_id, width, height, format })
+    }
+
+    pub fn read_rgba(&self) -> Vec<u8> {
+        let src = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        let mut rgba = Vec::with_capacity(self.len);
+
+        if self.format == proto::wl_shm::FORMAT_XRGB8888 {
+            for px in src.chunks_exact(4) {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        } else {
+            for px in src.chunks_exact(4) {
+                let b = px[0];
+                let g = px[1];
+                let r = px[2];
+                let a = px[3];
+                if a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else if a == 255 {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                } else {
+                    let a32 = a as u32;
+                    let unpremul =
+                        |c: u8| -> u8 { ((c as u32 * 255 + (a32 / 2)) / a32).min(255) as u8 };
+                    rgba.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
+                }
+            }
+        }
+
+        rgba
     }
 }
 
@@ -188,5 +303,50 @@ mod tests {
         for chunk in raw.chunks_exact(4) {
             assert_eq!(u32::from_ne_bytes(chunk.try_into().unwrap()), expected_pixel);
         }
+    }
+
+    #[test]
+    fn shm_capture_buffer_converts_xrgb8888_and_argb8888_to_straight_rgba() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut client = WaylandSocket::from_stream(a);
+        let mut server = WaylandSocket::from_stream(b);
+
+        // 1. XRGB8888 (2x1): alpha byte ignored, output alpha is 255.
+        let xrgb =
+            ShmCaptureBuffer::create(&mut client, 5, 2, 1, proto::wl_shm::FORMAT_XRGB8888).unwrap();
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(xrgb.ptr, xrgb.len);
+            // Pixel 0: BGRA = [0x11, 0x22, 0x33, 0x00] -> RGBA [0x33, 0x22, 0x11, 0xFF]
+            pixels[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x00]);
+            // Pixel 1: BGRA = [0xAA, 0xBB, 0xCC, 0x42] -> RGBA [0xCC, 0xBB, 0xAA, 0xFF]
+            pixels[4..8].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0x42]);
+        }
+        assert_eq!(xrgb.read_rgba(), vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF]);
+
+        // 2. ARGB8888 (3x1): alpha == 0, alpha == 255, and translucent un-premultiplication.
+        let argb =
+            ShmCaptureBuffer::create(&mut client, 5, 3, 1, proto::wl_shm::FORMAT_ARGB8888).unwrap();
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(argb.ptr, argb.len);
+            // Pixel 0: a == 0 -> [0, 0, 0, 0] even if RGB non-zero.
+            pixels[0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0x00]);
+            // Pixel 1: a == 255 -> straight [r, g, b, 255].
+            pixels[4..8].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+            // Pixel 2: premultiplied Rgba::new(0xFF, 0x80, 0x40, 0x80) -> BGRA [0x20, 0x40, 0x80, 0x80]
+            pixels[8..12].copy_from_slice(&[0x20, 0x40, 0x80, 0x80]);
+        }
+        assert_eq!(
+            argb.read_rgba(),
+            vec![
+                0x00, 0x00, 0x00, 0x00, // a == 0
+                0x33, 0x22, 0x11, 0xFF, // a == 255
+                0xFF, 0x80, 0x40, 0x80, // un-premultiplied
+            ]
+        );
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 6);
+        assert!(ShmCaptureBuffer::create(&mut client, 5, 1, 1, 99).is_err());
     }
 }
