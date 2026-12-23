@@ -3676,7 +3676,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_running_renderer_and_applies_other_settings() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -3714,7 +3714,7 @@ mod tests {
 
     #[test]
     fn reload_ignores_a_renderer_only_change() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nrenderer = \"auto\"\n").unwrap();
 
@@ -3808,7 +3808,7 @@ mod tests {
 
     #[test]
     fn reload_applies_a_changed_import_environment() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nimport_environment = true\n").unwrap();
 
@@ -3834,7 +3834,7 @@ mod tests {
 
     #[test]
     fn reload_enables_import_environment() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nimport_environment = false\n").unwrap();
 
@@ -3860,7 +3860,7 @@ mod tests {
 
     #[test]
     fn reload_leaves_an_unchanged_import_environment_alone() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nimport_environment = true\nouter_gap = 4\n").unwrap();
 
@@ -3887,7 +3887,7 @@ mod tests {
 
     #[test]
     fn reload_dispatches_import_environment_before_xwayland_enabled() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nimport_environment = true\n\n[xwayland]\nenabled = true\n")
             .unwrap();
@@ -4019,7 +4019,7 @@ mod tests {
 
     #[test]
     fn reload_toggles_the_session_manager_global() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[session_management]\nenabled = true\n").unwrap();
         let xkb = Xkb::new();
@@ -4066,7 +4066,7 @@ mod tests {
 
     #[test]
     fn reload_applies_a_changed_xwayland_enabled() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4114,7 +4114,7 @@ mod tests {
 
     #[test]
     fn reload_applies_a_changed_scaling_mode_and_enabled() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[xwayland]\nenabled = false\nscaling_mode = \"default\"\n").unwrap();
 
@@ -4157,7 +4157,7 @@ mod tests {
             std::os::unix::net::UnixStream,
         };
 
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[xwayland]\nscaling_mode = \"default\"\n").unwrap();
 
@@ -4167,7 +4167,7 @@ mod tests {
         state.config.path = path.clone();
         state.insert_output(test_output_drm0_wh(800, 600));
 
-        let socket_dir = mktemp::Temp::new_dir().unwrap();
+        let socket_dir = crate::test_support::Temp::new_dir().unwrap();
         let mut manager =
             ClientManager::bind(&socket_dir.to_path_buf().join("wayland-test")).unwrap();
         let mut dispatcher = Dispatcher::default();
@@ -4227,7 +4227,7 @@ mod tests {
 
     #[test]
     fn reload_applies_an_xwayland_only_change() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[xwayland]\nenabled = false\n").unwrap();
 
@@ -4254,7 +4254,7 @@ mod tests {
 
     #[test]
     fn reload_leaves_an_unchanged_xwayland_enabled_alone() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4302,7 +4302,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_last_good_config_when_new_file_is_invalid() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4373,7 +4373,7 @@ mod tests {
             state::{BackendOutputRef, DrmId, FractionalScale},
             test_support::test_output,
         };
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[output.scales]\n\"DP-1\" = 1.0\n\"HDMI-A-1\" = 1.0\n").unwrap();
         let xkb = Xkb::new();
@@ -4551,7 +4551,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_the_running_color_management_switch() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[color_management]\nenabled = true\n[general]\nouter_gap = 4\n").unwrap();
 
@@ -4579,7 +4579,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_last_good_config_when_tearing_value_has_the_wrong_type() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4610,7 +4610,7 @@ mod tests {
 
     #[test]
     fn reload_requests_a_frame_when_tearing_changes() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nallow_tearing = true\n").unwrap();
 
@@ -4652,7 +4652,7 @@ mod tests {
 
     #[test]
     fn reload_requests_a_frame_when_send_content_type_changes() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nsend_content_type = true\n").unwrap();
 
@@ -4696,7 +4696,7 @@ mod tests {
                 .fullscreen_hides_top_layer
         );
 
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nfullscreen_hides_top_layer = true\n").unwrap();
 
@@ -4750,7 +4750,7 @@ mod tests {
 
     #[test]
     fn reload_requests_a_frame_when_vrr_changes() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
 
@@ -4774,7 +4774,7 @@ mod tests {
 
     #[test]
     fn reload_requests_a_frame_when_general_vrr_changes_alone() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
 
@@ -4798,7 +4798,7 @@ mod tests {
 
     #[test]
     fn reload_with_unchanged_vrr_requests_no_frame() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
 
@@ -4819,7 +4819,7 @@ mod tests {
 
     #[test]
     fn reload_dispatches_workspace_state_changed_when_config_changes() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4866,7 +4866,7 @@ mod tests {
 
     #[test]
     fn reload_marks_all_workspaces_dirty_when_config_changes() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4938,7 +4938,7 @@ mod tests {
 
     #[test]
     fn config_watcher_missing_file_installs_parent_watch_only() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("missing.toml");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4948,7 +4948,7 @@ mod tests {
 
     #[test]
     fn config_watcher_stop_drops_watches_and_ignores_later_events() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("missing.toml");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4973,7 +4973,7 @@ mod tests {
 
     #[test]
     fn config_watcher_regular_file_installs_parent_and_logical_watches() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -4996,7 +4996,7 @@ mod tests {
     #[test]
     fn config_watcher_symlink_installs_parent_logical_and_resolved_watches() {
         use std::os::unix::fs::symlink;
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let real = temp_dir.to_path_buf().join("real.toml");
         let logical = temp_dir.to_path_buf().join("config.toml");
         fs::write(
@@ -5019,7 +5019,7 @@ mod tests {
 
     #[test]
     fn reload_keeps_last_good_config_when_file_is_missing_or_empty() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -5062,8 +5062,8 @@ mod tests {
     #[test]
     fn config_watcher_symlink_in_another_directory_watches_target_parent_across_unlink() {
         use std::os::unix::fs::symlink;
-        let link_dir = mktemp::Temp::new_dir().unwrap();
-        let target_dir = mktemp::Temp::new_dir().unwrap();
+        let link_dir = crate::test_support::Temp::new_dir().unwrap();
+        let target_dir = crate::test_support::Temp::new_dir().unwrap();
         let real = target_dir.to_path_buf().join("config.toml.example");
         let logical = link_dir.to_path_buf().join("config.toml");
         fs::write(
@@ -6183,7 +6183,7 @@ mod tests {
 
     #[test]
     fn reload_applies_night_light_changes_and_preserves_runtime_toggle_when_unchanged() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(
             &path,
@@ -6383,7 +6383,7 @@ mod tests {
 
     #[test]
     fn idle_config_reload_dispatches_sync_sleep_inhibitor_on_presence_change() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
         fs::write(&path, "[general]\nouter_gap = 4\n").unwrap();
 
