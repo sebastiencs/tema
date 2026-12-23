@@ -72,7 +72,7 @@ impl Default for BarConfig {
         Self {
             position: BarPosition::Bottom,
             height: 38,
-            radius: 15,
+            radius: 8,
             left: vec![
                 BarModule::Tray,
                 BarModule::Workspaces {
@@ -1107,7 +1107,7 @@ mod tests {
 
         assert_eq!(cfg.bar.position, BarPosition::Bottom);
         assert_eq!(cfg.bar.height, 38);
-        assert_eq!(cfg.bar.radius, 15);
+        assert_eq!(cfg.bar.radius, 8);
         assert_eq!(
             cfg.wallpaper,
             WallpaperMode::Gradient(vec![

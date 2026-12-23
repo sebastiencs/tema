@@ -584,7 +584,7 @@ impl BarView {
         let badge_count = count.max(max_ws_index).clamp(1, MAX_WORKSPACE_BADGES);
 
         let badge_h = (pill_h - 8.0 * scale).max(1.0);
-        let badge_radius = badge_h * 0.5;
+        let badge_radius = badge_h * 0.28;
         let badge_pad_x = 6.0 * scale;
         let border_width = (1.0 * scale).max(1.0);
 
@@ -1482,7 +1482,7 @@ mod tests {
 
         // RoundedRects: [0]=Workspaces outer pill, [1..=7]=badges 1..=7.
         assert_eq!(rects[1].fill, config.theme.highlight);
-        assert_eq!(rects[1].radius, 11.0);
+        assert!((rects[1].radius - 22.0 * 0.28).abs() < 1e-4);
         assert_eq!(rects[2].fill, Rgba::new(0, 0, 0, 0));
         assert_eq!(rects[3].fill, Rgba::new(0, 0, 0, 0));
         assert_eq!(rects[7].fill, config.theme.highlight);
