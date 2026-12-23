@@ -368,18 +368,18 @@ impl DeviceMatch {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SeatConfigFile {
-    name: String,
+pub(crate) struct SeatConfigFile {
+    pub(crate) name: String,
     #[serde(default)]
-    devices: Vec<DeviceMatchFile>,
+    pub(crate) devices: Vec<DeviceMatchFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct DeviceMatchFile {
-    name: Option<String>,
-    sysname: Option<String>,
-    id_path: Option<String>,
+pub(crate) struct DeviceMatchFile {
+    pub(crate) name: Option<String>,
+    pub(crate) sysname: Option<String>,
+    pub(crate) id_path: Option<String>,
 }
 
 /// `wp_color_manager_v1` is advertised when `enabled` is true.
@@ -791,14 +791,14 @@ pub enum CompositorAction {
 /// declare.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActionFile {
-    action: String,
+pub(crate) struct ActionFile {
+    pub(crate) action: String,
     #[serde(default)]
-    command: Option<String>,
+    pub(crate) command: Option<String>,
     #[serde(default)]
-    index: Option<u32>,
+    pub(crate) index: Option<u32>,
     #[serde(default)]
-    brightness: Option<f32>,
+    pub(crate) brightness: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -843,97 +843,97 @@ impl ModelAction for ConfigWatcherAction {}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ConfigFile {
-    general: GeneralConfigFile,
-    xwayland: XwaylandConfigFile,
-    session_management: SessionManagementConfigFile,
-    tiling: TilingConfigFile,
-    decorations: DecorationsConfigFile,
-    effects: EffectsConfigFile,
-    animations: AnimationsConfigFile,
-    bindings: BTreeMap<String, ActionFile>,
-    mouse_bindings: BTreeMap<String, MouseBindingAction>,
-    gestures: BTreeMap<String, ActionFile>,
-    output: OutputConfigFile,
-    color_management: ColorManagementConfigFile,
-    night_light: NightLightConfigFile,
-    idle: IdleConfigFile,
-    input: InputConfigFile,
-    seat: Vec<SeatConfigFile>,
+pub(crate) struct ConfigFile {
+    pub(crate) general: GeneralConfigFile,
+    pub(crate) xwayland: XwaylandConfigFile,
+    pub(crate) session_management: SessionManagementConfigFile,
+    pub(crate) tiling: TilingConfigFile,
+    pub(crate) decorations: DecorationsConfigFile,
+    pub(crate) effects: EffectsConfigFile,
+    pub(crate) animations: AnimationsConfigFile,
+    pub(crate) bindings: BTreeMap<String, ActionFile>,
+    pub(crate) mouse_bindings: BTreeMap<String, MouseBindingAction>,
+    pub(crate) gestures: BTreeMap<String, ActionFile>,
+    pub(crate) output: OutputConfigFile,
+    pub(crate) color_management: ColorManagementConfigFile,
+    pub(crate) night_light: NightLightConfigFile,
+    pub(crate) idle: IdleConfigFile,
+    pub(crate) input: InputConfigFile,
+    pub(crate) seat: Vec<SeatConfigFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct InputConfigFile {
-    touchpad: PointerDeviceConfigFile,
-    mouse: PointerDeviceConfigFile,
+pub(crate) struct InputConfigFile {
+    pub(crate) touchpad: PointerDeviceConfigFile,
+    pub(crate) mouse: PointerDeviceConfigFile,
     #[serde(rename = "device")]
-    devices: Vec<InputDeviceConfigFile>,
+    pub(crate) devices: Vec<InputDeviceConfigFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct PointerDeviceConfigFile {
-    tap: Option<bool>,
-    tap_button_map: Option<TapButtonMapConfig>,
-    tap_and_drag: Option<bool>,
-    drag_lock: Option<bool>,
-    natural_scroll: Option<bool>,
-    dwt: Option<bool>,
-    dwtp: Option<bool>,
-    click_method: Option<ClickMethodConfig>,
-    scroll_method: Option<ScrollMethodConfig>,
-    scroll_button: Option<u32>,
-    scroll_button_lock: Option<bool>,
-    accel_speed: Option<f64>,
-    accel_profile: Option<AccelProfileConfig>,
-    left_handed: Option<bool>,
-    middle_emulation: Option<bool>,
+pub(crate) struct PointerDeviceConfigFile {
+    pub(crate) tap: Option<bool>,
+    pub(crate) tap_button_map: Option<TapButtonMapConfig>,
+    pub(crate) tap_and_drag: Option<bool>,
+    pub(crate) drag_lock: Option<bool>,
+    pub(crate) natural_scroll: Option<bool>,
+    pub(crate) dwt: Option<bool>,
+    pub(crate) dwtp: Option<bool>,
+    pub(crate) click_method: Option<ClickMethodConfig>,
+    pub(crate) scroll_method: Option<ScrollMethodConfig>,
+    pub(crate) scroll_button: Option<u32>,
+    pub(crate) scroll_button_lock: Option<bool>,
+    pub(crate) accel_speed: Option<f64>,
+    pub(crate) accel_profile: Option<AccelProfileConfig>,
+    pub(crate) left_handed: Option<bool>,
+    pub(crate) middle_emulation: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct InputDeviceConfigFile {
-    name: Option<String>,
-    sysname: Option<String>,
-    id_path: Option<String>,
+pub(crate) struct InputDeviceConfigFile {
+    pub(crate) name: Option<String>,
+    pub(crate) sysname: Option<String>,
+    pub(crate) id_path: Option<String>,
     #[serde(flatten)]
-    settings: PointerDeviceConfigFile,
+    pub(crate) settings: PointerDeviceConfigFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct IdleConfigFile {
-    before_sleep: Option<ActionFile>,
-    after_sleep: Option<ActionFile>,
-    on_lock: Option<ActionFile>,
-    on_unlock: Option<ActionFile>,
-    timeouts: Vec<IdleTimeoutFile>,
+pub(crate) struct IdleConfigFile {
+    pub(crate) before_sleep: Option<ActionFile>,
+    pub(crate) after_sleep: Option<ActionFile>,
+    pub(crate) on_lock: Option<ActionFile>,
+    pub(crate) on_unlock: Option<ActionFile>,
+    pub(crate) timeouts: Vec<IdleTimeoutFile>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdleTimeoutFile {
-    timeout: u64,
-    on_timeout: ActionFile,
+pub(crate) struct IdleTimeoutFile {
+    pub(crate) timeout: u64,
+    pub(crate) on_timeout: ActionFile,
     #[serde(default)]
-    on_resume: Option<ActionFile>,
+    pub(crate) on_resume: Option<ActionFile>,
     #[serde(default)]
-    ignore_inhibitors: bool,
+    pub(crate) ignore_inhibitors: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct NightLightConfigFile {
-    enabled: Option<bool>,
-    temperature: Option<u32>,
-    night_brightness: Option<f32>,
+pub(crate) struct NightLightConfigFile {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) temperature: Option<u32>,
+    pub(crate) night_brightness: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ColorManagementConfigFile {
-    enabled: bool,
+pub(crate) struct ColorManagementConfigFile {
+    pub(crate) enabled: bool,
 }
 
 impl Default for ColorManagementConfigFile {
@@ -944,98 +944,98 @@ impl Default for ColorManagementConfigFile {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct TilingConfigFile {
-    drag: TilingDragConfigFile,
+pub(crate) struct TilingConfigFile {
+    pub(crate) drag: TilingDragConfigFile,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct TilingDragConfigFile {
-    threshold: i32,
-    precise_mouse_move: bool,
-    split_ratio: f32,
-    preview_scale: f32,
+pub(crate) struct TilingDragConfigFile {
+    pub(crate) threshold: i32,
+    pub(crate) precise_mouse_move: bool,
+    pub(crate) split_ratio: f32,
+    pub(crate) preview_scale: f32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct DecorationsConfigFile {
-    rounding: i32,
-    rounding_power: f32,
-    resize_grab_extent: i32,
-    border: BorderDecorationConfigFile,
-    shadow: ShadowDecorationConfigFile,
+pub(crate) struct DecorationsConfigFile {
+    pub(crate) rounding: i32,
+    pub(crate) rounding_power: f32,
+    pub(crate) resize_grab_extent: i32,
+    pub(crate) border: BorderDecorationConfigFile,
+    pub(crate) shadow: ShadowDecorationConfigFile,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct BorderDecorationConfigFile {
-    size: i32,
-    active_start_color: String,
-    active_end_color: String,
-    inactive_start_color: String,
-    inactive_end_color: String,
-    gradient_angle_degrees: i32,
+pub(crate) struct BorderDecorationConfigFile {
+    pub(crate) size: i32,
+    pub(crate) active_start_color: String,
+    pub(crate) active_end_color: String,
+    pub(crate) inactive_start_color: String,
+    pub(crate) inactive_end_color: String,
+    pub(crate) gradient_angle_degrees: i32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ShadowDecorationConfigFile {
-    radius: i32,
-    offset_x: i32,
-    offset_y: i32,
-    color: String,
-    power: f32,
+pub(crate) struct ShadowDecorationConfigFile {
+    pub(crate) radius: i32,
+    pub(crate) offset_x: i32,
+    pub(crate) offset_y: i32,
+    pub(crate) color: String,
+    pub(crate) power: f32,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct EffectsConfigFile {
-    blur: BlurConfigFile,
-    opacity: OpacityConfigFile,
+pub(crate) struct EffectsConfigFile {
+    pub(crate) blur: BlurConfigFile,
+    pub(crate) opacity: OpacityConfigFile,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct BlurConfigFile {
-    enabled: bool,
-    radius: i32,
-    passes: u8,
+pub(crate) struct BlurConfigFile {
+    pub(crate) enabled: bool,
+    pub(crate) radius: i32,
+    pub(crate) passes: u8,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct OpacityConfigFile {
-    active_alpha: u8,
-    inactive_alpha: u8,
-    inactive_dim: u8,
+pub(crate) struct OpacityConfigFile {
+    pub(crate) active_alpha: u8,
+    pub(crate) inactive_alpha: u8,
+    pub(crate) inactive_dim: u8,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct OutputConfigFile {
+pub(crate) struct OutputConfigFile {
     #[serde(default)]
-    scales: BTreeMap<String, OutputScaleSettingFile>,
+    pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
     #[serde(default)]
-    tearing: BTreeMap<String, bool>,
+    pub(crate) tearing: BTreeMap<String, bool>,
     #[serde(default)]
-    vrr: BTreeMap<String, String>,
+    pub(crate) vrr: BTreeMap<String, String>,
     #[serde(default)]
-    color: BTreeMap<String, OutputColorFile>,
+    pub(crate) color: BTreeMap<String, OutputColorFile>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct OutputColorFile {
-    tf: String,
-    primaries: String,
-    mode: String,
-    sdr_white: Option<f64>,
+pub(crate) struct OutputColorFile {
+    pub(crate) tf: String,
+    pub(crate) primaries: String,
+    pub(crate) mode: String,
+    pub(crate) sdr_white: Option<f64>,
     #[serde(default = "default_output_bitdepth")]
-    bitdepth: u8,
-    min_luminance: Option<f64>,
-    max_luminance: Option<f64>,
-    max_fall: Option<f64>,
+    pub(crate) bitdepth: u8,
+    pub(crate) min_luminance: Option<f64>,
+    pub(crate) max_luminance: Option<f64>,
+    pub(crate) max_fall: Option<f64>,
 }
 
 fn default_output_bitdepth() -> u8 {
@@ -1059,7 +1059,7 @@ impl Default for OutputColorFile {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum OutputScaleSettingFile {
+pub(crate) enum OutputScaleSettingFile {
     Text(String),
     Number(f64),
 }
@@ -1178,32 +1178,32 @@ fn output_scale_setting_from_f64(scale: f64) -> anyhow::Result<OutputScaleSettin
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct XwaylandConfigFile {
-    enabled: bool,
-    scaling_mode: String,
+pub(crate) struct XwaylandConfigFile {
+    pub(crate) enabled: bool,
+    pub(crate) scaling_mode: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct SessionManagementConfigFile {
-    enabled: bool,
+pub(crate) struct SessionManagementConfigFile {
+    pub(crate) enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct GeneralConfigFile {
-    cursor_theme: String,
-    cursor_size: u32,
-    outer_gap: i32,
-    inner_gap: i32,
-    renderer: String,
-    import_environment: bool,
-    allow_tearing: bool,
-    send_content_type: bool,
+pub(crate) struct GeneralConfigFile {
+    pub(crate) cursor_theme: String,
+    pub(crate) cursor_size: u32,
+    pub(crate) outer_gap: i32,
+    pub(crate) inner_gap: i32,
+    pub(crate) renderer: String,
+    pub(crate) import_environment: bool,
+    pub(crate) allow_tearing: bool,
+    pub(crate) send_content_type: bool,
     #[serde(default = "GeneralConfig::default_fullscreen_hides_top_layer")]
-    fullscreen_hides_top_layer: bool,
-    vrr: String,
-    exec_once: Vec<String>,
+    pub(crate) fullscreen_hides_top_layer: bool,
+    pub(crate) vrr: String,
+    pub(crate) exec_once: Vec<String>,
 }
 
 impl RuntimeConfig {
@@ -1254,7 +1254,7 @@ impl RuntimeConfig {
         Self::compile(path.to_path_buf(), parsed, xkb)
     }
 
-    fn compile(path: PathBuf, parsed: ConfigFile, xkb: &Xkb) -> anyhow::Result<Self> {
+    pub(crate) fn compile(path: PathBuf, parsed: ConfigFile, xkb: &Xkb) -> anyhow::Result<Self> {
         let mut bindings = Vec::with_capacity(parsed.bindings.len());
         let mut seen = BTreeSet::new();
         for (description, action) in parsed.bindings {

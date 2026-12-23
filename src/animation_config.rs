@@ -280,40 +280,40 @@ impl Default for AnimationsConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AnimationsConfigFile {
-    bezier: BTreeMap<String, BezierFile>,
-    global: Option<AnimationNodeFile>,
-    windows: Option<AnimationNodeFile>,
+    pub(crate) bezier: BTreeMap<String, BezierFile>,
+    pub(crate) global: Option<AnimationNodeFile>,
+    pub(crate) windows: Option<AnimationNodeFile>,
     #[serde(rename = "windowsIn")]
-    windows_in: Option<AnimationNodeFile>,
+    pub(crate) windows_in: Option<AnimationNodeFile>,
     #[serde(rename = "windowsOut")]
-    windows_out: Option<AnimationNodeFile>,
+    pub(crate) windows_out: Option<AnimationNodeFile>,
     #[serde(rename = "windowsMove")]
-    windows_move: Option<AnimationNodeFile>,
-    fade: Option<AnimationNodeFile>,
+    pub(crate) windows_move: Option<AnimationNodeFile>,
+    pub(crate) fade: Option<AnimationNodeFile>,
     #[serde(rename = "fadeIn")]
-    fade_in: Option<AnimationNodeFile>,
+    pub(crate) fade_in: Option<AnimationNodeFile>,
     #[serde(rename = "fadeOut")]
-    fade_out: Option<AnimationNodeFile>,
-    workspaces: Option<AnimationNodeFile>,
+    pub(crate) fade_out: Option<AnimationNodeFile>,
+    pub(crate) workspaces: Option<AnimationNodeFile>,
     #[serde(rename = "workspacesIn")]
-    workspaces_in: Option<AnimationNodeFile>,
+    pub(crate) workspaces_in: Option<AnimationNodeFile>,
     #[serde(rename = "workspacesOut")]
-    workspaces_out: Option<AnimationNodeFile>,
+    pub(crate) workspaces_out: Option<AnimationNodeFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct BezierFile {
-    points: Option<[f64; 4]>,
+pub(crate) struct BezierFile {
+    pub(crate) points: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct AnimationNodeFile {
-    enabled: Option<bool>,
-    speed: Option<f64>,
-    bezier: Option<String>,
-    style: Option<String>,
+pub(crate) struct AnimationNodeFile {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) speed: Option<f64>,
+    pub(crate) bezier: Option<String>,
+    pub(crate) style: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

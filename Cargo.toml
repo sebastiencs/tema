@@ -13,6 +13,7 @@ bitflags = "2.3"
 derive_more = { version = "0.99.17", default-features = false, features = ["into", "from", "deref", "deref_mut"] }
 heck = "0.4.1"
 input = { version = "0.9", features = ["log"] }
+kdl = "6.7.1"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
 rand = "0.8"

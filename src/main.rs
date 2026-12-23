@@ -189,6 +189,7 @@ mod indexmap;
 mod input;
 mod io_uring;
 mod ipc;
+mod kdl_config;
 mod kms;
 mod libinput;
 mod logger;
