@@ -306,6 +306,23 @@ pub fn format_rate_bps(bps: u64) -> String {
     }
 }
 
+/// Format a byte/s rate as a fixed 6-character ASCII string (`B/s`, `K/s`, `M/s`, or `G/s`).
+pub fn format_rate_bps_fixed(bps: u64) -> String {
+    if bps < 1000 {
+        format!("{bps:>3}B/s")
+    } else if bps < 9_950 {
+        format!("{:.1}K/s", (bps as f64 / 1000.0).min(9.9))
+    } else if bps < 999_500 {
+        format!("{:>3}K/s", ((bps + 500) / 1000).min(999))
+    } else if bps < 9_950_000 {
+        format!("{:.1}M/s", (bps as f64 / 1_000_000.0).min(9.9))
+    } else if bps < 999_500_000 {
+        format!("{:>3}M/s", ((bps + 500_000) / 1_000_000).min(999))
+    } else {
+        format!("{:.1}G/s", (bps as f64 / 1_000_000_000.0).min(9.9))
+    }
+}
+
 /// Format byte counts concisely as `"0 MB"`, `"{mb} MB"` (`< 1024 MiB`), or `"{gb:.1} GB"`.
 pub fn format_bytes_mb_gb(bytes: u64) -> String {
     if bytes == 0 {
@@ -1122,6 +1139,34 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(format_uptime(350), "5m");
         assert_eq!(format_uptime(6 * 3600 + 14 * 60), "6h 14m");
         assert_eq!(format_uptime(86_400 + 2 * 3600 + 3 * 60), "1d 2h 3m");
+    }
+
+    #[test]
+    fn telemetry_format_rate_bps_fixed_has_constant_width() {
+        let cases = [
+            (0, "  0B/s"),
+            (512, "512B/s"),
+            (999, "999B/s"),
+            (1_000, "1.0K/s"),
+            (1_536, "1.5K/s"),
+            (9_949, "9.9K/s"),
+            (9_950, " 10K/s"),
+            (9_999, " 10K/s"),
+            (999_499, "999K/s"),
+            (999_500, "1.0M/s"),
+            (9_949_999, "9.9M/s"),
+            (9_950_000, " 10M/s"),
+            (9_999_999, " 10M/s"),
+            (999_499_999, "999M/s"),
+            (999_500_000, "1.0G/s"),
+            (10_000_000_000, "9.9G/s"),
+        ];
+        for (bps, expected) in cases {
+            let formatted = format_rate_bps_fixed(bps);
+            assert_eq!(formatted, expected, "bps={bps}");
+            assert_eq!(formatted.len(), 6, "bps={bps} formatted={formatted:?}");
+            assert!(formatted.is_ascii(), "bps={bps} formatted={formatted:?}");
+        }
     }
 
     #[test]
