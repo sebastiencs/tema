@@ -20,7 +20,9 @@ use tema_shell::{
     clock,
     config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
     ctl::{self, CtlReply, CtlRequest, CtlServer},
+    dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
+    mpris::MediaCommand,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
@@ -426,6 +428,7 @@ fn map_bar_for_output(
     output_id: u32,
     output_name: Option<String>,
     audio: &AudioBackend,
+    dbus: &DbusRuntime,
 ) -> Result<BarSurface, String> {
     let bar_cfg = config.bar_for_output(output_name.as_deref());
     let anchor = bar_anchor(bar_cfg.position);
@@ -455,6 +458,7 @@ fn map_bar_for_output(
     let swapchain_generation = swapchain.generation();
     let mut view = BarView::new();
     view.set_audio_state(audio.state());
+    view.set_dbus_snapshot(dbus.snapshot());
     Ok(BarSurface {
         output_id,
         output_name,
@@ -906,6 +910,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
         .map_err(|e| format!("ctl socket bind: {e}"))?;
     let audio = AudioBackend::start();
+    let dbus = DbusRuntime::start();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -937,8 +942,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             output.wl_output_id,
             output.name.as_deref(),
         )?);
-        let mut bar =
-            map_bar_for_output(&mut client, &config, output.wl_output_id, output.name, &audio)?;
+        let mut bar = map_bar_for_output(
+            &mut client,
+            &config,
+            output.wl_output_id,
+            output.name,
+            &audio,
+            &dbus,
+        )?;
         bar.view.set_telemetry(collector.snapshot().clone());
         bars.push(bar);
     }
@@ -960,7 +971,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let audio_fd = audio
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(5);
+        let dbus_fd = dbus
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(6);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -970,6 +984,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             idx
         });
         if let Some(fd) = audio_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = dbus_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -1060,6 +1077,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             info.wl_output_id,
                             info.name,
                             &audio,
+                            &dbus,
                         )?;
                         bar.view.set_telemetry(collector.snapshot().clone());
                         bars.push(bar);
@@ -1468,42 +1486,44 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut collector,
                             &mut client,
                         );
-                    } else if pressed && button == wl_pointer::BTN_LEFT {
+                    } else if pressed {
                         if let Some(monitor) = monitor_popup
                             .as_mut()
                             .filter(|m| m.ids.surface_id == surface_id)
                         {
-                            if let Some((x, y)) = monitor.pointer_pos {
-                                let scale = effective_scale(&monitor.ids, monitor.scale_120);
-                                if let Some(action) = monitor
-                                    .view
-                                    .hit_test((x as f32) * scale, (y as f32) * scale)
-                                {
-                                    let sort = match action {
-                                        MonitorAction::SortCpu => ProcessSort::Cpu,
-                                        MonitorAction::SortRam => ProcessSort::Memory,
-                                    };
-                                    let now = Instant::now();
-                                    collector.set_process_sort(sort);
-                                    collector.sample(now);
-                                    next_sample_at =
-                                        now + Duration::from_millis(stats_interval_ms(&config));
-                                    let snap = collector.snapshot();
-                                    for bar in &mut bars {
-                                        bar.view.set_telemetry(snap.clone());
-                                    }
-                                    bars_dirty = true;
-                                    if let Some((w, h)) = monitor.configured {
-                                        present_monitor(
-                                            &mut client,
-                                            gpu.as_mut(),
-                                            monitor,
-                                            &config,
-                                            &collector,
-                                            None,
-                                            w,
-                                            h,
-                                        )?;
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = monitor.pointer_pos {
+                                    let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                                    if let Some(action) = monitor
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        let sort = match action {
+                                            MonitorAction::SortCpu => ProcessSort::Cpu,
+                                            MonitorAction::SortRam => ProcessSort::Memory,
+                                        };
+                                        let now = Instant::now();
+                                        collector.set_process_sort(sort);
+                                        collector.sample(now);
+                                        next_sample_at =
+                                            now + Duration::from_millis(stats_interval_ms(&config));
+                                        let snap = collector.snapshot();
+                                        for bar in &mut bars {
+                                            bar.view.set_telemetry(snap.clone());
+                                        }
+                                        bars_dirty = true;
+                                        if let Some((w, h)) = monitor.configured {
+                                            present_monitor(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                monitor,
+                                                &config,
+                                                &collector,
+                                                None,
+                                                w,
+                                                h,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
@@ -1513,38 +1533,61 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 .find(|b| b.ids.surface_id == surface_id)
                                 .map(|bar| {
                                     let hovered = bar.view.hovered();
+                                    let is_media =
+                                        hovered.is_some_and(|hit| bar.view.is_media_hit(hit));
                                     let is_audio = hovered
                                         .and_then(|hit| bar.view.audio_step_for_hit(hit))
                                         .is_some();
                                     let action =
                                         hovered.and_then(|hit| bar.view.action_for_hit(hit));
-                                    (bar.output_id, bar.output_name.clone(), is_audio, action)
+                                    (
+                                        bar.output_id,
+                                        bar.output_name.clone(),
+                                        is_media,
+                                        is_audio,
+                                        action,
+                                    )
                                 });
-                            if let Some((output_id, output_name, is_audio, action)) = bar_click {
-                                if is_audio {
-                                    audio.send(AudioCommand::ToggleDefaultSinkMute);
-                                } else if let Some(action) = action {
-                                    match action {
-                                        BarAction::SwitchWorkspace(idx) => {
-                                            if let Err(e) = tema_ipc.switch_workspace(idx) {
-                                                log::warn!("switch_workspace({idx}) failed: {e}");
+                            if let Some((output_id, output_name, is_media, is_audio, action)) =
+                                bar_click
+                            {
+                                if is_media {
+                                    match button {
+                                        0x110 => dbus.send_media(MediaCommand::PlayPause),
+                                        0x111 => dbus.send_media(MediaCommand::Next),
+                                        0x112 => dbus.send_media(MediaCommand::Previous),
+                                        _ => {}
+                                    }
+                                } else if button == wl_pointer::BTN_LEFT {
+                                    if is_audio {
+                                        audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                    } else if let Some(action) = action {
+                                        match action {
+                                            BarAction::SwitchWorkspace(idx) => {
+                                                if let Err(e) = tema_ipc.switch_workspace(idx) {
+                                                    log::warn!(
+                                                        "switch_workspace({idx}) failed: {e}"
+                                                    );
+                                                }
                                             }
-                                        }
-                                        BarAction::ToggleStats => {
-                                            toggle_monitor_popup(
-                                                &mut monitor_popup,
-                                                &mut backdrop,
-                                                &mut collector,
-                                                &mut client,
-                                                &config,
-                                                Some((output_id, output_name)),
-                                                &mut next_sample_at,
-                                                &mut bars,
-                                                &mut bars_dirty,
-                                            )?;
-                                        }
-                                        BarAction::ToggleControlCenter => {
-                                            log::debug!("bar action ToggleControlCenter clicked");
+                                            BarAction::ToggleStats => {
+                                                toggle_monitor_popup(
+                                                    &mut monitor_popup,
+                                                    &mut backdrop,
+                                                    &mut collector,
+                                                    &mut client,
+                                                    &config,
+                                                    Some((output_id, output_name)),
+                                                    &mut next_sample_at,
+                                                    &mut bars,
+                                                    &mut bars_dirty,
+                                                )?;
+                                            }
+                                            BarAction::ToggleControlCenter => {
+                                                log::debug!(
+                                                    "bar action ToggleControlCenter clicked"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1612,6 +1655,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             let state = audio.state();
             for bar in &mut bars {
                 bar.view.set_audio_state(state.clone());
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+
+        if dbus.drain_wakeup() {
+            let snap = dbus.snapshot();
+            for bar in &mut bars {
+                bar.view.set_dbus_snapshot(snap.clone());
                 if let Some((w, h)) = bar.configured {
                     present_bar(
                         &mut client,
@@ -1762,6 +1825,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(ctl_server);
     drop(gpu);
     drop(audio);
+    drop(dbus);
     Ok(())
 }
 
