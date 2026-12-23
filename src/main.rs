@@ -178,6 +178,7 @@ mod config;
 mod content_type_timer;
 mod cursor;
 mod dbus;
+mod dbus_wire;
 mod dmabuf;
 mod dmabuf_feedback;
 mod drm;
