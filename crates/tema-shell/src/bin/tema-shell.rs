@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nix::{
@@ -16,13 +16,15 @@ use nix::{
 };
 
 use tema_shell::{
-    config::{self, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
+    clock,
+    config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
     ctl::{self, CtlReply, CtlRequest, CtlServer},
+    ipc::{TemaIpcClient, TemaState},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
     },
-    ui::{BarView, PopupBackdrop, WallpaperRenderer},
+    ui::{BarAction, BarView, PopupBackdrop, WallpaperRenderer},
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
@@ -34,6 +36,7 @@ use tema_shell::{
 };
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+const BTN_LEFT: u32 = 0x110;
 
 extern "C" fn handle_signal(_: libc::c_int) {
     RUNNING.store(false, Ordering::SeqCst);
@@ -134,6 +137,47 @@ fn bar_anchor(pos: BarPosition) -> Anchor {
     }
 }
 
+fn find_clock_format(modules: &[BarModule]) -> (Option<&str>, bool) {
+    let mut first: Option<&str> = None;
+    for module in modules {
+        match module {
+            BarModule::Clock { format } => {
+                if clock::format_has_seconds(format) {
+                    return (Some(format.as_str()), true);
+                }
+                if first.is_none() {
+                    first = Some(format.as_str());
+                }
+            }
+            BarModule::Pill { children, .. } => {
+                let (found, has_secs) = find_clock_format(children);
+                if has_secs {
+                    return (found, true);
+                }
+                if first.is_none() {
+                    first = found;
+                }
+            }
+            _ => {}
+        }
+    }
+    (first, false)
+}
+
+fn bar_clock_format(config: &ShellConfig) -> &str {
+    let mut first: Option<&str> = None;
+    for section in [&config.bar.left, &config.bar.center, &config.bar.right] {
+        let (found, has_secs) = find_clock_format(section);
+        if has_secs {
+            return found.unwrap_or("%H:%M");
+        }
+        if first.is_none() {
+            first = found;
+        }
+    }
+    first.unwrap_or("%H:%M")
+}
+
 struct GpuState {
     _gbm: Rc<GbmAllocator>,
     wallpaper: WallpaperRenderer,
@@ -201,6 +245,7 @@ struct BarSurface {
     swapchain_generation: u64,
     view: BarView,
     pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
     frame_pending: bool,
 }
 
@@ -345,6 +390,7 @@ fn map_bar_for_output(
         swapchain_generation,
         view: BarView::new(),
         pointer_enter_serial: None,
+        last_cursor_shape: None,
         frame_pending: false,
     })
 }
@@ -396,6 +442,7 @@ fn present_bar(
     gpu: Option<&mut GpuState>,
     bar: &mut BarSurface,
     config: &ShellConfig,
+    tema: &TemaState,
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
@@ -435,7 +482,7 @@ fn present_bar(
             config,
             &bar_cfg,
             output_label,
-            &tema_shell::ipc::TemaState::default(),
+            tema,
             phys_w as f32,
             phys_h as f32,
             scale,
@@ -531,6 +578,7 @@ fn present_wallpaper(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reload_config(
     config_path: &Path,
     config: &mut ShellConfig,
@@ -538,7 +586,8 @@ fn reload_config(
     mut gpu: Option<&mut GpuState>,
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
-) -> Result<(), String> {
+    tema: &TemaState,
+) -> Result<bool, String> {
     match config::load_from_path(config_path) {
         Ok(new_config) => {
             log::info!("reloaded config from {}", config_path.display());
@@ -569,6 +618,7 @@ fn reload_config(
                         gpu.as_deref_mut(),
                         bar,
                         config,
+                        tema,
                         None,
                         w,
                         new_h,
@@ -576,12 +626,13 @@ fn reload_config(
                     )?;
                 }
             }
+            Ok(true)
         }
         Err(err) => {
             log::error!("config reload error (keeping previous config): {err}");
+            Ok(false)
         }
     }
-    Ok(())
 }
 
 fn run_ctl(req: CtlRequest) -> ExitCode {
@@ -612,6 +663,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
+    let mut tema_ipc = TemaIpcClient::connect_default();
+    let mut next_clock_tick = Instant::now()
+        + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
 
     let mut wallpapers = Vec::new();
     let mut bars = Vec::new();
@@ -646,16 +700,57 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
         let inotify_fd = unsafe { BorrowedFd::borrow_raw(watcher.as_raw_fd()) };
         let ctl_fd = unsafe { BorrowedFd::borrow_raw(ctl_server.as_raw_fd()) };
-        let mut pollfds = [
-            PollFd::new(wl_fd, wl_events),
-            PollFd::new(inotify_fd, PollFlags::POLLIN),
-            PollFd::new(ctl_fd, PollFlags::POLLIN),
-        ];
+        let ipc_fd = tema_ipc
+            .as_raw_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(4);
+        pollfds.push(PollFd::new(wl_fd, wl_events));
+        pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
+        pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
+        let ipc_poll_idx = ipc_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
 
-        match poll(&mut pollfds, PollTimeout::NONE) {
+        let now = Instant::now();
+        let clock_timeout_ms = if next_clock_tick > now {
+            let nanos = next_clock_tick.saturating_duration_since(now).as_nanos();
+            ((nanos + 999_999) / 1_000_000) as u64
+        } else {
+            0
+        };
+        let timeout_ms = match tema_ipc.ms_until_reconnect(now) {
+            Some(reconnect_ms) => clock_timeout_ms.min(reconnect_ms),
+            None => clock_timeout_ms,
+        };
+        let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
+
+        match poll(&mut pollfds, poll_timeout) {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(format!("poll failed: {e}")),
+        }
+
+        let now = Instant::now();
+        let ipc_ready = ipc_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| {
+                flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            });
+
+        let mut bars_dirty = false;
+        if !tema_ipc.is_connected() {
+            if tema_ipc.try_connect(now) {
+                bars_dirty = true;
+            }
+        } else if ipc_ready && tema_ipc.drain_events(now) {
+            bars_dirty = true;
+        }
+        if now >= next_clock_tick {
+            next_clock_tick =
+                now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            bars_dirty = true;
         }
 
         let events = client
@@ -726,6 +821,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             bar,
                             &config,
+                            tema_ipc.state(),
                             Some(serial),
                             width,
                             height,
@@ -785,6 +881,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 gpu.as_mut(),
                                 bar,
                                 &config,
+                                tema_ipc.state(),
                                 None,
                                 w,
                                 h,
@@ -861,6 +958,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         gpu.as_mut(),
                                         bar,
                                         &config,
+                                        tema_ipc.state(),
                                         None,
                                         w,
                                         h,
@@ -885,6 +983,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             wp_cursor_shape_device_v1::SHAPE_DEFAULT
                         };
                         client.set_cursor_shape(serial, shape);
+                        bar.last_cursor_shape = Some(shape);
                         if bar.view.set_hovered(hit, Instant::now()) {
                             if let Some((w, h)) = bar.configured {
                                 present_bar(
@@ -892,6 +991,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     gpu.as_mut(),
                                     bar,
                                     &config,
+                                    tema_ipc.state(),
                                     None,
                                     w,
                                     h,
@@ -907,6 +1007,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     log::debug!("pointer leave: surface={surface_id}");
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.pointer_enter_serial = None;
+                        bar.last_cursor_shape = None;
                         if bar.view.set_hovered(None, Instant::now()) {
                             if let Some((w, h)) = bar.configured {
                                 present_bar(
@@ -914,6 +1015,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     gpu.as_mut(),
                                     bar,
                                     &config,
+                                    tema_ipc.state(),
                                     None,
                                     w,
                                     h,
@@ -933,7 +1035,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             } else {
                                 wp_cursor_shape_device_v1::SHAPE_DEFAULT
                             };
-                            client.set_cursor_shape(serial, shape);
+                            if bar.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                bar.last_cursor_shape = Some(shape);
+                            }
                         }
                         if bar.view.set_hovered(hit, Instant::now()) {
                             if let Some((w, h)) = bar.configured {
@@ -942,6 +1047,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     gpu.as_mut(),
                                     bar,
                                     &config,
+                                    tema_ipc.state(),
                                     None,
                                     w,
                                     h,
@@ -957,6 +1063,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     );
                     if pressed && backdrop.surface_id() == Some(surface_id) {
                         backdrop.close(&mut client);
+                    } else if pressed && button == BTN_LEFT {
+                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
+                            if let Some(hit) = bar.view.hovered() {
+                                match bar.view.action_for_hit(hit) {
+                                    Some(BarAction::SwitchWorkspace(idx)) => {
+                                        if let Err(e) = tema_ipc.switch_workspace(idx) {
+                                            log::warn!("switch_workspace({idx}) failed: {e}");
+                                        }
+                                    }
+                                    Some(
+                                        action @ (BarAction::ToggleStats
+                                        | BarAction::ToggleControlCenter),
+                                    ) => {
+                                        log::debug!("bar action {action:?} clicked");
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::Key { keysym, utf8, pressed } => {
@@ -978,6 +1103,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     gpu.as_mut(),
                                     bar,
                                     &config,
+                                    tema_ipc.state(),
                                     None,
                                     w,
                                     h,
@@ -990,29 +1116,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
-        if watcher.drain_changed() {
-            reload_config(
+        if watcher.drain_changed()
+            && reload_config(
                 &config_path,
                 &mut config,
                 &mut client,
                 gpu.as_mut(),
                 &mut bars,
                 &mut wallpapers,
-            )?;
+                tema_ipc.state(),
+            )?
+        {
+            next_clock_tick = Instant::now()
+                + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            bars_dirty = false;
         }
 
         for req in ctl_server.drain_requests() {
             match req {
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
-                    reload_config(
+                    if reload_config(
                         &config_path,
                         &mut config,
                         &mut client,
                         gpu.as_mut(),
                         &mut bars,
                         &mut wallpapers,
-                    )?;
+                        tema_ipc.state(),
+                    )? {
+                        next_clock_tick = Instant::now()
+                            + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(
+                                &config,
+                            )));
+                        bars_dirty = false;
+                    }
                 }
                 CtlRequest::ToggleControlCenter
                 | CtlRequest::ToggleDnd
@@ -1022,6 +1160,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 CtlRequest::Quit => {
                     log::info!("ctl quit requested");
                     break 'main_loop;
+                }
+            }
+        }
+
+        if bars_dirty {
+            for bar in &mut bars {
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
                 }
             }
         }
@@ -1057,5 +1213,27 @@ fn main() -> ExitCode {
             eprintln!("tema-shell: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_clock_format_prefers_seconds_and_recurses_into_pills() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(bar_clock_format(&cfg), "%H:%M");
+
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Clock { format: "%H:%M:%S".to_string() }],
+        }];
+        assert_eq!(bar_clock_format(&cfg), "%H:%M:%S");
+
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(bar_clock_format(&cfg), "%H:%M");
     }
 }
