@@ -1604,7 +1604,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
-                | ShellEvent::LockSurfaceConfigured { .. } => {}
+                | ShellEvent::LockSurfaceConfigured { .. }
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::ToplevelClosed { .. }
+                | ShellEvent::CaptureConstraints { .. }
+                | ShellEvent::CaptureFrameReady { .. }
+                | ShellEvent::CaptureFrameFailed { .. }
+                | ShellEvent::CaptureSessionStopped { .. } => {}
             }
         }
 
