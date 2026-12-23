@@ -3323,6 +3323,49 @@ pub struct Connector {
     pub link_status: Option<ConnectorLinkStatus>,
 }
 
+/// Temporary M2 bridge — removed in M3.
+pub(crate) fn drm_mode_to_kms(mode: &control::Mode) -> crate::kms::Mode {
+    let (hdisplay, vdisplay) = mode.size();
+    let (hsync_start, hsync_end, htotal) = mode.hsync();
+    let (vsync_start, vsync_end, vtotal) = mode.vsync();
+    let mut name = [0 as libc::c_char; 32];
+    let src = mode.name().to_bytes_with_nul();
+    let copy_len = src.len().min(name.len());
+    for (dst, &byte) in name.iter_mut().zip(&src[..copy_len]) {
+        *dst = byte as libc::c_char;
+    }
+    name[31] = 0;
+    crate::kms::Mode::from_raw(crate::kms::ModeInfo {
+        clock: mode.clock(),
+        hdisplay,
+        hsync_start,
+        hsync_end,
+        htotal,
+        hskew: mode.hskew(),
+        vdisplay,
+        vsync_start,
+        vsync_end,
+        vtotal,
+        vscan: mode.vscan(),
+        vrefresh: mode.vrefresh(),
+        flags: mode.flags().bits(),
+        type_: mode.mode_type().bits(),
+        name,
+    })
+}
+
+impl Connector {
+    /// Temporary M2 bridge — removed in M3.
+    pub(crate) fn preferred_kms_mode(&self) -> Option<crate::kms::Mode> {
+        self.preferred_mode.as_ref().map(drm_mode_to_kms)
+    }
+
+    /// Temporary M2 bridge — removed in M3.
+    pub(crate) fn kms_modes(&self) -> Vec<crate::kms::Mode> {
+        self.modes.iter().map(drm_mode_to_kms).collect()
+    }
+}
+
 /// Connector `"link-status"` enum property handles and current link health.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectorLinkStatus {
@@ -5106,7 +5149,7 @@ impl Drm {
                     .and_then(|d| scanout_max_bpc(&output.in_use, d.format.drm));
                 output.drm_mode
             };
-            if OutputMode::from_drm_mode(&drm_mode).is_none() {
+            if OutputMode::from_drm_mode(&drm_mode_to_kms(&drm_mode)).is_none() {
                 results.insert(
                     crtc_id,
                     Err(OutputRestoreError::Refresh("unsupported retained DRM mode".into())),
@@ -5297,9 +5340,9 @@ impl Drm {
     ) -> Option<control::Mode> {
         let modes = &self.output(drm_crtc_id)?.in_use.connector.modes;
         let matching = || {
-            modes
-                .iter()
-                .filter(|candidate| OutputMode::from_drm_mode(candidate).as_ref() == Some(mode))
+            modes.iter().filter(|candidate| {
+                OutputMode::from_drm_mode(&drm_mode_to_kms(candidate)).as_ref() == Some(mode)
+            })
         };
         matching()
             .find(|candidate| candidate.mode_type().contains(ModeTypeFlags::PREFERRED))
@@ -5341,7 +5384,7 @@ impl Drm {
         fourcc: DrmFourcc,
         hdr_test_metadata: Option<&[u8; 32]>,
     ) -> Result<PreparedOutputMode, PrepareModeError> {
-        let configured_mode = OutputMode::from_drm_mode(&mode)
+        let configured_mode = OutputMode::from_drm_mode(&drm_mode_to_kms(&mode))
             .ok_or_else(|| PrepareModeError::Other("mode is not usable".to_string()))?;
         // Checked before the tested-mode cache is taken: an early return after that
         // would leak the cached blob.
@@ -5623,7 +5666,7 @@ impl Drm {
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
             .ok_or_else(|| OutputRestoreError::Refresh("connector has no retained mode".into()))?;
-        OutputMode::from_drm_mode(&mode)
+        OutputMode::from_drm_mode(&drm_mode_to_kms(&mode))
             .ok_or_else(|| OutputRestoreError::Refresh("retained mode is not usable".into()))?;
         let raw_mode = Self::modeinfo_from_mode(mode);
         let mode_blob = self
@@ -5667,7 +5710,7 @@ impl Drm {
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
             .as_ref()
-            .and_then(OutputMode::from_drm_mode);
+            .and_then(|mode| OutputMode::from_drm_mode(&drm_mode_to_kms(mode)));
         let Some(configured_mode) = configured_mode else {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
@@ -7767,7 +7810,8 @@ impl Drm {
         let mut chosen = None;
         let mut last_error = String::new();
         for drm_mode in candidate_modes {
-            let Some(configured_mode) = OutputMode::from_drm_mode(&drm_mode) else {
+            let Some(configured_mode) = OutputMode::from_drm_mode(&drm_mode_to_kms(&drm_mode))
+            else {
                 last_error =
                     format!("connector {} mode is not usable", in_use.connector.interface_name);
                 continue;
@@ -8099,7 +8143,8 @@ impl Drm {
             flags |= UseFlags::LINEAR;
         }
 
-        let Some(bo) = gbm.try_create_scanout_bo(mode, fourcc, flags, &modifiers) else {
+        let Some(bo) = gbm.try_create_scanout_bo(&drm_mode_to_kms(mode), fourcc, flags, &modifiers)
+        else {
             return Err(std::io::Error::other(format!(
                 "GBM could not allocate a {fourcc:?} scanout buffer"
             )));
@@ -8723,7 +8768,7 @@ fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<dr
     let supported: Vec<drm::control::Mode> = modes
         .iter()
         .copied()
-        .filter(drm_mode_is_supported)
+        .filter(|mode| drm_mode_is_supported(&drm_mode_to_kms(mode)))
         .collect();
     let Some(anchor) = supported
         .iter()
@@ -8740,8 +8785,10 @@ fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<dr
         .filter(|(_, mode)| mode.size() == target_size)
         .collect();
     candidates.sort_by(|(idx_a, a), (idx_b, b)| {
-        let refresh_a = OutputMode::from_drm_mode(a).map_or(0, |m| m.refresh_millihz);
-        let refresh_b = OutputMode::from_drm_mode(b).map_or(0, |m| m.refresh_millihz);
+        let refresh_a =
+            OutputMode::from_drm_mode(&drm_mode_to_kms(a)).map_or(0, |m| m.refresh_millihz);
+        let refresh_b =
+            OutputMode::from_drm_mode(&drm_mode_to_kms(b)).map_or(0, |m| m.refresh_millihz);
         let pref_a = a.mode_type().contains(ModeTypeFlags::PREFERRED);
         let pref_b = b.mode_type().contains(ModeTypeFlags::PREFERRED);
         refresh_b
@@ -8758,7 +8805,7 @@ fn filter_supported_connector_modes(
     let supported: Vec<drm::control::Mode> = modes
         .iter()
         .copied()
-        .filter(drm_mode_is_supported)
+        .filter(|mode| drm_mode_is_supported(&drm_mode_to_kms(mode)))
         .collect();
     let preferred = preferred_resolution_modes_by_refresh(&supported)
         .into_iter()

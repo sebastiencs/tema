@@ -165,10 +165,10 @@ pub struct OutputMode {
     pub refresh_millihz: i32,
 }
 
-pub(crate) fn drm_mode_is_supported(mode: &drm::control::Mode) -> bool {
+pub(crate) fn drm_mode_is_supported(mode: &crate::kms::Mode) -> bool {
     let flags = mode.flags();
-    !flags.contains(drm::control::ModeFlags::INTERLACE)
-        && !flags.contains(drm::control::ModeFlags::DBLSCAN)
+    !flags.contains(crate::kms::ModeFlags::INTERLACE)
+        && !flags.contains(crate::kms::ModeFlags::DBLSCAN)
         && mode.vscan() <= 1
 }
 
@@ -179,7 +179,7 @@ impl OutputMode {
 
     /// The mode the compositor intends to program. A zero display size or blank
     /// sync totals is not a mode.
-    pub(crate) fn from_drm_mode(mode: &drm::control::Mode) -> Option<Self> {
+    pub(crate) fn from_drm_mode(mode: &crate::kms::Mode) -> Option<Self> {
         if !drm_mode_is_supported(mode) {
             return None;
         }
@@ -472,7 +472,7 @@ impl Output {
         let connector = &in_use.connector;
 
         let preferred_mode = connector
-            .preferred_mode
+            .preferred_kms_mode()
             .as_ref()
             .and_then(OutputMode::from_drm_mode);
         // `current_output_mode` is the mode this compositor has chosen to program.
@@ -512,7 +512,11 @@ impl Output {
         self.vrr_enabled = drm.output_vrr_enabled(self.drm_crtc_id);
         self.vrr_range = drm.output_vrr_range(self.drm_crtc_id);
         let mut modes: Vec<OutputMode> = Vec::new();
-        for mode in connector.modes.iter().filter_map(OutputMode::from_drm_mode) {
+        for mode in connector
+            .kms_modes()
+            .iter()
+            .filter_map(OutputMode::from_drm_mode)
+        {
             if !modes.contains(&mode) {
                 modes.push(mode);
             }
@@ -8939,22 +8943,22 @@ mod tests {
 
     #[test]
     fn from_drm_mode_rejects_interlaced_doublescan_and_vscan() {
-        let make_mode = |flags: u32, vscan: u16| -> drm::control::Mode {
-            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-            raw.clock = 148_500;
-            raw.hdisplay = 1920;
-            raw.vdisplay = 1080;
-            raw.htotal = 2200;
-            raw.vtotal = 1125;
-            raw.flags = flags;
-            raw.vscan = vscan;
-            // `Mode` wraps the same C struct from the drm crate's own bindings.
-            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        let make_mode = |flags: u32, vscan: u16| -> crate::kms::Mode {
+            crate::kms::Mode::from_raw(crate::kms::ModeInfo {
+                clock: 148_500,
+                hdisplay: 1920,
+                vdisplay: 1080,
+                htotal: 2200,
+                vtotal: 1125,
+                flags,
+                vscan,
+                ..Default::default()
+            })
         };
 
         let progressive = make_mode(0, 0);
-        let interlaced = make_mode(drm::control::ModeFlags::INTERLACE.bits(), 0);
-        let doublescan = make_mode(drm::control::ModeFlags::DBLSCAN.bits(), 0);
+        let interlaced = make_mode(crate::kms::ModeFlags::INTERLACE.bits(), 0);
+        let doublescan = make_mode(crate::kms::ModeFlags::DBLSCAN.bits(), 0);
         let vscan_two = make_mode(0, 2);
 
         assert!(OutputMode::from_drm_mode(&progressive).is_some());
