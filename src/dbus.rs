@@ -9,10 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dbus_message_parser::encode::EncodeError;
-
 use crate::{
     config::CompositorAction,
+    dbus_wire::{Message, MessageType, Value, WireError},
     io_uring::{
         model::IoUringAction,
         ring::{ReadWriteCompleted, RecvmsgCompleted, RingId},
@@ -31,14 +30,7 @@ use crate::{
     udev::{DevicePauseKind, UdevAction},
 };
 
-use {
-    dbus_message_parser::{
-        decode::DecodeError,
-        message::{Message, MessageType::Signal},
-        value::Value,
-    },
-    thiserror::Error,
-};
+use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum InitializationError {
@@ -48,20 +40,16 @@ pub enum InitializationError {
     Auth(String),
     #[error("Negociate unix fd: `{0}`")]
     Negociate(String),
-    #[error("Decoding: `{0}`")]
-    Decoding(#[from] DecodeError),
-    #[error("Encoding: `{0}`")]
-    Encoding(#[from] EncodeError),
+    #[error("Wire: `{0}`")]
+    Wire(#[from] WireError),
 }
 
 #[derive(Error, Debug)]
 pub enum DbusError {
     #[error("Error during dbus initialization: `{0}`")]
     Intialization(#[from] InitializationError),
-    #[error("Decoding: `{0}`")]
-    Decoding(#[from] DecodeError),
-    #[error("Encoding: `{0}`")]
-    Encoding(#[from] EncodeError),
+    #[error("Wire: `{0}`")]
+    Wire(#[from] WireError),
     #[error("IO Error: `{0}`")]
     IO(#[from] std::io::Error),
     #[error("Session name not found: `{0}`")]
@@ -134,7 +122,7 @@ fn session_ownership_lost(error_name: Option<&str>) -> bool {
 }
 
 fn take_device_reply_is_usable(body: &[Value], fd_count: usize) -> bool {
-    fd_count > 0 && matches!(body, [Value::UnixFD(_), Value::Boolean(_)])
+    fd_count > 0 && matches!(body, [Value::UnixFd(_), Value::Boolean(_)])
 }
 
 fn device_number(major: u32, minor: u32) -> libc::dev_t {
@@ -185,7 +173,7 @@ fn pause_device_request(body: &[Value]) -> Option<(libc::dev_t, DevicePauseKind)
 
 fn resume_device_request(body: &[Value], fds: &mut Vec<OwnedFd>) -> Option<(libc::dev_t, OwnedFd)> {
     let (major, minor) = match body {
-        [Value::Uint32(major), Value::Uint32(minor), Value::UnixFD(_)]
+        [Value::Uint32(major), Value::Uint32(minor), Value::UnixFd(_)]
         | [Value::Uint32(major), Value::Uint32(minor)] => (*major, *minor),
         _ => {
             isolate_session_fault(SessionFault::MalformedSignal, "ResumeDevice body is malformed");
@@ -289,12 +277,7 @@ struct MethodCallParams<'a> {
 
 fn make_method_call(params: MethodCallParams) -> Message {
     let MethodCallParams { destination, object_path, interface, member } = params;
-    Message::method_call(
-        destination.as_ref().try_into().unwrap(),
-        object_path.as_ref().try_into().unwrap(),
-        interface.as_ref().try_into().unwrap(),
-        member.as_ref().try_into().unwrap(),
-    )
+    Message::method_call(destination, object_path, interface, member)
 }
 
 struct GetParams<'a> {
@@ -306,12 +289,7 @@ struct GetParams<'a> {
 
 fn make_get(params: GetParams) -> Message {
     let GetParams { destination, object_path, interface, property } = params;
-    Message::property_get(
-        destination.as_ref().try_into().unwrap(),
-        object_path.as_ref().try_into().unwrap(),
-        interface.as_ref().try_into().unwrap(),
-        property,
-    )
+    Message::property_get(destination, object_path, interface, property)
 }
 
 fn read_u32(slice: &[u8]) -> u32 {
@@ -338,7 +316,7 @@ fn read_sync(
 
     buffered_socket.read_exact(&mut buffer[HEADER_LENGTH..total])?;
 
-    let (msg, _offset) = Message::decode(buffer.clone().into())?;
+    let (msg, _offset) = Message::decode(&buffer[..total])?;
     Ok(msg)
 }
 
@@ -360,9 +338,9 @@ fn say_hello(
     let mut acquired_name = None;
     loop {
         let msg = read_sync(buffered_socket, &mut buffer)?;
-        if let Signal = msg.get_type() {
-            if msg.get_member().map(|m| m.as_ref()) == Some("NameAcquired") {
-                if let Some(Value::String(s)) = msg.get_body().first() {
+        if let MessageType::Signal = msg.kind {
+            if msg.member() == Some("NameAcquired") {
+                if let Some(Value::String(s)) = msg.body().first() {
                     acquired_name = Some(s.clone());
                 }
             }
@@ -392,13 +370,11 @@ fn get_session_path(buffered_socket: &mut BufReader<UnixStream>) -> Result<Strin
     let mut buffer = vec![0u8; 32 * 1024];
     let msg = read_sync(buffered_socket, &mut buffer)?;
 
-    let Some(Value::ObjectPath(obj_session_path)) = msg.get_body().first() else {
+    let Some(Value::ObjectPath(obj_session_path)) = msg.body().first() else {
         return Err(DbusError::SessionNameNotFound(format!("{:?}", msg)));
     };
 
-    let session_path: String = obj_session_path.clone().into();
-
-    Ok(session_path)
+    Ok(obj_session_path.clone())
 }
 
 fn seat_path_fallback(name: &str) -> String {
@@ -416,12 +392,11 @@ fn parse_seat_property(body: &[Value]) -> Option<(String, String)> {
     let Value::Struct(values) = variant.as_ref() else {
         return None;
     };
-    let values = values.as_ref();
     let Value::String(name) = values.first()? else {
         return None;
     };
     let path = match values.get(1) {
-        Some(Value::ObjectPath(path)) => path.clone().into(),
+        Some(Value::ObjectPath(path)) => path.clone(),
         _ => seat_path_fallback(name),
     };
     Some((name.clone(), path))
@@ -446,7 +421,7 @@ fn get_seat(
     let mut buffer = vec![0u8; 32 * 1024];
     let msg = read_sync(buffered_socket, &mut buffer)?;
 
-    parse_seat_property(msg.get_body()).ok_or_else(|| DbusError::SeatNotFound(format!("{:?}", msg)))
+    parse_seat_property(msg.body()).ok_or_else(|| DbusError::SeatNotFound(format!("{:?}", msg)))
 }
 
 fn take_session_control(
@@ -474,8 +449,8 @@ fn take_session_control(
     let mut buffer = vec![0u8; 32 * 1024];
     let msg = read_sync(buffered_socket, &mut buffer)?;
 
-    if let Some(error_name) = msg.get_error_name() {
-        return Err(DbusError::TakeSession(error_name.as_ref().to_string()));
+    if let Some(error_name) = msg.error_name() {
+        return Err(DbusError::TakeSession(error_name.to_string()));
     }
 
     Ok((DbusSerial(5), true))
@@ -562,12 +537,12 @@ impl Dbus {
         mut fds: Vec<OwnedFd>,
         dispatcher: &mut Dispatcher,
     ) {
-        use {dbus_message_parser::message::MessageType::*, Value::*};
+        use {MessageType::*, Value::*};
 
-        match msg.get_type() {
+        match msg.kind {
             MethodCall => self.reply_unknown_method(msg),
             MethodReturn => {
-                let Some(reply_serial) = msg.get_reply_serial().map(DbusSerial) else {
+                let Some(reply_serial) = msg.reply_serial().map(DbusSerial) else {
                     log::warn!("dbus method return has no reply serial");
                     return;
                 };
@@ -580,14 +555,14 @@ impl Dbus {
                     }
                     Pending::SubscribeSessionSignals => {}
                     Pending::GetLoginOwner => {
-                        if let [String(owner)] = msg.get_body() {
+                        if let [String(owner)] = msg.body() {
                             self.login_owner = Some(owner.clone());
                         } else {
                             log::warn!("GetNameOwner reply is missing the owner");
                         }
                     }
                     Pending::GetSessionActive => {
-                        if let [Variant(value)] = msg.get_body() {
+                        if let [Variant(value)] = msg.body() {
                             if let Boolean(active) = value.as_ref() {
                                 self.dispatch_session_active(state, *active, dispatcher);
                             } else {
@@ -598,7 +573,7 @@ impl Dbus {
                         }
                     }
                     Pending::GetSessionVt => {
-                        if let [Variant(value)] = msg.get_body() {
+                        if let [Variant(value)] = msg.body() {
                             if let Uint32(vt) = value.as_ref() {
                                 self.session_vt = (*vt > 0).then_some(*vt);
                             } else {
@@ -612,7 +587,7 @@ impl Dbus {
                     Pending::InhibitSleep => {
                         self.sleep_inhibitor_pending = false;
                         if !fds.is_empty()
-                            && matches!(msg.get_body(), [UnixFD(_)])
+                            && matches!(msg.body(), [UnixFd(_)])
                             && state.config.idle.before_sleep.is_some()
                             && self.active_before_sleep_token.is_none()
                         {
@@ -624,9 +599,9 @@ impl Dbus {
                 }
             }
             Error => {
-                let error_name = msg.get_error_name().map(|name| name.as_ref().to_string());
+                let error_name = msg.error_name().map(str::to_string);
                 let pending = msg
-                    .get_reply_serial()
+                    .reply_serial()
                     .map(DbusSerial)
                     .and_then(|serial| self.pending.remove(&serial));
                 if session_ownership_lost(error_name.as_deref()) {
@@ -663,7 +638,7 @@ impl Dbus {
     }
 
     fn reply_unknown_method(&mut self, msg: Message) {
-        let member = msg.get_member().map(|member| member.as_ref().to_string());
+        let member = msg.member().map(str::to_string);
         log::warn!("unexpected dbus method call: {member:?}");
         let Some(reply) = msg.unknown_member() else {
             return;
@@ -678,7 +653,7 @@ impl Dbus {
         fds: &mut Vec<OwnedFd>,
         dispatcher: &mut Dispatcher,
     ) {
-        if !take_device_reply_is_usable(msg.get_body(), fds.len()) {
+        if !take_device_reply_is_usable(msg.body(), fds.len()) {
             log::error!("TakeDevice reply for {devnum} is unusable");
             if !fds.is_empty() {
                 // logind handed us a device fd we will not use. Remember the
@@ -688,7 +663,7 @@ impl Dbus {
             fds.clear();
             return;
         }
-        let Value::Boolean(inactive) = msg.get_body()[1] else {
+        let Value::Boolean(inactive) = msg.body()[1] else {
             return;
         };
         let fd = fds.remove(0);
@@ -706,7 +681,7 @@ impl Dbus {
         // The match rules only filter broadcasts. Any connection on the bus can
         // send a signal straight to our unique name, but the bus fills in the
         // sender, so only the owner of the logind name is believed.
-        let sender = msg.get_sender().map(|sender| sender.as_ref().to_string());
+        let sender = msg.sender().map(str::to_string);
         if sender.as_deref() == Some(BUS_NAME) {
             self.handle_name_owner_changed(state, &msg, dispatcher);
             return;
@@ -717,7 +692,7 @@ impl Dbus {
             drop(fds);
             return;
         }
-        let member = msg.get_member().map(|member| member.as_ref().to_string());
+        let member = msg.member().map(str::to_string);
         match member.as_deref() {
             Some("PropertiesChanged") => self.handle_properties_changed(state, msg, dispatcher),
             Some("PauseDevice") if self.is_login_session_signal(&msg) => {
@@ -750,20 +725,13 @@ impl Dbus {
         msg: &Message,
         dispatcher: &mut Dispatcher,
     ) {
-        let is_owner_change = msg
-            .get_path()
-            .is_some_and(|path| path.as_ref() == "/org/freedesktop/DBus")
-            && msg
-                .get_interface()
-                .is_some_and(|interface| interface.as_ref() == BUS_NAME)
-            && msg
-                .get_member()
-                .is_some_and(|member| member.as_ref() == "NameOwnerChanged");
+        let is_owner_change = msg.path() == Some("/org/freedesktop/DBus")
+            && msg.interface() == Some(BUS_NAME)
+            && msg.member() == Some("NameOwnerChanged");
         if !is_owner_change {
             return;
         }
-        let [Value::String(name), Value::String(_), Value::String(new_owner)] = msg.get_body()
-        else {
+        let [Value::String(name), Value::String(_), Value::String(new_owner)] = msg.body() else {
             return;
         };
         if name != LOGIN_NAME {
@@ -781,19 +749,13 @@ impl Dbus {
     }
 
     fn is_login_session_signal(&self, msg: &Message) -> bool {
-        msg.get_path()
-            .is_some_and(|path| path.as_ref() == self.session_path)
-            && msg
-                .get_interface()
-                .is_some_and(|interface| interface.as_ref() == "org.freedesktop.login1.Session")
+        msg.path() == Some(self.session_path.as_str())
+            && msg.interface() == Some("org.freedesktop.login1.Session")
     }
 
     fn is_login_manager_signal(&self, msg: &Message) -> bool {
-        msg.get_path()
-            .is_some_and(|path| path.as_ref() == "/org/freedesktop/login1")
-            && msg
-                .get_interface()
-                .is_some_and(|interface| interface.as_ref() == "org.freedesktop.login1.Manager")
+        msg.path() == Some("/org/freedesktop/login1")
+            && msg.interface() == Some("org.freedesktop.login1.Manager")
     }
 
     fn sync_sleep_inhibitor(&mut self, state: &State, dispatcher: &mut Dispatcher) {
@@ -830,7 +792,7 @@ impl Dbus {
         msg: &Message,
         dispatcher: &mut Dispatcher,
     ) {
-        let [Value::Boolean(sleeping)] = msg.get_body() else {
+        let [Value::Boolean(sleeping)] = msg.body() else {
             return;
         };
         if *sleeping {
@@ -882,29 +844,24 @@ impl Dbus {
     ) {
         use Value::{Array, Boolean, DictEntry, String, Variant};
 
-        let is_session_signal = msg
-            .get_path()
-            .is_some_and(|path| path.as_ref() == self.session_path)
-            && msg
-                .get_interface()
-                .is_some_and(|interface| interface.as_ref() == "org.freedesktop.DBus.Properties")
-            && msg
-                .get_member()
-                .is_some_and(|member| member.as_ref() == "PropertiesChanged");
+        let is_session_signal = msg.path() == Some(self.session_path.as_str())
+            && msg.interface() == Some("org.freedesktop.DBus.Properties")
+            && msg.member() == Some("PropertiesChanged");
         if !is_session_signal {
             return;
         }
-        let [String(changed_interface), Array(changed_properties), _] = msg.get_body() else {
+        let [String(changed_interface), Array { items: changed_properties, .. }, _] = msg.body()
+        else {
             return;
         };
         if changed_interface != "org.freedesktop.login1.Session" {
             return;
         }
-        for property in changed_properties.as_ref() {
-            let DictEntry(entry) = property else {
+        for property in changed_properties {
+            let DictEntry(k, v) = property else {
                 continue;
             };
-            let (String(name), Variant(value)) = entry.as_ref() else {
+            let (String(name), Variant(value)) = (k.as_ref(), v.as_ref()) else {
                 continue;
             };
             if name == "Active" {
@@ -953,7 +910,7 @@ impl Dbus {
     }
 
     fn handle_pause_device(&mut self, msg: &Message, dispatcher: &mut Dispatcher) {
-        let Some((devnum, kind)) = pause_device_request(msg.get_body()) else {
+        let Some((devnum, kind)) = pause_device_request(msg.body()) else {
             return;
         };
         let route = {
@@ -994,7 +951,7 @@ impl Dbus {
         mut fds: Vec<OwnedFd>,
         dispatcher: &mut Dispatcher,
     ) {
-        let Some((devnum, fd)) = resume_device_request(msg.get_body(), &mut fds) else {
+        let Some((devnum, fd)) = resume_device_request(msg.body(), &mut fds) else {
             return;
         };
         if dispatcher.shutdown_requested() {
@@ -1142,7 +1099,7 @@ impl Dbus {
     }
 
     fn send_message(&mut self, msg: Message, pending: Pending, dispatcher: &mut Dispatcher) {
-        let serial = DbusSerial(msg.get_serial());
+        let serial = DbusSerial(msg.serial());
         let encoded = msg.encode().unwrap();
         dispatcher.dispatch(IoUringAction::Write {
             id: None,
@@ -1463,23 +1420,36 @@ impl Model for DbusReader {
                             return Ok(());
                         }
                     };
-                    let raw_fds: Vec<RawFd> = self.fds.iter().map(AsRawFd::as_raw_fd).collect();
-                    let (msg, _offset) =
-                        match Message::decode_with_fds(msg.to_vec().into(), &raw_fds) {
-                            Ok((msg, offset, _)) => (msg, offset),
-                            Err(error) => {
-                                log::error!("dbus message decode failed: {error:?}");
-                                dispatcher.request_shutdown(ShutdownReason::Fatal {
-                                    source: "dbus",
-                                    message: format!(
-                                        "system bus message could not be decoded: {error}"
-                                    ),
-                                });
-                                self.dispatch_close(dispatcher);
-                                return Ok(());
-                            }
-                        };
-                    let message_fds = if let Some(nfds) = msg.get_unix_fds() {
+                    let (msg, _offset) = match Message::decode(msg) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            log::error!("dbus message decode failed: {error:?}");
+                            dispatcher.request_shutdown(ShutdownReason::Fatal {
+                                source: "dbus",
+                                message: format!(
+                                    "system bus message could not be decoded: {error}"
+                                ),
+                            });
+                            self.dispatch_close(dispatcher);
+                            return Ok(());
+                        }
+                    };
+                    let message_fds = if let Some(nfds) = msg.unix_fds() {
+                        if (nfds as usize) > self.fds.len() {
+                            log::error!(
+                                "dbus message declared {nfds} unix fds, but only {} were received",
+                                self.fds.len()
+                            );
+                            dispatcher.request_shutdown(ShutdownReason::Fatal {
+                                source: "dbus",
+                                message: format!(
+                                    "system bus message declared {nfds} unix fds, but only {} were received",
+                                    self.fds.len()
+                                ),
+                            });
+                            self.dispatch_close(dispatcher);
+                            return Ok(());
+                        }
                         self.fds.drain(0..nfds as usize).collect()
                     } else {
                         Vec::new()
@@ -1651,31 +1621,25 @@ mod session_release_tests {
 
     #[test]
     fn take_device_reply_requires_a_file_descriptor_and_a_boolean() {
-        use {super::take_device_reply_is_usable, dbus_message_parser::value::Value};
+        use {super::take_device_reply_is_usable, crate::dbus_wire::Value};
 
-        assert!(take_device_reply_is_usable(&[Value::UnixFD(7), Value::Boolean(false)], 1));
-        assert!(!take_device_reply_is_usable(&[Value::UnixFD(7), Value::Boolean(false)], 0));
+        assert!(take_device_reply_is_usable(&[Value::UnixFd(7), Value::Boolean(false)], 1));
+        assert!(!take_device_reply_is_usable(&[Value::UnixFd(7), Value::Boolean(false)], 0));
         assert!(!take_device_reply_is_usable(&[Value::Boolean(false)], 1));
     }
 
     #[test]
     fn an_unexpected_method_call_gets_an_unknown_member_reply() {
-        use dbus_message_parser::message::Message;
+        use crate::dbus_wire::Message;
 
         let call = Message::method_call(
-            "org.freedesktop.login1".try_into().unwrap(),
-            "/org/freedesktop/login1/session/self".try_into().unwrap(),
-            "org.freedesktop.login1.Session".try_into().unwrap(),
-            "Lock".try_into().unwrap(),
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session",
+            "Lock",
         );
         let reply = call.unknown_member().expect("method call has a member");
-        assert_eq!(
-            reply
-                .get_error_name()
-                .map(|name| name.as_ref().to_string())
-                .as_deref(),
-            Some("org.freedesktop.DBus.Error.UnknownMember")
-        );
+        assert_eq!(reply.error_name(), Some("org.freedesktop.DBus.Error.UnknownMember"));
     }
 
     fn dbus_pair() -> (super::Dbus, std::os::unix::net::UnixStream) {
@@ -1723,31 +1687,11 @@ mod session_release_tests {
         path: &str,
         interface: &str,
         member: &str,
-    ) -> dbus_message_parser::message::Message {
-        use dbus_message_parser::message::{
-            Message, MessageFlags, MessageHeader, MessageHeaderFields, MessageType,
-        };
-
-        let fields = MessageHeaderFields {
-            path: Some(path.try_into().unwrap()),
-            interface: Some(interface.try_into().unwrap()),
-            member: Some(member.try_into().unwrap()),
-            sender: Some(sender.try_into().unwrap()),
-            ..Default::default()
-        };
-        let header = MessageHeader::new(
-            true,
-            MessageType::Signal,
-            MessageFlags::NO_REPLY_EXPECTED,
-            1,
-            0,
-            fields,
-        )
-        .unwrap();
-        Message::new(header, Vec::new())
+    ) -> crate::dbus_wire::Message {
+        crate::dbus_wire::Message::signal(path, interface, member).with_sender(sender)
     }
 
-    fn session_signal(member: &str) -> dbus_message_parser::message::Message {
+    fn session_signal(member: &str) -> crate::dbus_wire::Message {
         signal_from(
             LOGIN_OWNER,
             "/org/freedesktop/login1/session/self",
@@ -1756,8 +1700,8 @@ mod session_release_tests {
         )
     }
 
-    fn pause_signal(kind: &str) -> dbus_message_parser::message::Message {
-        use dbus_message_parser::value::Value;
+    fn pause_signal(kind: &str) -> crate::dbus_wire::Message {
+        use crate::dbus_wire::Value;
 
         let mut message = session_signal("PauseDevice");
         message.add_value(Value::Uint32(8));
@@ -1766,8 +1710,8 @@ mod session_release_tests {
         message
     }
 
-    fn resume_signal() -> dbus_message_parser::message::Message {
-        use dbus_message_parser::value::Value;
+    fn resume_signal() -> crate::dbus_wire::Message {
+        use crate::dbus_wire::Value;
 
         let mut message = session_signal("ResumeDevice");
         message.add_value(Value::Uint32(8));
@@ -1788,14 +1732,14 @@ mod session_release_tests {
     }
 
     fn pause_complete_bytes(serial: u32, major: u32, minor: u32) -> Vec<u8> {
-        use dbus_message_parser::value::Value;
+        use crate::dbus_wire::Value;
 
         let mut message =
             super::session_method("/org/freedesktop/login1/session/self", "PauseDeviceComplete");
         message.add_value(Value::Uint32(major));
         message.add_value(Value::Uint32(minor));
         message.set_serial(serial);
-        message.encode().unwrap().to_vec()
+        message.encode().unwrap()
     }
 
     fn pause_complete_count(dispatcher: &crate::runner::Dispatcher, serial: u32) -> usize {
@@ -2020,7 +1964,7 @@ mod session_release_tests {
 
     #[test]
     fn switch_vt_writes_seat_switch_to() {
-        use dbus_message_parser::{message::Message, value::Value};
+        use crate::dbus_wire::{Message, Value};
 
         let mut session = dbus_for_tests();
         let mut state = crate::test_support::state_for_tests();
@@ -2030,17 +1974,11 @@ mod session_release_tests {
             .expect("switch");
         let buffers = write_buffers(&dispatcher);
         assert_eq!(buffers.len(), 1);
-        let (message, _) = Message::decode(buffers[0].clone().into()).expect("SwitchTo encodes");
-        assert_eq!(message.get_member().map(|member| member.as_ref()), Some("SwitchTo"));
-        assert_eq!(
-            message.get_interface().map(|interface| interface.as_ref()),
-            Some("org.freedesktop.login1.Seat")
-        );
-        assert_eq!(
-            message.get_path().map(|path| path.as_ref()),
-            Some("/org/freedesktop/login1/seat/seat0")
-        );
-        assert_eq!(message.get_body(), &[Value::Uint32(3)]);
+        let (message, _) = Message::decode(&buffers[0]).expect("SwitchTo encodes");
+        assert_eq!(message.member(), Some("SwitchTo"));
+        assert_eq!(message.interface(), Some("org.freedesktop.login1.Seat"));
+        assert_eq!(message.path(), Some("/org/freedesktop/login1/seat/seat0"));
+        assert_eq!(message.body(), &[Value::Uint32(3)]);
         assert!(matches!(
             session.pending.get(&super::DbusSerial(1)),
             Some(super::Pending::SwitchVt { vt: 3 })
@@ -2075,23 +2013,15 @@ mod session_release_tests {
 
     #[test]
     fn switch_vt_to_current_vt_is_skipped() {
-        use dbus_message_parser::{message::Message, value::Value};
+        use crate::dbus_wire::{Message, Value};
 
         let mut session = dbus_for_tests();
         let mut state = crate::test_support::state_for_tests();
         let mut dispatcher = crate::runner::Dispatcher::default();
-        let mut call = Message::method_call(
-            "org.freedesktop.login1".try_into().unwrap(),
-            "/org/freedesktop/login1/session/self".try_into().unwrap(),
-            "org.freedesktop.DBus.Properties".try_into().unwrap(),
-            "Get".try_into().unwrap(),
-        );
-        call.set_serial(9);
         session
             .pending
             .insert(super::DbusSerial(9), super::Pending::GetSessionVt);
-        let mut reply = call.method_return().unwrap();
-        reply.add_value(Value::Variant(Box::new(Value::Uint32(2))));
+        let reply = Message::method_return(9, None).arg(Value::Variant(Box::new(Value::Uint32(2))));
         session.handle_message(&mut state, reply, Vec::new(), &mut dispatcher);
         assert_eq!(session.session_vt, Some(2));
 
@@ -2130,26 +2060,23 @@ mod session_release_tests {
 
     #[test]
     fn parse_seat_property_keeps_the_object_path_and_falls_back() {
-        use dbus_message_parser::value::Value;
+        use crate::dbus_wire::Value;
 
         let path = "/org/freedesktop/login1/seat/seat0";
-        let with_path = vec![Value::Variant(Box::new(Value::Struct(
-            vec![Value::String("seat0".into()), Value::ObjectPath(path.try_into().unwrap())]
-                .try_into()
-                .unwrap(),
-        )))];
+        let with_path = vec![Value::Variant(Box::new(Value::Struct(vec![
+            Value::String("seat0".into()),
+            Value::ObjectPath(path.into()),
+        ])))];
         assert_eq!(super::parse_seat_property(&with_path), Some(("seat0".into(), path.into())));
 
-        let name_only = vec![Value::Variant(Box::new(Value::Struct(
-            vec![Value::String("seat0".into())].try_into().unwrap(),
-        )))];
+        let name_only =
+            vec![Value::Variant(Box::new(Value::Struct(vec![Value::String("seat0".into())])))];
         assert_eq!(super::parse_seat_property(&name_only), Some(("seat0".into(), path.into())));
 
-        let string_path = vec![Value::Variant(Box::new(Value::Struct(
-            vec![Value::String("seat0".into()), Value::String(path.into())]
-                .try_into()
-                .unwrap(),
-        )))];
+        let string_path = vec![Value::Variant(Box::new(Value::Struct(vec![
+            Value::String("seat0".into()),
+            Value::String(path.into()),
+        ])))];
         assert_eq!(super::parse_seat_property(&string_path), Some(("seat0".into(), path.into())));
 
         assert_eq!(super::parse_seat_property(&[]), None);
@@ -2188,24 +2115,18 @@ mod session_release_tests {
     }
 
     /// `PropertiesChanged` of the session with `Active` set to `active`.
-    fn active_changed(sender: &str, active: bool) -> dbus_message_parser::message::Message {
-        use dbus_message_parser::value::{Array, Type, Value};
+    fn active_changed(sender: &str, active: bool) -> crate::dbus_wire::Message {
+        use crate::dbus_wire::Value;
 
-        let mut message = signal_from(
+        signal_from(
             sender,
             "/org/freedesktop/login1/session/self",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
-        );
-        let entry = Value::DictEntry(Box::new((
-            Value::String("Active".into()),
-            Value::Variant(Box::new(Value::Boolean(active))),
-        )));
-        let entry_type = Type::DictEntry(Box::new((Type::String, Type::Variant)));
-        message.add_value(Value::String("org.freedesktop.login1.Session".into()));
-        message.add_value(Value::Array(Array::new(vec![entry], entry_type).unwrap()));
-        message.add_value(Value::Array(Array::new(Vec::new(), Type::String).unwrap()));
-        message
+        )
+        .arg("org.freedesktop.login1.Session")
+        .arg(Value::dict_sv(vec![("Active".into(), Value::Boolean(active))]))
+        .arg(Value::string_array(Vec::new()))
     }
 
     /// Whether every copy of the write end of `reader`'s pipe is closed.
@@ -2228,8 +2149,8 @@ mod session_release_tests {
                 "org.freedesktop.login1.Session",
                 member,
             );
-            message.add_value(dbus_message_parser::value::Value::Uint32(8));
-            message.add_value(dbus_message_parser::value::Value::Uint32(3));
+            message.add_value(crate::dbus_wire::Value::Uint32(8));
+            message.add_value(crate::dbus_wire::Value::Uint32(3));
             message
         };
         let mut session = dbus_for_tests();
@@ -2238,17 +2159,17 @@ mod session_release_tests {
         let mut dispatcher = crate::runner::Dispatcher::default();
 
         let mut pause = intruder_signal("PauseDevice");
-        pause.add_value(dbus_message_parser::value::Value::String("pause".into()));
+        pause.add_value(crate::dbus_wire::Value::String("pause".into()));
         session.handle_message(&mut state, pause, Vec::new(), &mut dispatcher);
         // A signal that names no sender at all is not from logind either.
-        let mut unsigned = dbus_message_parser::message::Message::signal(
-            "/org/freedesktop/login1/session/self".try_into().unwrap(),
-            "org.freedesktop.login1.Session".try_into().unwrap(),
-            "PauseDevice".try_into().unwrap(),
+        let mut unsigned = crate::dbus_wire::Message::signal(
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session",
+            "PauseDevice",
         );
-        unsigned.add_value(dbus_message_parser::value::Value::Uint32(8));
-        unsigned.add_value(dbus_message_parser::value::Value::Uint32(3));
-        unsigned.add_value(dbus_message_parser::value::Value::String("pause".into()));
+        unsigned.add_value(crate::dbus_wire::Value::Uint32(8));
+        unsigned.add_value(crate::dbus_wire::Value::Uint32(3));
+        unsigned.add_value(crate::dbus_wire::Value::String("pause".into()));
         session.handle_message(&mut state, unsigned, Vec::new(), &mut dispatcher);
         assert_eq!(pause_routes(&dispatcher), 0);
         assert_eq!(session.devices.get(&devnum).unwrap().phase, super::DevicePhase::Active);
@@ -2289,7 +2210,7 @@ mod session_release_tests {
 
     #[test]
     fn the_logind_owner_comes_from_the_bus_only() {
-        use dbus_message_parser::value::Value;
+        use crate::dbus_wire::{Message, Value};
 
         let owner_changed = |sender: &str, new_owner: &str| {
             let mut message = signal_from(
@@ -2313,18 +2234,10 @@ mod session_release_tests {
         deliver_pause(&mut session, "pause", &mut dispatcher);
         assert_eq!(pause_routes(&dispatcher), 0);
 
-        let mut call = dbus_message_parser::message::Message::method_call(
-            "org.freedesktop.DBus".try_into().unwrap(),
-            "/org/freedesktop/DBus".try_into().unwrap(),
-            "org.freedesktop.DBus".try_into().unwrap(),
-            "GetNameOwner".try_into().unwrap(),
-        );
-        call.set_serial(9);
         session
             .pending
             .insert(super::DbusSerial(9), super::Pending::GetLoginOwner);
-        let mut reply = call.method_return().unwrap();
-        reply.add_value(Value::String(LOGIN_OWNER.into()));
+        let reply = Message::method_return(9, None).arg(LOGIN_OWNER);
         session.handle_message(&mut state, reply, Vec::new(), &mut dispatcher);
         assert_eq!(session.login_owner.as_deref(), Some(LOGIN_OWNER));
 
@@ -2357,16 +2270,8 @@ mod session_release_tests {
         assert_eq!(session.login_owner, None);
     }
 
-    fn error_reply(serial: u32, name: &str) -> dbus_message_parser::message::Message {
-        let mut call = dbus_message_parser::message::Message::method_call(
-            "org.freedesktop.login1".try_into().unwrap(),
-            "/org/freedesktop/login1/session/self".try_into().unwrap(),
-            "org.freedesktop.login1.Session".try_into().unwrap(),
-            "TakeDevice".try_into().unwrap(),
-        );
-        call.set_serial(serial);
-        let error_name: dbus_message_parser::value::Error = name.to_string().try_into().unwrap();
-        call.error(error_name, "injected".into())
+    fn error_reply(serial: u32, name: &str) -> crate::dbus_wire::Message {
+        crate::dbus_wire::Message::error(serial, name, None).arg("injected")
     }
 
     #[test]
@@ -2715,11 +2620,8 @@ mod session_release_tests {
         })
     }
 
-    fn prepare_for_sleep_signal(
-        sender: &str,
-        sleeping: bool,
-    ) -> dbus_message_parser::message::Message {
-        use dbus_message_parser::value::Value;
+    fn prepare_for_sleep_signal(sender: &str, sleeping: bool) -> crate::dbus_wire::Message {
+        use crate::dbus_wire::Value;
 
         let mut message = signal_from(
             sender,
@@ -2756,7 +2658,7 @@ mod session_release_tests {
         state: &mut crate::state::State,
         dispatcher: &mut crate::runner::Dispatcher,
     ) -> std::os::fd::OwnedFd {
-        use dbus_message_parser::{message::Message, value::Value};
+        use crate::dbus_wire::{Message, Value};
 
         session
             .process(state, super::DbusAction::SyncSleepInhibitor, dispatcher)
@@ -2769,15 +2671,7 @@ mod session_release_tests {
             .find(|(_, pending)| matches!(pending, super::Pending::InhibitSleep))
             .expect("InhibitSleep pending call");
 
-        let mut call = Message::method_call(
-            "org.freedesktop.login1".try_into().unwrap(),
-            "/org/freedesktop/login1".try_into().unwrap(),
-            "org.freedesktop.login1.Manager".try_into().unwrap(),
-            "Inhibit".try_into().unwrap(),
-        );
-        call.set_serial(serial.as_u32());
-        let mut reply = call.method_return().unwrap();
-        reply.add_value(Value::UnixFD(0));
+        let reply = Message::method_return(serial.as_u32(), None).arg(Value::UnixFd(0));
 
         let (reader, writer) = nix::unistd::pipe().unwrap();
         session.handle_message(state, reply, vec![writer], dispatcher);

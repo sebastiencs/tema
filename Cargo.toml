@@ -34,7 +34,6 @@ itertools = "0.12"
 wayland-scanner = { git = "https://github.com/sebastiencs/wayland-rs.git", branch = "my_wayland" }
 nix = { version = "0.31", features = ["time", "fs", "user", "ioctl", "signal", "socket", "process", "uio", "poll"] }
 owo-colors = "4"
-dbus-message-parser = "4"
 drm = { git = "https://github.com/sebastiencs/drm-rs.git", branch = "my_wayland" }
 drm-ffi = "0.7.1"
 edid-rs = { git = "https://gitlab.com/sebastiencs/edid-rs.git" }
