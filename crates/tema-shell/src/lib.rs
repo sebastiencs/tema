@@ -1,9 +1,12 @@
 pub mod audio;
+pub mod battery;
 pub mod clock;
 pub mod config;
 pub mod ctl;
+pub mod dbus;
 pub mod greetd;
 pub mod ipc;
+pub mod mpris;
 pub mod pam;
 pub mod render;
 pub mod telemetry;
