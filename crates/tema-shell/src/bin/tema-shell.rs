@@ -61,6 +61,7 @@ const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
 const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 const NOTIF_MARGIN_GAP: i32 = 12;
+const POPUP_BAR_GAP: i32 = 8;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -1563,10 +1564,9 @@ fn notification_anchor_and_margins(
     output_name: Option<&str>,
 ) -> (BarPosition, Anchor, i32, i32) {
     let bar_cfg = config.bar_for_output(output_name);
-    let clearance = bar_cfg.height as i32 + NOTIF_MARGIN_GAP;
     let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
-        BarPosition::Top => (Anchor::TOP | Anchor::RIGHT, clearance, 0),
-        BarPosition::Bottom => (Anchor::BOTTOM | Anchor::RIGHT, 0, clearance),
+        BarPosition::Top => (Anchor::TOP | Anchor::RIGHT, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::BOTTOM | Anchor::RIGHT, 0, POPUP_BAR_GAP),
     };
     (bar_cfg.position, anchor, top_margin, bottom_margin)
 }
@@ -2140,6 +2140,7 @@ fn collect_preview_cards(
     tema: &TemaState,
     bar_output_name: Option<&str>,
     ws_idx: u32,
+    aspect_ratios: &HashMap<String, f32>,
 ) -> Vec<PreviewCardData> {
     let focused_id = tema.focused_window.as_ref().map(|w| w.id);
     tema.windows
@@ -2156,7 +2157,10 @@ fn collect_preview_cards(
             app_id: w.app_id.clone(),
             foreign_toplevel_id: w.foreign_toplevel_id.clone(),
             focused: focused_id == Some(w.id),
-            aspect_ratio: None,
+            aspect_ratio: w
+                .foreign_toplevel_id
+                .as_deref()
+                .and_then(|id| aspect_ratios.get(id).copied()),
         })
         .collect()
 }
@@ -2241,6 +2245,7 @@ fn handle_bar_hover(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_aspect_ratios: &HashMap<String, f32>,
 ) -> Result<(), String> {
     let (preview_enabled, preview_live, card_width) = workspaces_preview_settings(config);
     let ws_idx = hit
@@ -2264,13 +2269,14 @@ fn handle_bar_hover(
         return Ok(());
     };
 
-    let cards = collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx);
+    let cards =
+        collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx, preview_aspect_ratios);
     if cards.is_empty() {
         request_close_preview(preview_popup, client, gpu, config, now)?;
         return Ok(());
     }
 
-    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size(cards.len(), card_width);
+    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, card_width);
     let target_x = compute_preview_target_x(bar, hit_id, popup_w);
     let live_capture = preview_live && gpu.is_some();
 
@@ -2340,10 +2346,9 @@ fn handle_bar_hover(
     }
 
     let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
-    let clearance = bar_cfg.height as i32 + 10;
     let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
-        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, clearance, 0),
-        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, clearance),
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP),
     };
 
     let mut view = WorkspacePreviewView::new();
@@ -2457,6 +2462,27 @@ fn handle_bar_monitor_hover(
     Ok(())
 }
 
+fn monitor_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    stats_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+) -> (Anchor, i32, i32) {
+    if let (Some(center_phys), Some(output_logical_w)) = (stats_center_phys, output_logical_w) {
+        let center_logical = (center_phys / scale).round() as i32;
+        let max_left = (output_logical_w as i32 - BENTO_LOGICAL_W as i32 - 12).max(12);
+        let left_margin = (center_logical - (BENTO_LOGICAL_W as i32 / 2)).clamp(12, max_left);
+        let anchor = match bar_pos {
+            BarPosition::Top => Anchor::TOP | Anchor::LEFT,
+            BarPosition::Bottom => Anchor::BOTTOM | Anchor::LEFT,
+        };
+        (anchor, 0, left_margin)
+    } else {
+        (default_anchor, NOTIF_MARGIN_GAP, 0)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
@@ -2537,9 +2563,26 @@ fn open_monitor_popup(
         return Ok(());
     }
 
-    let (_, anchor, top_margin, bottom_margin) =
+    let (bar_pos, default_anchor, top_margin, bottom_margin) =
         notification_anchor_and_margins(config, output_name.as_deref());
-    let margin_gap = NOTIF_MARGIN_GAP;
+    let target_bar = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .or_else(|| bars.first());
+    let (stats_center_phys, bar_scale, output_logical_w) = match target_bar {
+        Some(bar) => (
+            bar.view.stats_pill_center_x(),
+            effective_scale(&bar.ids, bar.scale_120),
+            bar.configured.map(|(w, _)| w),
+        ),
+        None => (None, 1.0, None),
+    };
+    let (anchor, right_margin, left_margin) = monitor_popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        stats_center_phys,
+        bar_scale,
+        output_logical_w,
+    );
 
     let ids = client
         .create_layer_surface(
@@ -2554,7 +2597,13 @@ fn open_monitor_popup(
         )
         .map_err(|e| format!("create_layer_surface monitor: {e}"))?;
 
-    client.set_layer_margins(ids.layer_surface_id, top_margin, margin_gap, bottom_margin, 0);
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        top_margin,
+        right_margin,
+        bottom_margin,
+        left_margin,
+    );
 
     collector.set_full_mode(true);
     collector.sample(now);
@@ -2923,15 +2972,14 @@ fn present_tray_menu(
 
 fn tray_menu_margins(
     bar_position: BarPosition,
-    bar_height: u32,
+    _bar_height: u32,
     bar_width: u32,
     slot_center_x: f32,
     popup_w: u32,
 ) -> (Anchor, i32, i32, i32) {
-    let clearance = bar_height as i32 + 10;
     let (anchor, top_margin, bottom_margin) = match bar_position {
-        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, clearance, 0),
-        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, clearance),
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP),
     };
     let edge_pad = 8.0_f32;
     let bar_w = bar_width.max(popup_w) as f32;
@@ -3206,21 +3254,20 @@ fn reload_config(
                 if bar_cfg.position != preview.bar_position {
                     close_preview_popup(preview_popup, client);
                 } else {
-                    let clearance = bar_cfg.height as i32 + 10;
                     match bar_cfg.position {
                         BarPosition::Top => {
-                            preview.top_margin = clearance;
+                            preview.top_margin = POPUP_BAR_GAP;
                             preview.bottom_margin = 0;
                         }
                         BarPosition::Bottom => {
                             preview.top_margin = 0;
-                            preview.bottom_margin = clearance;
+                            preview.bottom_margin = POPUP_BAR_GAP;
                         }
                     }
                     preview.card_width = card_width;
                     preview.view.set_animation_style(config.animations.style);
                     let (popup_w, popup_h) =
-                        WorkspacePreviewView::preferred_size(preview.cards.len(), card_width);
+                        WorkspacePreviewView::preferred_size_for_cards(&preview.cards, card_width);
                     if preview.logical_size != (popup_w, popup_h) {
                         preview.logical_size = (popup_w, popup_h);
                         client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
@@ -3413,6 +3460,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut monitor_hover = MonitorHoverState::default();
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
+    let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
     let mut tray_menu_popup: Option<TrayMenuSurface> = None;
     let mut pending_tray_menu_anchor: Option<TrayMenuAnchor> = None;
     let mut tray_icon_textures: HashMap<String, GlesTexture> = HashMap::new();
@@ -3532,13 +3580,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     tema_ipc.state(),
                     preview.output_name.as_deref(),
                     preview.workspace_index,
+                    &preview_aspect_ratios,
                 );
                 if cards.is_empty() {
                     close_preview_popup(&mut preview_popup, &mut client);
                 } else {
                     preview.cards = cards;
-                    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size(
-                        preview.cards.len(),
+                    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(
+                        &preview.cards,
                         preview.card_width,
                     );
                     if preview.logical_size != (popup_w, popup_h) {
@@ -4657,6 +4706,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
                             bar_idx,
@@ -4977,6 +5027,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
                             bar_idx,
@@ -6095,22 +6146,46 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .position(|job| job.frame_id == Some(frame_id))
                         {
                             let job = preview.capture_jobs.remove(pos);
-                            if let (Some(gpu_state), Some(buf)) =
-                                (gpu.as_mut(), job.shm_buf.as_ref())
-                            {
-                                let rgba = buf.read_rgba();
-                                match gpu_state
-                                    .renderer
-                                    .upload_rgba_texture(buf.width, buf.height, &rgba)
-                                {
-                                    Ok(tex) => {
-                                        preview.textures.insert(job.toplevel_id.clone(), tex);
+                            if let Some(buf) = job.shm_buf.as_ref() {
+                                let aspect = buf.width as f32 / buf.height.max(1) as f32;
+                                preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
+                                for card in &mut preview.cards {
+                                    if card.foreign_toplevel_id.as_deref()
+                                        == Some(job.toplevel_id.as_str())
+                                    {
+                                        card.aspect_ratio = Some(aspect);
                                     }
-                                    Err(err) => {
-                                        log::debug!(
-                                            "upload_rgba_texture({}) failed: {err}",
-                                            job.toplevel_id
-                                        );
+                                }
+                                if let Some(gpu_state) = gpu.as_mut() {
+                                    let rgba = buf.read_rgba();
+                                    match gpu_state
+                                        .renderer
+                                        .upload_rgba_texture(buf.width, buf.height, &rgba)
+                                    {
+                                        Ok(tex) => {
+                                            preview.textures.insert(job.toplevel_id.clone(), tex);
+                                        }
+                                        Err(err) => {
+                                            log::debug!(
+                                                "upload_rgba_texture({}) failed: {err}",
+                                                job.toplevel_id
+                                            );
+                                        }
+                                    }
+                                }
+                                let (new_w, new_h) = WorkspacePreviewView::preferred_size_for_cards(
+                                    &preview.cards,
+                                    preview.card_width,
+                                );
+                                if (new_w, new_h) != preview.logical_size {
+                                    preview.logical_size = (new_w, new_h);
+                                    client.set_layer_size(
+                                        preview.ids.layer_surface_id,
+                                        new_w,
+                                        new_h,
+                                    );
+                                    if preview.configured.is_some() {
+                                        preview.configured = Some((new_w, new_h));
                                     }
                                 }
                             }
@@ -6754,14 +6829,19 @@ mod tests {
             ..Default::default()
         };
 
-        let dp1_cards = collect_preview_cards(&state, Some("DP-1"), 2);
+        let mut aspect_ratios = HashMap::new();
+        aspect_ratios.insert("tl-1".to_string(), 16.0 / 9.0);
+
+        let dp1_cards = collect_preview_cards(&state, Some("DP-1"), 2, &aspect_ratios);
         assert_eq!(dp1_cards.len(), 2);
         assert_eq!(dp1_cards[0].window_id, 1);
         assert!(!dp1_cards[0].focused);
+        assert_eq!(dp1_cards[0].aspect_ratio, Some(16.0 / 9.0));
         assert_eq!(dp1_cards[1].window_id, 3);
         assert!(dp1_cards[1].focused);
+        assert_eq!(dp1_cards[1].aspect_ratio, None);
 
-        let unnamed_bar_cards = collect_preview_cards(&state, None, 2);
+        let unnamed_bar_cards = collect_preview_cards(&state, None, 2, &aspect_ratios);
         assert_eq!(unnamed_bar_cards.len(), 3);
     }
 
@@ -6807,7 +6887,7 @@ mod tests {
         let (pos, anchor, top_m, bottom_m) = notification_anchor_and_margins(&cfg, None);
         assert_eq!(pos, BarPosition::Top);
         assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
-        assert_eq!(top_m, 48);
+        assert_eq!(top_m, 8);
         assert_eq!(bottom_m, 0);
 
         cfg.bar.position = BarPosition::Bottom;
@@ -6816,7 +6896,70 @@ mod tests {
         assert_eq!(pos, BarPosition::Bottom);
         assert_eq!(anchor, Anchor::BOTTOM | Anchor::RIGHT);
         assert_eq!(top_m, 0);
-        assert_eq!(bottom_m, 52);
+        assert_eq!(bottom_m, 8);
+    }
+
+    #[test]
+    fn tray_menu_and_monitor_alignment_use_snug_bar_gap_and_stats_pill_center() {
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Top, 36, 1920, 1600.0, 220);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::TOP);
+        assert_eq!(top_m, 8);
+        assert_eq!(bottom_m, 0);
+        assert_eq!(left_m, 1490);
+
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Bottom, 40, 1920, 1600.0, 220);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::BOTTOM);
+        assert_eq!(top_m, 0);
+        assert_eq!(bottom_m, 8);
+        assert_eq!(left_m, 1490);
+
+        // Monitor aligns under Stats pill on top bar (HiDPI scale = 2.0).
+        let (anchor, right_m, left_m) = monitor_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            Some(3000.0),
+            2.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1500 - (BENTO_LOGICAL_W as i32 / 2));
+
+        // Clamps to max_left when Stats pill is near the right edge on bottom bar.
+        let (anchor, right_m, left_m) = monitor_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(1880.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1920 - BENTO_LOGICAL_W as i32 - 12);
+
+        // Falls back to RIGHT anchor with 12 px margin when pill center or output width is missing.
+        assert_eq!(
+            monitor_popup_horizontal_alignment(
+                BarPosition::Top,
+                Anchor::TOP | Anchor::RIGHT,
+                None,
+                1.0,
+                Some(1920),
+            ),
+            (Anchor::TOP | Anchor::RIGHT, 12, 0)
+        );
+        assert_eq!(
+            monitor_popup_horizontal_alignment(
+                BarPosition::Bottom,
+                Anchor::BOTTOM | Anchor::RIGHT,
+                Some(1500.0),
+                1.0,
+                None,
+            ),
+            (Anchor::BOTTOM | Anchor::RIGHT, 12, 0)
+        );
     }
 
     #[test]
