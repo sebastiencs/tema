@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::config::Rgba;
+use crate::config::{AnimationStyle, Rgba};
 
 /// Cubic-Bezier timing function from `(0, 0)` to `(1, 1)`.
 #[derive(Clone, Copy, Debug)]
@@ -231,6 +231,140 @@ impl SpringFloat {
     }
 }
 
+/// Unified scalar animator supporting [`AnimationStyle::Smooth`] (`AnimFloat` with
+/// [`CubicBezier::EASE_OUT_EXPO`]) and [`AnimationStyle::Spring`] (`SpringFloat`).
+#[derive(Clone, Copy, Debug)]
+pub struct MotionFloat {
+    style: AnimationStyle,
+    open_duration: Duration,
+    close_duration: Duration,
+    smooth: AnimFloat,
+    spring: SpringFloat,
+    last_step: Option<Instant>,
+    target: f32,
+}
+
+impl MotionFloat {
+    const SPRING_STIFFNESS: f32 = 380.0;
+    const SPRING_DAMPING: f32 = 24.0;
+
+    /// Create a settled `MotionFloat` at `initial`.
+    pub fn new(
+        initial: f32,
+        style: AnimationStyle,
+        open_duration: Duration,
+        close_duration: Duration,
+    ) -> Self {
+        Self {
+            style,
+            open_duration,
+            close_duration,
+            smooth: AnimFloat::new(initial, open_duration, CubicBezier::EASE_OUT_EXPO),
+            spring: SpringFloat::new(initial, Self::SPRING_STIFFNESS, Self::SPRING_DAMPING),
+            last_step: None,
+            target: initial,
+        }
+    }
+
+    /// Update the active [`AnimationStyle`], preserving the current value when switching modes.
+    pub fn set_style(&mut self, style: AnimationStyle) {
+        if self.style == style {
+            return;
+        }
+        match style {
+            AnimationStyle::Smooth => {
+                if self.spring.is_active() {
+                    self.smooth.snap(self.target);
+                } else {
+                    self.smooth.snap(self.spring.value());
+                }
+                self.last_step = None;
+            }
+            AnimationStyle::Spring => {
+                let cur = self.smooth.value();
+                let was_active = self.smooth.is_active();
+                self.spring = SpringFloat::new(cur, Self::SPRING_STIFFNESS, Self::SPRING_DAMPING);
+                if was_active || (cur - self.target).abs() >= SpringFloat::SETTLE_EPS {
+                    self.spring.set_target(self.target);
+                }
+                self.last_step = None;
+            }
+        }
+        self.style = style;
+    }
+
+    /// Animate smoothly from the current value to `target` starting at `now`.
+    pub fn set_target(&mut self, target: f32, now: Instant) {
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        match self.style {
+            AnimationStyle::Smooth => {
+                if self.smooth.is_active() {
+                    let _ = self.smooth.step(now);
+                }
+                let current = self.smooth.value();
+                self.smooth.duration =
+                    if target >= current { self.open_duration } else { self.close_duration };
+                self.smooth.set_target(target, now);
+            }
+            AnimationStyle::Spring => {
+                self.spring.set_target(target);
+                self.last_step = None;
+            }
+        }
+    }
+
+    /// Immediately jump to `value` and cancel any active transition.
+    pub fn snap(&mut self, value: f32) {
+        self.target = value;
+        self.smooth.snap(value);
+        self.spring = SpringFloat::new(value, Self::SPRING_STIFFNESS, Self::SPRING_DAMPING);
+        self.last_step = None;
+    }
+
+    /// Current animated value.
+    pub fn value(&self) -> f32 {
+        match self.style {
+            AnimationStyle::Smooth => self.smooth.value(),
+            AnimationStyle::Spring => self.spring.value(),
+        }
+    }
+
+    /// Current target value.
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// Whether a transition is currently in flight.
+    pub fn is_active(&self) -> bool {
+        match self.style {
+            AnimationStyle::Smooth => self.smooth.is_active(),
+            AnimationStyle::Spring => self.spring.is_active(),
+        }
+    }
+
+    /// Advance the active animator to `now`, returning `true` if [`Self::value`] changed.
+    pub fn step(&mut self, now: Instant) -> bool {
+        match self.style {
+            AnimationStyle::Smooth => self.smooth.step(now),
+            AnimationStyle::Spring => {
+                let dt = match self.last_step {
+                    Some(prev) => now.saturating_duration_since(prev).as_secs_f32(),
+                    None => 1.0 / 60.0,
+                };
+                self.last_step = Some(now);
+                let changed = self.spring.step(dt);
+                if !self.spring.is_active() {
+                    self.last_step = None;
+                }
+                changed
+            }
+        }
+    }
+}
+
 /// Linearly interpolate two [`Rgba`] colors with `t` clamped to `[0.0, 1.0]`.
 pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = if !t.is_finite() {
@@ -327,5 +461,82 @@ mod tests {
         assert_eq!(lerp_rgba(a, b, 2.5), b);
 
         assert_eq!(lerp_rgba(a, b, 0.5), Rgba::new(50, 150, 100, 128));
+    }
+
+    #[test]
+    fn motion_float_converges_in_both_smooth_and_spring_modes() {
+        let t0 = Instant::now();
+        let open_dur = Duration::from_millis(180);
+        let close_dur = Duration::from_millis(130);
+
+        // Smooth mode: uses open_duration when target increases and close_duration when decreasing.
+        let mut smooth = MotionFloat::new(0.0, AnimationStyle::Smooth, open_dur, close_dur);
+        assert!(!smooth.is_active());
+        assert_eq!(smooth.value(), 0.0);
+        assert_eq!(smooth.target(), 0.0);
+
+        smooth.set_target(1.0, t0);
+        assert!(smooth.is_active());
+        assert_eq!(smooth.target(), 1.0);
+        assert!(smooth.step(t0 + Duration::from_millis(90)));
+        assert!(smooth.value() > 0.0 && smooth.value() < 1.0);
+        assert!(smooth.is_active());
+
+        assert!(smooth.step(t0 + open_dur));
+        assert_eq!(smooth.value(), 1.0);
+        assert!(!smooth.is_active());
+
+        let t1 = t0 + Duration::from_millis(250);
+        smooth.set_target(0.0, t1);
+        assert!(smooth.is_active());
+        assert_eq!(smooth.target(), 0.0);
+        assert!(smooth.step(t1 + Duration::from_millis(65)));
+        assert!(smooth.value() > 0.0 && smooth.value() < 1.0);
+        assert!(smooth.step(t1 + close_dur));
+        assert_eq!(smooth.value(), 0.0);
+        assert!(!smooth.is_active());
+
+        smooth.snap(0.4);
+        assert_eq!(smooth.value(), 0.4);
+        assert_eq!(smooth.target(), 0.4);
+        assert!(!smooth.is_active());
+
+        // Spring mode: first step defaults to 1/60s and converges to target.
+        let mut spring = MotionFloat::new(0.0, AnimationStyle::Spring, open_dur, close_dur);
+        assert!(!spring.is_active());
+        spring.set_target(1.0, t0);
+        assert!(spring.is_active());
+        assert_eq!(spring.target(), 1.0);
+
+        // First step works even at `t0` thanks to the 1/60s default dt.
+        assert!(spring.step(t0));
+        assert!(spring.value() > 0.0);
+
+        let mut now = t0;
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            spring.step(now);
+            if !spring.is_active() {
+                break;
+            }
+        }
+        assert!(!spring.is_active());
+        assert_eq!(spring.value(), 1.0);
+
+        // Switching style preserves settled value and converges on reverse target.
+        spring.set_style(AnimationStyle::Smooth);
+        assert_eq!(spring.value(), 1.0);
+        spring.set_style(AnimationStyle::Spring);
+        spring.set_target(0.0, now);
+        assert!(spring.is_active());
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            spring.step(now);
+            if !spring.is_active() {
+                break;
+            }
+        }
+        assert!(!spring.is_active());
+        assert_eq!(spring.value(), 0.0);
     }
 }

@@ -81,6 +81,73 @@ impl LayoutOutput {
         })
     }
 
+    /// Scale all draw ops and hit rects around `(phys_w * 0.5, phys_h * 0.5)`, translate by
+    /// `(offset_x, offset_y)`, and fade all RGBA alpha channels by `opacity.clamp(0.0, 1.0)`.
+    pub fn apply_motion_transform(
+        &mut self,
+        phys_w: f32,
+        phys_h: f32,
+        offset_x: f32,
+        offset_y: f32,
+        scale_factor: f32,
+        opacity: f32,
+    ) {
+        let cx = phys_w * 0.5;
+        let cy = phys_h * 0.5;
+        let transform_rect = |r: &mut RectF| {
+            r.x = cx + (r.x - cx) * scale_factor + offset_x;
+            r.y = cy + (r.y - cy) * scale_factor + offset_y;
+            r.width *= scale_factor;
+            r.height *= scale_factor;
+        };
+
+        for op in &mut self.draw_ops {
+            match op {
+                DrawOp::RoundedRect { rect, style } => {
+                    transform_rect(rect);
+                    style.radius *= scale_factor;
+                    style.border_width *= scale_factor;
+                    style.shadow_radius *= scale_factor;
+                    style.shadow_offset_y *= scale_factor;
+                    style.fill = fade_rgba(style.fill, opacity);
+                    style.border_color = fade_rgba(style.border_color, opacity);
+                    style.shadow_color = fade_rgba(style.shadow_color, opacity);
+                }
+                DrawOp::Gradient { rect, radius, gradient } => {
+                    transform_rect(rect);
+                    *radius *= scale_factor;
+                    match gradient {
+                        GradientKind::Linear { start, end, .. } => {
+                            *start = fade_rgba(*start, opacity);
+                            *end = fade_rgba(*end, opacity);
+                        }
+                        GradientKind::Radial { inner, outer, .. } => {
+                            *inner = fade_rgba(*inner, opacity);
+                            *outer = fade_rgba(*outer, opacity);
+                        }
+                    }
+                }
+                DrawOp::Text { x, y, shaped, color } => {
+                    *x = cx + (*x - cx) * scale_factor + offset_x;
+                    *y = cy + (*y - cy) * scale_factor + offset_y;
+                    shaped.width *= scale_factor;
+                    shaped.height *= scale_factor;
+                    for quad in &mut shaped.quads {
+                        quad.x *= scale_factor;
+                        quad.y *= scale_factor;
+                        quad.width *= scale_factor;
+                        quad.height *= scale_factor;
+                    }
+                    *color = fade_rgba(*color, opacity);
+                }
+            }
+        }
+
+        for hr in &mut self.hit_rects {
+            transform_rect(&mut hr.rect);
+        }
+    }
+
     /// Sync the glyph atlas once and dispatch every recorded [`DrawOp`] to `renderer`.
     pub fn paint(&self, renderer: &mut GlesRenderer, text: &mut TextEngine) {
         renderer.sync_text_atlas(text);
@@ -94,6 +161,19 @@ impl LayoutOutput {
             }
         }
     }
+}
+
+/// Scale the alpha channel of `c` by `factor` (clamped to `[0.0, 1.0]`).
+pub fn fade_rgba(c: Rgba, factor: f32) -> Rgba {
+    let factor = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else if factor.is_infinite() && factor.is_sign_positive() {
+        1.0
+    } else {
+        0.0
+    };
+    let alpha = (f32::from(c.a) * factor).round().clamp(0.0, 255.0) as u8;
+    Rgba::new(c.r, c.g, c.b, alpha)
 }
 
 struct BuiltNode<'a> {
@@ -417,5 +497,145 @@ mod tests {
         assert_eq!(ty, 6.0);
         assert_eq!(color, Rgba::rgb(0xE6, 0xED, 0xF7));
         assert!((container_rect.height - (shaped_h + 12.0)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn layout_output_apply_motion_transform_scales_translates_and_fades() {
+        use crate::render::GlyphQuad;
+
+        assert_eq!(fade_rgba(Rgba::new(10, 20, 30, 200), 0.5), Rgba::new(10, 20, 30, 100));
+        assert_eq!(fade_rgba(Rgba::new(10, 20, 30, 200), -1.0), Rgba::new(10, 20, 30, 0));
+        assert_eq!(fade_rgba(Rgba::new(10, 20, 30, 200), 2.0), Rgba::new(10, 20, 30, 200));
+
+        let mut layout = LayoutOutput {
+            draw_ops: vec![
+                DrawOp::RoundedRect {
+                    rect: RectF { x: 20.0, y: 10.0, width: 160.0, height: 80.0 },
+                    style: RoundedRectStyle {
+                        fill: Rgba::new(10, 20, 30, 200),
+                        radius: 10.0,
+                        border_width: 2.0,
+                        border_color: Rgba::new(40, 50, 60, 100),
+                        shadow_radius: 4.0,
+                        shadow_offset_y: 2.0,
+                        shadow_color: Rgba::new(0, 0, 0, 80),
+                    },
+                },
+                DrawOp::Gradient {
+                    rect: RectF { x: 50.0, y: 25.0, width: 100.0, height: 50.0 },
+                    radius: 8.0,
+                    gradient: GradientKind::Linear {
+                        angle_deg: 90.0,
+                        start: Rgba::new(255, 0, 0, 200),
+                        end: Rgba::new(0, 0, 255, 100),
+                    },
+                },
+                DrawOp::Gradient {
+                    rect: RectF { x: 60.0, y: 30.0, width: 80.0, height: 40.0 },
+                    radius: 4.0,
+                    gradient: GradientKind::Radial {
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        inner: Rgba::new(0, 255, 0, 200),
+                        outer: Rgba::new(0, 0, 0, 0),
+                    },
+                },
+                DrawOp::Text {
+                    x: 40.0,
+                    y: 20.0,
+                    shaped: ShapedText {
+                        width: 40.0,
+                        height: 20.0,
+                        quads: vec![GlyphQuad {
+                            x: 2.0,
+                            y: 4.0,
+                            width: 10.0,
+                            height: 12.0,
+                            u0: 0.0,
+                            v0: 0.0,
+                            u1: 0.5,
+                            v1: 0.5,
+                            is_color: false,
+                        }],
+                    },
+                    color: Rgba::new(255, 255, 255, 200),
+                },
+            ],
+            hit_rects: vec![HitRect {
+                id: HitId(7),
+                rect: RectF { x: 20.0, y: 10.0, width: 160.0, height: 80.0 },
+            }],
+        };
+
+        // Viewport 200x100 => center (100, 50). Scale 0.5, offset (10, -5), opacity 0.5.
+        layout.apply_motion_transform(200.0, 100.0, 10.0, -5.0, 0.5, 0.5);
+
+        match &layout.draw_ops[0] {
+            DrawOp::RoundedRect { rect, style } => {
+                assert_eq!(rect.x, 70.0);
+                assert_eq!(rect.y, 25.0);
+                assert_eq!(rect.width, 80.0);
+                assert_eq!(rect.height, 40.0);
+                assert_eq!(style.radius, 5.0);
+                assert_eq!(style.border_width, 1.0);
+                assert_eq!(style.shadow_radius, 2.0);
+                assert_eq!(style.shadow_offset_y, 1.0);
+                assert_eq!(style.fill.a, 100);
+                assert_eq!(style.border_color.a, 50);
+                assert_eq!(style.shadow_color.a, 40);
+            }
+            other => panic!("expected RoundedRect, got {other:?}"),
+        }
+
+        match &layout.draw_ops[1] {
+            DrawOp::Gradient { rect, radius, gradient } => {
+                assert_eq!(rect.x, 85.0);
+                assert_eq!(rect.y, 32.5);
+                assert_eq!(rect.width, 50.0);
+                assert_eq!(rect.height, 25.0);
+                assert_eq!(*radius, 4.0);
+                match gradient {
+                    GradientKind::Linear { start, end, .. } => {
+                        assert_eq!(start.a, 100);
+                        assert_eq!(end.a, 50);
+                    }
+                    other => panic!("expected Linear gradient, got {other:?}"),
+                }
+            }
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+
+        match &layout.draw_ops[2] {
+            DrawOp::Gradient { gradient, .. } => match gradient {
+                GradientKind::Radial { center_x, center_y, inner, outer } => {
+                    assert_eq!(*center_x, 0.5);
+                    assert_eq!(*center_y, 0.5);
+                    assert_eq!(inner.a, 100);
+                    assert_eq!(outer.a, 0);
+                }
+                other => panic!("expected Radial gradient, got {other:?}"),
+            },
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+
+        match &layout.draw_ops[3] {
+            DrawOp::Text { x, y, shaped, color } => {
+                assert_eq!(*x, 80.0);
+                assert_eq!(*y, 30.0);
+                assert_eq!(shaped.width, 20.0);
+                assert_eq!(shaped.height, 10.0);
+                assert_eq!(shaped.quads[0].x, 1.0);
+                assert_eq!(shaped.quads[0].y, 2.0);
+                assert_eq!(shaped.quads[0].width, 5.0);
+                assert_eq!(shaped.quads[0].height, 6.0);
+                assert_eq!(color.a, 100);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        assert_eq!(layout.hit_rects[0].rect.x, 70.0);
+        assert_eq!(layout.hit_rects[0].rect.y, 25.0);
+        assert_eq!(layout.hit_rects[0].rect.width, 80.0);
+        assert_eq!(layout.hit_rects[0].rect.height, 40.0);
     }
 }

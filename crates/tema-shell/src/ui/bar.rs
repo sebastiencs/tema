@@ -10,8 +10,8 @@ use taffy::{
 
 use crate::{
     audio::AudioState,
-    battery::{format_battery_label, BatteryStatus},
-    config::{BarConfig, BarModule, Rgba, ShellConfig},
+    battery::BatteryStatus,
+    config::{AnimationStyle, BarConfig, BarModule, Rgba, ShellConfig},
     dbus::DbusSnapshot,
     ipc::TemaState,
     mpris::{format_media_label, PlaybackStatus},
@@ -19,7 +19,7 @@ use crate::{
     telemetry::{format_rate_bps, TelemetrySnapshot},
     tray::TrayItem,
     ui::{
-        anim::{lerp_rgba, AnimFloat, CubicBezier},
+        anim::{lerp_rgba, MotionFloat},
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
     },
 };
@@ -41,8 +41,10 @@ pub enum BarAction {
 /// Stateful styled bar view owning per-pill hover animations and the latest `taffy` layout.
 pub struct BarView {
     hovered: Option<HitId>,
-    hover_anims: HashMap<HitId, AnimFloat>,
+    anim_style: AnimationStyle,
+    hover_anims: HashMap<HitId, MotionFloat>,
     hit_actions: HashMap<HitId, BarAction>,
+    last_focused_window: Option<(u64, String)>,
     stats: TelemetrySnapshot,
     last_layout: LayoutOutput,
     audio: AudioState,
@@ -64,8 +66,10 @@ impl BarView {
     pub fn new() -> Self {
         Self {
             hovered: None,
+            anim_style: AnimationStyle::default(),
             hover_anims: HashMap::new(),
             hit_actions: HashMap::new(),
+            last_focused_window: None,
             stats: TelemetrySnapshot::default(),
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
@@ -102,6 +106,11 @@ impl BarView {
         self.media_hit_ids.contains(&id)
     }
 
+    /// Return `true` if `id` corresponds to the stats pill from the most recent layout pass.
+    pub fn is_stats_hit(&self, id: HitId) -> bool {
+        matches!(self.hit_actions.get(&id), Some(BarAction::ToggleStats))
+    }
+
     /// Return the clamped scroll step (`1..=100`) if `id` corresponds to an audio pill.
     pub fn audio_step_for_hit(&self, id: HitId) -> Option<u8> {
         self.audio_hit_steps.get(&id).copied()
@@ -123,7 +132,7 @@ impl BarView {
         &self.tray_icon_rects
     }
 
-    /// Update the hovered pill [`HitId`], starting 120 ms `EASE_OUT_CUBIC` border transitions.
+    /// Update the hovered pill [`HitId`], starting 120 ms border transitions.
     ///
     /// Returns `true` if the hovered state changed and a redraw is needed.
     pub fn set_hovered(&mut self, hit: Option<HitId>, now: Instant) -> bool {
@@ -132,13 +141,15 @@ impl BarView {
         }
         if let Some(prev) = self.hovered {
             if let Some(anim) = self.hover_anims.get_mut(&prev) {
+                anim.set_style(self.anim_style);
                 anim.set_target(0.0, now);
             }
         }
         if let Some(next) = hit {
             let anim = self.hover_anims.entry(next).or_insert_with(|| {
-                AnimFloat::new(0.0, HOVER_DURATION, CubicBezier::EASE_OUT_CUBIC)
+                MotionFloat::new(0.0, self.anim_style, HOVER_DURATION, HOVER_DURATION)
             });
+            anim.set_style(self.anim_style);
             anim.set_target(1.0, now);
         }
         self.hovered = hit;
@@ -160,7 +171,7 @@ impl BarView {
 
     /// Whether any pill hover transition is currently animating.
     pub fn has_active_animations(&self) -> bool {
-        self.hover_anims.values().any(AnimFloat::is_active)
+        self.hover_anims.values().any(MotionFloat::is_active)
     }
 
     /// Compute the bar's `taffy` layout for `(phys_w, phys_h)` at `scale` and store it.
@@ -176,6 +187,25 @@ impl BarView {
         scale: f32,
         text: &mut TextEngine,
     ) {
+        self.anim_style = config.animations.style;
+        for anim in self.hover_anims.values_mut() {
+            anim.set_style(self.anim_style);
+        }
+        if let Some(w) = &tema.focused_window {
+            let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
+            if !raw.is_empty() {
+                self.last_focused_window = Some((w.id, truncate_title(raw)));
+            } else if let Some((id, _)) = &self.last_focused_window {
+                if tema.windows.iter().all(|win| win.id != *id) {
+                    self.last_focused_window = None;
+                }
+            }
+        } else if let Some((id, _)) = &self.last_focused_window {
+            if tema.windows.iter().all(|win| win.id != *id) {
+                self.last_focused_window = None;
+            }
+        }
+
         self.audio_hit_steps.clear();
         self.media_hit_ids.clear();
         self.hit_actions.clear();
@@ -476,7 +506,7 @@ impl BarView {
         let hover_t = self
             .hover_anims
             .get(&hit_id)
-            .map(AnimFloat::value)
+            .map(MotionFloat::value)
             .unwrap_or(0.0);
         let border_color = lerp_rgba(config.theme.accent, config.theme.highlight, hover_t);
         let pad_x = 12.0 * scale;
@@ -568,7 +598,7 @@ impl BarView {
                 let hover_t = self
                     .hover_anims
                     .get(&hit_id)
-                    .map(AnimFloat::value)
+                    .map(MotionFloat::value)
                     .unwrap_or(0.0);
 
                 let (fill, rect_border_width, border_color, text_color, bold) = if is_active {
@@ -680,7 +710,7 @@ impl BarView {
             let hover_t = self
                 .hover_anims
                 .get(&hit_id)
-                .map(AnimFloat::value)
+                .map(MotionFloat::value)
                 .unwrap_or(0.0);
             let border_color = lerp_rgba(Rgba::new(0, 0, 0, 0), config.theme.highlight, hover_t);
 
@@ -864,8 +894,15 @@ impl BarView {
                 )),
             }),
             other => {
-                let (label, color, bold) =
-                    module_text_spec(other, config, tema, &self.stats, &self.audio, &self.dbus)?;
+                let (label, color, bold) = module_text_spec(
+                    other,
+                    config,
+                    tema,
+                    self.last_focused_window.as_ref(),
+                    &self.stats,
+                    &self.audio,
+                    &self.dbus,
+                )?;
                 Some(UiNode {
                     style: Style::default(),
                     background: UiBackground::None,
@@ -978,12 +1015,19 @@ fn truncate_title(raw: &str) -> String {
     }
 }
 
-fn title_text_and_color(config: &ShellConfig, tema: &TemaState) -> (String, Rgba) {
+fn title_text_and_color(
+    config: &ShellConfig,
+    tema: &TemaState,
+    last_focused_window: Option<&(u64, String)>,
+) -> (String, Rgba) {
     if let Some(w) = &tema.focused_window {
         let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
         if !raw.is_empty() {
             return (truncate_title(raw), config.theme.text);
         }
+    }
+    if let Some((_, label)) = last_focused_window {
+        return (label.clone(), config.theme.text);
     }
     ("Desktop".to_string(), config.theme.muted)
 }
@@ -1013,18 +1057,19 @@ fn format_stats_text(
 ) -> String {
     let mut parts = Vec::with_capacity(4);
     if show_cpu {
-        parts.push(format!("{:.0}%", stats.cpu_pct));
+        parts.push(format!("\u{f4bc} {:.0}%", stats.cpu_pct));
     }
     if show_memory {
-        parts.push(format!("{:.0}%", stats.ram_pct));
+        parts.push(format!("\u{efc5} {:.0}%", stats.ram_pct));
     }
     if show_temp {
         if let Some(t) = stats.temp_c {
-            parts.push(format!("{t:.0}°C"));
+            parts.push(format!("\u{f2c9} {t:.0}°C"));
         }
     }
     if show_net {
-        parts.push(format_rate_bps(stats.net_rx_bps.saturating_add(stats.net_tx_bps)));
+        let rate = format_rate_bps(stats.net_rx_bps.saturating_add(stats.net_tx_bps));
+        parts.push(format!("\u{f04c5} {rate}"));
     }
     if parts.is_empty() {
         "Stats".to_string()
@@ -1037,26 +1082,25 @@ fn module_text_spec(
     module: &BarModule,
     config: &ShellConfig,
     tema: &TemaState,
+    last_focused_window: Option<&(u64, String)>,
     stats: &TelemetrySnapshot,
     audio: &AudioState,
     dbus: &DbusSnapshot,
 ) -> Option<(String, Rgba, bool)> {
     match module {
         BarModule::Title => {
-            let (title, color) = title_text_and_color(config, tema);
+            let (title, color) = title_text_and_color(config, tema, last_focused_window);
             Some((title, color, false))
         }
         BarModule::Media => {
-            let label = format_media_label(&dbus.media, MAX_MEDIA_CHARS);
-            let has_track = dbus.media.player_name.is_some() && !dbus.media.title.is_empty();
-            let color = if has_track
-                && matches!(dbus.media.status, PlaybackStatus::Playing | PlaybackStatus::Paused)
+            if dbus.media.player_name.is_none()
+                || dbus.media.title.is_empty()
+                || matches!(dbus.media.status, PlaybackStatus::Stopped)
             {
-                config.theme.text
-            } else {
-                config.theme.muted
-            };
-            Some((label, color, false))
+                return None;
+            }
+            let label = format_media_label(&dbus.media, MAX_MEDIA_CHARS);
+            Some((label, config.theme.text, false))
         }
         BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => Some((
             format_stats_text(stats, *show_cpu, *show_memory, *show_temp, *show_net),
@@ -1064,12 +1108,22 @@ fn module_text_spec(
             false,
         )),
         BarModule::Audio { .. } => Some(match audio.default_sink() {
-            Some(sink) if sink.muted => ("Muted".to_string(), config.theme.muted, false),
-            Some(sink) => (format!("{}%", sink.volume_pct), config.theme.text, false),
-            None => ("--%".to_string(), config.theme.muted, false),
+            Some(sink) if sink.muted => ("\u{f0581} Muted".to_string(), config.theme.muted, false),
+            Some(sink) => (format!("\u{f028} {}%", sink.volume_pct), config.theme.text, false),
+            None => ("\u{f0581} --%".to_string(), config.theme.muted, false),
         }),
         BarModule::Battery { warn_below } => {
-            let label = format_battery_label(&dbus.battery)?;
+            if !dbus.battery.is_present {
+                return None;
+            }
+            let pct = dbus.battery.percentage.round().clamp(0.0, 100.0) as u32;
+            let icon =
+                if matches!(dbus.battery.status, BatteryStatus::Charging | BatteryStatus::Full) {
+                    "\u{f0e7}"
+                } else {
+                    "\u{f240}"
+                };
+            let label = format!("{icon} {pct}%");
             let color = if dbus.battery.percentage <= *warn_below as f64
                 && dbus.battery.status == BatteryStatus::Discharging
             {
@@ -1079,10 +1133,12 @@ fn module_text_spec(
             };
             Some((label, color, false))
         }
-        BarModule::Clock { format } => {
-            Some((crate::clock::format_local_time(format), config.theme.text, true))
-        }
-        BarModule::ControlCenter => Some(("Control".to_string(), config.theme.text, false)),
+        BarModule::Clock { format } => Some((
+            format!("\u{f0954} {}", crate::clock::format_local_time(format)),
+            config.theme.text,
+            true,
+        )),
+        BarModule::ControlCenter => Some(("\u{f035c}".to_string(), config.theme.text, false)),
         BarModule::Tray | BarModule::Workspaces { .. } | BarModule::Pill { .. } => {
             Some((String::new(), config.theme.text, false))
         }
@@ -1145,24 +1201,24 @@ mod tests {
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let out = bar.last_layout();
 
-        // Default config has 7 visible top-level pills when Tray is empty, where Workspaces
-        // delegates HitIds to its 5 badges:
-        // 5 (Workspaces) + 1 (Title) + 1 (Media) + 4 (right) = 11 hit_rects.
-        assert_eq!(out.hit_rects.len(), 11);
+        // Default config has 6 visible top-level pills when Tray and idle Media are hidden, where
+        // Workspaces delegates HitIds to its 5 badges:
+        // 5 (Workspaces) + 1 (Title) + 4 (right) = 10 hit_rects.
+        assert_eq!(out.hit_rects.len(), 10);
 
-        // 7 top-level pill RoundedRects + 5 workspace badge RoundedRects = 12 RoundedRects.
+        // 6 top-level pill RoundedRects + 5 workspace badge RoundedRects = 11 RoundedRects.
         let rect_count = out
             .draw_ops
             .iter()
             .filter(|op| matches!(op, DrawOp::RoundedRect { .. }))
             .count();
-        assert_eq!(rect_count, 12);
+        assert_eq!(rect_count, 11);
 
         // Hit-test inside first and last pills, and outside in the padding gutter.
         let first_id = out.hit_rects[0].id;
         let first_rect = out.hit_rects[0].rect;
-        let last_id = out.hit_rects[10].id;
-        let last_rect = out.hit_rects[10].rect;
+        let last_id = out.hit_rects[9].id;
+        let last_rect = out.hit_rects[9].rect;
         assert!(first_rect.x >= 12.0);
         assert!(last_rect.x > first_rect.x);
         assert_eq!(
@@ -1237,23 +1293,24 @@ mod tests {
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
-        // Unavailable state formats as "--%" in muted color.
+        // Unavailable state formats as "󰖁 --%" in muted color.
         assert_eq!(
             module_text_spec(
                 &BarModule::Audio { step: 3 },
                 &config,
                 &tema,
+                None,
                 &stats,
                 &AudioState::default(),
                 &dbus,
             ),
-            Some(("--%".to_string(), config.theme.muted, false))
+            Some(("\u{f0581} --%".to_string(), config.theme.muted, false))
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        // Default config (Tray hidden when empty): 5 (Workspaces) + 1 (Title) + 1 (Media)
-        // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 8.
-        assert_eq!(bar.last_layout().hit_rects.len(), 11);
-        let audio_pill_id = bar.last_layout().hit_rects[8].id;
+        // Default config (Tray and idle Media hidden): 5 (Workspaces) + 1 (Title)
+        // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 7.
+        assert_eq!(bar.last_layout().hit_rects.len(), 10);
+        let audio_pill_id = bar.last_layout().hit_rects[7].id;
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), Some(3));
         assert_eq!(bar.audio_step_for_hit(bar.last_layout().hit_rects[0].id), None);
 
@@ -1269,7 +1326,7 @@ mod tests {
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Unmuted sink formats as "<pct>%" in primary text color.
+        // Unmuted sink formats as " <pct>%" in primary text color.
         let unmuted_state = AudioState {
             available: true,
             default_sink_name: Some("sink-1".to_string()),
@@ -1290,24 +1347,26 @@ mod tests {
                 &BarModule::Audio { step: 3 },
                 &config,
                 &tema,
+                None,
                 &stats,
                 &unmuted_state,
                 &dbus,
             ),
-            Some(("68%".to_string(), config.theme.text, false))
+            Some(("\u{f028} 68%".to_string(), config.theme.text, false))
         );
         bar.set_audio_state(unmuted_state.clone());
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
-                let expected = text.shape_line("68%", &config.theme.font, 12.0, false, None);
+                let expected =
+                    text.shape_line("\u{f028} 68%", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Muted sink formats as "Muted" in muted color.
+        // Muted sink formats as "󰖁 Muted" in muted color.
         let mut muted_state = unmuted_state;
         muted_state.sinks[0].muted = true;
         assert_eq!(
@@ -1315,18 +1374,20 @@ mod tests {
                 &BarModule::Audio { step: 3 },
                 &config,
                 &tema,
+                None,
                 &stats,
                 &muted_state,
                 &dbus,
             ),
-            Some(("Muted".to_string(), config.theme.muted, false))
+            Some(("\u{f0581} Muted".to_string(), config.theme.muted, false))
         );
         bar.set_audio_state(muted_state);
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.muted);
-                let expected = text.shape_line("Muted", &config.theme.font, 12.0, false, None);
+                let expected =
+                    text.shape_line("\u{f0581} Muted", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
@@ -1373,8 +1434,8 @@ mod tests {
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let out = bar.last_layout();
 
-        // 7 (Workspaces) + 1 (Title) + 1 (Media) + 4 (right) = 13 hit_rects (Tray hidden when empty).
-        assert_eq!(out.hit_rects.len(), 13);
+        // 7 (Workspaces) + 1 (Title) + 4 (right) = 12 hit_rects (Tray & idle Media hidden).
+        assert_eq!(out.hit_rects.len(), 12);
         for idx in 1..=7_u32 {
             let hit = out.hit_rects[(idx - 1) as usize].id;
             assert_eq!(bar.action_for_hit(hit), Some(BarAction::SwitchWorkspace(idx)));
@@ -1383,11 +1444,12 @@ mod tests {
             assert_eq!(out.hit_rects[(idx - 1) as usize].rect.height, 22.0);
         }
         assert_eq!(bar.action_for_hit(out.hit_rects[7].id), None); // Title
-        assert_eq!(bar.action_for_hit(out.hit_rects[8].id), None); // Media
-        assert_eq!(bar.action_for_hit(out.hit_rects[9].id), Some(BarAction::ToggleStats));
-        assert_eq!(bar.action_for_hit(out.hit_rects[10].id), None); // Pill(Audio, Battery)
-        assert_eq!(bar.action_for_hit(out.hit_rects[11].id), None); // Clock
-        assert_eq!(bar.action_for_hit(out.hit_rects[12].id), Some(BarAction::ToggleControlCenter));
+        assert_eq!(bar.action_for_hit(out.hit_rects[8].id), Some(BarAction::ToggleStats));
+        assert!(bar.is_stats_hit(out.hit_rects[8].id));
+        assert!(!bar.is_stats_hit(out.hit_rects[7].id));
+        assert_eq!(bar.action_for_hit(out.hit_rects[9].id), None); // Pill(Audio, Battery)
+        assert_eq!(bar.action_for_hit(out.hit_rects[10].id), None); // Clock
+        assert_eq!(bar.action_for_hit(out.hit_rects[11].id), Some(BarAction::ToggleControlCenter));
 
         // Verify active (1, 7), occupied (2), and empty (3) badge fills and text colors.
         let rects: Vec<&RoundedRectStyle> = out
@@ -1453,7 +1515,7 @@ mod tests {
         // None -> muted "Desktop"
         let empty_tema = TemaState::default();
         assert_eq!(
-            title_text_and_color(&config, &empty_tema),
+            title_text_and_color(&config, &empty_tema, None),
             ("Desktop".to_string(), config.theme.muted)
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &empty_tema, 1280.0, 38.0, 1.0, &mut text);
@@ -1471,7 +1533,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            title_text_and_color(&config, &blank_win_tema),
+            title_text_and_color(&config, &blank_win_tema, None),
             ("Desktop".to_string(), config.theme.muted)
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &blank_win_tema, 1280.0, 38.0, 1.0, &mut text);
@@ -1489,7 +1551,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            title_text_and_color(&config, &app_id_tema),
+            title_text_and_color(&config, &app_id_tema, None),
             ("foot".to_string(), config.theme.text)
         );
 
@@ -1499,7 +1561,7 @@ mod tests {
             focused_window: Some(make_window(&exact_42, "app")),
             ..Default::default()
         };
-        assert_eq!(title_text_and_color(&config, &exact_tema), (exact_42, config.theme.text));
+        assert_eq!(title_text_and_color(&config, &exact_tema, None), (exact_42, config.theme.text));
 
         // Longer than 42 Unicode scalar values: truncated to 41 chars + '…' (42 total).
         let long_title = format!("{}Z", "中".repeat(42));
@@ -1507,7 +1569,7 @@ mod tests {
             focused_window: Some(make_window(&long_title, "app")),
             ..Default::default()
         };
-        let (rendered, color) = title_text_and_color(&config, &long_tema);
+        let (rendered, color) = title_text_and_color(&config, &long_tema, None);
         assert_eq!(color, config.theme.text);
         assert_eq!(rendered.chars().count(), 42);
         assert_eq!(rendered, format!("{}…", "中".repeat(41)));
@@ -1518,6 +1580,42 @@ mod tests {
                 assert_eq!(*color, config.theme.text);
                 let expected = text.shape_line(&rendered, &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Cached last_focused_window keeps rendering when focus drops (e.g. popup open) while
+        // window remains in `windows`, and clears once removed from `windows`.
+        let win = make_window("Alacritty", "Alacritty");
+        let focused_tema = TemaState {
+            focused_window: Some(win.clone()),
+            windows: vec![win.clone()],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &focused_tema, 1280.0, 38.0, 1.0, &mut text);
+        let win_width = text
+            .shape_line("Alacritty", &config.theme.font, 12.0, false, None)
+            .width;
+
+        let popup_focus_tema = TemaState {
+            focused_window: None,
+            windows: vec![win],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &popup_focus_tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.text);
+                assert_eq!(shaped.width, win_width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        bar.layout(&config, &bar_cfg, "eDP-1", &empty_tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.muted);
+                assert_eq!(shaped.width, desktop_width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
@@ -1534,12 +1632,18 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(format_stats_text(&snap, true, true, true, true), "14%  32%  47°C  2.0 KB/s");
-        assert_eq!(format_stats_text(&snap, true, false, false, false), "14%");
+        assert_eq!(
+            format_stats_text(&snap, true, true, true, true),
+            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C  \u{f04c5} 2.0 KB/s"
+        );
+        assert_eq!(format_stats_text(&snap, true, false, false, false), "\u{f4bc} 14%");
         assert_eq!(format_stats_text(&snap, false, false, false, false), "Stats");
 
         let no_temp = TelemetrySnapshot { temp_c: None, ..snap.clone() };
-        assert_eq!(format_stats_text(&no_temp, true, true, true, true), "14%  32%  2.0 KB/s");
+        assert_eq!(
+            format_stats_text(&no_temp, true, true, true, true),
+            "\u{f4bc} 14%  \u{efc5} 32%  \u{f04c5} 2.0 KB/s"
+        );
         assert_eq!(format_stats_text(&no_temp, false, false, true, false), "Stats");
 
         let config = ShellConfig::default();
@@ -1566,8 +1670,15 @@ mod tests {
         let out = bar.last_layout();
         assert_eq!(out.hit_rects.len(), 1);
         assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleStats));
+        assert!(bar.is_stats_hit(out.hit_rects[0].id));
 
-        let expected = text.shape_line("14%  32%  47°C", &config.theme.font, 12.0, false, None);
+        let expected = text.shape_line(
+            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C",
+            &config.theme.font,
+            12.0,
+            false,
+            None,
+        );
         match &out.draw_ops[1] {
             DrawOp::Text { shaped, .. } => assert_eq!(shaped.width, expected.width),
             other => panic!("expected Text op, got {other:?}"),
@@ -1584,9 +1695,9 @@ mod tests {
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
-        // Default config keeps Pill(Audio, Battery) intact when no battery is present (Tray hidden).
+        // Default config keeps Pill(Audio, Battery) intact when no battery is present (Tray & idle Media hidden).
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        assert_eq!(bar.last_layout().hit_rects.len(), 11);
+        assert_eq!(bar.last_layout().hit_rects.len(), 10);
 
         // Standalone Battery and Pill([Battery]) are omitted completely when !is_present.
         let mut battery_only_cfg = default_bar_cfg.clone();
@@ -1603,7 +1714,7 @@ mod tests {
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
 
-        // Present and charging -> "<pct>%+" in primary text color, even below warn_below.
+        // Present and charging -> " <pct>%" in primary text color, even below warn_below.
         bar.set_dbus_snapshot(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
@@ -1619,13 +1730,14 @@ mod tests {
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
-                let expected = text.shape_line("15%+", &config.theme.font, 12.0, false, None);
+                let expected =
+                    text.shape_line("\u{f0e7} 15%", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Discharging above warn_below -> "<pct>%" in primary text color.
+        // Discharging above warn_below -> " <pct>%" in primary text color.
         bar.set_dbus_snapshot(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
@@ -1639,13 +1751,14 @@ mod tests {
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
-                let expected = text.shape_line("21%", &config.theme.font, 12.0, false, None);
+                let expected =
+                    text.shape_line("\u{f240} 21%", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Discharging at or below warn_below -> "<pct>%" in theme.danger.
+        // Discharging at or below warn_below -> " <pct>%" in theme.danger.
         bar.set_dbus_snapshot(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
@@ -1659,11 +1772,37 @@ mod tests {
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.danger);
-                let expected = text.shape_line("20%", &config.theme.font, 12.0, false, None);
+                let expected =
+                    text.shape_line("\u{f240} 20%", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
+
+        // Verify Nerd Font icons for Clock and ControlCenter as well.
+        let (clock_label, _, _) = module_text_spec(
+            &BarModule::Clock { format: "%H:%M".to_string() },
+            &config,
+            &tema,
+            None,
+            &TelemetrySnapshot::default(),
+            &AudioState::default(),
+            &DbusSnapshot::default(),
+        )
+        .expect("Clock label");
+        assert!(clock_label.starts_with("\u{f0954} "));
+        assert_eq!(
+            module_text_spec(
+                &BarModule::ControlCenter,
+                &config,
+                &tema,
+                None,
+                &TelemetrySnapshot::default(),
+                &AudioState::default(),
+                &DbusSnapshot::default(),
+            ),
+            Some(("\u{f035c}".to_string(), config.theme.text, false))
+        );
     }
 
     #[test]
@@ -1676,31 +1815,20 @@ mod tests {
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
-        // In ShellConfig::default() (Tray hidden when empty), Media is at hit_rects[6] (5 Workspaces + 1 Title).
+        // Idle Media is auto-hidden in default config and standalone Media bar.
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        let default_media_id = bar.last_layout().hit_rects[6].id;
-        assert!(bar.is_media_hit(default_media_id));
-        assert!(!bar.is_media_hit(bar.last_layout().hit_rects[0].id));
+        assert_eq!(bar.last_layout().hit_rects.len(), 10);
 
-        // Standalone Media bar verifies "No Media" (muted) and active Playing/Paused (text).
         let mut media_only_cfg = default_bar_cfg.clone();
         media_only_cfg.left.clear();
         media_only_cfg.center = vec![BarModule::Media];
         media_only_cfg.right.clear();
 
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        let media_hit = bar.last_layout().hit_rects[0].id;
-        assert!(bar.is_media_hit(media_hit));
-        match &bar.last_layout().draw_ops[1] {
-            DrawOp::Text { color, shaped, .. } => {
-                assert_eq!(*color, config.theme.muted);
-                let expected = text.shape_line("No Media", &config.theme.font, 12.0, false, None);
-                assert_eq!(shaped.width, expected.width);
-            }
-            other => panic!("expected Text op, got {other:?}"),
-        }
+        assert!(bar.last_layout().hit_rects.is_empty());
+        assert!(bar.last_layout().draw_ops.is_empty());
 
-        // Playing track renders "artist — title" in theme.text.
+        // Playing track renders "artist — title" in theme.text and registers media hit id.
         bar.set_dbus_snapshot(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
@@ -1711,7 +1839,15 @@ mod tests {
             },
             ..Default::default()
         });
+        bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 11);
+        let default_media_id = bar.last_layout().hit_rects[6].id;
+        assert!(bar.is_media_hit(default_media_id));
+        assert!(!bar.is_media_hit(bar.last_layout().hit_rects[0].id));
+
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let media_hit = bar.last_layout().hit_rects[0].id;
+        assert!(bar.is_media_hit(media_hit));
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
@@ -1744,7 +1880,7 @@ mod tests {
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Stopped track renders in theme.muted.
+        // Stopped track auto-hides completely.
         bar.set_dbus_snapshot(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
@@ -1756,10 +1892,9 @@ mod tests {
             ..Default::default()
         });
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        match &bar.last_layout().draw_ops[1] {
-            DrawOp::Text { color, .. } => assert_eq!(*color, config.theme.muted),
-            other => panic!("expected Text op, got {other:?}"),
-        }
+        assert!(bar.last_layout().hit_rects.is_empty());
+        assert!(bar.last_layout().draw_ops.is_empty());
+        assert!(!bar.is_media_hit(media_hit));
 
         // Rebuilding without Media clears media_hit_ids.
         media_only_cfg.center.clear();
