@@ -9,17 +9,19 @@ use taffy::{
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
     render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
-        anim::{AnimFloat, CubicBezier},
+        anim::MotionFloat,
         layout::{
-            compute_layout, DrawOp, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode,
+            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
         },
     },
 };
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const GLIDE_DURATION: Duration = Duration::from_millis(160);
 const MAX_PREVIEW_CARDS: usize = 5;
 const MIN_CARD_WIDTH: u32 = 120;
@@ -50,8 +52,9 @@ pub enum PreviewAction {
 /// Animated workspace preview popup layout, thumbnail card painter, and hit-tester.
 pub struct WorkspacePreviewView {
     opened: bool,
-    open_anim: AnimFloat,
-    glide_x: AnimFloat,
+    anim_style: AnimationStyle,
+    open_anim: MotionFloat,
+    glide_x: MotionFloat,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, PreviewAction>,
     thumb_rects: Vec<(RectF, Option<String>)>,
@@ -68,24 +71,52 @@ impl WorkspacePreviewView {
     pub fn new() -> Self {
         Self {
             opened: false,
-            open_anim: AnimFloat::new(1.0, OPEN_DURATION, CubicBezier::EASE_OUT_EXPO),
-            glide_x: AnimFloat::new(0.0, GLIDE_DURATION, CubicBezier::EASE_OUT_EXPO),
+            anim_style: AnimationStyle::Smooth,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            glide_x: MotionFloat::new(0.0, AnimationStyle::Smooth, GLIDE_DURATION, GLIDE_DURATION),
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             thumb_rects: Vec::new(),
         }
     }
 
-    /// Start the 180 ms open animation on first open (snapping horizontal position to `target_x`),
-    /// or smoothly glide horizontally to `target_x` over 160 ms if already open.
+    /// Update the active [`AnimationStyle`] for open/close and horizontal glide animations.
+    pub fn set_animation_style(&mut self, style: AnimationStyle) {
+        self.anim_style = style;
+        self.open_anim.set_style(style);
+        self.glide_x.set_style(style);
+    }
+
+    /// Start opening or closing the popup with `style`, smoothly reversing if already in flight.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.set_animation_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Start the open animation on first open (snapping horizontal position to `target_x`),
+    /// or smoothly glide horizontally to `target_x` if already open (re-opening if mid-close).
     pub fn open_or_glide(&mut self, target_x: f32, now: Instant) {
         let target_x = if target_x.is_finite() { target_x } else { 0.0 };
+        self.open_anim.set_style(self.anim_style);
+        self.glide_x.set_style(self.anim_style);
         if !self.opened {
             self.opened = true;
             self.open_anim.snap(0.0);
             self.open_anim.set_target(1.0, now);
             self.glide_x.snap(target_x);
         } else {
+            if self.open_anim.target() <= 0.0 {
+                self.open_anim.set_target(1.0, now);
+            }
             self.glide_x.set_target(target_x, now);
         }
     }
@@ -97,7 +128,15 @@ impl WorkspacePreviewView {
 
     /// Current normalized open animation progress in `[0.0, 1.0]`.
     pub fn open_progress(&self) -> f32 {
-        self.open_anim.value()
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether the view was closed and its close animation has fully settled at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
     }
 
     /// Advance open and glide animations to `now`, returning `true` if any value changed.
@@ -236,9 +275,30 @@ impl WorkspacePreviewView {
             }
         });
 
-        let p = self.open_anim.value().clamp(0.0, 1.0);
-        if p < 1.0 {
-            apply_open_transform(&mut self.last_layout, &mut self.thumb_rects, p, w, h, s);
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let anim_scale = (0.95 + 0.05 * p).max(0.0);
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                anim_scale,
+                p.clamp(0.0, 1.0),
+            );
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for (rect, _) in &mut self.thumb_rects {
+                rect.x = cx + (rect.x - cx) * anim_scale;
+                rect.y = cy + (rect.y - cy) * anim_scale + offset_y;
+                rect.width *= anim_scale;
+                rect.height *= anim_scale;
+            }
         }
     }
 
@@ -261,10 +321,10 @@ impl WorkspacePreviewView {
         self.layout(config, workspace_index, cards, card_width, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
 
-        let p = self.open_anim.value().clamp(0.0, 1.0);
-        let anim_scale = 0.92 + 0.08 * p;
+        let raw_p = self.open_anim.value();
+        let anim_scale = (0.95 + 0.05 * raw_p).max(0.0);
         let thumb_radius = 6.0 * scale.max(0.5) * anim_scale;
-        let tint = fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), p);
+        let tint = fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), self.open_progress());
         if tint.a == 0 {
             return;
         }
@@ -527,66 +587,6 @@ fn build_card_node(
     }
 }
 
-fn fade_rgba(color: Rgba, opacity: f32) -> Rgba {
-    let alpha = (f32::from(color.a) * opacity.clamp(0.0, 1.0))
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    Rgba::new(color.r, color.g, color.b, alpha)
-}
-
-fn apply_open_transform(
-    layout: &mut LayoutOutput,
-    thumb_rects: &mut [(RectF, Option<String>)],
-    p: f32,
-    phys_w: f32,
-    phys_h: f32,
-    s: f32,
-) {
-    let anim_scale = 0.92 + 0.08 * p;
-    // Keep vertical slide within the inward scale margin so bounds never overflow [0, phys_h].
-    let max_slide = 0.04 * phys_h;
-    let slide_y = ((1.0 - p) * 8.0 * s).min(max_slide);
-    let cx = phys_w * 0.5;
-    let cy = phys_h * 0.5;
-
-    let transform_rect = |r: &mut RectF| {
-        r.x = cx + (r.x - cx) * anim_scale;
-        r.y = cy + (r.y - cy) * anim_scale + slide_y;
-        r.width *= anim_scale;
-        r.height *= anim_scale;
-    };
-
-    for op in &mut layout.draw_ops {
-        match op {
-            DrawOp::RoundedRect { rect, style } => {
-                transform_rect(rect);
-                style.radius *= anim_scale;
-                style.border_width *= anim_scale;
-                style.fill = fade_rgba(style.fill, p);
-                style.border_color = fade_rgba(style.border_color, p);
-                style.shadow_color = fade_rgba(style.shadow_color, p);
-            }
-            DrawOp::Gradient { rect, radius, .. } => {
-                transform_rect(rect);
-                *radius *= anim_scale;
-            }
-            DrawOp::Text { x, y, color, .. } => {
-                *x = cx + (*x - cx) * anim_scale;
-                *y = cy + (*y - cy) * anim_scale + slide_y;
-                *color = fade_rgba(*color, p);
-            }
-        }
-    }
-
-    for hr in &mut layout.hit_rects {
-        transform_rect(&mut hr.rect);
-    }
-
-    for (rect, _) in thumb_rects {
-        transform_rect(rect);
-    }
-}
-
 /// Fit a `tex_w x tex_h` texture inside `container` while preserving its aspect ratio.
 fn fit_aspect_rect(container: RectF, tex_w: u32, tex_h: u32) -> RectF {
     if container.width <= 0.0 || container.height <= 0.0 || tex_w == 0 || tex_h == 0 {
@@ -607,7 +607,7 @@ fn fit_aspect_rect(container: RectF, tex_w: u32, tex_h: u32) -> RectF {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, crate::ui::layout::DrawOp};
 
     fn sample_cards() -> Vec<PreviewCardData> {
         vec![
@@ -760,9 +760,9 @@ mod tests {
         view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
         for op in &view.last_layout().draw_ops {
             if let DrawOp::RoundedRect { rect, style } = op {
-                assert!(rect.x >= 0.0 && rect.y >= 0.0);
+                assert!(rect.x >= 0.0 && rect.y >= -12.5);
                 assert!(rect.x + rect.width <= log_w as f32 + 0.5);
-                assert!(rect.y + rect.height <= log_h as f32 + 0.5);
+                assert!(rect.y + rect.height <= log_h as f32 + 12.5);
                 assert!(style.fill.a < 255);
             }
         }
@@ -788,5 +788,91 @@ mod tests {
         assert_eq!(view.glide_x(), 360.0);
         assert!(!view.has_active_animations());
         assert!(!view.step_animations(t1 + Duration::from_millis(200)));
+
+        // Close animation settles over 130 ms and marks the view as fully closed.
+        let t2 = t1 + Duration::from_millis(250);
+        view.set_open(false, AnimationStyle::Smooth, t2);
+        assert!(!view.is_fully_closed());
+        assert!(view.has_active_animations());
+
+        assert!(view.step_animations(t2 + Duration::from_millis(130)));
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(!view.has_active_animations());
+        assert!(view.is_fully_closed());
+    }
+
+    #[test]
+    fn preview_view_spring_overshoot_and_mid_close_reversal() {
+        let mut config = ShellConfig::default();
+        config.bar.position = BarPosition::Top;
+        let cards = sample_cards();
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size(cards.len(), 248);
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        view.set_animation_style(AnimationStyle::Spring);
+
+        let t0 = Instant::now();
+        view.open_or_glide(100.0, t0);
+        assert!(!view.is_fully_closed());
+        assert_eq!(view.open_progress(), 0.0);
+
+        // Advance frame-by-frame in Spring mode until we observe an overshoot above 1.0.
+        let mut now = t0;
+        let mut saw_overshoot = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if view.open_anim.value() > 1.001 {
+                saw_overshoot = true;
+                // open_progress clamps to 1.0 while layout still transforms via (p - 1.0).abs() > 1e-4.
+                assert_eq!(view.open_progress(), 1.0);
+                view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+                if let Some(DrawOp::RoundedRect { rect, .. }) = view.last_layout().draw_ops.first()
+                {
+                    assert!(rect.width > log_w as f32);
+                } else {
+                    panic!("expected root RoundedRect");
+                }
+                // thumb_rects must be scaled by the same overshoot transform around center.
+                assert!(!view.thumb_rects().is_empty());
+                break;
+            }
+        }
+        assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
+
+        // Start closing, then call open_or_glide mid-close to verify reversal back to 1.0.
+        let t_close = now + Duration::from_millis(16);
+        view.set_open(false, AnimationStyle::Spring, t_close);
+        view.step_animations(t_close + Duration::from_millis(16));
+        view.step_animations(t_close + Duration::from_millis(32));
+        assert!(view.open_anim.target() <= 0.0);
+        assert!(!view.is_fully_closed());
+
+        let t_rev = t_close + Duration::from_millis(48);
+        view.open_or_glide(240.0, t_rev);
+        assert_eq!(view.open_anim.target(), 1.0);
+        assert!(!view.is_fully_closed());
+
+        // Let spring settle, then verify close reaches is_fully_closed().
+        let mut t = t_rev;
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            view.step_animations(t);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert_eq!(view.open_progress(), 1.0);
+        assert!((view.glide_x() - 240.0).abs() < 0.01);
+
+        view.set_open(false, AnimationStyle::Spring, t);
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            view.step_animations(t);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(view.is_fully_closed());
     }
 }

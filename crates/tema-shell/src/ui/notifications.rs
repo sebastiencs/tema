@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -6,13 +9,19 @@ use taffy::{
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
     notifications::{Notification, Urgency, MAX_VISIBLE_TOASTS},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
-    ui::layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    ui::{
+        anim::MotionFloat,
+        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    },
 };
 
 pub const TOAST_LOGICAL_W: u32 = 360;
+
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
 
 const TOAST_GAP_LOGICAL: u32 = 8;
 const CARD_PAD_X_LOGICAL: f32 = 12.0;
@@ -34,6 +43,8 @@ pub enum ToastAction {
 
 /// Overlay toast stack layout, icon placeholder tracker, and hit-tester.
 pub struct NotificationStackView {
+    opened: bool,
+    open_anim: MotionFloat,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, ToastAction>,
     icon_rects: Vec<(RectF, u32)>,
@@ -49,10 +60,50 @@ impl NotificationStackView {
     /// Create an empty [`NotificationStackView`].
     pub fn new() -> Self {
         Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             icon_rects: Vec::new(),
         }
+    }
+
+    /// Start opening or closing the toast stack with `style`, smoothly reversing if in flight.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance open/close animation to `now`, returning `true` if the value changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether the open/close animation is currently active.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current normalized open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether the view was closed and its close animation has fully settled at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
     }
 
     /// Compute the logical stack height for up to [`MAX_VISIBLE_TOASTS`] notifications.
@@ -172,6 +223,28 @@ impl NotificationStackView {
                 true
             }
         });
+
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let offset_x = 20.0 * s * (1.0 - p);
+            let anim_scale = (0.97 + 0.03 * p).max(0.0);
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                offset_x,
+                0.0,
+                anim_scale,
+                p.clamp(0.0, 1.0),
+            );
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for (rect, _) in &mut self.icon_rects {
+                rect.x = cx + (rect.x - cx) * anim_scale + offset_x;
+                rect.y = cy + (rect.y - cy) * anim_scale;
+                rect.width *= anim_scale;
+                rect.height *= anim_scale;
+            }
+        }
     }
 
     /// Recompute layout and paint all toast cards, urgency stripes, buttons, progress bars, and text.
@@ -771,5 +844,83 @@ mod tests {
             })
             .expect("progress bar fill rect at 20%");
         assert!(late_fill_w < half_fill_w);
+    }
+
+    #[test]
+    fn notification_stack_view_open_and_close_slide_from_right() {
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+        let n1 = Notification {
+            id: 1,
+            app_name: "Chat".to_string(),
+            summary: "New message".to_string(),
+            body: "Slide animation check".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: Some((2, 2, vec![255; 16])),
+            created_at: t0,
+            expires_at: None,
+        };
+        let toasts = vec![n1];
+        let phys_w = TOAST_LOGICAL_W as f32;
+        let phys_h = NotificationStackView::preferred_height(&toasts) as f32;
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        view.layout(&config, &toasts, t0, phys_w, phys_h, 1.0, &mut text);
+        let settled_icon = view.icon_rects()[0].0;
+
+        // Open animation starts at p=0.0 with +20 px right slide, 0.97 scale, 0 opacity.
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+        view.layout(&config, &toasts, t0, phys_w, phys_h, 1.0, &mut text);
+
+        let opening_icon = view.icon_rects()[0].0;
+        assert!(opening_icon.x > settled_icon.x);
+        assert!((opening_icon.width - settled_icon.width * 0.97).abs() < 1e-3);
+        if let Some(DrawOp::RoundedRect { style, .. }) = view.last_layout().draw_ops.first() {
+            assert_eq!(style.fill.a, 0);
+        } else {
+            panic!("expected card RoundedRect");
+        }
+
+        // Mid-open and settle at 180 ms.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.open_progress() > 0.5 && view.open_progress() < 1.0);
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+
+        // Close animation settles at 130 ms and marks is_fully_closed().
+        let t1 = t0 + Duration::from_millis(220);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(!view.is_fully_closed());
+        assert!(view.step_animations(t1 + Duration::from_millis(130)));
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.is_fully_closed());
+
+        // Spring overshoot above 1.0 transforms geometry while open_progress stays clamped to 1.0.
+        let t2 = t1 + Duration::from_millis(200);
+        view.set_open(true, AnimationStyle::Spring, t2);
+        let mut now = t2;
+        let mut saw_overshoot = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if view.open_anim.value() > 1.001 {
+                saw_overshoot = true;
+                assert_eq!(view.open_progress(), 1.0);
+                view.layout(&config, &toasts, now, phys_w, phys_h, 1.0, &mut text);
+                assert!(view.icon_rects()[0].0.width > settled_icon.width);
+                break;
+            }
+        }
+        assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
     }
 }
