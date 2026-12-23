@@ -3,6 +3,7 @@ pub mod backdrop;
 pub mod bar;
 pub mod layout;
 pub mod monitor;
+pub mod notifications;
 pub mod password;
 pub mod preview;
 pub mod wallpaper;
@@ -16,6 +17,7 @@ pub use {
         UiNode,
     },
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
+    notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
