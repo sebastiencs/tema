@@ -5,6 +5,7 @@ pub mod layout;
 pub mod monitor;
 pub mod notifications;
 pub mod password;
+pub mod polkit_modal;
 pub mod preview;
 pub mod wallpaper;
 
@@ -19,6 +20,7 @@ pub use {
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
+    polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };

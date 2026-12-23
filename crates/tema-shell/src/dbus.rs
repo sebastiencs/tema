@@ -1,6 +1,11 @@
 use std::{
     collections::HashMap,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    ffi::CStr,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        raw::c_char,
+    },
+    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -35,6 +40,11 @@ use crate::{
         extract_hints, parse_action_pairs, NotificationCommand, NotificationState,
         CLOSE_REASON_CLOSED, CLOSE_REASON_DISMISSED,
     },
+    pam::current_username,
+    polkit::{
+        find_helper_binary, resolve_session_id, run_helper_auth, PolkitCommand, PolkitRequest,
+        PolkitState,
+    },
 };
 
 const UPOWER_IFACE_NAME: InterfaceName<'static> =
@@ -44,22 +54,49 @@ const MPRIS_IFACE_NAME: InterfaceName<'static> =
 const NOTIFICATIONS_IFACE: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 
+/// PolicyKit D-Bus destination service name.
+pub const POLKIT_DEST: &str = "org.freedesktop.PolicyKit1";
+
+/// PolicyKit Authority D-Bus object path.
+pub const POLKIT_AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
+
+/// PolicyKit Authority D-Bus interface name.
+pub const POLKIT_AUTHORITY_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
+
+/// Object path where `tema-shell` exports `org.freedesktop.PolicyKit1.AuthenticationAgent`.
+pub const POLKIT_AGENT_PATH: &str = "/org/tema/PolkitAgent";
+
+/// D-Bus error returned by the Polkit AuthenticationAgent interface.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error", impl_display = true)]
+pub enum PolkitError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Cancelled(String),
+    Failed(String),
+}
+
+type PendingPolkitMap = Arc<Mutex<HashMap<String, async_channel::Sender<Result<(), PolkitError>>>>>;
+
 /// Combined snapshot of D-Bus-backed shell state published to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DbusSnapshot {
     pub battery: BatteryState,
     pub media: MediaState,
     pub notifications: NotificationState,
+    pub polkit: PolkitState,
 }
 
 enum RuntimeCommand {
     Media(MediaCommand),
     Notifications(NotificationCommand),
+    Polkit(PolkitCommand),
     Shutdown,
 }
 
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
+    PolkitHelper(Result<(String, Result<(), String>), async_channel::RecvError>),
     Upower(Option<zbus::fdo::PropertiesChanged>),
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
@@ -159,6 +196,11 @@ impl DbusRuntime {
     /// Queue a notification action, dismissal, DND, or history command.
     pub fn send_notification(&self, cmd: NotificationCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(cmd));
+    }
+
+    /// Queue a Polkit authentication command for the active Polkit request.
+    pub fn send_polkit(&self, cmd: PolkitCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Polkit(cmd));
     }
 }
 
@@ -449,6 +491,266 @@ async fn setup_notifications(
     }
 }
 
+struct PolkitAgent {
+    snapshot: Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    pending: PendingPolkitMap,
+}
+
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
+impl PolkitAgent {
+    async fn begin_authentication(
+        &self,
+        action_id: String,
+        message: String,
+        icon_name: String,
+        details: HashMap<String, String>,
+        cookie: String,
+        identities: Vec<(String, HashMap<String, zbus::OwnedVariant>)>,
+    ) -> Result<(), PolkitError> {
+        let _ = (icon_name, details);
+        let username = resolve_identity_username(&identities);
+        let request = PolkitRequest { cookie: cookie.clone(), action_id, message, username };
+
+        let (tx, rx) = async_channel::bounded(1);
+        let prev_tx = {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(cookie.clone(), tx.clone())
+        };
+        if let Some(old_tx) = prev_tx {
+            let _ = old_tx.try_send(Err(PolkitError::Cancelled(
+                "Replaced by new authentication request".to_string(),
+            )));
+        }
+
+        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+            snap.polkit.active = Some(request);
+            snap.polkit.last_error = None;
+            true
+        });
+
+        let result = rx.recv().await.unwrap_or_else(|_| {
+            Err(PolkitError::Cancelled("Authentication agent shutting down".to_string()))
+        });
+
+        {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = guard.get(&cookie) {
+                if existing.same_channel(&tx) {
+                    guard.remove(&cookie);
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn cancel_authentication(&self, cookie: String) -> Result<(), PolkitError> {
+        resolve_pending_polkit(
+            &self.pending,
+            &self.snapshot,
+            self.wakeup_write_fd.as_deref(),
+            &cookie,
+            Err(PolkitError::Cancelled("Cancelled by polkitd".to_string())),
+        );
+        Ok(())
+    }
+}
+
+fn extract_unix_user_uid(
+    identities: &[(String, HashMap<String, zbus::OwnedVariant>)],
+) -> Option<u32> {
+    identities.iter().find_map(|(kind, props)| {
+        if kind == "unix-user" {
+            props.get("uid").and_then(|v| u32::try_from(v).ok())
+        } else {
+            None
+        }
+    })
+}
+
+fn username_for_uid(uid: u32) -> Option<String> {
+    let initial = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buf_len = if initial > 0 { (initial as usize).clamp(1024, 16384) } else { 4096 };
+
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if !result.is_null() {
+                let pwd = unsafe { pwd.assume_init() };
+                if !pwd.pw_name.is_null() {
+                    let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    if !name.is_empty() {
+                        return Some(name);
+                    }
+                }
+            }
+            return None;
+        }
+        if rc == libc::ERANGE && buf_len < 65536 {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+fn resolve_identity_username(
+    identities: &[(String, HashMap<String, zbus::OwnedVariant>)],
+) -> String {
+    extract_unix_user_uid(identities)
+        .and_then(username_for_uid)
+        .unwrap_or_else(current_username)
+}
+
+fn resolve_pending_polkit(
+    pending: &PendingPolkitMap,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    write_fd: Option<&OwnedFd>,
+    cookie: &str,
+    result: Result<(), PolkitError>,
+) {
+    let tx = {
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(cookie)
+    };
+    if let Some(tx) = tx {
+        let _ = tx.try_send(result);
+    }
+    update_snapshot(snapshot, write_fd, |snap| {
+        if snap
+            .polkit
+            .active
+            .as_ref()
+            .is_some_and(|req| req.cookie == cookie)
+        {
+            snap.polkit.active = None;
+            snap.polkit.last_error = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn cancel_all_pending_polkit(
+    pending: &PendingPolkitMap,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    write_fd: Option<&OwnedFd>,
+) {
+    let txs: Vec<_> = {
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in txs {
+        let _ = tx.try_send(Err(PolkitError::Cancelled(
+            "Authentication agent shutting down".to_string(),
+        )));
+    }
+    update_snapshot(snapshot, write_fd, |snap| {
+        if snap.polkit.active.is_some() || snap.polkit.last_error.is_some() {
+            snap.polkit.active = None;
+            snap.polkit.last_error = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+async fn setup_polkit_agent(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    pending: &PendingPolkitMap,
+) -> Option<String> {
+    let Some(session_id) = resolve_session_id() else {
+        log::debug!("polkit agent skipped: no session ID available");
+        return None;
+    };
+
+    let agent = PolkitAgent {
+        snapshot: Arc::clone(snapshot),
+        wakeup_write_fd,
+        pending: Arc::clone(pending),
+    };
+
+    if let Err(err) = conn.object_server().at(POLKIT_AGENT_PATH, agent).await {
+        log::warn!("failed to export polkit agent at {POLKIT_AGENT_PATH}: {err}");
+        return None;
+    }
+
+    let subject =
+        ("unix-session", HashMap::from([("session-id", zbus::Variant::from(session_id.as_str()))]));
+    match conn
+        .call_method(
+            Some(POLKIT_DEST),
+            POLKIT_AUTHORITY_PATH,
+            Some(POLKIT_AUTHORITY_IFACE),
+            "RegisterAuthenticationAgent",
+            &(subject, "", POLKIT_AGENT_PATH),
+        )
+        .await
+    {
+        Ok(_) => {
+            log::info!("registered polkit authentication agent for session {session_id}");
+            Some(session_id)
+        }
+        Err(err) => {
+            log::warn!("RegisterAuthenticationAgent failed for session {session_id}: {err}");
+            let _ = conn
+                .object_server()
+                .remove::<PolkitAgent, _>(POLKIT_AGENT_PATH)
+                .await;
+            None
+        }
+    }
+}
+
+async fn unregister_polkit_agent(conn: &Connection, session_id: &str) {
+    let subject =
+        ("unix-session", HashMap::from([("session-id", zbus::Variant::from(session_id))]));
+    if let Err(err) = conn
+        .call_method(
+            Some(POLKIT_DEST),
+            POLKIT_AUTHORITY_PATH,
+            Some(POLKIT_AUTHORITY_IFACE),
+            "UnregisterAuthenticationAgent",
+            &(subject, POLKIT_AGENT_PATH),
+        )
+        .await
+    {
+        log::debug!("UnregisterAuthenticationAgent failed for session {session_id}: {err}");
+    }
+    let _ = conn
+        .object_server()
+        .remove::<PolkitAgent, _>(POLKIT_AGENT_PATH)
+        .await;
+}
+
 async fn run_dbus_loop(
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
@@ -472,6 +774,17 @@ async fn run_dbus_loop(
     if let Some(conn) = session_conn.as_ref() {
         setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
     }
+
+    let polkit_pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+    let (polkit_helper_tx, polkit_helper_rx) =
+        async_channel::unbounded::<(String, Result<(), String>)>();
+
+    let polkit_session_id = match system_conn.as_ref() {
+        Some(conn) => {
+            setup_polkit_agent(conn, &snapshot, wakeup_write_fd.clone(), &polkit_pending).await
+        }
+        None => None,
+    };
 
     let mut upower_stream = match system_conn.as_ref() {
         Some(conn) => setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
@@ -504,10 +817,10 @@ async fn run_dbus_loop(
             _ => None,
         };
 
-    loop {
+    'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                RuntimeCommand::Shutdown => return,
+                RuntimeCommand::Shutdown => break 'main,
                 RuntimeCommand::Media(media_cmd) => {
                     handle_media_command(session_conn.as_ref(), &snapshot, media_cmd).await;
                 }
@@ -520,23 +833,45 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Polkit(mut polkit_cmd) => {
+                    handle_polkit_command(
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &polkit_pending,
+                        &polkit_helper_tx,
+                        &mut polkit_cmd,
+                    );
+                }
             }
+        }
+
+        while let Ok((cookie, res)) = polkit_helper_rx.try_recv() {
+            handle_polkit_helper_result(
+                &polkit_pending,
+                &snapshot,
+                wakeup_write_fd.as_deref(),
+                cookie,
+                res,
+            );
         }
 
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
-                async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
+                async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
                 future::or(
-                    async { LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await) },
-                    async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
+                    async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
+                    future::or(
+                        async { LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await) },
+                        async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
+                    ),
                 ),
             ),
         )
         .await;
 
         match event {
-            LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break,
+            LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
             LoopEvent::Cmd(Ok(RuntimeCommand::Media(media_cmd))) => {
                 handle_media_command(session_conn.as_ref(), &snapshot, media_cmd).await;
             }
@@ -549,6 +884,25 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
+                handle_polkit_command(
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    &polkit_pending,
+                    &polkit_helper_tx,
+                    &mut polkit_cmd,
+                );
+            }
+            LoopEvent::PolkitHelper(Ok((cookie, res))) => {
+                handle_polkit_helper_result(
+                    &polkit_pending,
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    cookie,
+                    res,
+                );
+            }
+            LoopEvent::PolkitHelper(Err(_)) => {}
             LoopEvent::Upower(None) => {
                 upower_stream = None;
             }
@@ -612,6 +966,123 @@ async fn run_dbus_loop(
                     }
                 }
             }
+        }
+    }
+
+    cancel_all_pending_polkit(&polkit_pending, &snapshot, wakeup_write_fd.as_deref());
+    if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
+        unregister_polkit_agent(conn, session_id).await;
+    }
+}
+
+fn handle_polkit_command(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    pending: &PendingPolkitMap,
+    helper_tx: &async_channel::Sender<(String, Result<(), String>)>,
+    cmd: &mut PolkitCommand,
+) {
+    match cmd {
+        PolkitCommand::Cancel { cookie } => {
+            resolve_pending_polkit(
+                pending,
+                snapshot,
+                wakeup_write_fd,
+                cookie,
+                Err(PolkitError::Cancelled("Authentication cancelled".to_string())),
+            );
+        }
+        PolkitCommand::Submit { cookie, password } => {
+            let pw = std::mem::take(password);
+            let active_username = snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .polkit
+                .active
+                .as_ref()
+                .filter(|req| req.cookie == *cookie)
+                .map(|req| req.username.clone());
+            let Some(username) = active_username else {
+                *password = pw;
+                return;
+            };
+
+            let Some(helper) = find_helper_binary() else {
+                *password = pw;
+                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                    if snap
+                        .polkit
+                        .active
+                        .as_ref()
+                        .is_some_and(|req| req.cookie == *cookie)
+                    {
+                        snap.polkit.last_error =
+                            Some("polkit-agent-helper-1 not found".to_string());
+                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
+            };
+
+            let cookie_owned = cookie.clone();
+            let tx = helper_tx.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("tema-polkit-helper".to_string())
+                .spawn(move || {
+                    let result = run_helper_auth(&helper, &username, &cookie_owned, pw);
+                    let _ = tx.try_send((cookie_owned, result));
+                })
+            {
+                log::warn!("failed to spawn polkit helper thread: {err}");
+                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                    if snap
+                        .polkit
+                        .active
+                        .as_ref()
+                        .is_some_and(|req| req.cookie == *cookie)
+                    {
+                        snap.polkit.last_error =
+                            Some(format!("failed to start polkit helper: {err}"));
+                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn handle_polkit_helper_result(
+    pending: &PendingPolkitMap,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cookie: String,
+    res: Result<(), String>,
+) {
+    match res {
+        Ok(()) => {
+            resolve_pending_polkit(pending, snapshot, wakeup_write_fd, &cookie, Ok(()));
+        }
+        Err(msg) => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap
+                    .polkit
+                    .active
+                    .as_ref()
+                    .is_some_and(|req| req.cookie == cookie)
+                {
+                    snap.polkit.last_error = Some(msg);
+                    snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 }
@@ -768,6 +1239,111 @@ mod tests {
         assert!(snap.notifications.active.is_empty());
         assert!(snap.notifications.history.is_empty());
         assert!(!snap.notifications.dnd);
+        assert_eq!(snap.polkit, PolkitState::default());
+    }
+
+    #[test]
+    fn polkit_error_name_and_unix_user_identity_extraction() {
+        use zbus::DBusError;
+
+        let cancelled = PolkitError::Cancelled("user dismissed".to_string());
+        assert_eq!(cancelled.name().as_str(), "org.freedesktop.PolicyKit1.Error.Cancelled");
+        assert!(cancelled.to_string().contains("user dismissed"));
+
+        let failed = PolkitError::Failed("helper failed".to_string());
+        assert_eq!(failed.name().as_str(), "org.freedesktop.PolicyKit1.Error.Failed");
+        assert!(failed.to_string().contains("helper failed"));
+
+        let euid = unsafe { libc::geteuid() };
+        let identities = vec![
+            (
+                "unix-group".to_string(),
+                HashMap::from([("gid".to_string(), zbus::OwnedVariant::from(100u32))]),
+            ),
+            (
+                "unix-user".to_string(),
+                HashMap::from([("uid".to_string(), zbus::OwnedVariant::from(euid))]),
+            ),
+            (
+                "unix-user".to_string(),
+                HashMap::from([("uid".to_string(), zbus::OwnedVariant::from(0u32))]),
+            ),
+        ];
+        assert_eq!(extract_unix_user_uid(&identities), Some(euid));
+        assert_eq!(resolve_identity_username(&identities), current_username());
+
+        let missing_uid = vec![(
+            "unix-group".to_string(),
+            HashMap::from([("gid".to_string(), zbus::OwnedVariant::from(100u32))]),
+        )];
+        assert_eq!(extract_unix_user_uid(&missing_uid), None);
+        assert_eq!(resolve_identity_username(&missing_uid), current_username());
+    }
+
+    #[test]
+    fn polkit_command_cancel_and_helper_result_update_state() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+        let (helper_tx, _helper_rx) = async_channel::unbounded();
+
+        // Wrong password keeps BeginAuthentication pending and bumps error_seq.
+        let (tx1, rx1) = async_channel::bounded(1);
+        pending.lock().unwrap().insert("cookie-1".to_string(), tx1);
+        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
+            cookie: "cookie-1".to_string(),
+            action_id: "org.example.action".to_string(),
+            message: "Authenticate".to_string(),
+            username: "alice".to_string(),
+        });
+
+        handle_polkit_helper_result(
+            &pending,
+            &snapshot,
+            None,
+            "cookie-1".to_string(),
+            Err("Authentication failure".to_string()),
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.polkit.active.is_some());
+            assert_eq!(snap.polkit.last_error.as_deref(), Some("Authentication failure"));
+            assert_eq!(snap.polkit.error_seq, 1);
+        }
+        assert!(rx1.try_recv().is_err());
+
+        // Second identical error still increments error_seq.
+        handle_polkit_helper_result(
+            &pending,
+            &snapshot,
+            None,
+            "cookie-1".to_string(),
+            Err("Authentication failure".to_string()),
+        );
+        assert_eq!(snapshot.lock().unwrap().polkit.error_seq, 2);
+
+        // Success clears active & last_error and resolves BeginAuthentication.
+        handle_polkit_helper_result(&pending, &snapshot, None, "cookie-1".to_string(), Ok(()));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.polkit.active, None);
+            assert_eq!(snap.polkit.last_error, None);
+        }
+        assert!(matches!(rx1.try_recv(), Ok(Ok(()))));
+
+        // Cancel command resolves BeginAuthentication with PolkitError::Cancelled.
+        let (tx2, rx2) = async_channel::bounded(1);
+        pending.lock().unwrap().insert("cookie-2".to_string(), tx2);
+        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
+            cookie: "cookie-2".to_string(),
+            action_id: "org.example.action".to_string(),
+            message: "Authenticate".to_string(),
+            username: "alice".to_string(),
+        });
+
+        let mut cancel_cmd = PolkitCommand::Cancel { cookie: "cookie-2".to_string() };
+        handle_polkit_command(&snapshot, None, &pending, &helper_tx, &mut cancel_cmd);
+        assert_eq!(snapshot.lock().unwrap().polkit.active, None);
+        assert!(matches!(rx2.try_recv(), Ok(Err(PolkitError::Cancelled(_)))));
     }
 
     #[test]
