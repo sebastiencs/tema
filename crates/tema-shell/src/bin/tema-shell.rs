@@ -41,11 +41,11 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
-        ControlCenterView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
-        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WorkspacePreviewView,
-        BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_H, CC_LOGICAL_W, POLKIT_LOGICAL_H,
-        POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
+        PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
+        PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
+        WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -533,6 +533,7 @@ struct ControlCenterSurface {
     bar_position: BarPosition,
     ids: LayerSurfaceIds,
     configured: Option<(u32, u32)>,
+    logical_h: u32,
     scale_120: u32,
     shm_buffers: Vec<ShmBuffer>,
     targets: Vec<Option<EglRenderTarget>>,
@@ -1651,6 +1652,22 @@ fn present_control_center(
     }
 
     Ok(())
+}
+
+fn sync_control_center_height(
+    cc: &mut ControlCenterSurface,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &tema_shell::dbus::DbusSnapshot,
+    client: &mut WaylandClient,
+) {
+    let new_h = cc.view.preferred_height(audio, dbus);
+    if new_h != cc.logical_h {
+        cc.logical_h = new_h;
+        client.set_layer_size(cc.ids.layer_surface_id, CC_LOGICAL_W, new_h);
+        if let Some((w, _)) = cc.configured {
+            cc.configured = Some((w, new_h));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2787,6 +2804,7 @@ fn toggle_control_center(
     if let Some(cc) = control_center.as_mut() {
         cc.closing = false;
         cc.view.set_open(true, config.animations.style, now);
+        sync_control_center_height(cc, audio, dbus_snap, client);
         if let Some((w, h)) = cc.configured {
             present_control_center(
                 client,
@@ -2822,12 +2840,16 @@ fn toggle_control_center(
         notification_anchor_and_margins(config, output_name.as_deref());
     let margin_gap = NOTIF_MARGIN_GAP;
 
+    let mut view = ControlCenterView::new();
+    view.set_open(true, config.animations.style, now);
+    let initial_h = view.preferred_height(audio, dbus_snap);
+
     let ids = match client.create_layer_surface(
         output_id,
         zwlr_layer_shell_v1::LAYER_OVERLAY,
         "tema-shell-control-center",
         CC_LOGICAL_W,
-        CC_LOGICAL_H,
+        initial_h,
         anchor,
         0,
         zwlr_layer_surface_v1::KB_NONE,
@@ -2853,14 +2875,13 @@ fn toggle_control_center(
         .unwrap_or(120);
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
-    let mut view = ControlCenterView::new();
-    view.set_open(true, config.animations.style, now);
     *control_center = Some(ControlCenterSurface {
         output_id,
         output_name: output_name.clone(),
         bar_position,
         ids,
         configured: None,
+        logical_h: initial_h,
         scale_120: initial_scale_120,
         shm_buffers: Vec::new(),
         targets: Vec::new(),
@@ -2879,7 +2900,7 @@ fn toggle_control_center(
         output_id,
         output_name,
         CC_LOGICAL_W,
-        CC_LOGICAL_H
+        initial_h
     );
 
     Ok(())
@@ -3861,7 +3882,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|c| c.ids.surface_id == surface_id)
                     {
                         let w = if width == 0 { CC_LOGICAL_W } else { width };
-                        let h = if height == 0 { CC_LOGICAL_H } else { height };
+                        let h = if height == 0 { cc.logical_h } else { height };
                         cc.configured = Some((w, h));
                         cc.view.step_animations(Instant::now());
                         if cc.view.is_fully_closed() {
@@ -5361,6 +5382,47 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         cc.view.hit_test((x as f32) * scale, (y as f32) * scale)
                                     {
                                         match action {
+                                            ControlCenterAction::ToggleDrawer(drawer) => {
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    cc.view.toggle_drawer(drawer);
+                                                    match cc.view.expanded_drawer() {
+                                                        Some(ControlCenterDrawer::Wifi) => {
+                                                            dbus.send_network(
+                                                                NetworkCommand::Refresh,
+                                                            );
+                                                        }
+                                                        Some(ControlCenterDrawer::Bluetooth) => {
+                                                            dbus.send_bluetooth(
+                                                                BluetoothCommand::Refresh,
+                                                            );
+                                                        }
+                                                        Some(ControlCenterDrawer::Audio) | None => {
+                                                        }
+                                                    }
+                                                    let audio_state = audio.state();
+                                                    sync_control_center_height(
+                                                        cc,
+                                                        &audio_state,
+                                                        &dbus_snap,
+                                                        &mut client,
+                                                    );
+                                                    if let Some((w, h)) = cc.configured {
+                                                        present_control_center(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            cc,
+                                                            &config,
+                                                            &audio_state,
+                                                            &dbus_snap,
+                                                            tema_ipc.state(),
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            cc.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                }
+                                            }
                                             ControlCenterAction::ToggleNightLight => {
                                                 if let Err(err) = tema_ipc.toggle_night_light() {
                                                     log::warn!("toggle_night_light failed: {err}");
@@ -6292,6 +6354,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
             if let Some(cc) = control_center.as_mut() {
+                sync_control_center_height(cc, &state, &dbus_snap, &mut client);
                 if let Some((w, h)) = cc.configured {
                     present_control_center(
                         &mut client,
@@ -6389,8 +6452,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 wakeup_now,
             )?;
             if let Some(cc) = control_center.as_mut() {
+                let audio_state = audio.state();
+                sync_control_center_height(cc, &audio_state, &dbus_snap, &mut client);
                 if let Some((w, h)) = cc.configured {
-                    let audio_state = audio.state();
                     present_control_center(
                         &mut client,
                         gpu.as_mut(),
