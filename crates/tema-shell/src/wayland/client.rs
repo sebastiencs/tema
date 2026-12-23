@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    os::fd::{BorrowedFd, RawFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 
 use nix::{
@@ -14,7 +14,8 @@ use {
             self, wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer,
             wl_registry, wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
             wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-            zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor, SeatCapabilities,
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
+            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
         },
         shm::ShmBuffer,
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -39,6 +40,143 @@ pub struct LayerSurfaceIds {
     pub layer_surface_id: u32,
     pub fractional_scale_id: Option<u32>,
     pub viewport_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmabufTranche {
+    pub target_device: libc::dev_t,
+    pub flags: u32,
+    pub formats: Vec<(u32, u64)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmabufFeedback {
+    pub main_device: Option<libc::dev_t>,
+    pub tranches: Vec<DmabufTranche>,
+}
+
+impl DmabufFeedback {
+    /// Best render device `dev_t`:
+    /// 1. `main_device` (v4/v5), else
+    /// 2. first tranche with `(flags & TRANCHE_FLAG_SAMPLING) != 0` (v6), else
+    /// 3. first tranche's `target_device`.
+    pub fn render_device(&self) -> Option<libc::dev_t> {
+        if let Some(dev) = self.main_device {
+            return Some(dev);
+        }
+        if let Some(tranche) = self
+            .tranches
+            .iter()
+            .find(|t| (t.flags & zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING) != 0)
+        {
+            return Some(tranche.target_device);
+        }
+        self.tranches.first().map(|t| t.target_device)
+    }
+
+    /// Deduplicated modifiers advertised for `fourcc` across all tranches (preferring
+    /// tranches matching `render_device()`, preserving order).
+    pub fn modifiers_for(&self, fourcc: u32) -> Vec<u64> {
+        let preferred = self.render_device();
+        let mut modifiers = Vec::new();
+        for tranche in self
+            .tranches
+            .iter()
+            .filter(|t| preferred == Some(t.target_device))
+        {
+            for &(fmt, modifier) in &tranche.formats {
+                if fmt == fourcc && !modifiers.contains(&modifier) {
+                    modifiers.push(modifier);
+                }
+            }
+        }
+        for tranche in self
+            .tranches
+            .iter()
+            .filter(|t| preferred != Some(t.target_device))
+        {
+            for &(fmt, modifier) in &tranche.formats {
+                if fmt == fourcc && !modifiers.contains(&modifier) {
+                    modifiers.push(modifier);
+                }
+            }
+        }
+        modifiers
+    }
+}
+
+#[derive(Debug)]
+pub struct DmabufPlaneDesc {
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[derive(Default)]
+struct DmabufFeedbackAccumulator {
+    main_device: Option<libc::dev_t>,
+    tranches: Vec<DmabufTranche>,
+    current_target_device: Option<libc::dev_t>,
+    current_flags: u32,
+    current_formats: Vec<(u32, u64)>,
+}
+
+fn decode_dev_t(bytes: &[u8]) -> Result<libc::dev_t, WireError> {
+    let expected = std::mem::size_of::<libc::dev_t>();
+    let arr: [u8; std::mem::size_of::<libc::dev_t>()] = bytes.try_into().map_err(|_| {
+        WireError::InvalidMessage(format!(
+            "invalid dev_t length {}: expected {expected}",
+            bytes.len()
+        ))
+    })?;
+    Ok(libc::dev_t::from_ne_bytes(arr))
+}
+
+fn decode_dmabuf_format_table(fd: OwnedFd, size: u32) -> Result<Vec<(u32, u64)>, WireError> {
+    if size == 0 || size % 16 != 0 {
+        return Err(WireError::InvalidMessage(format!(
+            "invalid zwp_linux_dmabuf_feedback_v1 format_table size {size}"
+        )));
+    }
+    let stat = nix::sys::stat::fstat(&fd).map_err(std::io::Error::from)?;
+    let file_len = u64::try_from(stat.st_size)
+        .map_err(|_| WireError::InvalidMessage("negative format_table file size".into()))?;
+    if file_len < u64::from(size) {
+        return Err(WireError::InvalidMessage(format!(
+            "truncated format_table fd: file_len={file_len} < size={size}"
+        )));
+    }
+
+    let len = size as usize;
+    let ptr = unsafe {
+        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(WireError::Io(std::io::Error::last_os_error()));
+    }
+
+    struct MmapGuard {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl Drop for MmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    let _guard = MmapGuard { ptr, len };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    let mut entries = Vec::with_capacity(len / 16);
+    for chunk in bytes.chunks_exact(16) {
+        let fourcc = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+        let modifier = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+        entries.push((fourcc, modifier));
+    }
+    Ok(entries)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +214,9 @@ enum ObjectKind {
     Viewporter,
     Viewport,
     LayerShell,
+    LinuxDmabuf,
+    LinuxDmabufFeedback,
+    LinuxBufferParams,
     Surface,
     LayerSurface { surface_id: u32 },
     Buffer,
@@ -96,6 +237,11 @@ pub struct WaylandClient {
     viewporter_id: Option<u32>,
     layer_shell_id: Option<u32>,
     layer_shell_version: u32,
+    dmabuf_id: Option<u32>,
+    dmabuf_feedback_id: Option<u32>,
+    dmabuf_format_table: Vec<(u32, u64)>,
+    dmabuf_pending_feedback: DmabufFeedbackAccumulator,
+    dmabuf_feedback: Option<DmabufFeedback>,
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
@@ -127,6 +273,11 @@ impl WaylandClient {
             viewporter_id: None,
             layer_shell_id: None,
             layer_shell_version: 0,
+            dmabuf_id: None,
+            dmabuf_feedback_id: None,
+            dmabuf_format_table: Vec::new(),
+            dmabuf_pending_feedback: DmabufFeedbackAccumulator::default(),
+            dmabuf_feedback: None,
             outputs: Vec::new(),
             output_versions: HashMap::new(),
             pointer_surface_id: None,
@@ -200,6 +351,10 @@ impl WaylandClient {
 
     pub fn outputs(&self) -> &[OutputInfo] {
         &self.outputs
+    }
+
+    pub fn dmabuf_feedback(&self) -> Option<&DmabufFeedback> {
+        self.dmabuf_feedback.as_ref()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,6 +512,104 @@ impl WaylandClient {
 
     pub fn destroy_buffer(&mut self, buffer_id: u32) {
         self.socket.send(wl_buffer::destroy(buffer_id));
+    }
+
+    pub fn import_dmabuf_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        planes: &[DmabufPlaneDesc],
+    ) -> Result<u32, WireError> {
+        let dmabuf_id = self
+            .dmabuf_id
+            .ok_or_else(|| WireError::InvalidMessage("missing zwp_linux_dmabuf_v1".into()))?;
+        if planes.is_empty() {
+            return Err(WireError::InvalidMessage(
+                "dmabuf buffer must have at least one plane".into(),
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(WireError::InvalidMessage(
+                "dmabuf buffer width and height must be non-zero".into(),
+            ));
+        }
+        let width_i32 = i32::try_from(width)
+            .map_err(|_| WireError::InvalidMessage("dmabuf buffer width exceeds i32".into()))?;
+        let height_i32 = i32::try_from(height)
+            .map_err(|_| WireError::InvalidMessage("dmabuf buffer height exceeds i32".into()))?;
+
+        let params_id = self.socket.alloc_id();
+        let modifier_hi = (modifier >> 32) as u32;
+        let modifier_lo = modifier as u32;
+
+        let mut add_msgs = Vec::with_capacity(planes.len());
+        for (idx, plane) in planes.iter().enumerate() {
+            let plane_idx = u32::try_from(idx)
+                .map_err(|_| WireError::InvalidMessage("dmabuf plane index exceeds u32".into()))?;
+            add_msgs.push(zwp_linux_buffer_params_v1::add(
+                params_id,
+                &plane.fd,
+                plane_idx,
+                plane.offset,
+                plane.stride,
+                modifier_hi,
+                modifier_lo,
+            )?);
+        }
+
+        let buffer_id = self.socket.alloc_id();
+        self.objects
+            .insert(params_id, ObjectKind::LinuxBufferParams);
+        self.objects.insert(buffer_id, ObjectKind::Buffer);
+
+        self.socket
+            .send(zwp_linux_dmabuf_v1::create_params(dmabuf_id, params_id));
+        for msg in add_msgs {
+            self.socket.send(msg);
+        }
+        self.socket.send(zwp_linux_buffer_params_v1::create_immed(
+            params_id, buffer_id, width_i32, height_i32, fourcc, 0,
+        ));
+        self.socket
+            .send(zwp_linux_buffer_params_v1::destroy(params_id));
+
+        Ok(buffer_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_buffer(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(zwlr_layer_surface_v1::ack_configure(ids.layer_surface_id, serial));
+        }
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::set_destination(
+                viewport_id,
+                logical_w.max(1) as i32,
+                logical_h.max(1) as i32,
+            ));
+        }
+        self.socket
+            .send(wl_surface::attach(ids.surface_id, Some(buffer_id), 0, 0));
+        self.socket.send(wl_surface::damage_buffer(
+            ids.surface_id,
+            0,
+            0,
+            phys_w as i32,
+            phys_h as i32,
+        ));
+        self.socket.send(wl_surface::commit(ids.surface_id));
     }
 
     pub fn request_frame(&mut self, surface_id: u32) {
@@ -602,6 +855,88 @@ impl WaylandClient {
                         }
                     }
                 }
+                ObjectKind::LinuxDmabuf => {
+                    let _ = zwp_linux_dmabuf_v1::decode(msg.opcode, &msg.payload)?;
+                }
+                ObjectKind::LinuxBufferParams => {
+                    if let Some(zwp_linux_buffer_params_v1::Event::Failed) =
+                        zwp_linux_buffer_params_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        log::warn!("zwp_linux_buffer_params_v1 buffer creation failed");
+                    }
+                }
+                ObjectKind::LinuxDmabufFeedback => {
+                    if let Some(evt) = zwp_linux_dmabuf_feedback_v1::decode(
+                        msg.opcode,
+                        &msg.payload,
+                        self.socket.inbound_fds_mut(),
+                    )? {
+                        match evt {
+                            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                                self.dmabuf_format_table = decode_dmabuf_format_table(fd, size)?;
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                                self.dmabuf_pending_feedback.main_device =
+                                    Some(decode_dev_t(device)?);
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                                self.dmabuf_pending_feedback.current_target_device =
+                                    Some(decode_dev_t(device)?);
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags } => {
+                                self.dmabuf_pending_feedback.current_flags = flags;
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                                if indices.len() % 2 != 0 {
+                                    return Err(WireError::InvalidMessage(
+                                        "tranche_formats array length is not a multiple of 2"
+                                            .into(),
+                                    ));
+                                }
+                                for chunk in indices.chunks_exact(2) {
+                                    let idx = u16::from_ne_bytes([chunk[0], chunk[1]]) as usize;
+                                    let &entry = self.dmabuf_format_table.get(idx).ok_or_else(
+                                        || {
+                                            WireError::InvalidMessage(format!(
+                                                "tranche_formats index {idx} out of bounds (table len {})",
+                                                self.dmabuf_format_table.len()
+                                            ))
+                                        },
+                                    )?;
+                                    self.dmabuf_pending_feedback.current_formats.push(entry);
+                                }
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                                let target_device = self
+                                    .dmabuf_pending_feedback
+                                    .current_target_device
+                                    .take()
+                                    .ok_or_else(|| {
+                                        WireError::InvalidMessage(
+                                            "tranche_done without tranche_target_device".into(),
+                                        )
+                                    })?;
+                                let flags =
+                                    std::mem::take(&mut self.dmabuf_pending_feedback.current_flags);
+                                let formats = std::mem::take(
+                                    &mut self.dmabuf_pending_feedback.current_formats,
+                                );
+                                self.dmabuf_pending_feedback.tranches.push(DmabufTranche {
+                                    target_device,
+                                    flags,
+                                    formats,
+                                });
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                                let pending = std::mem::take(&mut self.dmabuf_pending_feedback);
+                                self.dmabuf_feedback = Some(DmabufFeedback {
+                                    main_device: pending.main_device,
+                                    tranches: pending.tranches,
+                                });
+                            }
+                        }
+                    }
+                }
                 ObjectKind::Compositor
                 | ObjectKind::CursorShapeManager
                 | ObjectKind::CursorShapeDevice
@@ -698,6 +1033,20 @@ impl WaylandClient {
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.layer_shell_id = Some(id);
                 self.layer_shell_version = bind_ver;
+            }
+            zwp_linux_dmabuf_v1::INTERFACE if self.dmabuf_id.is_none() && version >= 4 => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(6);
+                self.objects.insert(id, ObjectKind::LinuxDmabuf);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.dmabuf_id = Some(id);
+
+                let fb_id = self.socket.alloc_id();
+                self.objects.insert(fb_id, ObjectKind::LinuxDmabufFeedback);
+                self.socket
+                    .send(zwp_linux_dmabuf_v1::get_default_feedback(id, fb_id));
+                self.dmabuf_feedback_id = Some(fb_id);
             }
             _ => {}
         }
@@ -910,5 +1259,309 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, ShellEvent::Key { pressed: true, .. })));
+    }
+
+    #[test]
+    fn client_decodes_v4_and_v6_dmabuf_feedback_tables() {
+        use {
+            nix::fcntl::{fcntl, FcntlArg, SealFlag},
+            std::{fs::File, io::Write},
+        };
+
+        fn build_sealed_format_table(entries: &[(u32, u64)]) -> (OwnedFd, u32) {
+            let fd = memfd_create(
+                CStr::from_bytes_with_nul(b"dmabuf-fmt-tbl\0").unwrap(),
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap();
+            let mut bytes = Vec::with_capacity(entries.len() * 16);
+            for &(fourcc, modifier) in entries {
+                bytes.extend_from_slice(&fourcc.to_ne_bytes());
+                bytes.extend_from_slice(&0u32.to_ne_bytes());
+                bytes.extend_from_slice(&modifier.to_ne_bytes());
+            }
+            let size = u32::try_from(bytes.len()).unwrap();
+            let mut file = File::from(fd);
+            file.write_all(&bytes).unwrap();
+            let fd = OwnedFd::from(file);
+            fcntl(
+                &fd,
+                FcntlArg::F_ADD_SEALS(
+                    SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_WRITE,
+                ),
+            )
+            .unwrap();
+            (fd, size)
+        }
+
+        fn indices_bytes(indices: &[u16]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(indices.len() * 2);
+            for &i in indices {
+                out.extend_from_slice(&i.to_ne_bytes());
+            }
+            out
+        }
+
+        let entries = [
+            (proto::DRM_FORMAT_ARGB8888, 0x0200_0000_0000_0001u64),
+            (proto::DRM_FORMAT_ARGB8888, proto::DRM_FORMAT_MOD_LINEAR),
+            (proto::DRM_FORMAT_XRGB8888, proto::DRM_FORMAT_MOD_LINEAR),
+            (proto::DRM_FORMAT_ARGB8888, 0x0100_0000_0000_0002u64),
+        ];
+
+        let dev_main: libc::dev_t = 0xE280;
+        let dev_scanout: libc::dev_t = 0xE200;
+        let dev_sampling: libc::dev_t = 0xE281;
+
+        // 1. Test v4 feedback (with main_device) and v6 feedback (scanout first, sampling second,
+        //    without main_device, and omitting format_table on the second round).
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "zwp_linux_dmabuf_v1", 6));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut dmabuf_id = None;
+            let mut feedback_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || dmabuf_id.is_none() || feedback_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let bind_ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "zwp_linux_dmabuf_v1" {
+                            assert_eq!(bind_ver, 6);
+                            dmabuf_id = Some(new_id);
+                        }
+                    } else if Some(m.object_id) == dmabuf_id
+                        && m.opcode == zwp_linux_dmabuf_v1::req::GET_DEFAULT_FEEDBACK
+                    {
+                        feedback_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let feedback_id = feedback_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            // Round 1 (v4-style): format_table + main_device + one tranche + done.
+            let (table_fd, table_size) = build_sealed_format_table(&entries);
+            let mut m = MsgBuilder::new();
+            m.fd(&table_fd).unwrap();
+            m.u32(table_size);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::FORMAT_TABLE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_main.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::MAIN_DEVICE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_main.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SCANOUT);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[0, 2]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new().finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::DONE),
+            );
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            // Wait until client creates a surface (so v4 round is guaranteed to be observed first),
+            // then send Round 2 (v6-style): NO format_table (reuses persistent table), NO main_device,
+            // scanout tranche first, sampling tranche second.
+            let mut got_create_surface = false;
+            while !got_create_surface {
+                for m in server.read_messages().unwrap() {
+                    if m.opcode == proto::wl_compositor::req::CREATE_SURFACE {
+                        got_create_surface = true;
+                    }
+                }
+            }
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_scanout.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SCANOUT);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[3]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_sampling.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[0, 1, 0, 2]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new().finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::DONE),
+            );
+
+            server
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+
+        // Check v4 round received during connect()
+        let v4_fb = client.dmabuf_feedback().unwrap();
+        assert_eq!(v4_fb.main_device, Some(dev_main));
+        assert_eq!(v4_fb.render_device(), Some(dev_main));
+        assert_eq!(v4_fb.modifiers_for(proto::DRM_FORMAT_ARGB8888), vec![0x0200_0000_0000_0001]);
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "tema-shell-bar",
+                0,
+                38,
+                Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                38,
+                zwlr_layer_surface_v1::KB_NONE,
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let mut server = server_thread.join().unwrap();
+
+        // Dispatch v6 round (sent after create_surface)
+        client.dispatch_pending().unwrap();
+        let v6_fb = client.dmabuf_feedback().unwrap();
+        assert_eq!(v6_fb.main_device, None);
+        assert_eq!(v6_fb.tranches.len(), 2);
+        assert_eq!(v6_fb.render_device(), Some(dev_sampling));
+        assert_eq!(
+            v6_fb.modifiers_for(proto::DRM_FORMAT_ARGB8888),
+            vec![0x0200_0000_0000_0001, proto::DRM_FORMAT_MOD_LINEAR, 0x0100_0000_0000_0002,]
+        );
+
+        // Verify import_dmabuf_buffer & present_buffer wire output
+        let plane_fd = memfd_create(
+            CStr::from_bytes_with_nul(b"dmabuf-plane\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let buf_id = client
+            .import_dmabuf_buffer(
+                1920,
+                38,
+                proto::DRM_FORMAT_ARGB8888,
+                proto::DRM_FORMAT_MOD_LINEAR,
+                &[DmabufPlaneDesc { fd: plane_fd, offset: 0, stride: 1920 * 4 }],
+            )
+            .unwrap();
+        client.present_buffer(&ids, Some(77), buf_id, 1280, 25, 1920, 38);
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.opcode == zwp_linux_buffer_params_v1::req::CREATE_IMMED));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Out-of-bounds u16 index in tranche_formats must return Err without panicking.
+        let feedback_id = client.dmabuf_feedback_id.unwrap();
+        let mut oob = MsgBuilder::new();
+        oob.array(&indices_bytes(&[999]));
+        send_evt(
+            &mut server,
+            oob.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+        );
+        assert!(client.dispatch_pending().is_err());
+
+        // Safety checks: truncated format_table fd and invalid dev_t length must fail cleanly.
+        let trunc_fd = memfd_create(
+            CStr::from_bytes_with_nul(b"dmabuf-trunc\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        assert!(decode_dmabuf_format_table(trunc_fd, 16).is_err());
+        assert!(decode_dev_t(&[1, 2, 3]).is_err());
     }
 }

@@ -6,8 +6,10 @@ license = "BSD-3-Clause"
 
 [dependencies]
 bitflags = "2.3"
+cosmic-text = "0.19.0"
 inotify = { version = "0.11.1", default-features = false }
 kdl = "6.7.1"
+khronos-types = { git = "https://github.com/sebastiencs/khronos-types.git" }
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
 nix = { version = "0.31", features = ["fs", "poll", "signal", "socket", "uio"] }

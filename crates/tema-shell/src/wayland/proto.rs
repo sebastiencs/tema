@@ -28,6 +28,11 @@ bitflags::bitflags! {
     }
 }
 
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
 pub mod wl_display {
     use super::*;
 
@@ -990,6 +995,220 @@ pub mod zwlr_layer_surface_v1 {
     }
 }
 
+pub mod zwp_linux_dmabuf_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwp_linux_dmabuf_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const CREATE_PARAMS: u16 = 1;
+        pub const GET_DEFAULT_FEEDBACK: u16 = 2;
+        pub const GET_SURFACE_FEEDBACK: u16 = 3;
+    }
+
+    pub mod evt {
+        pub const FORMAT: u16 = 0;
+        pub const MODIFIER: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Format { format: u32 },
+        Modifier { format: u32, modifier_hi: u32, modifier_lo: u32 },
+    }
+
+    pub fn destroy(dmabuf_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(dmabuf_id, req::DESTROY)
+    }
+
+    pub fn create_params(dmabuf_id: u32, params_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(params_id);
+        b.finish(dmabuf_id, req::CREATE_PARAMS)
+    }
+
+    pub fn get_default_feedback(dmabuf_id: u32, feedback_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(feedback_id);
+        b.finish(dmabuf_id, req::GET_DEFAULT_FEEDBACK)
+    }
+
+    pub fn get_surface_feedback(
+        dmabuf_id: u32,
+        feedback_id: u32,
+        surface_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(feedback_id).u32(surface_id);
+        b.finish(dmabuf_id, req::GET_SURFACE_FEEDBACK)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::FORMAT => Ok(Some(Event::Format { format: r.u32()? })),
+            evt::MODIFIER => Ok(Some(Event::Modifier {
+                format: r.u32()?,
+                modifier_hi: r.u32()?,
+                modifier_lo: r.u32()?,
+            })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod zwp_linux_buffer_params_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwp_linux_buffer_params_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const ADD: u16 = 1;
+        pub const CREATE: u16 = 2;
+        pub const CREATE_IMMED: u16 = 3;
+        pub const SET_SAMPLING_DEVICE: u16 = 4;
+    }
+
+    pub mod evt {
+        pub const CREATED: u16 = 0;
+        pub const FAILED: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Created { buffer_id: u32 },
+        Failed,
+    }
+
+    pub fn destroy(params_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(params_id, req::DESTROY)
+    }
+
+    pub fn add(
+        params_id: u32,
+        fd: &impl AsFd,
+        plane_idx: u32,
+        offset: u32,
+        stride: u32,
+        modifier_hi: u32,
+        modifier_lo: u32,
+    ) -> Result<EncodedMessage, WireError> {
+        let mut b = MsgBuilder::new();
+        b.fd(fd)?;
+        b.u32(plane_idx)
+            .u32(offset)
+            .u32(stride)
+            .u32(modifier_hi)
+            .u32(modifier_lo);
+        Ok(b.finish(params_id, req::ADD))
+    }
+
+    pub fn create(
+        params_id: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        flags: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(width).i32(height).u32(format).u32(flags);
+        b.finish(params_id, req::CREATE)
+    }
+
+    pub fn create_immed(
+        params_id: u32,
+        buffer_id: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        flags: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(buffer_id)
+            .i32(width)
+            .i32(height)
+            .u32(format)
+            .u32(flags);
+        b.finish(params_id, req::CREATE_IMMED)
+    }
+
+    pub fn set_sampling_device(params_id: u32, device: &[u8]) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.array(device);
+        b.finish(params_id, req::SET_SAMPLING_DEVICE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CREATED => Ok(Some(Event::Created { buffer_id: r.u32()? })),
+            evt::FAILED => Ok(Some(Event::Failed)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod zwp_linux_dmabuf_feedback_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwp_linux_dmabuf_feedback_v1";
+    pub const TRANCHE_FLAG_SCANOUT: u32 = 1;
+    pub const TRANCHE_FLAG_SAMPLING: u32 = 2;
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const DONE: u16 = 0;
+        pub const FORMAT_TABLE: u16 = 1;
+        pub const MAIN_DEVICE: u16 = 2;
+        pub const TRANCHE_DONE: u16 = 3;
+        pub const TRANCHE_TARGET_DEVICE: u16 = 4;
+        pub const TRANCHE_FORMATS: u16 = 5;
+        pub const TRANCHE_FLAGS: u16 = 6;
+    }
+
+    #[derive(Debug)]
+    pub enum Event<'a> {
+        Done,
+        FormatTable { fd: OwnedFd, size: u32 },
+        MainDevice { device: &'a [u8] },
+        TrancheDone,
+        TrancheTargetDevice { device: &'a [u8] },
+        TrancheFormats { indices: &'a [u8] },
+        TrancheFlags { flags: u32 },
+    }
+
+    pub fn destroy(feedback_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(feedback_id, req::DESTROY)
+    }
+
+    pub fn decode<'a>(
+        opcode: u16,
+        payload: &'a [u8],
+        inbound_fds: &mut VecDeque<OwnedFd>,
+    ) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::DONE => Ok(Some(Event::Done)),
+            evt::FORMAT_TABLE => {
+                Ok(Some(Event::FormatTable { fd: r.fd(inbound_fds)?, size: r.u32()? }))
+            }
+            evt::MAIN_DEVICE => Ok(Some(Event::MainDevice { device: r.array()? })),
+            evt::TRANCHE_DONE => Ok(Some(Event::TrancheDone)),
+            evt::TRANCHE_TARGET_DEVICE => {
+                Ok(Some(Event::TrancheTargetDevice { device: r.array()? }))
+            }
+            evt::TRANCHE_FORMATS => Ok(Some(Event::TrancheFormats { indices: r.array()? })),
+            evt::TRANCHE_FLAGS => Ok(Some(Event::TrancheFlags { flags: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,5 +1298,129 @@ mod tests {
             wp_fractional_scale_v1::decode(0, &fs.bytes[8..]).unwrap(),
             Some(wp_fractional_scale_v1::Event::PreferredScale { scale_120: 180 })
         );
+    }
+
+    #[test]
+    fn proto_encodes_dmabuf_feedback_and_buffer_params() {
+        use {
+            nix::sys::memfd::{memfd_create, MFdFlags},
+            std::ffi::CStr,
+        };
+
+        // zwp_linux_dmabuf_v1 requests
+        let cp = zwp_linux_dmabuf_v1::create_params(20, 21);
+        let word1 = u32::from_ne_bytes(cp.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_dmabuf_v1::req::CREATE_PARAMS);
+        let mut r = MsgReader::new(&cp.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 21);
+        assert_eq!(r.remaining(), 0);
+
+        let gdf = zwp_linux_dmabuf_v1::get_default_feedback(20, 22);
+        let word1 = u32::from_ne_bytes(gdf.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_dmabuf_v1::req::GET_DEFAULT_FEEDBACK);
+        let mut r = MsgReader::new(&gdf.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 22);
+        assert_eq!(r.remaining(), 0);
+
+        let gsf = zwp_linux_dmabuf_v1::get_surface_feedback(20, 23, 9);
+        let word1 = u32::from_ne_bytes(gsf.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_dmabuf_v1::req::GET_SURFACE_FEEDBACK);
+        let mut r = MsgReader::new(&gsf.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 23);
+        assert_eq!(r.u32().unwrap(), 9);
+        assert_eq!(r.remaining(), 0);
+
+        // zwp_linux_buffer_params_v1::add & create_immed & set_sampling_device
+        let fd = memfd_create(
+            CStr::from_bytes_with_nul(b"dmabuf-proto\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let add_msg =
+            zwp_linux_buffer_params_v1::add(21, &fd, 0, 64, 4096, 0x0200_0000, 0x0000_0001)
+                .unwrap();
+        assert_eq!(add_msg.fds.len(), 1);
+        let word1 = u32::from_ne_bytes(add_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_buffer_params_v1::req::ADD);
+        let mut r = MsgReader::new(&add_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 0);
+        assert_eq!(r.u32().unwrap(), 64);
+        assert_eq!(r.u32().unwrap(), 4096);
+        assert_eq!(r.u32().unwrap(), 0x0200_0000);
+        assert_eq!(r.u32().unwrap(), 0x0000_0001);
+        assert_eq!(r.remaining(), 0);
+
+        let ci = zwp_linux_buffer_params_v1::create_immed(21, 24, 1920, 38, DRM_FORMAT_ARGB8888, 0);
+        let word1 = u32::from_ne_bytes(ci.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_buffer_params_v1::req::CREATE_IMMED);
+        let mut r = MsgReader::new(&ci.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 24);
+        assert_eq!(r.i32().unwrap(), 1920);
+        assert_eq!(r.i32().unwrap(), 38);
+        assert_eq!(r.u32().unwrap(), DRM_FORMAT_ARGB8888);
+        assert_eq!(r.u32().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+
+        let dev_bytes = (0xE200_u64 as libc::dev_t).to_ne_bytes();
+        let ssd = zwp_linux_buffer_params_v1::set_sampling_device(21, &dev_bytes);
+        let word1 = u32::from_ne_bytes(ssd.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_linux_buffer_params_v1::req::SET_SAMPLING_DEVICE);
+        let mut r = MsgReader::new(&ssd.bytes[8..]);
+        assert_eq!(r.array().unwrap(), &dev_bytes);
+        assert_eq!(r.remaining(), 0);
+
+        // zwp_linux_buffer_params_v1::decode
+        let mut b = MsgBuilder::new();
+        b.u32(24);
+        let created = b.finish(21, zwp_linux_buffer_params_v1::evt::CREATED);
+        assert_eq!(
+            zwp_linux_buffer_params_v1::decode(
+                zwp_linux_buffer_params_v1::evt::CREATED,
+                &created.bytes[8..],
+            )
+            .unwrap(),
+            Some(zwp_linux_buffer_params_v1::Event::Created { buffer_id: 24 })
+        );
+        assert_eq!(
+            zwp_linux_buffer_params_v1::decode(zwp_linux_buffer_params_v1::evt::FAILED, &[])
+                .unwrap(),
+            Some(zwp_linux_buffer_params_v1::Event::Failed)
+        );
+        assert_eq!(zwp_linux_buffer_params_v1::decode(99, &[]).unwrap(), None);
+
+        // zwp_linux_dmabuf_feedback_v1::decode
+        let mut inbound_fds = VecDeque::new();
+        inbound_fds.push_back(fd);
+        let mut ft = MsgBuilder::new();
+        ft.u32(32);
+        let ft_msg = ft.finish(22, zwp_linux_dmabuf_feedback_v1::evt::FORMAT_TABLE);
+        match zwp_linux_dmabuf_feedback_v1::decode(
+            zwp_linux_dmabuf_feedback_v1::evt::FORMAT_TABLE,
+            &ft_msg.bytes[8..],
+            &mut inbound_fds,
+        )
+        .unwrap()
+        {
+            Some(zwp_linux_dmabuf_feedback_v1::Event::FormatTable { size, .. }) => {
+                assert_eq!(size, 32);
+            }
+            other => panic!("unexpected format_table decode: {other:?}"),
+        }
+        assert!(inbound_fds.is_empty());
+
+        let mut flags_msg = MsgBuilder::new();
+        flags_msg.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING);
+        let flags_msg = flags_msg.finish(22, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS);
+        assert!(matches!(
+            zwp_linux_dmabuf_feedback_v1::decode(
+                zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS,
+                &flags_msg.bytes[8..],
+                &mut inbound_fds,
+            )
+            .unwrap(),
+            Some(zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags {
+                flags: zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING
+            })
+        ));
     }
 }
