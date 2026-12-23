@@ -2842,6 +2842,10 @@ impl AsRawFd for DrmFd {
 }
 
 impl DrmFd {
+    pub fn kms(&self) -> crate::kms::KmsFd<'_> {
+        crate::kms::KmsFd::new(self)
+    }
+
     pub(crate) fn from_owned(fd: OwnedFd) -> Self {
         Self { fd: Rc::new(fd) }
     }
@@ -21612,7 +21616,7 @@ mod presentation_timing_tests {
         let (timeline_read_fd, _timeline_write_fd) = nix::unistd::pipe().expect("pipe");
         let timeline = crate::sync::SyncTimeline::new(
             DrmFd::from_owned(timeline_read_fd),
-            drm::control::syncobj::Handle::from(std::num::NonZeroU32::new(1).unwrap()),
+            crate::kms::SyncobjId::new(1).unwrap(),
         );
         let timeline_acquire = crate::sync::AcquireSync::TimelinePoint { timeline, point: 1 };
         assert!(!scanout_sync_is_supported(&timeline_acquire, false));

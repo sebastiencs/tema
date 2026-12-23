@@ -5,7 +5,7 @@ use std::{
 };
 
 use {
-    drm::{buffer::DrmFourcc, control::Device as _},
+    drm::buffer::DrmFourcc,
     khronos_types::{egl, gl},
 };
 
@@ -647,7 +647,14 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
             let deadline = monotonic_deadline_nsec(std::time::Duration::from_secs(1))?;
             timeline
                 .drm()
-                .syncobj_timeline_wait(&[timeline.handle()], &[*point], deadline, true, true, false)
+                .kms()
+                .syncobj_timeline_wait(
+                    &[timeline.handle()],
+                    &[*point],
+                    deadline,
+                    crate::kms::SyncobjWaitFlags::WAIT_ALL
+                        | crate::kms::SyncobjWaitFlags::WAIT_FOR_SUBMIT,
+                )
                 .map(|_| ())
                 .map_err(|error| {
                     log::warn!("gles acquire timeline wait failed: {error}");
