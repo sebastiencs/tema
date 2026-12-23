@@ -19,12 +19,14 @@ use nix::{
 
 use tema_shell::{
     audio::{AudioBackend, AudioCommand},
+    bluetooth::BluetoothCommand,
     clock,
     config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
     ctl::{self, CtlReply, CtlRequest, CtlServer},
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
     mpris::MediaCommand,
+    network::NetworkCommand,
     notifications::{
         Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
         CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
@@ -2146,6 +2148,8 @@ fn toggle_control_center(
     close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, pending_tray_menu_anchor, true);
 
     dbus.send_system(SystemCommand::RefreshBrightness);
+    dbus.send_network(NetworkCommand::Refresh);
+    dbus.send_bluetooth(BluetoothCommand::Refresh);
 
     let (output_id, output_name) = match target_output {
         Some((id, name)) => (Some(id), name),
@@ -4240,6 +4244,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 dbus.send_notification(
                                                     NotificationCommand::ClearHistory,
                                                 );
+                                            }
+                                            ControlCenterAction::ToggleWifi(enabled) => {
+                                                dbus.send_network(NetworkCommand::SetWifiEnabled(
+                                                    enabled,
+                                                ));
+                                            }
+                                            ControlCenterAction::ScanWifi => {
+                                                dbus.send_network(NetworkCommand::Scan);
+                                            }
+                                            ControlCenterAction::ConnectWifi(ssid) => {
+                                                dbus.send_network(NetworkCommand::ConnectSsid(
+                                                    ssid,
+                                                ));
+                                            }
+                                            ControlCenterAction::DisconnectWifi => {
+                                                dbus.send_network(NetworkCommand::Disconnect);
+                                            }
+                                            ControlCenterAction::ToggleBluetooth(powered) => {
+                                                dbus.send_bluetooth(BluetoothCommand::SetPowered(
+                                                    powered,
+                                                ));
+                                            }
+                                            ControlCenterAction::ToggleBtDiscovery => {
+                                                dbus.send_bluetooth(
+                                                    BluetoothCommand::ToggleDiscovery,
+                                                );
+                                            }
+                                            ControlCenterAction::ConnectBluetooth(path) => {
+                                                dbus.send_bluetooth(BluetoothCommand::Connect(
+                                                    path,
+                                                ));
+                                            }
+                                            ControlCenterAction::DisconnectBluetooth(path) => {
+                                                dbus.send_bluetooth(BluetoothCommand::Disconnect(
+                                                    path,
+                                                ));
                                             }
                                             ControlCenterAction::ToggleMute => {
                                                 audio.send(AudioCommand::ToggleDefaultSinkMute);

@@ -7,9 +7,11 @@ use taffy::{
 
 use crate::{
     audio::{AudioDevice, AudioState},
+    bluetooth::{BluetoothDevice, BluetoothState},
     config::{Rgba, ShellConfig, ThemeConfig},
     dbus::DbusSnapshot,
     ipc::TemaState,
+    network::WifiState,
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     system::PowerAction,
@@ -17,13 +19,15 @@ use crate::{
 };
 
 pub const CC_LOGICAL_W: u32 = 400;
-pub const CC_LOGICAL_H: u32 = 520;
+pub const CC_LOGICAL_H: u32 = 660;
 
 const HIT_VOLUME_SLIDER: HitId = HitId(1);
 const HIT_BRIGHTNESS_SLIDER: HitId = HitId(2);
 const FIRST_BUTTON_HIT_ID: u64 = 10;
 
 const MAX_AUDIO_DEVICES: usize = 3;
+const MAX_WIFI_APS: usize = 3;
+const MAX_BT_DEVICES: usize = 3;
 const MAX_NOTIFICATION_HISTORY: usize = 3;
 
 /// Interactive action emitted when clicking inside [`ControlCenterView`].
@@ -32,6 +36,14 @@ pub enum ControlCenterAction {
     ToggleNightLight,
     ToggleDnd,
     ClearNotifications,
+    ToggleWifi(bool),
+    ScanWifi,
+    ConnectWifi(String),
+    DisconnectWifi,
+    ToggleBluetooth(bool),
+    ToggleBtDiscovery,
+    ConnectBluetooth(String),
+    DisconnectBluetooth(String),
     ToggleMute,
     SetVolumePct(u8),
     SelectSink(String),
@@ -86,8 +98,8 @@ impl ControlCenterView {
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad = 10.0 * s;
-        let gap = 6.0 * s;
+        let pad = 8.0 * s;
+        let gap = 5.0 * s;
         let border_w = (1.0 * s).max(1.0);
         let mut next_hit_id = FIRST_BUTTON_HIT_ID;
 
@@ -101,10 +113,33 @@ impl ControlCenterView {
             s,
             border_w,
         );
+        let mut sections = vec![header, toggles_row];
+
+        if dbus.wifi.available {
+            sections.push(build_wifi_section(
+                theme,
+                &dbus.wifi,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                s,
+                border_w,
+            ));
+        }
+
+        if dbus.bluetooth.available {
+            sections.push(build_bluetooth_section(
+                theme,
+                &dbus.bluetooth,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                s,
+                border_w,
+            ));
+        }
+
         let audio_card =
             build_audio_section(theme, audio, &mut next_hit_id, &mut self.hit_actions, s, border_w);
-
-        let mut sections = vec![header, toggles_row, audio_card];
+        sections.push(audio_card);
 
         if dbus.brightness.device.is_some() {
             sections.push(build_brightness_section(theme, &dbus.brightness, s, border_w));
@@ -310,13 +345,13 @@ fn section_card(
             padding: taffy::Rect {
                 left: LengthPercentage::length(9.0 * s),
                 right: LengthPercentage::length(9.0 * s),
-                top: LengthPercentage::length(6.0 * s),
-                bottom: LengthPercentage::length(6.0 * s),
+                top: LengthPercentage::length(5.0 * s),
+                bottom: LengthPercentage::length(5.0 * s),
             },
             border: uniform_padding(border_w),
             gap: Size {
                 width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::length(3.0 * s),
             },
             ..Default::default()
         },
@@ -420,7 +455,7 @@ fn build_quick_toggles_row(
     let nl_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleNightLight);
     let dnd_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleDnd);
 
-    // Hook slot: M8b extends quick toggles & adds Wi-Fi / Bluetooth panels below.
+    // Quick toggles row: Night Light & DND.
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -554,6 +589,301 @@ fn build_small_action_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_list_row(
+    theme: &ThemeConfig,
+    left_label: String,
+    right_label: Option<String>,
+    active: bool,
+    hit_id: HitId,
+    row_height: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, text_color) = if active {
+        (with_alpha(theme.highlight, 35), theme.highlight, theme.text)
+    } else {
+        (with_alpha(theme.background, 160), theme.accent, theme.secondary_text)
+    };
+    let mut children = vec![text_node(left_label, theme, 9.5 * s, active, text_color)];
+    if let Some(right) = right_label {
+        let right_color = if active { theme.highlight } else { theme.muted };
+        children.push(text_node(right, theme, 9.0 * s, false, right_color));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(row_height),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(7.0 * s),
+                right: LengthPercentage::length(7.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_toggle_scan_header(
+    theme: &ThemeConfig,
+    title: &str,
+    status: String,
+    enabled: bool,
+    toggle_hit: HitId,
+    scan_label: &str,
+    scan_active: bool,
+    scan_hit: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let title_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 10.5 * s, true, theme.text),
+            text_node(
+                status,
+                theme,
+                9.5 * s,
+                false,
+                if enabled { theme.secondary_text } else { theme.muted },
+            ),
+        ]),
+    };
+
+    let buttons = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(5.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            build_small_action_button(
+                theme,
+                if enabled { "On" } else { "Off" },
+                enabled,
+                false,
+                toggle_hit,
+                s,
+                border_w,
+            ),
+            build_small_action_button(theme, scan_label, scan_active, false, scan_hit, s, border_w),
+        ]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![title_group, buttons]),
+    }
+}
+
+fn build_compact_rows_container(rows: Vec<UiNode>, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(rows),
+    }
+}
+
+fn build_wifi_section(
+    theme: &ThemeConfig,
+    wifi: &WifiState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let toggle_hit =
+        alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleWifi(!wifi.enabled));
+    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ScanWifi);
+    let status = if !wifi.enabled {
+        "Off".to_string()
+    } else if let Some(ssid) = wifi.active_ssid.as_deref() {
+        sanitize_and_truncate(ssid, 18)
+    } else {
+        "On".to_string()
+    };
+
+    let mut children = vec![build_toggle_scan_header(
+        theme,
+        "Wi-Fi",
+        status,
+        wifi.enabled,
+        toggle_hit,
+        "Scan",
+        false,
+        scan_hit,
+        s,
+        border_w,
+    )];
+
+    if wifi.enabled {
+        if wifi.access_points.is_empty() {
+            children.push(text_node("No networks", theme, 9.5 * s, false, theme.muted));
+        } else {
+            let rows = wifi
+                .access_points
+                .iter()
+                .take(MAX_WIFI_APS)
+                .map(|ap| {
+                    let action = if ap.active {
+                        ControlCenterAction::DisconnectWifi
+                    } else {
+                        ControlCenterAction::ConnectWifi(ap.ssid.clone())
+                    };
+                    let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
+                    let prefix = if ap.active { "● " } else { "○ " };
+                    let left = format!("{prefix}{}", sanitize_and_truncate(&ap.ssid, 24));
+                    let right = if ap.secured {
+                        format!("{}% [*]", ap.strength)
+                    } else {
+                        format!("{}%", ap.strength)
+                    };
+                    build_list_row(
+                        theme,
+                        left,
+                        Some(right),
+                        ap.active,
+                        hit_id,
+                        17.0 * s,
+                        s,
+                        border_w,
+                    )
+                })
+                .collect();
+            children.push(build_compact_rows_container(rows, s));
+        }
+    }
+
+    section_card(theme, children, 0.0, s, border_w)
+}
+
+fn build_bluetooth_section(
+    theme: &ThemeConfig,
+    bt: &BluetoothState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let toggle_hit =
+        alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBluetooth(!bt.powered));
+    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBtDiscovery);
+    let connected_count = bt.devices.iter().filter(|d| d.connected).count();
+    let status = if !bt.powered {
+        "Off".to_string()
+    } else if bt.discovering {
+        "Scanning…".to_string()
+    } else if connected_count > 0 {
+        format!("{connected_count} connected")
+    } else {
+        "On".to_string()
+    };
+
+    let mut children = vec![build_toggle_scan_header(
+        theme,
+        "Bluetooth",
+        status,
+        bt.powered,
+        toggle_hit,
+        if bt.discovering { "Stop" } else { "Scan" },
+        bt.discovering,
+        scan_hit,
+        s,
+        border_w,
+    )];
+
+    if bt.powered {
+        let visible_devices: Vec<&BluetoothDevice> = bt
+            .devices
+            .iter()
+            .filter(|d| d.paired || d.connected)
+            .take(MAX_BT_DEVICES)
+            .collect();
+        if visible_devices.is_empty() {
+            children.push(text_node("No paired devices", theme, 9.5 * s, false, theme.muted));
+        } else {
+            let rows = visible_devices
+                .into_iter()
+                .map(|dev| {
+                    let action = if dev.connected {
+                        ControlCenterAction::DisconnectBluetooth(dev.object_path.clone())
+                    } else {
+                        ControlCenterAction::ConnectBluetooth(dev.object_path.clone())
+                    };
+                    let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
+                    let prefix = if dev.connected { "● " } else { "○ " };
+                    let display =
+                        if dev.name.is_empty() { dev.address.as_str() } else { dev.name.as_str() };
+                    let left = format!("{prefix}{}", sanitize_and_truncate(display, 24));
+                    let right = if dev.connected { "Connected" } else { "Paired" }.to_string();
+                    build_list_row(
+                        theme,
+                        left,
+                        Some(right),
+                        dev.connected,
+                        hit_id,
+                        17.0 * s,
+                        s,
+                        border_w,
+                    )
+                })
+                .collect();
+            children.push(build_compact_rows_container(rows, s));
+        }
+    }
+
+    section_card(theme, children, 0.0, s, border_w)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_device_list(
     theme: &ThemeConfig,
     label: &str,
@@ -582,47 +912,7 @@ fn build_device_list(
             };
             let prefix = if is_active { "● " } else { "○ " };
             let title = format!("{prefix}{}", sanitize_and_truncate(display, 36));
-            let (fill, border, text_color) = if is_active {
-                (with_alpha(theme.highlight, 35), theme.highlight, theme.text)
-            } else {
-                (with_alpha(theme.background, 160), theme.accent, theme.secondary_text)
-            };
-
-            rows.push(UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    justify_content: JustifyContent::SPACE_BETWEEN,
-                    box_sizing: BoxSizing::BorderBox,
-                    size: Size {
-                        width: Dimension::percent(1.0),
-                        height: Dimension::length(19.0 * s),
-                    },
-                    padding: taffy::Rect {
-                        left: LengthPercentage::length(7.0 * s),
-                        right: LengthPercentage::length(7.0 * s),
-                        top: LengthPercentage::ZERO,
-                        bottom: LengthPercentage::ZERO,
-                    },
-                    border: uniform_padding(border_w),
-                    ..Default::default()
-                },
-                background: UiBackground::RoundedRect(rounded_style(
-                    fill,
-                    6.0 * s,
-                    border_w,
-                    border,
-                )),
-                hit_id: Some(hit_id),
-                content: UiContent::Container(vec![text_node(
-                    title,
-                    theme,
-                    9.5 * s,
-                    is_active,
-                    text_color,
-                )]),
-            });
+            rows.push(build_list_row(theme, title, None, is_active, hit_id, 19.0 * s, s, border_w));
         }
     }
 
@@ -1175,5 +1465,178 @@ mod tests {
         );
         assert!(view.brightness_track_rect().is_none());
         assert!(view.volume_track_rect().is_some());
+    }
+
+    #[test]
+    fn control_center_view_hit_tests_wifi_and_bluetooth_controls() {
+        use crate::network::WifiAccessPoint;
+
+        let config = ShellConfig::default();
+        let mut audio = sample_audio();
+        audio.sinks.push(AudioDevice {
+            id: 12,
+            name: "sink-dp".to_string(),
+            description: "DisplayPort Audio".to_string(),
+            is_sink: true,
+            volume_pct: 70,
+            muted: false,
+            channels: 2,
+        });
+        audio.sources.push(AudioDevice {
+            id: 22,
+            name: "src-cam".to_string(),
+            description: "Webcam Mic".to_string(),
+            is_sink: false,
+            volume_pct: 80,
+            muted: false,
+            channels: 1,
+        });
+
+        let mut dbus = sample_dbus(true);
+        dbus.wifi = WifiState {
+            available: true,
+            enabled: true,
+            device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
+            active_ssid: Some("OfficeNet".to_string()),
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "OfficeNet".to_string(),
+                    strength: 92,
+                    secured: true,
+                    active: true,
+                },
+                WifiAccessPoint {
+                    ssid: "Home5G".to_string(),
+                    strength: 78,
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "GuestOpen".to_string(),
+                    strength: 55,
+                    secured: false,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "OverflowNet".to_string(),
+                    strength: 20,
+                    secured: true,
+                    active: false,
+                },
+            ],
+        };
+        dbus.bluetooth = BluetoothState {
+            available: true,
+            powered: true,
+            discovering: false,
+            adapter_path: Some("/org/bluez/hci0".to_string()),
+            devices: vec![
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_11_22".to_string(),
+                    address: "11:22:33:44:55:66".to_string(),
+                    name: "WH-1000XM5".to_string(),
+                    paired: true,
+                    connected: true,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
+                    address: "AA:BB:CC:DD:EE:FF".to_string(),
+                    name: "Keychron K2".to_string(),
+                    paired: true,
+                    connected: false,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_CC_DD".to_string(),
+                    address: "CC:DD:EE:FF:00:11".to_string(),
+                    name: "MX Master".to_string(),
+                    paired: true,
+                    connected: false,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_99_00".to_string(),
+                    address: "99:00:11:22:33:44".to_string(),
+                    name: "Unpaired Beacon".to_string(),
+                    paired: false,
+                    connected: false,
+                },
+            ],
+        };
+
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = CC_LOGICAL_H as f32;
+
+        view.layout(&config, &audio, &dbus, &TemaState::default(), phys_w, phys_h, 1.0, &mut text);
+
+        // Even with every section and max rows populated, everything stays inside CC_LOGICAL_H.
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, .. } = op {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0, "negative rect: {rect:?}");
+                assert!(rect.x + rect.width <= phys_w + 0.5, "width overflow: {rect:?}");
+                assert!(rect.y + rect.height <= phys_h + 0.5, "height overflow: {rect:?}");
+            }
+        }
+
+        let expected_actions = [
+            ControlCenterAction::ToggleWifi(false),
+            ControlCenterAction::ScanWifi,
+            ControlCenterAction::DisconnectWifi,
+            ControlCenterAction::ConnectWifi("Home5G".to_string()),
+            ControlCenterAction::ConnectWifi("GuestOpen".to_string()),
+            ControlCenterAction::ToggleBluetooth(false),
+            ControlCenterAction::ToggleBtDiscovery,
+            ControlCenterAction::DisconnectBluetooth("/org/bluez/hci0/dev_11_22".to_string()),
+            ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_AA_BB".to_string()),
+            ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_CC_DD".to_string()),
+        ];
+        for action in expected_actions {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+
+        // Fourth AP and unpaired/overflow BT device are not rendered.
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ConnectWifi("OverflowNet".to_string())));
+        assert!(!view.hit_actions.values().any(|a| {
+            *a == ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_99_00".to_string())
+        }));
+
+        // When disabled/unpowered, toggles emit `true` and device/AP rows are hidden.
+        dbus.wifi.enabled = false;
+        dbus.bluetooth.powered = false;
+        dbus.bluetooth.discovering = true;
+        view.layout(&config, &audio, &dbus, &TemaState::default(), phys_w, phys_h, 1.0, &mut text);
+
+        for action in [
+            ControlCenterAction::ToggleWifi(true),
+            ControlCenterAction::ScanWifi,
+            ControlCenterAction::ToggleBluetooth(true),
+            ControlCenterAction::ToggleBtDiscovery,
+        ] {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::ConnectWifi(_)
+                | ControlCenterAction::DisconnectWifi
+                | ControlCenterAction::ConnectBluetooth(_)
+                | ControlCenterAction::DisconnectBluetooth(_)
+        )));
+
+        // When unavailable, Wi-Fi and Bluetooth sections are omitted completely.
+        dbus.wifi.available = false;
+        dbus.bluetooth.available = false;
+        view.layout(&config, &audio, &dbus, &TemaState::default(), phys_w, phys_h, 1.0, &mut text);
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::ToggleWifi(_)
+                | ControlCenterAction::ScanWifi
+                | ControlCenterAction::ToggleBluetooth(_)
+                | ControlCenterAction::ToggleBtDiscovery
+        )));
     }
 }
