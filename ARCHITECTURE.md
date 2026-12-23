@@ -1063,11 +1063,12 @@ Run a normal session from a terminal, with the example bindings (`Super+Return` 
 
 ## 17. Xwayland
 
-Xwayland is enabled by default. At startup the compositor claims one X display and publishes it to the forker as `DISPLAY=:N`, and exports that same value through section 16. No Xwayland process exists yet. The first connection to the listening socket is what spawns it. The compositor's own environment stays as it was, including when tema is nested under an outer X server. Programs the forker starts receive `:N`. Section 16 publishes it while `[general] import_environment` is on and the session is not nested.
+Xwayland is enabled by default. At startup the compositor claims one X display and publishes it to the forker as `DISPLAY=:N`, and exports that same value through section 16. No Xwayland process exists yet. The first connection to the listening socket is what spawns it. The compositor's own environment stays as it was, including when tema is nested under an outer X server. Programs the forker starts receive `:N`. Section 16 publishes it while `general { import-environment #true }` is on and the session is not nested.
 
-```toml
-[xwayland]
-enabled = true
+```kdl
+xwayland {
+    enabled #true
+}
 ```
 
 `enabled = false` at startup logs `Xwayland disabled` and skips the display. A reload that changes `enabled` logs `xwayland.enabled changed to true` or `false` and applies it. `SetEnabled` is queued before a `scaling_mode` change from the same reload. `scaling_mode` is `default` or `downscaled`. A reload applies it live. Section 25 is that mode.
@@ -1706,7 +1707,7 @@ Run a normal session from a terminal. The display number is in section 20.
 
 ## 25. Xwayland scaling
 
-`[xwayland] scaling_mode` is `default` or `downscaled`. `default` keeps X coordinates equal to tema's logical coordinates, and X apps are upscaled by the compositor on a HiDPI output. `downscaled` gives the Xwayland client one integer wire scale S. Everything tema sends to that client is multiplied by S, and everything it receives is divided by S. X apps render at S times their logical size, and tema reads their buffers as buffer scale S. On an output whose scale is lower than S, those buffers are downscaled. The helpers live in `src/wire_scale.rs`. A normal Wayland client stays at scale 1.
+`xwayland.scaling-mode` is `default` or `downscaled`. `default` keeps X coordinates equal to tema's logical coordinates, and X apps are upscaled by the compositor on a HiDPI output. `downscaled` gives the Xwayland client one integer wire scale S. Everything tema sends to that client is multiplied by S, and everything it receives is divided by S. X apps render at S times their logical size, and tema reads their buffers as buffer scale S. On an output whose scale is lower than S, those buffers are downscaled. The helpers live in `src/wire_scale.rs`. A normal Wayland client stays at scale 1.
 
 Rootless Xwayland builds its RandR CRTCs and the root window from `zxdg_output_v1.logical_position` and `logical_size`, read as X pixels. It ignores `wl_output.mode` once xdg_output is bound, and it ignores `wl_output.scale`. Multiplying the xdg_output position and size by S is what makes the X screen S times the logical layout, with the same gaps and the same output order. `wl_output` geometry x and y are multiplied the same way. Its `scale` event is 1 while S is greater than 1, and the legacy scale otherwise. Its `mode` stays the physical mode. `preferred_buffer_scale` is 1 and `wp_fractional_scale_v1.preferred_scale` is 120, which is scale 1 in that protocol's units of 1/120.
 

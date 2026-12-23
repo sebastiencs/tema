@@ -7,10 +7,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use {
-    anyhow::{anyhow, bail, Context},
-    serde::Deserialize,
-};
+use anyhow::{anyhow, bail, Context};
 
 use crate::visual_animation::{CubicBezier, Easing};
 
@@ -277,38 +274,28 @@ impl Default for AnimationsConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub(crate) struct AnimationsConfigFile {
     pub(crate) bezier: BTreeMap<String, BezierFile>,
     pub(crate) global: Option<AnimationNodeFile>,
     pub(crate) windows: Option<AnimationNodeFile>,
-    #[serde(rename = "windowsIn")]
     pub(crate) windows_in: Option<AnimationNodeFile>,
-    #[serde(rename = "windowsOut")]
     pub(crate) windows_out: Option<AnimationNodeFile>,
-    #[serde(rename = "windowsMove")]
     pub(crate) windows_move: Option<AnimationNodeFile>,
     pub(crate) fade: Option<AnimationNodeFile>,
-    #[serde(rename = "fadeIn")]
     pub(crate) fade_in: Option<AnimationNodeFile>,
-    #[serde(rename = "fadeOut")]
     pub(crate) fade_out: Option<AnimationNodeFile>,
     pub(crate) workspaces: Option<AnimationNodeFile>,
-    #[serde(rename = "workspacesIn")]
     pub(crate) workspaces_in: Option<AnimationNodeFile>,
-    #[serde(rename = "workspacesOut")]
     pub(crate) workspaces_out: Option<AnimationNodeFile>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub(crate) struct BezierFile {
     pub(crate) points: Option<[f64; 4]>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AnimationNodeFile {
     pub(crate) enabled: Option<bool>,
     pub(crate) speed: Option<f64>,

@@ -21,7 +21,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 static_assertions = "1.1"
 thiserror = "1.0"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 udev = "0.8"
 xkbcommon = { version = "0.7", default-features = false }
 
