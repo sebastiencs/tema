@@ -5273,7 +5273,7 @@ mod tests {
     #[test]
     fn config_watcher_missing_file_installs_parent_watch_only() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("missing.toml");
+        let path = temp_dir.to_path_buf().join("missing.kdl");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let watcher = ConfigWatcher::new(&config);
@@ -5283,7 +5283,7 @@ mod tests {
     #[test]
     fn config_watcher_stop_drops_watches_and_ignores_later_events() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("missing.toml");
+        let path = temp_dir.to_path_buf().join("missing.kdl");
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut watcher = ConfigWatcher::new(&config);
@@ -5308,15 +5308,17 @@ mod tests {
     #[test]
     fn config_watcher_regular_file_installs_parent_and_logical_watches() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5331,16 +5333,18 @@ mod tests {
     fn config_watcher_symlink_installs_parent_logical_and_resolved_watches() {
         use std::os::unix::fs::symlink;
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let real = temp_dir.to_path_buf().join("real.toml");
-        let logical = temp_dir.to_path_buf().join("config.toml");
+        let real = temp_dir.to_path_buf().join("real.kdl");
+        let logical = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &real,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5354,15 +5358,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_file_is_missing_or_empty() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [bindings]
-            "Super+Escape" = { action = "quit" }
+            binds {
+                "Super+Escape" { quit; }
+            }
             "#,
         )
         .unwrap();
@@ -5398,13 +5404,14 @@ mod tests {
         use std::os::unix::fs::symlink;
         let link_dir = mktemp::Temp::new_dir().unwrap();
         let target_dir = mktemp::Temp::new_dir().unwrap();
-        let real = target_dir.to_path_buf().join("config.toml.example");
-        let logical = link_dir.to_path_buf().join("config.toml");
+        let real = target_dir.to_path_buf().join("config.kdl.example");
+        let logical = link_dir.to_path_buf().join("config.kdl");
         fs::write(
             &real,
             r#"
-            [bindings]
-            "Super+Escape" = { action = "quit" }
+            binds {
+                "Super+Escape" { quit; }
+            }
             "#,
         )
         .unwrap();
@@ -5434,15 +5441,11 @@ mod tests {
 
         let configured = RuntimeConfig::parse_for_test(
             r#"
-            [animations.windowsIn]
-            enabled = false
-
-            [animations.windowsOut]
-            enabled = false
-
-            [animations.workspaces]
-            enabled = false
-            style = "slide"
+            animations {
+                windows-in enabled=#false
+                windows-out enabled=#false
+                workspaces enabled=#false style="slide"
+            }
             "#,
             &xkb,
         )
@@ -5456,7 +5459,7 @@ mod tests {
     #[test]
     fn example_config_keeps_the_daily_bindings() {
         let xkb = Xkb::new();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.kdl.example");
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut actions: Vec<_> = config
             .bindings
@@ -5507,7 +5510,8 @@ mod tests {
     fn omitted_tiling_drag_uses_hyprland_defaults() {
         let xkb = Xkb::new();
         let config =
-            RuntimeConfig::parse_for_test("[general]\ncursor_theme = \"default\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    cursor-theme \"default\"\n}\n", &xkb)
+                .unwrap();
         assert_eq!(config.tiling.drag, TilingDragConfig::default());
         assert_eq!(config.tiling.drag.threshold, 0);
         assert!(!config.tiling.drag.precise_mouse_move);
@@ -5521,11 +5525,14 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [tiling.drag]
-            threshold = 12
-            precise_mouse_move = true
-            split_ratio = 1.4
-            preview_scale = 0.6
+            tiling {
+                drag {
+                    threshold 12
+                    precise-mouse-move #true
+                    split-ratio 1.4
+                    preview-scale 0.6
+                }
+            }
             "#,
             &xkb,
         )
@@ -5537,10 +5544,13 @@ mod tests {
 
         let clamped = RuntimeConfig::parse_for_test(
             r#"
-            [tiling.drag]
-            threshold = -4
-            split_ratio = 4.0
-            preview_scale = 2.5
+            tiling {
+                drag {
+                    threshold -4
+                    split-ratio 4.0
+                    preview-scale 2.5
+                }
+            }
             "#,
             &xkb,
         )
@@ -5551,7 +5561,7 @@ mod tests {
         assert_eq!(clamped.tiling.drag.preview_scale.get(), PreviewScale::MAX);
 
         let low_ratio = RuntimeConfig::parse_for_test(
-            "[tiling.drag]\nsplit_ratio = 0.0\npreview_scale = 0.0\n",
+            "tiling {\n    drag {\n        split-ratio 0.0\n        preview-scale 0.0\n    }\n}\n",
             &xkb,
         )
         .unwrap();
@@ -5576,14 +5586,15 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close" }
-            "Super+Left" = { action = "focus-previous" }
-            "Super+Right" = { action = "focus-next" }
-            "Super+Space" = { action = "toggle-floating" }
-            "Super+F" = { action = "toggle-fullscreen" }
-            "Super+1" = { action = "workspace-index", index = 1 }
-            "Super+Shift+1" = { action = "move-to-workspace", index = 4 }
+            binds {
+                "Super+Q" { close; }
+                "Super+Left" { focus-previous; }
+                "Super+Right" { focus-next; }
+                "Super+Space" { toggle-floating; }
+                "Super+F" { toggle-fullscreen; }
+                "Super+1" { workspace-index 1; }
+                "Super+Shift+1" { move-to-workspace 4; }
+            }
             "#,
             &xkb,
         )
@@ -5613,8 +5624,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+X" = { action = "toggle-shortcuts-inhibit" }
+            binds {
+                "Super+X" { toggle-shortcuts-inhibit; }
+            }
             "#,
             &xkb,
         )
@@ -5626,12 +5638,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::ToggleShortcutsInhibit]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+X" = {{ action = "toggle-shortcuts-inhibit", {extra} }}
+                    binds {{
+                        "Super+X" {{ toggle-shortcuts-inhibit {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5645,8 +5658,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+P" = { action = "power-off-outputs" }
+            binds {
+                "Super+P" { power-off-outputs; }
+            }
             "#,
             &xkb,
         )
@@ -5658,12 +5672,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::PowerOffOutputs]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+P" = {{ action = "power-off-outputs", {extra} }}
+                    binds {{
+                        "Super+P" {{ power-off-outputs {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5677,8 +5692,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+P" = { action = "power-on-outputs" }
+            binds {
+                "Super+P" { power-on-outputs; }
+            }
             "#,
             &xkb,
         )
@@ -5690,12 +5706,13 @@ mod tests {
             .collect();
         assert_eq!(actions, vec![CompositorAction::PowerOnOutputs]);
 
-        for extra in ["command = \"x\"", "index = 1"] {
+        for extra in ["command=\"x\"", "index=1"] {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+P" = {{ action = "power-on-outputs", {extra} }}
+                    binds {{
+                        "Super+P" {{ power-on-outputs {extra}; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5711,8 +5728,9 @@ mod tests {
             let error = RuntimeConfig::parse_for_test(
                 &format!(
                     r#"
-                    [bindings]
-                    "Super+1" = {{ action = "{action}", index = 0 }}
+                    binds {{
+                        "Super+1" {{ {action} 0; }}
+                    }}
                     "#
                 ),
                 &xkb,
@@ -5730,23 +5748,27 @@ mod tests {
         let xkb = Xkb::new();
         let wrong_index = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close", index = 1 }
+            binds {
+                "Super+Q" { close index=1; }
+            }
             "#,
             &xkb,
         )
         .unwrap_err();
-        assert!(wrong_index.to_string().contains("does not take `index`"));
+        assert!(wrong_index
+            .to_string()
+            .contains("unexpected property `index`"));
 
         let unknown = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+Q" = { action = "close", extra = 1 }
+            binds {
+                "Super+Q" { close extra="x"; }
+            }
             "#,
             &xkb,
         )
         .unwrap_err();
-        assert!(unknown.to_string().contains("unknown field"));
+        assert!(unknown.to_string().contains("unexpected property `extra`"));
     }
 
     fn insert_managed_root(state: &mut State) -> (OutputId, Resolved<WlSurfaceId>) {
@@ -6454,10 +6476,11 @@ mod tests {
 
         let custom = RuntimeConfig::parse_for_test(
             r#"
-            [night_light]
-            enabled = true
-            temperature = 4200
-            night_brightness = 0.75
+            night-light {
+                enabled #true
+                temperature 4200
+                night-brightness 0.75
+            }
             "#,
             &xkb,
         )
@@ -6467,14 +6490,14 @@ mod tests {
         assert_eq!(custom.night_light.night_brightness.as_per_mille(), 750);
 
         for bad_temp in [500, 15000] {
-            let toml = format!("[night_light]\ntemperature = {bad_temp}\n");
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let kdl = format!("night-light {{\n    temperature {bad_temp}\n}}\n");
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("temperature"), "{err:#}");
         }
 
         for bad_brightness in [0.0, 1.5] {
-            let toml = format!("[night_light]\nnight_brightness = {bad_brightness}\n");
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let kdl = format!("night-light {{\n    night-brightness {bad_brightness}\n}}\n");
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("night_brightness"), "{err:#}");
         }
     }
@@ -6484,8 +6507,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Super+N" = { action = "toggle-night-light" }
+            binds {
+                "Super+N" { toggle-night-light; }
+            }
             "#,
             &xkb,
         )
@@ -6518,17 +6542,19 @@ mod tests {
     #[test]
     fn reload_applies_night_light_changes_and_preserves_runtime_toggle_when_unchanged() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [night_light]
-            enabled = false
-            temperature = 3500
-            night_brightness = 1.0
+            night-light {
+                enabled #false
+                temperature 3500
+                night-brightness 1.0
+            }
             "#,
         )
         .unwrap();
@@ -6551,13 +6577,15 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [night_light]
-            enabled = false
-            temperature = 3500
-            night_brightness = 1.0
+            night-light {
+                enabled #false
+                temperature 3500
+                night-brightness 1.0
+            }
             "#,
         )
         .unwrap();
@@ -6572,13 +6600,15 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 12
+            general {
+                outer-gap 12
+            }
 
-            [night_light]
-            enabled = true
-            temperature = 3000
-            night_brightness = 0.7
+            night-light {
+                enabled #true
+                temperature 3000
+                night-brightness 0.7
+            }
             "#,
         )
         .unwrap();
@@ -6608,22 +6638,22 @@ mod tests {
 
         let parsed = RuntimeConfig::parse_for_test(
             r#"
-            [idle]
-            before_sleep = { action = "spawn", command = "swaylock -f" }
-            after_sleep = { action = "power-on-outputs" }
-            on_lock = { action = "dim", brightness = 0.25 }
-            on_unlock = { action = "undim" }
+            idle {
+                before-sleep { spawn "swaylock -f"; }
+                after-sleep { power-on-outputs; }
+                on-lock { dim 0.25; }
+                on-unlock { undim; }
 
-            [[idle.timeouts]]
-            timeout = 180
-            on_timeout = { action = "dim" }
-            on_resume = { action = "undim" }
+                timeout 180 {
+                    on-timeout { dim; }
+                    on-resume { undim; }
+                }
 
-            [[idle.timeouts]]
-            timeout = 300
-            on_timeout = { action = "power-off-outputs" }
-            on_resume = { action = "power-on-outputs" }
-            ignore_inhibitors = true
+                timeout 300 ignore-inhibitors=#true {
+                    on-timeout { power-off-outputs; }
+                    on-resume { power-on-outputs; }
+                }
+            }
             "#,
             &xkb,
         )
@@ -6669,46 +6699,50 @@ mod tests {
         let xkb = Xkb::new();
 
         let zero_timeout = r#"
-            [[idle.timeouts]]
-            timeout = 0
-            on_timeout = { action = "dim" }
+            idle {
+                timeout 0 {
+                    on-timeout { dim; }
+                }
+            }
         "#;
         let err = RuntimeConfig::parse_for_test(zero_timeout, &xkb).unwrap_err();
         assert!(err.to_string().contains("idle.timeouts[0].timeout"), "{err:#}");
 
         for bad_brightness in [0.05, 1.5] {
-            let toml = format!(
+            let kdl = format!(
                 r#"
-                [[idle.timeouts]]
-                timeout = 60
-                on_timeout = {{ action = "dim", brightness = {bad_brightness} }}
+                idle {{
+                    timeout 60 {{
+                        on-timeout {{ dim {bad_brightness}; }}
+                    }}
+                }}
                 "#
             );
-            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            let err = RuntimeConfig::parse_for_test(&kdl, &xkb).unwrap_err();
             assert!(err.to_string().contains("brightness"), "{err:#}");
         }
 
         let unknown_idle_field = r#"
-            [idle]
-            bogus = true
+            idle {
+                bogus #true
+            }
         "#;
         assert!(RuntimeConfig::parse_for_test(unknown_idle_field, &xkb).is_err());
 
         let unknown_timeout_field = r#"
-            [[idle.timeouts]]
-            timeout = 60
-            on_timeout = { action = "dim" }
-            bogus = true
+            idle {
+                timeout 60 {
+                    on-timeout { dim; }
+                    bogus #true
+                }
+            }
         "#;
         assert!(RuntimeConfig::parse_for_test(unknown_timeout_field, &xkb).is_err());
 
         for non_dim in [
-            r#"[bindings]
-               "Super+A" = { action = "undim", brightness = 0.5 }"#,
-            r#"[bindings]
-               "Super+B" = { action = "spawn", command = "true", brightness = 0.5 }"#,
-            r#"[bindings]
-               "Super+C" = { action = "workspace-index", index = 1, brightness = 0.5 }"#,
+            r#"binds { "Super+A" { undim brightness=0.5; } }"#,
+            r#"binds { "Super+B" { spawn "true" brightness=0.5; } }"#,
+            r#"binds { "Super+C" { workspace-index 1 brightness=0.5; } }"#,
         ] {
             let err = RuntimeConfig::parse_for_test(non_dim, &xkb).unwrap_err();
             assert!(err.to_string().contains("brightness"), "{err:#}");
@@ -6718,8 +6752,8 @@ mod tests {
     #[test]
     fn idle_config_reload_dispatches_sync_sleep_inhibitor_on_presence_change() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    outer-gap 4\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -6730,8 +6764,9 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [idle]
-            before_sleep = { action = "spawn", command = "swaylock -f" }
+            idle {
+                before-sleep { spawn "swaylock -f"; }
+            }
             "#,
         )
         .unwrap();
@@ -6747,8 +6782,9 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [idle]
-            before_sleep = { action = "power-off-outputs" }
+            idle {
+                before-sleep { power-off-outputs; }
+            }
             "#,
         )
         .unwrap();
@@ -6761,7 +6797,7 @@ mod tests {
         );
 
         let _ = dispatcher.test_take_queued_actions::<crate::dbus::DbusAction>();
-        fs::write(&path, "[idle]\n").unwrap();
+        fs::write(&path, "idle {}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert_eq!(
             dispatcher.test_count_queued_action::<crate::dbus::DbusAction>(|action| {
@@ -6781,33 +6817,37 @@ mod tests {
 
         let parsed = RuntimeConfig::parse_for_test(
             r#"
-            [input.touchpad]
-            tap = false
-            tap_button_map = "lmr"
-            tap_and_drag = true
-            drag_lock = true
-            natural_scroll = true
-            dwt = true
-            dwtp = false
-            click_method = "clickfinger"
-            scroll_method = "two_finger"
-            accel_speed = 0.25
-            accel_profile = "adaptive"
-            middle_emulation = false
+            input {
+                touchpad {
+                    tap #false
+                    tap-button-map "lmr"
+                    tap-and-drag #true
+                    drag-lock #true
+                    natural-scroll #true
+                    dwt #true
+                    dwtp #false
+                    click-method "clickfinger"
+                    scroll-method "two-finger"
+                    accel-speed 0.25
+                    accel-profile "adaptive"
+                    middle-emulation #false
+                }
 
-            [input.mouse]
-            natural_scroll = false
-            accel_speed = -0.5
-            accel_profile = "flat"
-            left_handed = true
-            scroll_method = "on_button_down"
-            scroll_button = 274
-            scroll_button_lock = true
+                mouse {
+                    natural-scroll #false
+                    accel-speed -0.5
+                    accel-profile "flat"
+                    left-handed #true
+                    scroll-method "on-button-down"
+                    scroll-button 274
+                    scroll-button-lock #true
+                }
 
-            [[input.device]]
-            name = "SynPS/2 Synaptics TouchPad"
-            tap = true
-            accel_speed = 0.5
+                device name="SynPS/2 Synaptics TouchPad" {
+                    tap #true
+                    accel-speed 0.5
+                }
+            }
             "#,
             &xkb,
         )
@@ -6847,12 +6887,18 @@ mod tests {
     #[test]
     fn input_config_rejects_invalid_accel_speed_and_empty_device_match() {
         let xkb = Xkb::new();
-        let err = RuntimeConfig::parse_for_test("[input.touchpad]\naccel_speed = 1.5\n", &xkb)
-            .unwrap_err();
+        let err = RuntimeConfig::parse_for_test(
+            "input {\n    touchpad {\n        accel-speed 1.5\n    }\n}\n",
+            &xkb,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("accel_speed"), "{err:#}");
 
-        let err =
-            RuntimeConfig::parse_for_test("[[input.device]]\ntap = false\n", &xkb).unwrap_err();
+        let err = RuntimeConfig::parse_for_test(
+            "input {\n    device {\n        tap #false\n    }\n}\n",
+            &xkb,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("input.device[0]"), "{err:#}");
     }
 }

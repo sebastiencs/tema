@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Removed in Milestone 2 when RuntimeConfig calls parse_config_file.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use {
@@ -125,6 +123,7 @@ pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
     Ok(config)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_animations_config_file(input: &str) -> anyhow::Result<AnimationsConfigFile> {
     let doc = parse_doc(input)?;
     parse_animations_doc(&doc)
