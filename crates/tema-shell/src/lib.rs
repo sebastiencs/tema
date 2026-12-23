@@ -8,6 +8,7 @@ pub mod greetd;
 pub mod ipc;
 pub mod mpris;
 pub mod pam;
+pub mod polkit;
 pub mod render;
 pub mod telemetry;
 pub mod ui;
