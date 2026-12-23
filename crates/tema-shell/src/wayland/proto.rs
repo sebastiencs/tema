@@ -1209,6 +1209,117 @@ pub mod zwp_linux_dmabuf_feedback_v1 {
     }
 }
 
+pub mod ext_session_lock_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_session_lock_manager_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const LOCK: u16 = 1;
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+
+    pub fn lock(manager_id: u32, lock_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(lock_id);
+        b.finish(manager_id, req::LOCK)
+    }
+}
+
+pub mod ext_session_lock_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_session_lock_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_LOCK_SURFACE: u16 = 1;
+        pub const UNLOCK_AND_DESTROY: u16 = 2;
+    }
+
+    pub mod evt {
+        pub const LOCKED: u16 = 0;
+        pub const FINISHED: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Locked,
+        Finished,
+    }
+
+    pub fn destroy(lock_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(lock_id, req::DESTROY)
+    }
+
+    pub fn get_lock_surface(
+        lock_id: u32,
+        lock_surface_id: u32,
+        surface_id: u32,
+        output_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(lock_surface_id).u32(surface_id).u32(output_id);
+        b.finish(lock_id, req::GET_LOCK_SURFACE)
+    }
+
+    pub fn unlock_and_destroy(lock_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(lock_id, req::UNLOCK_AND_DESTROY)
+    }
+
+    pub fn decode(opcode: u16, _payload: &[u8]) -> Result<Option<Event>, WireError> {
+        match opcode {
+            evt::LOCKED => Ok(Some(Event::Locked)),
+            evt::FINISHED => Ok(Some(Event::Finished)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_session_lock_surface_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_session_lock_surface_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const ACK_CONFIGURE: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const CONFIGURE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Configure { serial: u32, width: u32, height: u32 },
+    }
+
+    pub fn destroy(lock_surface_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(lock_surface_id, req::DESTROY)
+    }
+
+    pub fn ack_configure(lock_surface_id: u32, serial: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial);
+        b.finish(lock_surface_id, req::ACK_CONFIGURE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CONFIGURE => {
+                Ok(Some(Event::Configure { serial: r.u32()?, width: r.u32()?, height: r.u32()? }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,5 +1533,73 @@ mod tests {
                 flags: zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING
             })
         ));
+    }
+
+    #[test]
+    fn proto_encodes_ext_session_lock_requests() {
+        let destroy_mgr = ext_session_lock_manager_v1::destroy(30);
+        let word1 = u32::from_ne_bytes(destroy_mgr.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_manager_v1::req::DESTROY);
+        assert_eq!(destroy_mgr.bytes.len(), 8);
+
+        let lock_msg = ext_session_lock_manager_v1::lock(30, 31);
+        assert_eq!(u32::from_ne_bytes(lock_msg.bytes[0..4].try_into().unwrap()), 30);
+        let word1 = u32::from_ne_bytes(lock_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_manager_v1::req::LOCK);
+        let mut r = MsgReader::new(&lock_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 31);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_lock = ext_session_lock_v1::destroy(31);
+        let word1 = u32::from_ne_bytes(destroy_lock.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_v1::req::DESTROY);
+
+        let gls = ext_session_lock_v1::get_lock_surface(31, 32, 33, 34);
+        assert_eq!(u32::from_ne_bytes(gls.bytes[0..4].try_into().unwrap()), 31);
+        let word1 = u32::from_ne_bytes(gls.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_v1::req::GET_LOCK_SURFACE);
+        let mut r = MsgReader::new(&gls.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 32);
+        assert_eq!(r.u32().unwrap(), 33);
+        assert_eq!(r.u32().unwrap(), 34);
+        assert_eq!(r.remaining(), 0);
+
+        let unlock = ext_session_lock_v1::unlock_and_destroy(31);
+        let word1 = u32::from_ne_bytes(unlock.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_v1::req::UNLOCK_AND_DESTROY);
+
+        assert_eq!(
+            ext_session_lock_v1::decode(0, &[]).unwrap(),
+            Some(ext_session_lock_v1::Event::Locked)
+        );
+        assert_eq!(
+            ext_session_lock_v1::decode(1, &[]).unwrap(),
+            Some(ext_session_lock_v1::Event::Finished)
+        );
+        assert_eq!(ext_session_lock_v1::decode(99, &[]).unwrap(), None);
+
+        let ack = ext_session_lock_surface_v1::ack_configure(32, 777);
+        let word1 = u32::from_ne_bytes(ack.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_surface_v1::req::ACK_CONFIGURE);
+        let mut r = MsgReader::new(&ack.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 777);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_ls = ext_session_lock_surface_v1::destroy(32);
+        let word1 = u32::from_ne_bytes(destroy_ls.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_session_lock_surface_v1::req::DESTROY);
+
+        let mut cfg = MsgBuilder::new();
+        cfg.u32(888).u32(1920).u32(1080);
+        let cfg_msg = cfg.finish(32, ext_session_lock_surface_v1::evt::CONFIGURE);
+        assert_eq!(
+            ext_session_lock_surface_v1::decode(0, &cfg_msg.bytes[8..]).unwrap(),
+            Some(ext_session_lock_surface_v1::Event::Configure {
+                serial: 888,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(ext_session_lock_surface_v1::decode(99, &[]).unwrap(), None);
     }
 }
