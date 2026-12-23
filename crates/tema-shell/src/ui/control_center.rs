@@ -553,6 +553,32 @@ fn build_header(theme: &ThemeConfig, dbus: &DbusSnapshot, s: f32) -> UiNode {
     }
 }
 
+fn build_tile_icon_box(
+    icon: &str,
+    theme: &ThemeConfig,
+    size_px: f32,
+    color: Rgba,
+    s: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(22.0 * s),
+                height: Dimension::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(icon, theme, size_px, false, color)]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_split_bento_tile(
     theme: &ThemeConfig,
@@ -626,7 +652,7 @@ fn build_split_bento_tile(
                 bottom: LengthPercentage::ZERO,
             },
             gap: Size {
-                width: LengthPercentage::length(9.0 * s),
+                width: LengthPercentage::length(10.0 * s),
                 height: LengthPercentage::ZERO,
             },
             ..Default::default()
@@ -634,7 +660,7 @@ fn build_split_bento_tile(
         background: UiBackground::None,
         hit_id: toggle_hit,
         content: UiContent::Container(vec![
-            text_node(icon, theme, 16.0 * s, false, icon_color),
+            build_tile_icon_box(icon, theme, 16.0 * s, icon_color, s),
             labels,
         ]),
     };
@@ -784,7 +810,7 @@ fn build_full_bento_tile(
             },
             border: uniform_padding(border_w),
             gap: Size {
-                width: LengthPercentage::length(9.0 * s),
+                width: LengthPercentage::length(10.0 * s),
                 height: LengthPercentage::ZERO,
             },
             ..Default::default()
@@ -792,7 +818,7 @@ fn build_full_bento_tile(
         background: UiBackground::RoundedRect(rounded_style(fill, 12.0 * s, border_w, border)),
         hit_id: Some(hit_id),
         content: UiContent::Container(vec![
-            text_node(icon, theme, 16.0 * s, false, icon_color),
+            build_tile_icon_box(icon, theme, 16.0 * s, icon_color, s),
             labels,
         ]),
     }

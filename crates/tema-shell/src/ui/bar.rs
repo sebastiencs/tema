@@ -1065,14 +1065,14 @@ fn format_stats_text(
 ) -> String {
     let mut parts = Vec::with_capacity(4);
     if show_cpu {
-        parts.push(format!("\u{f4bc} {:>2.0}%", stats.cpu_pct));
+        parts.push(format!("\u{f4bc}  {:>2.0}%", stats.cpu_pct));
     }
     if show_memory {
-        parts.push(format!("\u{efc5} {:>2.0}%", stats.ram_pct));
+        parts.push(format!("\u{efc5}  {:>2.0}%", stats.ram_pct));
     }
     if show_temp {
         if let Some(t) = stats.temp_c {
-            parts.push(format!("\u{f2c9} {:>2.0}°C", t));
+            parts.push(format!("\u{f2c9}  {:>2.0}°C", t));
         }
     }
     if show_net {
@@ -1119,9 +1119,9 @@ fn module_text_spec(
             false,
         )),
         BarModule::Audio { .. } => Some(match audio.default_sink() {
-            Some(sink) if sink.muted => ("\u{f0581} Muted".to_string(), config.theme.muted, false),
-            Some(sink) => (format!("\u{f028} {}%", sink.volume_pct), config.theme.text, false),
-            None => ("\u{f0581} --%".to_string(), config.theme.muted, false),
+            Some(sink) if sink.muted => ("\u{f0581}  Muted".to_string(), config.theme.muted, false),
+            Some(sink) => (format!("\u{f028}  {}%", sink.volume_pct), config.theme.text, false),
+            None => ("\u{f0581}  --%".to_string(), config.theme.muted, false),
         }),
         BarModule::Battery { warn_below } => {
             if !dbus.battery.is_present {
@@ -1315,7 +1315,7 @@ mod tests {
                 &AudioState::default(),
                 &dbus,
             ),
-            Some(("\u{f0581} --%".to_string(), config.theme.muted, false))
+            Some(("\u{f0581}  --%".to_string(), config.theme.muted, false))
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         // Default config (Tray and idle Media hidden): 5 (Workspaces) + 1 (Title)
@@ -1363,7 +1363,7 @@ mod tests {
                 &unmuted_state,
                 &dbus,
             ),
-            Some(("\u{f028} 68%".to_string(), config.theme.text, false))
+            Some(("\u{f028}  68%".to_string(), config.theme.text, false))
         );
         bar.set_audio_state(unmuted_state.clone());
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -1371,13 +1371,13 @@ mod tests {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
                 let expected =
-                    text.shape_line("\u{f028} 68%", &config.theme.font, 12.0, false, None);
+                    text.shape_line("\u{f028}  68%", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
         }
 
-        // Muted sink formats as "󰖁 Muted" in muted color.
+        // Muted sink formats as "󰖁  Muted" in muted color.
         let mut muted_state = unmuted_state;
         muted_state.sinks[0].muted = true;
         assert_eq!(
@@ -1390,7 +1390,7 @@ mod tests {
                 &muted_state,
                 &dbus,
             ),
-            Some(("\u{f0581} Muted".to_string(), config.theme.muted, false))
+            Some(("\u{f0581}  Muted".to_string(), config.theme.muted, false))
         );
         bar.set_audio_state(muted_state);
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -1398,7 +1398,7 @@ mod tests {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.muted);
                 let expected =
-                    text.shape_line("\u{f0581} Muted", &config.theme.font, 12.0, false, None);
+                    text.shape_line("\u{f0581}  Muted", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
             other => panic!("expected Text op, got {other:?}"),
@@ -1645,15 +1645,15 @@ mod tests {
 
         assert_eq!(
             format_stats_text(&snap, true, true, true, true),
-            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C  ↓1.5K/s ↑512B/s"
+            "\u{f4bc}  14%  \u{efc5}  32%  \u{f2c9}  47°C  ↓1.5K/s ↑512B/s"
         );
-        assert_eq!(format_stats_text(&snap, true, false, false, false), "\u{f4bc} 14%");
+        assert_eq!(format_stats_text(&snap, true, false, false, false), "\u{f4bc}  14%");
         assert_eq!(format_stats_text(&snap, false, false, false, false), "Stats");
 
         let no_temp = TelemetrySnapshot { temp_c: None, ..snap.clone() };
         assert_eq!(
             format_stats_text(&no_temp, true, true, true, true),
-            "\u{f4bc} 14%  \u{efc5} 32%  ↓1.5K/s ↑512B/s"
+            "\u{f4bc}  14%  \u{efc5}  32%  ↓1.5K/s ↑512B/s"
         );
         assert_eq!(format_stats_text(&no_temp, false, false, true, false), "Stats");
 
@@ -1667,7 +1667,7 @@ mod tests {
         };
         assert_eq!(
             format_stats_text(&single_digit, true, true, true, true),
-            "\u{f4bc}  4%  \u{efc5}  7%  \u{f2c9}  9°C  ↓  0B/s ↑ 10M/s"
+            "\u{f4bc}   4%  \u{efc5}   7%  \u{f2c9}   9°C  ↓  0B/s ↑ 10M/s"
         );
 
         let config = ShellConfig::default();
@@ -1699,7 +1699,7 @@ mod tests {
         assert_eq!(bar.stats_pill_center_x(), Some(stats_rect.x + stats_rect.width * 0.5));
 
         let expected = text.shape_line(
-            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C",
+            "\u{f4bc}  14%  \u{efc5}  32%  \u{f2c9}  47°C",
             &config.theme.font,
             12.0,
             false,
