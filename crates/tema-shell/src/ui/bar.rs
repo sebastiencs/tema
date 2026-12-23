@@ -10,8 +10,11 @@ use taffy::{
 
 use crate::{
     audio::AudioState,
+    battery::{format_battery_label, BatteryStatus},
     config::{BarConfig, BarModule, Rgba, ShellConfig},
+    dbus::DbusSnapshot,
     ipc::TemaState,
+    mpris::{format_media_label, PlaybackStatus},
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     telemetry::{format_rate_bps, TelemetrySnapshot},
     ui::{
@@ -22,6 +25,7 @@ use crate::{
 
 const HOVER_DURATION: Duration = Duration::from_millis(120);
 const MAX_TITLE_CHARS: usize = 42;
+const MAX_MEDIA_CHARS: usize = 36;
 const MAX_WORKSPACE_BADGES: u32 = 12;
 
 /// Semantic action associated with an interactive [`BarView`] hit target.
@@ -41,6 +45,8 @@ pub struct BarView {
     last_layout: LayoutOutput,
     audio: AudioState,
     audio_hit_steps: HashMap<HitId, u8>,
+    dbus: DbusSnapshot,
+    media_hit_ids: HashSet<HitId>,
 }
 
 impl Default for BarView {
@@ -60,12 +66,19 @@ impl BarView {
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
             audio_hit_steps: HashMap::new(),
+            dbus: DbusSnapshot::default(),
+            media_hit_ids: HashSet::new(),
         }
     }
 
     /// Update the live PipeWire [`AudioState`] snapshot rendered by [`BarModule::Audio`].
     pub fn set_audio_state(&mut self, state: AudioState) {
         self.audio = state;
+    }
+
+    /// Update the live D-Bus [`DbusSnapshot`] rendered by [`BarModule::Battery`] and [`BarModule::Media`].
+    pub fn set_dbus_snapshot(&mut self, snapshot: DbusSnapshot) {
+        self.dbus = snapshot;
     }
 
     /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
@@ -76,6 +89,11 @@ impl BarView {
     /// Return the currently hovered pill [`HitId`], if any.
     pub fn hovered(&self) -> Option<HitId> {
         self.hovered
+    }
+
+    /// Return `true` if `id` corresponds to a media pill from the most recent layout pass.
+    pub fn is_media_hit(&self, id: HitId) -> bool {
+        self.media_hit_ids.contains(&id)
     }
 
     /// Return the clamped scroll step (`1..=100`) if `id` corresponds to an audio pill.
@@ -142,6 +160,7 @@ impl BarView {
         text: &mut TextEngine,
     ) {
         self.audio_hit_steps.clear();
+        self.media_hit_ids.clear();
         self.hit_actions.clear();
         let mut next_hit_id = 1_u64;
         let mut active_ids = HashSet::new();
@@ -264,7 +283,7 @@ impl BarView {
     ) -> UiNode {
         let children = modules
             .iter()
-            .map(|module| {
+            .filter_map(|module| {
                 self.build_pill_node(
                     module,
                     config,
@@ -310,7 +329,7 @@ impl BarView {
         next_hit_id: &mut u64,
         active_ids: &mut HashSet<HitId>,
         audio_hit_steps: &mut HashMap<HitId, u8>,
-    ) -> UiNode {
+    ) -> Option<UiNode> {
         let pill_h = (phys_h - 8.0 * scale).max(1.0);
         let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
         let border_width = (1.0 * scale).max(1.0);
@@ -326,7 +345,7 @@ impl BarView {
                 next_hit_id,
                 active_ids,
             );
-            return UiNode {
+            return Some(UiNode {
                 style: Style {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
@@ -363,7 +382,47 @@ impl BarView {
                 }),
                 hit_id: None,
                 content: UiContent::Container(badges),
-            };
+            });
+        }
+
+        let (gap, inner_nodes) = match module {
+            BarModule::Pill { spacing, children } => (
+                (*spacing as f32) * scale,
+                children
+                    .iter()
+                    .filter_map(|child| {
+                        self.build_inner_module_node(
+                            child,
+                            config,
+                            output_name,
+                            tema,
+                            pill_h,
+                            scale,
+                            next_hit_id,
+                            active_ids,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            other => (
+                0.0,
+                self.build_inner_module_node(
+                    other,
+                    config,
+                    output_name,
+                    tema,
+                    pill_h,
+                    scale,
+                    next_hit_id,
+                    active_ids,
+                )
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ),
+        };
+
+        if inner_nodes.is_empty() {
+            return None;
         }
 
         let hit_id = HitId(*next_hit_id);
@@ -371,6 +430,9 @@ impl BarView {
         active_ids.insert(hit_id);
         if let Some(step) = find_audio_step(module) {
             audio_hit_steps.insert(hit_id, step);
+        }
+        if contains_media(module) {
+            self.media_hit_ids.insert(hit_id);
         }
 
         if contains_stats(module) {
@@ -388,41 +450,7 @@ impl BarView {
         let border_color = lerp_rgba(config.theme.accent, config.theme.highlight, hover_t);
         let pad_x = 12.0 * scale;
 
-        let (gap, inner_nodes) = match module {
-            BarModule::Pill { spacing, children } => (
-                (*spacing as f32) * scale,
-                children
-                    .iter()
-                    .map(|child| {
-                        self.build_inner_module_node(
-                            child,
-                            config,
-                            output_name,
-                            tema,
-                            pill_h,
-                            scale,
-                            next_hit_id,
-                            active_ids,
-                        )
-                    })
-                    .collect(),
-            ),
-            other => (
-                0.0,
-                vec![self.build_inner_module_node(
-                    other,
-                    config,
-                    output_name,
-                    tema,
-                    pill_h,
-                    scale,
-                    next_hit_id,
-                    active_ids,
-                )],
-            ),
-        };
-
-        UiNode {
+        Some(UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -459,7 +487,7 @@ impl BarView {
             }),
             hit_id: Some(hit_id),
             content: UiContent::Container(inner_nodes),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -595,40 +623,44 @@ impl BarView {
         scale: f32,
         next_hit_id: &mut u64,
         active_ids: &mut HashSet<HitId>,
-    ) -> UiNode {
+    ) -> Option<UiNode> {
         match module {
-            BarModule::Pill { spacing, children } => UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    gap: Size {
-                        width: LengthPercentage::length((*spacing as f32) * scale),
-                        height: LengthPercentage::ZERO,
+            BarModule::Pill { spacing, children } => {
+                let inner: Vec<UiNode> = children
+                    .iter()
+                    .filter_map(|child| {
+                        self.build_inner_module_node(
+                            child,
+                            config,
+                            output_name,
+                            tema,
+                            pill_h,
+                            scale,
+                            next_hit_id,
+                            active_ids,
+                        )
+                    })
+                    .collect();
+                if inner.is_empty() {
+                    return None;
+                }
+                Some(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        gap: Size {
+                            width: LengthPercentage::length((*spacing as f32) * scale),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(
-                    children
-                        .iter()
-                        .map(|child| {
-                            self.build_inner_module_node(
-                                child,
-                                config,
-                                output_name,
-                                tema,
-                                pill_h,
-                                scale,
-                                next_hit_id,
-                                active_ids,
-                            )
-                        })
-                        .collect(),
-                ),
-            },
-            BarModule::Workspaces { count, .. } => UiNode {
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(inner),
+                })
+            }
+            BarModule::Workspaces { count, .. } => Some(UiNode {
                 style: Style {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
@@ -651,11 +683,11 @@ impl BarView {
                     next_hit_id,
                     active_ids,
                 )),
-            },
+            }),
             other => {
                 let (label, color, bold) =
-                    module_text_spec(other, config, tema, &self.stats, &self.audio);
-                UiNode {
+                    module_text_spec(other, config, tema, &self.stats, &self.audio, &self.dbus)?;
+                Some(UiNode {
                     style: Style::default(),
                     background: UiBackground::None,
                     hit_id: None,
@@ -666,7 +698,7 @@ impl BarView {
                         bold,
                         color,
                     }),
-                }
+                })
             }
         }
     }
@@ -715,6 +747,14 @@ fn contains_stats(module: &BarModule) -> bool {
     }
 }
 
+fn contains_media(module: &BarModule) -> bool {
+    match module {
+        BarModule::Media => true,
+        BarModule::Pill { children, .. } => children.iter().any(contains_media),
+        _ => false,
+    }
+}
+
 fn format_stats_text(
     stats: &TelemetrySnapshot,
     show_cpu: bool,
@@ -750,31 +790,53 @@ fn module_text_spec(
     tema: &TemaState,
     stats: &TelemetrySnapshot,
     audio: &AudioState,
-) -> (String, Rgba, bool) {
+    dbus: &DbusSnapshot,
+) -> Option<(String, Rgba, bool)> {
     match module {
-        BarModule::Tray => ("Tray".to_string(), config.theme.text, false),
+        BarModule::Tray => Some(("Tray".to_string(), config.theme.text, false)),
         BarModule::Title => {
             let (title, color) = title_text_and_color(config, tema);
-            (title, color, false)
+            Some((title, color, false))
         }
-        BarModule::Media => ("Media".to_string(), config.theme.text, false),
-        BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => (
+        BarModule::Media => {
+            let label = format_media_label(&dbus.media, MAX_MEDIA_CHARS);
+            let has_track = dbus.media.player_name.is_some() && !dbus.media.title.is_empty();
+            let color = if has_track
+                && matches!(dbus.media.status, PlaybackStatus::Playing | PlaybackStatus::Paused)
+            {
+                config.theme.text
+            } else {
+                config.theme.muted
+            };
+            Some((label, color, false))
+        }
+        BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => Some((
             format_stats_text(stats, *show_cpu, *show_memory, *show_temp, *show_net),
             config.theme.text,
             false,
-        ),
-        BarModule::Audio { .. } => match audio.default_sink() {
+        )),
+        BarModule::Audio { .. } => Some(match audio.default_sink() {
             Some(sink) if sink.muted => ("Muted".to_string(), config.theme.muted, false),
             Some(sink) => (format!("{}%", sink.volume_pct), config.theme.text, false),
             None => ("--%".to_string(), config.theme.muted, false),
-        },
-        BarModule::Battery { .. } => ("Battery".to_string(), config.theme.text, false),
-        BarModule::Clock { format } => {
-            (crate::clock::format_local_time(format), config.theme.text, true)
+        }),
+        BarModule::Battery { warn_below } => {
+            let label = format_battery_label(&dbus.battery)?;
+            let color = if dbus.battery.percentage <= *warn_below as f64
+                && dbus.battery.status == BatteryStatus::Discharging
+            {
+                config.theme.danger
+            } else {
+                config.theme.text
+            };
+            Some((label, color, false))
         }
-        BarModule::ControlCenter => ("Control".to_string(), config.theme.text, false),
+        BarModule::Clock { format } => {
+            Some((crate::clock::format_local_time(format), config.theme.text, true))
+        }
+        BarModule::ControlCenter => Some(("Control".to_string(), config.theme.text, false)),
         BarModule::Workspaces { .. } | BarModule::Pill { .. } => {
-            (String::new(), config.theme.text, false)
+            Some((String::new(), config.theme.text, false))
         }
     }
 }
@@ -911,6 +973,7 @@ mod tests {
         let bar_cfg = config.bar_for_output(Some("eDP-1"));
         let tema = TemaState::default();
         let stats = TelemetrySnapshot::default();
+        let dbus = DbusSnapshot::default();
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
@@ -922,8 +985,9 @@ mod tests {
                 &tema,
                 &stats,
                 &AudioState::default(),
+                &dbus,
             ),
-            ("--%".to_string(), config.theme.muted, false)
+            Some(("--%".to_string(), config.theme.muted, false))
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         // Default config: 1 (Tray) + 5 (Workspaces) + 1 (Title) + 1 (Media)
@@ -962,8 +1026,15 @@ mod tests {
             sources: Vec::new(),
         };
         assert_eq!(
-            module_text_spec(&BarModule::Audio { step: 3 }, &config, &tema, &stats, &unmuted_state,),
-            ("68%".to_string(), config.theme.text, false)
+            module_text_spec(
+                &BarModule::Audio { step: 3 },
+                &config,
+                &tema,
+                &stats,
+                &unmuted_state,
+                &dbus,
+            ),
+            Some(("68%".to_string(), config.theme.text, false))
         );
         bar.set_audio_state(unmuted_state.clone());
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -980,8 +1051,15 @@ mod tests {
         let mut muted_state = unmuted_state;
         muted_state.sinks[0].muted = true;
         assert_eq!(
-            module_text_spec(&BarModule::Audio { step: 3 }, &config, &tema, &stats, &muted_state),
-            ("Muted".to_string(), config.theme.muted, false)
+            module_text_spec(
+                &BarModule::Audio { step: 3 },
+                &config,
+                &tema,
+                &stats,
+                &muted_state,
+                &dbus,
+            ),
+            Some(("Muted".to_string(), config.theme.muted, false))
         );
         bar.set_audio_state(muted_state);
         bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -1235,5 +1313,199 @@ mod tests {
             DrawOp::Text { shaped, .. } => assert_eq!(shaped.width, expected.width),
             other => panic!("expected Text op, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bar_view_hides_absent_battery_and_highlights_low_battery() {
+        use crate::battery::BatteryState;
+
+        let config = ShellConfig::default();
+        let default_bar_cfg = config.bar_for_output(Some("eDP-1"));
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // Default config keeps Pill(Audio, Battery) intact when no battery is present.
+        bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 12);
+
+        // Standalone Battery and Pill([Battery]) are omitted completely when !is_present.
+        let mut battery_only_cfg = default_bar_cfg.clone();
+        battery_only_cfg.left.clear();
+        battery_only_cfg.center.clear();
+        battery_only_cfg.right = vec![
+            BarModule::Battery { warn_below: 20 },
+            BarModule::Pill {
+                spacing: 8,
+                children: vec![BarModule::Battery { warn_below: 20 }],
+            },
+        ];
+        bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert!(bar.last_layout().hit_rects.is_empty());
+        assert!(bar.last_layout().draw_ops.is_empty());
+
+        // Present and charging -> "<pct>%+" in primary text color, even below warn_below.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            battery: BatteryState {
+                is_present: true,
+                percentage: 15.0,
+                status: BatteryStatus::Charging,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        battery_only_cfg.right = vec![BarModule::Battery { warn_below: 20 }];
+        bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected = text.shape_line("15%+", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Discharging above warn_below -> "<pct>%" in primary text color.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            battery: BatteryState {
+                is_present: true,
+                percentage: 21.0,
+                status: BatteryStatus::Discharging,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected = text.shape_line("21%", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Discharging at or below warn_below -> "<pct>%" in theme.danger.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            battery: BatteryState {
+                is_present: true,
+                percentage: 20.0,
+                status: BatteryStatus::Discharging,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.danger);
+                let expected = text.shape_line("20%", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bar_view_renders_mpris_media_title() {
+        use crate::mpris::MediaState;
+
+        let config = ShellConfig::default();
+        let default_bar_cfg = config.bar_for_output(Some("eDP-1"));
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // In ShellConfig::default(), Media is at hit_rects[7] (1 Tray + 5 Workspaces + 1 Title).
+        bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let default_media_id = bar.last_layout().hit_rects[7].id;
+        assert!(bar.is_media_hit(default_media_id));
+        assert!(!bar.is_media_hit(bar.last_layout().hit_rects[0].id));
+
+        // Standalone Media bar verifies "No Media" (muted) and active Playing/Paused (text).
+        let mut media_only_cfg = default_bar_cfg.clone();
+        media_only_cfg.left.clear();
+        media_only_cfg.center = vec![BarModule::Media];
+        media_only_cfg.right.clear();
+
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let media_hit = bar.last_layout().hit_rects[0].id;
+        assert!(bar.is_media_hit(media_hit));
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.muted);
+                let expected = text.shape_line("No Media", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Playing track renders "artist — title" in theme.text.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            media: MediaState {
+                player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
+                title: "Nightcall".into(),
+                artist: "Kavinsky".into(),
+                art_url: None,
+                status: PlaybackStatus::Playing,
+            },
+            ..Default::default()
+        });
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected =
+                    text.shape_line("Kavinsky — Nightcall", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Paused long track truncates to 36 chars in theme.text.
+        let long_media = MediaState {
+            player_name: Some("org.mpris.MediaPlayer2.spotify".into()),
+            title: "A Very Long Song Title That Exceeds Thirty Six Characters".into(),
+            artist: "The Band".into(),
+            art_url: None,
+            status: PlaybackStatus::Paused,
+        };
+        let expected_label = format_media_label(&long_media, 36);
+        assert_eq!(expected_label.chars().count(), 36);
+        bar.set_dbus_snapshot(DbusSnapshot { media: long_media, ..Default::default() });
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected =
+                    text.shape_line(&expected_label, &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Stopped track renders in theme.muted.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            media: MediaState {
+                player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
+                title: "Nightcall".into(),
+                artist: String::new(),
+                art_url: None,
+                status: PlaybackStatus::Stopped,
+            },
+            ..Default::default()
+        });
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, .. } => assert_eq!(*color, config.theme.muted),
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Rebuilding without Media clears media_hit_ids.
+        media_only_cfg.center.clear();
+        media_only_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert!(!bar.is_media_hit(media_hit));
     }
 }
