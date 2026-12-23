@@ -1,1 +1,280 @@
+use std::{
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::PermissionsExt,
+        io::{AsRawFd, RawFd},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use serde::{Deserialize, Serialize};
+
+const MAX_REQUEST_LINE_BYTES: u64 = 4096;
+const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(200);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "kebab-case")]
+pub enum CtlRequest {
+    Reload,
+    ToggleControlCenter,
+    ToggleDnd,
+    ToggleStats,
+    Quit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CtlReply {
+    Ok,
+    Error { message: String },
+}
+
+pub fn default_ctl_socket_path() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("tema-shell.sock"),
+        _ => PathBuf::from("/tmp/tema-shell.sock"),
+    }
+}
+
+pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
+    match arg {
+        "reload" => Ok(CtlRequest::Reload),
+        "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
+        "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
+        "toggle-stats" => Ok(CtlRequest::ToggleStats),
+        "quit" => Ok(CtlRequest::Quit),
+        _ => Err(format!(
+            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, quit)"
+        )),
+    }
+}
+
+#[derive(Debug)]
+pub struct CtlServer {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl CtlServer {
+    pub fn bind(path: PathBuf) -> std::io::Result<Self> {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, path })
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.listener.as_raw_fd()
+    }
+
+    pub fn drain_requests(&mut self) -> Vec<CtlRequest> {
+        let mut requests = Vec::new();
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _addr)) => {
+                    if let Some(req) = handle_client(stream) {
+                        requests.push(req);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    log::warn!("ctl accept failed: {err}");
+                    break;
+                }
+            }
+        }
+        requests
+    }
+}
+
+impl Drop for CtlServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn handle_client(mut stream: UnixStream) -> Option<CtlRequest> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+    let mut line = String::new();
+    let mut reader = BufReader::new((&stream).take(MAX_REQUEST_LINE_BYTES));
+    let result = match reader.read_line(&mut line) {
+        Ok(0) => Err("empty request".to_string()),
+        Ok(n) if n as u64 >= MAX_REQUEST_LINE_BYTES && !line.ends_with('\n') => {
+            Err("request line exceeds 4096 bytes".to_string())
+        }
+        Ok(_) if !line.ends_with('\n') => Err("request must be newline-terminated".to_string()),
+        Ok(_) => serde_json::from_str::<CtlRequest>(line.trim())
+            .map_err(|err| format!("invalid control request: {err}")),
+        Err(err) => Err(format!("failed to read request: {err}")),
+    };
+
+    let (reply, parsed) = match result {
+        Ok(req) => (CtlReply::Ok, Some(req)),
+        Err(message) => (CtlReply::Error { message }, None),
+    };
+
+    if let Ok(mut json) = serde_json::to_string(&reply) {
+        json.push('\n');
+        let _ = stream.write_all(json.as_bytes());
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+
+    parsed
+}
+
+pub fn send_ctl_request(path: &Path, req: &CtlRequest) -> Result<CtlReply, String> {
+    let mut stream = UnixStream::connect(path)
+        .map_err(|err| format!("failed to connect to {}: {err}", path.display()))?;
+    stream
+        .set_read_timeout(Some(CLIENT_IO_TIMEOUT))
+        .map_err(|err| format!("failed to set read timeout: {err}"))?;
+    stream
+        .set_write_timeout(Some(CLIENT_IO_TIMEOUT))
+        .map_err(|err| format!("failed to set write timeout: {err}"))?;
+
+    let mut payload =
+        serde_json::to_string(req).map_err(|err| format!("failed to serialize request: {err}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|err| format!("failed to write request: {err}"))?;
+    stream
+        .flush()
+        .map_err(|err| format!("failed to flush request: {err}"))?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(&stream);
+    reader
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read reply: {err}"))?;
+    if line.trim().is_empty() {
+        return Err("empty reply from server".to_string());
+    }
+
+    serde_json::from_str::<CtlReply>(line.trim())
+        .map_err(|err| format!("invalid server reply: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("tema-shell-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn drain_one_with_poll(server: &mut CtlServer) -> Vec<CtlRequest> {
+        let mut reqs = Vec::new();
+        for _ in 0..20 {
+            reqs.extend(server.drain_requests());
+            if !reqs.is_empty() {
+                return reqs;
+            }
+            // SAFETY: server.as_raw_fd() remains open for the duration of this call.
+            let borrowed = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        reqs
+    }
+
+    #[test]
+    fn ctl_server_and_client_round_trip_commands_and_reject_invalid_json() {
+        let dir = unique_temp_dir("ctl");
+        let sock_path = dir.join("tema-shell.sock");
+
+        let mut server = CtlServer::bind(sock_path.clone()).expect("bind ctl server");
+        let mode = std::fs::metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let commands = [
+            CtlRequest::Reload,
+            CtlRequest::ToggleControlCenter,
+            CtlRequest::ToggleDnd,
+            CtlRequest::ToggleStats,
+            CtlRequest::Quit,
+        ];
+
+        for expected in commands {
+            let client_path = sock_path.clone();
+            let req_to_send = expected.clone();
+            let handle = std::thread::spawn(move || send_ctl_request(&client_path, &req_to_send));
+
+            let received = drain_one_with_poll(&mut server);
+            assert_eq!(received, vec![expected]);
+
+            let reply = handle.join().expect("client thread").expect("client reply");
+            assert_eq!(reply, CtlReply::Ok);
+        }
+
+        // Invalid JSON should return CtlReply::Error and yield no CtlRequest.
+        let client_path = sock_path.clone();
+        let invalid_handle = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&client_path).expect("connect raw");
+            stream
+                .write_all(b"{\"command\":\"not-a-command\"}\n")
+                .expect("write invalid json");
+            stream.flush().expect("flush");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read error reply");
+            serde_json::from_str::<CtlReply>(line.trim()).expect("parse reply")
+        });
+
+        // Wait until listener becomes readable, then drain.
+        {
+            let borrowed = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(500u16));
+        }
+        let received = server.drain_requests();
+        assert!(received.is_empty());
+
+        let reply = invalid_handle.join().expect("invalid client thread");
+        assert!(matches!(reply, CtlReply::Error { .. }));
+
+        drop(server);
+        assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctl_cli_parser_maps_all_subcommands_and_rejects_unknown() {
+        assert_eq!(parse_ctl_cli_arg("reload"), Ok(CtlRequest::Reload));
+        assert_eq!(parse_ctl_cli_arg("toggle-control-center"), Ok(CtlRequest::ToggleControlCenter));
+        assert_eq!(parse_ctl_cli_arg("toggle-dnd"), Ok(CtlRequest::ToggleDnd));
+        assert_eq!(parse_ctl_cli_arg("toggle-stats"), Ok(CtlRequest::ToggleStats));
+        assert_eq!(parse_ctl_cli_arg("quit"), Ok(CtlRequest::Quit));
+        assert!(parse_ctl_cli_arg("unknown").is_err());
+        assert!(parse_ctl_cli_arg("").is_err());
+    }
+}
