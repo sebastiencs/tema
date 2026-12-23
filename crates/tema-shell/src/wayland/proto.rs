@@ -1,0 +1,1083 @@
+use std::{
+    collections::VecDeque,
+    os::fd::{AsFd, OwnedFd},
+};
+
+use super::wire::{EncodedMessage, MsgBuilder, MsgReader, WireError};
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Anchor: u32 {
+        const TOP = 1;
+        const BOTTOM = 2;
+        const LEFT = 4;
+        const RIGHT = 8;
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct SeatCapabilities: u32 {
+        const POINTER = 1;
+        const KEYBOARD = 2;
+        const TOUCH = 4;
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct OutputModeFlags: u32 {
+        const CURRENT = 0x1;
+        const PREFERRED = 0x2;
+    }
+}
+
+pub mod wl_display {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_display";
+
+    pub mod req {
+        pub const SYNC: u16 = 0;
+        pub const GET_REGISTRY: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const ERROR: u16 = 0;
+        pub const DELETE_ID: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event<'a> {
+        Error { object_id: u32, code: u32, message: &'a str },
+        DeleteId { id: u32 },
+    }
+
+    pub fn sync(display_id: u32, callback_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(callback_id);
+        b.finish(display_id, req::SYNC)
+    }
+
+    pub fn get_registry(display_id: u32, registry_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(registry_id);
+        b.finish(display_id, req::GET_REGISTRY)
+    }
+
+    pub fn decode<'a>(opcode: u16, payload: &'a [u8]) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::ERROR => {
+                Ok(Some(Event::Error { object_id: r.u32()?, code: r.u32()?, message: r.str()? }))
+            }
+            evt::DELETE_ID => Ok(Some(Event::DeleteId { id: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_registry {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_registry";
+
+    pub mod req {
+        pub const BIND: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const GLOBAL: u16 = 0;
+        pub const GLOBAL_REMOVE: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event<'a> {
+        Global { name: u32, interface: &'a str, version: u32 },
+        GlobalRemove { name: u32 },
+    }
+
+    /// Untyped `new_id` wire encoding: `name: u32`, `interface: &str`, `version: u32`, `new_id: u32`.
+    pub fn bind(
+        registry_id: u32,
+        name: u32,
+        interface: &str,
+        version: u32,
+        new_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(name).str(interface).u32(version).u32(new_id);
+        b.finish(registry_id, req::BIND)
+    }
+
+    pub fn decode<'a>(opcode: u16, payload: &'a [u8]) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::GLOBAL => {
+                Ok(Some(Event::Global { name: r.u32()?, interface: r.str()?, version: r.u32()? }))
+            }
+            evt::GLOBAL_REMOVE => Ok(Some(Event::GlobalRemove { name: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_callback {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_callback";
+
+    pub mod evt {
+        pub const DONE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Done { callback_data: u32 },
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::DONE => Ok(Some(Event::Done { callback_data: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_compositor {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_compositor";
+
+    pub mod req {
+        pub const CREATE_SURFACE: u16 = 0;
+        pub const CREATE_REGION: u16 = 1;
+    }
+
+    pub fn create_surface(compositor_id: u32, surface_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(surface_id);
+        b.finish(compositor_id, req::CREATE_SURFACE)
+    }
+
+    pub fn create_region(compositor_id: u32, region_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(region_id);
+        b.finish(compositor_id, req::CREATE_REGION)
+    }
+}
+
+pub mod wl_surface {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_surface";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const ATTACH: u16 = 1;
+        pub const DAMAGE: u16 = 2;
+        pub const FRAME: u16 = 3;
+        pub const SET_OPAQUE_REGION: u16 = 4;
+        pub const SET_INPUT_REGION: u16 = 5;
+        pub const COMMIT: u16 = 6;
+        pub const SET_BUFFER_SCALE: u16 = 8;
+        pub const DAMAGE_BUFFER: u16 = 9;
+    }
+
+    pub mod evt {
+        pub const ENTER: u16 = 0;
+        pub const LEAVE: u16 = 1;
+        pub const PREFERRED_BUFFER_SCALE: u16 = 2;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Enter { output_id: u32 },
+        Leave { output_id: u32 },
+        PreferredBufferScale { factor: i32 },
+    }
+
+    pub fn destroy(surface_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(surface_id, req::DESTROY)
+    }
+
+    pub fn attach(surface_id: u32, buffer_id: Option<u32>, x: i32, y: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(buffer_id.unwrap_or(0)).i32(x).i32(y);
+        b.finish(surface_id, req::ATTACH)
+    }
+
+    pub fn damage(surface_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(surface_id, req::DAMAGE)
+    }
+
+    pub fn frame(surface_id: u32, callback_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(callback_id);
+        b.finish(surface_id, req::FRAME)
+    }
+
+    pub fn set_opaque_region(surface_id: u32, region_id: Option<u32>) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(region_id.unwrap_or(0));
+        b.finish(surface_id, req::SET_OPAQUE_REGION)
+    }
+
+    pub fn set_input_region(surface_id: u32, region_id: Option<u32>) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(region_id.unwrap_or(0));
+        b.finish(surface_id, req::SET_INPUT_REGION)
+    }
+
+    pub fn commit(surface_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(surface_id, req::COMMIT)
+    }
+
+    pub fn set_buffer_scale(surface_id: u32, scale: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(scale);
+        b.finish(surface_id, req::SET_BUFFER_SCALE)
+    }
+
+    pub fn damage_buffer(
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(surface_id, req::DAMAGE_BUFFER)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::ENTER => Ok(Some(Event::Enter { output_id: r.u32()? })),
+            evt::LEAVE => Ok(Some(Event::Leave { output_id: r.u32()? })),
+            evt::PREFERRED_BUFFER_SCALE => {
+                Ok(Some(Event::PreferredBufferScale { factor: r.i32()? }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_region {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_region";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const ADD: u16 = 1;
+        pub const SUBTRACT: u16 = 2;
+    }
+
+    pub fn destroy(region_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(region_id, req::DESTROY)
+    }
+
+    pub fn add(region_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(region_id, req::ADD)
+    }
+
+    pub fn subtract(region_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(region_id, req::SUBTRACT)
+    }
+}
+
+pub mod wl_shm {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_shm";
+    pub const FORMAT_ARGB8888: u32 = 0;
+    pub const FORMAT_XRGB8888: u32 = 1;
+
+    pub mod req {
+        pub const CREATE_POOL: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const FORMAT: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Format { format: u32 },
+    }
+
+    pub fn create_pool(
+        shm_id: u32,
+        pool_id: u32,
+        fd: &impl AsFd,
+        size: i32,
+    ) -> Result<EncodedMessage, WireError> {
+        let mut b = MsgBuilder::new();
+        b.u32(pool_id);
+        b.fd(fd)?;
+        b.i32(size);
+        Ok(b.finish(shm_id, req::CREATE_POOL))
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::FORMAT => Ok(Some(Event::Format { format: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_shm_pool {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_shm_pool";
+
+    pub mod req {
+        pub const CREATE_BUFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+        pub const RESIZE: u16 = 2;
+    }
+
+    pub fn create_buffer(
+        pool_id: u32,
+        buffer_id: u32,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(buffer_id)
+            .i32(offset)
+            .i32(width)
+            .i32(height)
+            .i32(stride)
+            .u32(format);
+        b.finish(pool_id, req::CREATE_BUFFER)
+    }
+
+    pub fn destroy(pool_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(pool_id, req::DESTROY)
+    }
+
+    pub fn resize(pool_id: u32, size: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(size);
+        b.finish(pool_id, req::RESIZE)
+    }
+}
+
+pub mod wl_buffer {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_buffer";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const RELEASE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Release,
+    }
+
+    pub fn destroy(buffer_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(buffer_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, _payload: &[u8]) -> Result<Option<Event>, WireError> {
+        match opcode {
+            evt::RELEASE => Ok(Some(Event::Release)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_output {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_output";
+
+    pub mod req {
+        pub const RELEASE: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const GEOMETRY: u16 = 0;
+        pub const MODE: u16 = 1;
+        pub const DONE: u16 = 2;
+        pub const SCALE: u16 = 3;
+        pub const NAME: u16 = 4;
+        pub const DESCRIPTION: u16 = 5;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event<'a> {
+        Geometry {
+            x: i32,
+            y: i32,
+            physical_width: i32,
+            physical_height: i32,
+            subpixel: i32,
+            make: &'a str,
+            model: &'a str,
+            transform: i32,
+        },
+        Mode {
+            flags: OutputModeFlags,
+            width: i32,
+            height: i32,
+            refresh: i32,
+        },
+        Done,
+        Scale {
+            factor: i32,
+        },
+        Name {
+            name: &'a str,
+        },
+        Description {
+            description: &'a str,
+        },
+    }
+
+    pub fn release(output_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(output_id, req::RELEASE)
+    }
+
+    pub fn decode<'a>(opcode: u16, payload: &'a [u8]) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::GEOMETRY => Ok(Some(Event::Geometry {
+                x: r.i32()?,
+                y: r.i32()?,
+                physical_width: r.i32()?,
+                physical_height: r.i32()?,
+                subpixel: r.i32()?,
+                make: r.str()?,
+                model: r.str()?,
+                transform: r.i32()?,
+            })),
+            evt::MODE => Ok(Some(Event::Mode {
+                flags: OutputModeFlags::from_bits_truncate(r.u32()?),
+                width: r.i32()?,
+                height: r.i32()?,
+                refresh: r.i32()?,
+            })),
+            evt::DONE => Ok(Some(Event::Done)),
+            evt::SCALE => Ok(Some(Event::Scale { factor: r.i32()? })),
+            evt::NAME => Ok(Some(Event::Name { name: r.str()? })),
+            evt::DESCRIPTION => Ok(Some(Event::Description { description: r.str()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_seat {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_seat";
+
+    pub mod req {
+        pub const GET_POINTER: u16 = 0;
+        pub const GET_KEYBOARD: u16 = 1;
+        pub const GET_TOUCH: u16 = 2;
+        pub const RELEASE: u16 = 3;
+    }
+
+    pub mod evt {
+        pub const CAPABILITIES: u16 = 0;
+        pub const NAME: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event<'a> {
+        Capabilities { capabilities: SeatCapabilities },
+        Name { name: &'a str },
+    }
+
+    pub fn get_pointer(seat_id: u32, pointer_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(pointer_id);
+        b.finish(seat_id, req::GET_POINTER)
+    }
+
+    pub fn get_keyboard(seat_id: u32, keyboard_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(keyboard_id);
+        b.finish(seat_id, req::GET_KEYBOARD)
+    }
+
+    pub fn release(seat_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(seat_id, req::RELEASE)
+    }
+
+    pub fn decode<'a>(opcode: u16, payload: &'a [u8]) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CAPABILITIES => Ok(Some(Event::Capabilities {
+                capabilities: SeatCapabilities::from_bits_truncate(r.u32()?),
+            })),
+            evt::NAME => Ok(Some(Event::Name { name: r.str()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_pointer {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_pointer";
+    pub const BUTTON_RELEASED: u32 = 0;
+    pub const BUTTON_PRESSED: u32 = 1;
+
+    pub mod req {
+        pub const SET_CURSOR: u16 = 0;
+        pub const RELEASE: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const ENTER: u16 = 0;
+        pub const LEAVE: u16 = 1;
+        pub const MOTION: u16 = 2;
+        pub const BUTTON: u16 = 3;
+        pub const AXIS: u16 = 4;
+        pub const FRAME: u16 = 5;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum Event {
+        Enter { serial: u32, surface_id: u32, surface_x: f64, surface_y: f64 },
+        Leave { serial: u32, surface_id: u32 },
+        Motion { time: u32, surface_x: f64, surface_y: f64 },
+        Button { serial: u32, time: u32, button: u32, state: u32 },
+        Axis { time: u32, axis: u32, value: f64 },
+        Frame,
+    }
+
+    pub fn set_cursor(
+        pointer_id: u32,
+        serial: u32,
+        surface_id: Option<u32>,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial)
+            .u32(surface_id.unwrap_or(0))
+            .i32(hotspot_x)
+            .i32(hotspot_y);
+        b.finish(pointer_id, req::SET_CURSOR)
+    }
+
+    pub fn release(pointer_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(pointer_id, req::RELEASE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::ENTER => Ok(Some(Event::Enter {
+                serial: r.u32()?,
+                surface_id: r.u32()?,
+                surface_x: r.fixed_f64()?,
+                surface_y: r.fixed_f64()?,
+            })),
+            evt::LEAVE => Ok(Some(Event::Leave { serial: r.u32()?, surface_id: r.u32()? })),
+            evt::MOTION => Ok(Some(Event::Motion {
+                time: r.u32()?,
+                surface_x: r.fixed_f64()?,
+                surface_y: r.fixed_f64()?,
+            })),
+            evt::BUTTON => Ok(Some(Event::Button {
+                serial: r.u32()?,
+                time: r.u32()?,
+                button: r.u32()?,
+                state: r.u32()?,
+            })),
+            evt::AXIS => {
+                Ok(Some(Event::Axis { time: r.u32()?, axis: r.u32()?, value: r.fixed_f64()? }))
+            }
+            evt::FRAME => Ok(Some(Event::Frame)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wl_keyboard {
+    use super::*;
+
+    pub const INTERFACE: &str = "wl_keyboard";
+    pub const KEYMAP_FORMAT_NO_KEYMAP: u32 = 0;
+    pub const KEYMAP_FORMAT_XKB_V1: u32 = 1;
+    pub const KEY_RELEASED: u32 = 0;
+    pub const KEY_PRESSED: u32 = 1;
+    pub const KEY_REPEATED: u32 = 2;
+
+    pub mod req {
+        pub const RELEASE: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const KEYMAP: u16 = 0;
+        pub const ENTER: u16 = 1;
+        pub const LEAVE: u16 = 2;
+        pub const KEY: u16 = 3;
+        pub const MODIFIERS: u16 = 4;
+        pub const REPEAT_INFO: u16 = 5;
+    }
+
+    #[derive(Debug)]
+    pub enum Event<'a> {
+        Keymap {
+            format: u32,
+            fd: OwnedFd,
+            size: u32,
+        },
+        Enter {
+            serial: u32,
+            surface_id: u32,
+            keys: &'a [u8],
+        },
+        Leave {
+            serial: u32,
+            surface_id: u32,
+        },
+        Key {
+            serial: u32,
+            time: u32,
+            key: u32,
+            state: u32,
+        },
+        Modifiers {
+            serial: u32,
+            mods_depressed: u32,
+            mods_latched: u32,
+            mods_locked: u32,
+            group: u32,
+        },
+        RepeatInfo {
+            rate: i32,
+            delay: i32,
+        },
+    }
+
+    pub fn release(keyboard_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(keyboard_id, req::RELEASE)
+    }
+
+    pub fn decode<'a>(
+        opcode: u16,
+        payload: &'a [u8],
+        inbound_fds: &mut VecDeque<OwnedFd>,
+    ) -> Result<Option<Event<'a>>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::KEYMAP => {
+                Ok(Some(Event::Keymap { format: r.u32()?, fd: r.fd(inbound_fds)?, size: r.u32()? }))
+            }
+            evt::ENTER => {
+                Ok(Some(Event::Enter { serial: r.u32()?, surface_id: r.u32()?, keys: r.array()? }))
+            }
+            evt::LEAVE => Ok(Some(Event::Leave { serial: r.u32()?, surface_id: r.u32()? })),
+            evt::KEY => Ok(Some(Event::Key {
+                serial: r.u32()?,
+                time: r.u32()?,
+                key: r.u32()?,
+                state: r.u32()?,
+            })),
+            evt::MODIFIERS => Ok(Some(Event::Modifiers {
+                serial: r.u32()?,
+                mods_depressed: r.u32()?,
+                mods_latched: r.u32()?,
+                mods_locked: r.u32()?,
+                group: r.u32()?,
+            })),
+            evt::REPEAT_INFO => Ok(Some(Event::RepeatInfo { rate: r.i32()?, delay: r.i32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wp_cursor_shape_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_cursor_shape_manager_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_POINTER: u16 = 1;
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+
+    pub fn get_pointer(manager_id: u32, device_id: u32, pointer_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(device_id).u32(pointer_id);
+        b.finish(manager_id, req::GET_POINTER)
+    }
+}
+
+pub mod wp_cursor_shape_device_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_cursor_shape_device_v1";
+    pub const SHAPE_DEFAULT: u32 = 1;
+    pub const SHAPE_POINTER: u32 = 4;
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_SHAPE: u16 = 1;
+    }
+
+    pub fn destroy(device_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(device_id, req::DESTROY)
+    }
+
+    pub fn set_shape(device_id: u32, serial: u32, shape: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial).u32(shape);
+        b.finish(device_id, req::SET_SHAPE)
+    }
+}
+
+pub mod wp_fractional_scale_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_fractional_scale_manager_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_FRACTIONAL_SCALE: u16 = 1;
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+
+    pub fn get_fractional_scale(
+        manager_id: u32,
+        fractional_scale_id: u32,
+        surface_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(fractional_scale_id).u32(surface_id);
+        b.finish(manager_id, req::GET_FRACTIONAL_SCALE)
+    }
+}
+
+pub mod wp_fractional_scale_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_fractional_scale_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const PREFERRED_SCALE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        PreferredScale { scale_120: u32 },
+    }
+
+    pub fn destroy(fractional_scale_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(fractional_scale_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::PREFERRED_SCALE => Ok(Some(Event::PreferredScale { scale_120: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod wp_viewporter {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_viewporter";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_VIEWPORT: u16 = 1;
+    }
+
+    pub fn destroy(viewporter_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(viewporter_id, req::DESTROY)
+    }
+
+    pub fn get_viewport(viewporter_id: u32, viewport_id: u32, surface_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(viewport_id).u32(surface_id);
+        b.finish(viewporter_id, req::GET_VIEWPORT)
+    }
+}
+
+pub mod wp_viewport {
+    use super::*;
+
+    pub const INTERFACE: &str = "wp_viewport";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_SOURCE: u16 = 1;
+        pub const SET_DESTINATION: u16 = 2;
+    }
+
+    pub fn destroy(viewport_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(viewport_id, req::DESTROY)
+    }
+
+    pub fn set_source(viewport_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.fixed(x).fixed(y).fixed(width).fixed(height);
+        b.finish(viewport_id, req::SET_SOURCE)
+    }
+
+    pub fn set_destination(viewport_id: u32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(width).i32(height);
+        b.finish(viewport_id, req::SET_DESTINATION)
+    }
+}
+
+pub mod zwlr_layer_shell_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwlr_layer_shell_v1";
+    pub const LAYER_BACKGROUND: u32 = 0;
+    pub const LAYER_BOTTOM: u32 = 1;
+    pub const LAYER_TOP: u32 = 2;
+    pub const LAYER_OVERLAY: u32 = 3;
+
+    pub mod req {
+        pub const GET_LAYER_SURFACE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub fn get_layer_surface(
+        shell_id: u32,
+        layer_surface_id: u32,
+        surface_id: u32,
+        output_id: Option<u32>,
+        layer: u32,
+        namespace: &str,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(layer_surface_id)
+            .u32(surface_id)
+            .u32(output_id.unwrap_or(0))
+            .u32(layer)
+            .str(namespace);
+        b.finish(shell_id, req::GET_LAYER_SURFACE)
+    }
+
+    pub fn destroy(shell_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(shell_id, req::DESTROY)
+    }
+}
+
+pub mod zwlr_layer_surface_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwlr_layer_surface_v1";
+    pub const KB_NONE: u32 = 0;
+    pub const KB_EXCLUSIVE: u32 = 1;
+    pub const KB_ON_DEMAND: u32 = 2;
+
+    pub mod req {
+        pub const SET_SIZE: u16 = 0;
+        pub const SET_ANCHOR: u16 = 1;
+        pub const SET_EXCLUSIVE_ZONE: u16 = 2;
+        pub const SET_MARGIN: u16 = 3;
+        pub const SET_KEYBOARD_INTERACTIVITY: u16 = 4;
+        pub const GET_POPUP: u16 = 5;
+        pub const ACK_CONFIGURE: u16 = 6;
+        pub const DESTROY: u16 = 7;
+        pub const SET_LAYER: u16 = 8;
+    }
+
+    pub mod evt {
+        pub const CONFIGURE: u16 = 0;
+        pub const CLOSED: u16 = 1;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Configure { serial: u32, width: u32, height: u32 },
+        Closed,
+    }
+
+    pub fn set_size(layer_surface_id: u32, width: u32, height: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(width).u32(height);
+        b.finish(layer_surface_id, req::SET_SIZE)
+    }
+
+    pub fn set_anchor(layer_surface_id: u32, anchor: Anchor) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(anchor.bits());
+        b.finish(layer_surface_id, req::SET_ANCHOR)
+    }
+
+    pub fn set_exclusive_zone(layer_surface_id: u32, zone: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(zone);
+        b.finish(layer_surface_id, req::SET_EXCLUSIVE_ZONE)
+    }
+
+    pub fn set_margin(
+        layer_surface_id: u32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(top).i32(right).i32(bottom).i32(left);
+        b.finish(layer_surface_id, req::SET_MARGIN)
+    }
+
+    pub fn set_keyboard_interactivity(layer_surface_id: u32, interactivity: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(interactivity);
+        b.finish(layer_surface_id, req::SET_KEYBOARD_INTERACTIVITY)
+    }
+
+    pub fn ack_configure(layer_surface_id: u32, serial: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial);
+        b.finish(layer_surface_id, req::ACK_CONFIGURE)
+    }
+
+    pub fn destroy(layer_surface_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(layer_surface_id, req::DESTROY)
+    }
+
+    pub fn set_layer(layer_surface_id: u32, layer: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(layer);
+        b.finish(layer_surface_id, req::SET_LAYER)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CONFIGURE => {
+                Ok(Some(Event::Configure { serial: r.u32()?, width: r.u32()?, height: r.u32()? }))
+            }
+            evt::CLOSED => Ok(Some(Event::Closed)),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto_encodes_registry_bind_layer_surface_fractional_scale_and_cursor_shape() {
+        // wl_registry::bind untyped new_id wire encoding:
+        // name: u32, interface: &str, version: u32, new_id: u32
+        let bind_msg = wl_registry::bind(2, 7, "wl_compositor", 4, 10);
+        assert_eq!(u32::from_ne_bytes(bind_msg.bytes[0..4].try_into().unwrap()), 2);
+        let word1 = u32::from_ne_bytes(bind_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, wl_registry::req::BIND);
+        let mut r = MsgReader::new(&bind_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 7);
+        assert_eq!(r.str().unwrap(), "wl_compositor");
+        assert_eq!(r.u32().unwrap(), 4);
+        assert_eq!(r.u32().unwrap(), 10);
+        assert_eq!(r.remaining(), 0);
+
+        // zwlr_layer_shell_v1::get_layer_surface & zwlr_layer_surface_v1 requests
+        let layer_msg = zwlr_layer_shell_v1::get_layer_surface(
+            11,
+            12,
+            13,
+            Some(14),
+            zwlr_layer_shell_v1::LAYER_TOP,
+            "tema-shell-bar",
+        );
+        let word1 = u32::from_ne_bytes(layer_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        let mut r = MsgReader::new(&layer_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.u32().unwrap(), 13);
+        assert_eq!(r.u32().unwrap(), 14);
+        assert_eq!(r.u32().unwrap(), 2);
+        assert_eq!(r.str().unwrap(), "tema-shell-bar");
+        assert_eq!(r.remaining(), 0);
+
+        let anchor_msg =
+            zwlr_layer_surface_v1::set_anchor(12, Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        let word1 = u32::from_ne_bytes(anchor_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwlr_layer_surface_v1::req::SET_ANCHOR);
+        let mut r = MsgReader::new(&anchor_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 2 | 4 | 8);
+
+        let ack_msg = zwlr_layer_surface_v1::ack_configure(12, 999);
+        let word1 = u32::from_ne_bytes(ack_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, 6);
+        let mut r = MsgReader::new(&ack_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 999);
+
+        // wp_fractional_scale_manager_v1::get_fractional_scale
+        let fs_msg = wp_fractional_scale_manager_v1::get_fractional_scale(15, 16, 13);
+        let word1 = u32::from_ne_bytes(fs_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&fs_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 16);
+        assert_eq!(r.u32().unwrap(), 13);
+
+        // wp_cursor_shape_device_v1::set_shape & SHAPE_POINTER == 4
+        assert_eq!(wp_cursor_shape_device_v1::SHAPE_DEFAULT, 1);
+        assert_eq!(wp_cursor_shape_device_v1::SHAPE_POINTER, 4);
+        let cs_msg =
+            wp_cursor_shape_device_v1::set_shape(17, 555, wp_cursor_shape_device_v1::SHAPE_POINTER);
+        let word1 = u32::from_ne_bytes(cs_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&cs_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 555);
+        assert_eq!(r.u32().unwrap(), 4);
+    }
+
+    #[test]
+    fn proto_decodes_events_and_ignores_unknown_opcodes() {
+        let mut b = MsgBuilder::new();
+        b.u32(42).u32(1920).u32(38);
+        let cfg = b.finish(12, zwlr_layer_surface_v1::evt::CONFIGURE);
+        assert_eq!(
+            zwlr_layer_surface_v1::decode(0, &cfg.bytes[8..]).unwrap(),
+            Some(zwlr_layer_surface_v1::Event::Configure { serial: 42, width: 1920, height: 38 })
+        );
+        assert_eq!(zwlr_layer_surface_v1::decode(99, &[]).unwrap(), None);
+
+        let mut b = MsgBuilder::new();
+        b.u32(180);
+        let fs = b.finish(16, wp_fractional_scale_v1::evt::PREFERRED_SCALE);
+        assert_eq!(
+            wp_fractional_scale_v1::decode(0, &fs.bytes[8..]).unwrap(),
+            Some(wp_fractional_scale_v1::Event::PreferredScale { scale_120: 180 })
+        );
+    }
+}
