@@ -7,15 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use drm::control::FbCmd2Flags;
-
-use drm::{
-    control::{
-        self, connector, crtc, encoder, plane,
-        property::{self, ValueType},
-        Device as CT, ModeTypeFlags, PlaneType, ResourceHandles,
-    },
-    Device,
+use drm::control::{
+    self, connector, crtc, encoder, plane,
+    property::{self, ValueType},
+    Device as CT, ModeTypeFlags, PlaneType, ResourceHandles,
 };
 
 use crate::{
@@ -27,7 +22,11 @@ use crate::{
         model::IoUringAction,
         ring::{PollCompleted, ReadWriteCompleted, RingId},
     },
-    kms::DrmFourcc,
+    kms::{
+        parse_event, BlobId, ClientCap, ColorCtm, ColorLut, CrtcId, DriverCap, DriverInfo,
+        DrmEvent, DrmFourcc, FbCmd2Flags, FbParams, FormatModifierBlobHeader, FormatModifierEntry,
+        GemHandle, ModeRect,
+    },
     object::Object,
     region::{DamageRegion, RectI},
     render::{
@@ -474,11 +473,11 @@ mod format_table_tests {
         formats: &[u32],
         modifiers: &[(u64, u32, u64)],
     ) -> Vec<u8> {
-        let header_len = std::mem::size_of::<drm_ffi::drm_format_modifier_blob>();
+        let header_len = std::mem::size_of::<crate::kms::FormatModifierBlobHeader>();
         let formats_offset = header_len;
         let modifiers_offset = formats_offset + formats.len() * 4;
         let total_len = modifiers_offset
-            + modifiers.len() * std::mem::size_of::<drm_ffi::drm_format_modifier>();
+            + modifiers.len() * std::mem::size_of::<crate::kms::FormatModifierEntry>();
         let mut blob = Vec::with_capacity(total_len);
         for field in [
             version,
@@ -575,17 +574,17 @@ mod format_table_tests {
 }
 
 fn probe_syncobj_eventfd_support(drm: &DrmFd) -> bool {
-    let Ok(handle) = drm.create_syncobj(false) else {
+    let Ok(handle) = drm.kms().create_syncobj(false) else {
         return false;
     };
     let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if raw < 0 {
-        let _ = drm.destroy_syncobj(handle);
+        let _ = drm.kms().destroy_syncobj(handle);
         return false;
     }
     let eventfd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let result = drm.syncobj_eventfd(handle, 0, eventfd.as_fd(), false);
-    let _ = drm.destroy_syncobj(handle);
+    let result = drm.kms().syncobj_eventfd(handle, 0, eventfd.as_fd(), 0);
+    let _ = drm.kms().destroy_syncobj(handle);
     result.is_ok()
 }
 
@@ -684,7 +683,7 @@ impl Drop for Drm {
             })
             .collect();
         for blob_id in owned_blobs {
-            let _ = self.fd.destroy_property_blob(blob_id);
+            self.fd.destroy_blob_u64(blob_id);
         }
         self.renderer.make_current();
         self.capture_targets.clear_blocking();
@@ -1071,7 +1070,7 @@ impl PropertyBlobGuard {
 impl Drop for PropertyBlobGuard {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            let _ = self.fd.destroy_property_blob(id);
+            self.fd.destroy_blob_u64(id);
         }
     }
 }
@@ -2866,30 +2865,16 @@ impl DrmFd {
         node::describe_drm_node(self.as_raw_fd())
     }
 
+    fn destroy_blob_u64(&self, id: u64) {
+        if let Some(blob_id) = u32::try_from(id).ok().and_then(BlobId::new) {
+            let _ = self.kms().destroy_blob(blob_id);
+        }
+    }
+
     pub fn try_create_lease(&self) -> std::io::Result<DrmFd> {
-        const DRM_IOCTL_MODE_CREATE_LEASE: usize = 0xC6;
-        nix::ioctl_readwrite!(
-            create_lease,
-            drm_ffi::DRM_IOCTL_BASE,
-            DRM_IOCTL_MODE_CREATE_LEASE,
-            drm_ffi::drm_mode_create_lease
-        );
-
-        let mut params = drm_ffi::drm_mode_create_lease {
-            object_ids: 0,
-            object_count: 0,
-            flags: libc::O_CLOEXEC as u32,
-            lessee_id: 0,
-            fd: 0,
-        };
-        let fd = self.fd.as_raw_fd();
-
-        let lease = unsafe {
-            create_lease(fd, &mut params)?;
-            OwnedFd::from_raw_fd(params.fd as i32)
-        };
-
-        Ok(DrmFd { fd: Rc::new(lease) })
+        self.kms()
+            .create_lease(&[], libc::O_CLOEXEC as u32)
+            .map(DrmFd::from_owned)
     }
 
     fn atomic_commit_tagged(
@@ -3391,14 +3376,9 @@ pub struct Driver {
     pub desc: String,
 }
 
-impl From<drm::Driver> for Driver {
-    fn from(value: drm::Driver) -> Self {
-        let drm::Driver { name, date, desc } = value;
-        Self {
-            name: name.to_string_lossy().to_string(),
-            date: date.to_string_lossy().to_string(),
-            desc: desc.to_string_lossy().to_string(),
-        }
+impl From<DriverInfo> for Driver {
+    fn from(value: DriverInfo) -> Self {
+        Self { name: value.name, date: value.date, desc: value.desc }
     }
 }
 
@@ -4204,18 +4184,13 @@ impl Drm {
                     id
                 }
             };
-            let hdr_blob_id = match self.fd.create_property_blob(&bytes) {
-                Ok(blob) => match blob.as_blob() {
-                    Some(id) => id,
-                    None => {
-                        drop(temp_mode_blob_guard);
-                        self.note_hdr_rejected(
-                            drm_crtc_id,
-                            "HDR TEST_ONLY metadata blob id missing",
-                        );
-                        return HdrSetOutcome::Rejected;
-                    }
-                },
+            let hdr_blob_id = match self
+                .fd
+                .kms()
+                .create_blob(&bytes)
+                .map(|id| u64::from(id.raw()))
+            {
+                Ok(id) => id,
                 Err(err) => {
                     drop(temp_mode_blob_guard);
                     if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
@@ -4328,7 +4303,7 @@ impl Drm {
             output.held_hdr_blob.take().map(|blob| blob.id)
         };
         if let Some(blob_id) = blob_to_destroy {
-            let _ = self.fd.destroy_property_blob(blob_id);
+            self.fd.destroy_blob_u64(blob_id);
         }
     }
 
@@ -4390,19 +4365,24 @@ impl Drm {
                 Some(gamma_lut) => {
                     let lut = gamma_lut
                         .chunks_exact(3)
-                        .map(|entry| drm_ffi::drm_sys::drm_color_lut {
+                        .map(|entry| ColorLut {
                             red: entry[0],
                             green: entry[1],
                             blue: entry[2],
                             reserved: 0,
                         })
                         .collect::<Vec<_>>();
-                    let blob = self.fd.create_property_blob(&lut)?;
-                    let blob_id = blob
-                        .as_blob()
-                        .ok_or_else(|| std::io::Error::other("gamma LUT blob has no id"))?;
+                    let blob_id = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&lut)
+                        .map(|id| u64::from(id.raw()))?;
                     pending.gamma_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                    changes.add_property(crtc_handle, property, blob);
+                    changes.add_property(
+                        crtc_handle,
+                        property,
+                        control::property::Value::Blob(blob_id),
+                    );
                 }
                 None => {
                     changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
@@ -4427,16 +4407,21 @@ impl Drm {
             match ctm {
                 Some(ctm) => {
                     if ctm_dirty || ctm_blob_id.is_none() {
-                        let mut raw = drm_ffi::drm_sys::drm_color_ctm { matrix: [0; 9] };
+                        let mut raw = ColorCtm { matrix: [0; 9] };
                         for (index, value) in ctm.values.into_iter().enumerate() {
                             raw.matrix[index] = color_matrix_fixed_point(value);
                         }
-                        let blob = self.fd.create_property_blob(&raw)?;
-                        let blob_id = blob
-                            .as_blob()
-                            .ok_or_else(|| std::io::Error::other("CTM blob has no id"))?;
+                        let blob_id = self
+                            .fd
+                            .kms()
+                            .create_blob_typed(&raw)
+                            .map(|id| u64::from(id.raw()))?;
                         pending.ctm_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                        changes.add_property(crtc_handle, property, blob);
+                        changes.add_property(
+                            crtc_handle,
+                            property,
+                            control::property::Value::Blob(blob_id),
+                        );
                     } else {
                         changes.add_property(
                             crtc_handle,
@@ -4517,10 +4502,11 @@ impl Drm {
                 let blob_id = if let Some(id) = reusable_hdr_blob_id(held, bytes) {
                     id
                 } else {
-                    let blob = self.fd.create_property_blob(&bytes)?;
-                    let blob_id = blob
-                        .as_blob()
-                        .ok_or_else(|| std::io::Error::other("HDR metadata blob has no id"))?;
+                    let blob_id = self
+                        .fd
+                        .kms()
+                        .create_blob(&bytes)
+                        .map(|id| u64::from(id.raw()))?;
                     pending.new_hdr_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     blob_id
                 };
@@ -4603,13 +4589,13 @@ impl Drm {
         };
 
         if let Some(blob_id) = old_gamma_blob {
-            let _ = self.fd.destroy_property_blob(blob_id);
+            self.fd.destroy_blob_u64(blob_id);
         }
         if let Some(blob_id) = old_ctm_blob {
-            let _ = self.fd.destroy_property_blob(blob_id);
+            self.fd.destroy_blob_u64(blob_id);
         }
         if let Some(blob_id) = old_hdr_blob {
-            let _ = self.fd.destroy_property_blob(blob_id);
+            self.fd.destroy_blob_u64(blob_id);
         }
     }
 
@@ -4621,21 +4607,26 @@ impl Drm {
     ) -> Result<Self, String> {
         let drm = DrmFd { fd: Rc::new(fd) };
         set_nonblocking(drm.as_raw_fd()).map_err(|error| format!("set nonblocking: {error}"))?;
-        match drm.set_client_capability(drm::ClientCapability::UniversalPlanes, true) {
+        match drm.kms().set_client_cap(ClientCap::UniversalPlanes, true) {
             Ok(()) => log::info!("Enabled DRM client capability: UniversalPlanes"),
             Err(error) => {
                 log::warn!("Failed to enable DRM client capability UniversalPlanes: {:?}", error)
             }
         }
-        drm.set_client_capability(drm::ClientCapability::Atomic, true)
+        drm.kms()
+            .set_client_cap(ClientCap::Atomic, true)
             .map(|()| log::info!("Enabled DRM client capability: Atomic"))
             .map_err(|error| format!("atomic capability: {error}"))?;
         let supports_async_flip = drm
-            .get_driver_capability(drm::DriverCapability::AtomicASyncPageFlip)
+            .kms()
+            .get_driver_cap(DriverCap::AtomicAsyncPageFlip)
             .unwrap_or(0)
             == 1;
         log::info!("DRM atomic async page flip capability: {supports_async_flip}");
-        match drm.set_client_capability(drm::ClientCapability::CursorPlaneHotspot, true) {
+        match drm
+            .kms()
+            .set_client_cap(ClientCap::CursorPlaneHotspot, true)
+        {
             Ok(()) => log::info!("Enabled DRM client capability: CursorPlaneHotspot"),
             Err(error) => {
                 log::warn!("Failed to enable DRM client capability CursorPlaneHotspot: {:?}", error)
@@ -4643,6 +4634,7 @@ impl Drm {
         }
 
         let driver: Driver = drm
+            .kms()
             .get_driver()
             .map_err(|error| format!("driver: {error}"))?
             .into();
@@ -4679,7 +4671,8 @@ impl Drm {
 
         let allocator = gbm.allocator_fd();
         let supports_syncobj_timeline = allocator
-            .get_driver_capability(drm::DriverCapability::TimelineSyncObj)
+            .kms()
+            .get_driver_cap(DriverCap::TimelineSyncObj)
             .unwrap_or(0)
             != 0;
         let supports_syncobj_eventfd =
@@ -4840,7 +4833,7 @@ impl Drm {
             _ => return Err("mode blob id missing".into()),
         };
         let Some(output) = self.output_mut(drm_crtc_id) else {
-            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            self.fd.destroy_blob_u64(mode_blob_id);
             return Err(format!("missing DRM output for CRTC {drm_crtc_id}"));
         };
         output.pending_modeset = Some(PendingModeset {
@@ -4896,7 +4889,7 @@ impl Drm {
                 .map(|crtc| crtc.mode_blob_id),
         ];
         for blob in blobs.into_iter().flatten() {
-            let _ = self.fd.destroy_property_blob(blob);
+            self.fd.destroy_blob_u64(blob);
         }
         drop(output);
         self.scanout_feedback_dirty = true;
@@ -5085,7 +5078,7 @@ impl Drm {
             &BTreeSet::from([crtc_handle]),
         );
         for blob in blobs.into_iter().flatten() {
-            let _ = self.fd.destroy_property_blob(blob);
+            self.fd.destroy_blob_u64(blob);
         }
         if let Some(tested) = tested {
             self.discard_prepared_mode(tested);
@@ -5476,12 +5469,10 @@ impl Drm {
                 .expect("connector HDR properties checked upfront");
             let hdr_blob_id = self
                 .fd
-                .create_property_blob(bytes)
-                .map_err(|error| PrepareModeError::from_io("HDR metadata blob", error))?
-                .as_blob()
-                .ok_or_else(|| {
-                    PrepareModeError::Other("HDR metadata blob id missing".to_string())
-                })?;
+                .kms()
+                .create_blob(bytes)
+                .map(|id| u64::from(id.raw()))
+                .map_err(|error| PrepareModeError::from_io("HDR metadata blob", error))?;
             let guard = PropertyBlobGuard::new(self.fd.clone(), hdr_blob_id);
             changes.add_property(
                 output.in_use.connector.handler,
@@ -5524,7 +5515,7 @@ impl Drm {
 
     pub(crate) fn discard_prepared_mode(&mut self, prepared: PreparedOutputMode) {
         self.renderer.make_current();
-        let _ = self.fd.destroy_property_blob(prepared.mode_blob_id);
+        self.fd.destroy_blob_u64(prepared.mode_blob_id);
         drop(prepared);
     }
 
@@ -5602,7 +5593,7 @@ impl Drm {
             drop(to_drop);
         }
         if let Some(blob) = previous_blob {
-            let _ = self.fd.destroy_property_blob(blob);
+            self.fd.destroy_blob_u64(blob);
         }
     }
 
@@ -5648,7 +5639,7 @@ impl Drm {
         self.renderer.make_current();
         drop(failed_buffers);
         if let Some(blob) = pending_blob {
-            let _ = self.fd.destroy_property_blob(blob);
+            self.fd.destroy_blob_u64(blob);
         }
         if rolled_back_to_eight_bit_with_hdr {
             self.note_hdr_rejected(drm_crtc_id, "failed 10-bit HDR modeset rolled back to 8-bit");
@@ -5678,7 +5669,7 @@ impl Drm {
             .ok_or_else(|| OutputRestoreError::Refresh("mode blob id missing".into()))?;
         let changes = {
             let Some(output) = self.output(drm_crtc_id) else {
-                let _ = self.fd.destroy_property_blob(mode_blob_id);
+                self.fd.destroy_blob_u64(mode_blob_id);
                 return Err(OutputRestoreError::Refresh("missing DRM output".into()));
             };
             Self::modeset_request(
@@ -5694,7 +5685,7 @@ impl Drm {
             changes,
             0,
         ) {
-            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            self.fd.destroy_blob_u64(mode_blob_id);
             return Err(OutputRestoreError::Modeset(error.to_string()));
         }
         Ok(mode_blob_id)
@@ -5712,12 +5703,12 @@ impl Drm {
             .as_ref()
             .and_then(|mode| OutputMode::from_drm_mode(&drm_mode_to_kms(mode)));
         let Some(configured_mode) = configured_mode else {
-            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            self.fd.destroy_blob_u64(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
         };
         let (replaced_blob, reset, stale_retired) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
-                let _ = self.fd.destroy_property_blob(mode_blob_id);
+                self.fd.destroy_blob_u64(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
             };
             let (width, height) = output.drm_mode.size();
@@ -5754,14 +5745,14 @@ impl Drm {
             drop(stale_retired);
         }
         if let Some(blob) = replaced_blob {
-            let _ = self.fd.destroy_property_blob(blob);
+            self.fd.destroy_blob_u64(blob);
         }
         log::info!("deferred output restore until the first rendered frame: crtc={drm_crtc_id}");
         Ok(reset)
     }
 
     pub(crate) fn destroy_mode_blob(&self, mode_blob_id: u64) {
-        let _ = self.fd.destroy_property_blob(mode_blob_id);
+        self.fd.destroy_blob_u64(mode_blob_id);
     }
 
     fn refresh_retained_output_from_resources(&mut self, drm_crtc_id: u32) -> Result<(), String> {
@@ -6381,7 +6372,7 @@ impl Drm {
         plane: PrimaryPlaneProps,
         fb: control::framebuffer::Handle,
         fence: Option<&OwnedFd>,
-        damage_rects: Option<&Vec<drm_ffi::drm_mode_rect>>,
+        damage_rects: Option<&Vec<ModeRect>>,
         submission_id: u64,
     ) -> std::io::Result<Option<u64>> {
         let can_program_fence = plane.in_fence_fd.is_some()
@@ -6402,18 +6393,23 @@ impl Drm {
             Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => {
                 (Some(control::property::Value::Blob(0)), None)
             }
-            Some(rects) => match self.fd.create_property_blob(rects) {
-                Ok(blob) => {
-                    let guard = blob
-                        .as_blob()
-                        .map(|id| PropertyBlobGuard::new(self.fd.clone(), id));
-                    (Some(blob), guard)
+            Some(rects) => {
+                match self
+                    .fd
+                    .kms()
+                    .create_blob_slice(rects)
+                    .map(|id| u64::from(id.raw()))
+                {
+                    Ok(blob_id) => {
+                        let guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        (Some(control::property::Value::Blob(blob_id)), guard)
+                    }
+                    Err(error) => {
+                        log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
+                        (None, None)
+                    }
                 }
-                Err(error) => {
-                    log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
-                    (None, None)
-                }
-            },
+            }
         };
         let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
         self.fd
@@ -6488,15 +6484,10 @@ impl Drm {
             let fb = output.render_buffer().drm_fb.id();
             (primary_plane.commit_props(), fb, output.in_use.crtc.handle)
         };
-        let rects: Vec<drm_ffi::drm_mode_rect> = damage
+        let rects: Vec<ModeRect> = damage
             .rects()
             .iter()
-            .map(|rect| drm_ffi::drm_mode_rect {
-                x1: rect.x,
-                y1: rect.y,
-                x2: rect.x2(),
-                y2: rect.y2(),
-            })
+            .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
             .collect();
         let (want_damage_clips, want_in_fence, pending_modeset, crtc_commit, detached_planes) = {
             let output = self.output(drm_crtc_id).unwrap();
@@ -6710,11 +6701,18 @@ impl Drm {
             let mut damage_blob_guard = None;
             if let Some(property) = primary_plane.fb_damage_clips {
                 if attempt.damage_clips {
-                    if let Ok(blob) = self.fd.create_property_blob(&rects) {
-                        changes.add_property(primary_plane.handle, property, blob);
-                        damage_blob_guard = blob
-                            .as_blob()
-                            .map(|id| PropertyBlobGuard::new(self.fd.clone(), id));
+                    if let Ok(blob_id) = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&rects)
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        changes.add_property(
+                            primary_plane.handle,
+                            property,
+                            control::property::Value::Blob(blob_id),
+                        );
+                        damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     } else {
                         log::warn!(
                             "drm submit_render_buffer: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
@@ -6798,7 +6796,7 @@ impl Drm {
                                         output.held_hdr_blob.take().map(|b| b.id)
                                     });
                                 if let Some(blob_id) = blob_to_destroy {
-                                    let _ = self.fd.destroy_property_blob(blob_id);
+                                    self.fd.destroy_blob_u64(blob_id);
                                 }
                             }
                             None => {}
@@ -6853,7 +6851,7 @@ impl Drm {
                         drop(prior_retiring);
                         self.scanout_feedback_dirty = true;
                         if let Some(blob) = retired {
-                            let _ = self.fd.destroy_property_blob(blob);
+                            self.fd.destroy_blob_u64(blob);
                         }
                     }
                     self.note_successful_commit(
@@ -7519,10 +7517,14 @@ impl Drm {
             .map_err(|error| format!("resource handles: {error}"))?;
 
         let (cursor_height, cursor_width) = {
-            use drm::DriverCapability::{CursorHeight, CursorWidth};
-
-            let height = drm.get_driver_capability(CursorHeight).unwrap_or(64);
-            let width = drm.get_driver_capability(CursorWidth).unwrap_or(64);
+            let height = drm
+                .kms()
+                .get_driver_cap(DriverCap::CursorHeight)
+                .unwrap_or(64);
+            let width = drm
+                .kms()
+                .get_driver_cap(DriverCap::CursorWidth)
+                .unwrap_or(64);
             (height, width)
         };
 
@@ -7875,7 +7877,7 @@ impl Drm {
                 break;
             }
             if let Some(blob) = mode_blob_id {
-                let _ = drm.destroy_property_blob(blob);
+                drm.destroy_blob_u64(blob);
             }
         }
         let Some((drm_mode, configured_mode, mode_blob_id, programmed, programmed_metadata)) =
@@ -7985,12 +7987,11 @@ impl Drm {
                         "connector is missing Colorspace or HDR_OUTPUT_METADATA".to_string()
                     );
                 }
-                let blob = drm
-                    .create_property_blob(bytes)
+                let blob_id = drm
+                    .kms()
+                    .create_blob(bytes)
+                    .map(|id| u64::from(id.raw()))
                     .map_err(|error| format!("HDR metadata blob: {error}"))?;
-                let blob_id = blob
-                    .as_blob()
-                    .ok_or_else(|| "HDR metadata blob has no id".to_string())?;
                 Some(blob_id)
             }
             None => None,
@@ -8108,7 +8109,7 @@ impl Drm {
             }
             Err(error) => {
                 if let Some(blob_id) = hdr_blob {
-                    let _ = drm.destroy_property_blob(blob_id);
+                    drm.destroy_blob_u64(blob_id);
                 }
                 Err(format!(
                     "initial modeset connector={} crtc={:?} mode={}x{} format={fourcc:?}: {error}",
@@ -8224,18 +8225,17 @@ impl Drm {
             handles[index] = handle;
         }
 
-        let framebuffer = match drm_ffi::mode::add_fb2(
-            drm.as_fd(),
-            dmabuf.width as u32,
-            dmabuf.height as u32,
-            dmabuf.format.drm as u32,
-            &handles,
-            &strides,
-            &offsets,
-            &modifiers,
-            flags.bits(),
-        ) {
-            Ok(framebuffer) => framebuffer,
+        let fb_id = match drm.kms().add_framebuffer(&FbParams {
+            width: dmabuf.width as u32,
+            height: dmabuf.height as u32,
+            fourcc: dmabuf.format.drm,
+            handles: handles.map(GemHandle::new),
+            pitches: strides,
+            offsets,
+            modifiers: flags.contains(FbCmd2Flags::MODIFIERS).then_some(modifiers),
+            flags,
+        }) {
+            Ok(fb_id) => fb_id,
             Err(error) => {
                 close_imported_gem_handles(drm, &imported);
                 return Err(error);
@@ -8243,10 +8243,7 @@ impl Drm {
         };
         close_imported_gem_handles(drm, &imported);
 
-        let Some(handle) = NonZeroU32::new(framebuffer.fb_id) else {
-            return Err(std::io::Error::other("DRM addfb2 returned framebuffer id 0"));
-        };
-        Ok(DrmFrameBuffer { drm: drm.clone(), handle: handle.into() })
+        Ok(DrmFrameBuffer { drm: drm.clone(), handle: fb_id.as_non_zero().into() })
     }
 
     fn find_valid_connectors(
@@ -8604,17 +8601,21 @@ impl Drm {
         let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.handle());
         let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.handle());
         let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.handle());
-        let size_hints = match props.get("SIZE_HINTS") {
-            Some(&(blob_id, _)) if blob_id != 0 => match drm.get_property_blob(blob_id) {
+        let size_hints = match props
+            .get("SIZE_HINTS")
+            .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
+        {
+            Some(id) => match drm.kms().property_blob(id) {
                 Ok(blob) => parse_plane_size_hints(&blob),
                 Err(error) => {
                     log::debug!(
-                        "Failed to read SIZE_HINTS blob {blob_id} on DRM plane {plane:?}: {error}"
+                        "Failed to read SIZE_HINTS blob {} on DRM plane {plane:?}: {error}",
+                        id.raw()
                     );
                     Vec::new()
                 }
             },
-            _ => Vec::new(),
+            None => Vec::new(),
         };
 
         let handle = plane;
@@ -8663,7 +8664,8 @@ impl Drm {
 
         let edid_bytes = props
             .get("EDID")
-            .and_then(|(value, _)| drm.get_property_blob(*value).ok());
+            .and_then(|(value, _)| u32::try_from(*value).ok().and_then(BlobId::new))
+            .and_then(|id| drm.kms().property_blob(id).ok());
         let cta = edid_bytes
             .as_deref()
             .map(edid_cta::parse)
@@ -8836,14 +8838,20 @@ fn connector_link_status(
 }
 
 fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
-    let blob = drm.get_property_blob(prop)?;
+    let blob_id = u32::try_from(prop)
+        .ok()
+        .and_then(BlobId::new)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid IN_FORMATS blob id")
+        })?;
+    let blob = drm.kms().property_blob(blob_id)?;
     parse_in_formats_blob(&blob)
 }
 
 fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
     use std::io::ErrorKind::InvalidData;
 
-    if blob.len() < std::mem::size_of::<drm_ffi::drm_format_modifier_blob>() {
+    if blob.len() < std::mem::size_of::<FormatModifierBlobHeader>() {
         return Err(InvalidData.into());
     }
 
@@ -8858,7 +8866,7 @@ fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
         Ok(to_u32(&chunk))
     };
 
-    let header = drm_ffi::drm_format_modifier_blob {
+    let header = FormatModifierBlobHeader {
         version: read_header_u32()?,
         flags: read_header_u32()?,
         count_formats: read_header_u32()?,
@@ -8874,7 +8882,7 @@ fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
         ));
     }
 
-    const MODIFIER_BLOB_ENTRY: usize = std::mem::size_of::<drm_ffi::drm_format_modifier>();
+    const MODIFIER_BLOB_ENTRY: usize = std::mem::size_of::<FormatModifierEntry>();
     let formats_start = header.formats_offset as usize;
     let formats_bytes = (header.count_formats as usize)
         .checked_mul(4)
@@ -8919,11 +8927,11 @@ fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
         .iter()
         .copied()
         .array_chunks::<MODIFIER_BLOB_ENTRY>();
-    let mut read_modifier = || -> std::io::Result<drm_ffi::drm_format_modifier> {
+    let mut read_modifier = || -> std::io::Result<FormatModifierEntry> {
         let bytes = modifiers_iter
             .next()
             .ok_or_else(|| std::io::Error::from(InvalidData))?;
-        Ok(drm_ffi::drm_format_modifier {
+        Ok(FormatModifierEntry {
             formats: to_u64(&bytes[0..8].try_into().unwrap()),
             offset: to_u32(&bytes[8..12].try_into().unwrap()),
             pad: to_u32(&bytes[12..16].try_into().unwrap()),
@@ -8932,7 +8940,7 @@ fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
     };
 
     for _ in 0..header.count_modifiers {
-        let drm_ffi::drm_format_modifier { formats: mut bitfields, offset, pad: _, modifier } =
+        let FormatModifierEntry { formats: mut bitfields, offset, pad: _, modifier } =
             read_modifier()?;
 
         while bitfields != 0 {
@@ -8951,11 +8959,8 @@ fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
 }
 
 fn prime_fd_to_gem_handle(fd: &DrmFd, prime: RawFd) -> std::io::Result<u32> {
-    let drm_ffi::drm_prime_handle { handle, flags: _, fd: _ } = unsafe {
-        let prime = std::os::fd::BorrowedFd::borrow_raw(prime);
-        drm_ffi::gem::fd_to_handle(fd.as_fd(), prime)?
-    };
-    Ok(handle)
+    let prime = unsafe { std::os::fd::BorrowedFd::borrow_raw(prime) };
+    fd.kms().prime_fd_to_handle(prime).map(GemHandle::raw)
 }
 
 /// Import each plane independently. On the first failure, the `Vec` contains
@@ -8989,8 +8994,10 @@ fn imported_gem_handles_to_close(handles: &[u32]) -> Vec<u32> {
 
 fn close_imported_gem_handles(fd: &DrmFd, handles: &[u32]) {
     for handle in imported_gem_handles_to_close(handles) {
-        if let Err(error) = drm_ffi::gem::close(fd.as_fd(), handle) {
-            log::warn!("failed to close imported GEM handle {handle}: {error}");
+        if let Some(gem) = GemHandle::new(handle) {
+            if let Err(error) = fd.kms().gem_close(gem) {
+                log::warn!("failed to close imported GEM handle {handle}: {error}");
+            }
         }
     }
 }
@@ -9109,47 +9116,30 @@ impl DrmBuffer {
     }
 
     fn next_event(&self) -> Result<Option<ParsedDrmEvent>, ()> {
-        let header_len = std::mem::size_of::<drm_ffi::drm_event>();
-        let data = &self.data[..self.pos];
-        let header = match data.get(..header_len) {
-            Some(header) => header,
-            None => return Ok(None),
-        };
-
-        let header: drm_ffi::drm_event = unsafe { std::ptr::read_unaligned(header.as_ptr() as _) };
-        let len = header.length as usize;
-        if len < header_len {
-            log::error!(
-                "drm reader invalid event header: event_type={} event_len={} header_len={}",
-                header.type_,
+        match parse_event(&self.data[..self.pos]) {
+            Ok(None) => Ok(None),
+            Ok(Some((
+                DrmEvent::FlipComplete { sequence, tv_sec, tv_usec, crtc_id, user_data },
                 len,
-                header_len,
-            );
-            return Err(());
-        }
-        if len > data.len() {
-            return Ok(None);
-        }
-
-        match header.type_ {
-            drm_ffi::DRM_EVENT_FLIP_COMPLETE => {
-                let event_len = std::mem::size_of::<drm_ffi::drm_event_vblank>();
-                if len < event_len {
-                    return Err(());
-                }
-                let bytes = &data[..event_len];
-                let event: drm_ffi::drm_event_vblank =
-                    unsafe { std::ptr::read_unaligned(bytes.as_ptr() as _) };
-                Ok(Some(ParsedDrmEvent::FlipComplete {
-                    len,
-                    sequence: event.sequence,
-                    tv_sec: event.tv_sec,
-                    tv_usec: event.tv_usec,
-                    crtc_id: event.crtc_id,
-                    user_data: event.user_data,
-                }))
+            ))) => Ok(Some(ParsedDrmEvent::FlipComplete {
+                len,
+                sequence,
+                tv_sec,
+                tv_usec,
+                crtc_id: crtc_id.map_or(0, CrtcId::raw),
+                user_data,
+            })),
+            Ok(Some((DrmEvent::Ignored { event_type }, len))) => {
+                Ok(Some(ParsedDrmEvent::Ignored { len, type_: event_type }))
             }
-            _ => Ok(Some(ParsedDrmEvent::Ignored { len, type_: header.type_ })),
+            Err(err) => {
+                log::error!(
+                    "drm reader invalid event header: event_type={} event_len={}",
+                    err.event_type,
+                    err.length
+                );
+                Err(())
+            }
         }
     }
 
@@ -9716,7 +9706,7 @@ pub fn discard_backend_presentation_feedbacks(
     for damage_blob in discarded_damage_blobs {
         if let Some(blob) = damage_blob {
             let drm = state.drm.get(drm_id);
-            let _ = drm.fd.destroy_property_blob(blob);
+            drm.fd.destroy_blob_u64(blob);
         }
     }
     if !discarded_feedbacks.is_empty() {
@@ -10416,7 +10406,7 @@ impl DrmOutputModel {
             };
         if let Some(drm_fd) = drm_fd {
             for blob in damage_blobs {
-                let _ = drm_fd.destroy_property_blob(blob);
+                drm_fd.destroy_blob_u64(blob);
             }
         }
         let mut discarded_feedbacks = Vec::new();
@@ -11594,7 +11584,7 @@ impl DrmOutputModel {
                     })
             },
             |blob| {
-                let _ = drm_fd.destroy_property_blob(blob);
+                drm_fd.destroy_blob_u64(blob);
             },
             |dispatcher, completion| {
                 dispatcher.dispatch_to(
@@ -12105,7 +12095,7 @@ fn settle_pipeline_reset(
         damage_blob,
         |blob| {
             let drm = state.drm.get(drm_id);
-            let _ = drm.fd.destroy_property_blob(blob);
+            drm.fd.destroy_blob_u64(blob);
         },
         |dispatcher, completion| {
             dispatcher.dispatch_to(
