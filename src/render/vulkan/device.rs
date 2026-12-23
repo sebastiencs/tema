@@ -57,6 +57,7 @@ pub(super) struct VulkanDevice {
     pub(super) formats: FormatSet,
     pub(super) min_uniform_buffer_offset_alignment: u64,
     device_id: RenderDeviceId,
+    render_node_dev: Option<libc::dev_t>,
     /// `false` after the kernel rejects `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` or
     /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`. Later frames poll the dma-buf instead.
     implicit_sync: Cell<bool>,
@@ -252,7 +253,7 @@ impl VulkanDevice {
     pub(super) fn open(drm: &impl AsFd) -> Result<Rc<Self>, String> {
         let instance = VulkanInstance::shared()?;
         let (node_major, node_minor) = drm_node(drm)?;
-        let physical = find_physical_device(instance, node_major, node_minor)?;
+        let (physical, render_node_dev) = find_physical_device(instance, node_major, node_minor)?;
         let properties = require_api_version(instance, physical, node_major, node_minor)?;
         require_extensions(instance, physical)?;
         let queue_family = graphics_queue_family(instance, physical, node_major, node_minor)?;
@@ -312,6 +313,7 @@ impl VulkanDevice {
                 .min_uniform_buffer_offset_alignment
                 .max(1),
             device_id: RenderDeviceId::next(),
+            render_node_dev,
             implicit_sync: Cell::new(true),
             device_lost: Cell::new(false),
             free_fences: RefCell::new(Vec::new()),
@@ -531,6 +533,10 @@ impl VulkanDevice {
 
     pub(super) fn device_id(&self) -> RenderDeviceId {
         self.device_id
+    }
+
+    pub(super) fn render_node_dev(&self) -> Option<libc::dev_t> {
+        self.render_node_dev
     }
 
     pub(super) fn allocator(&self) -> &mut GpuAllocator<vk::DeviceMemory> {
@@ -970,11 +976,22 @@ fn drm_node(drm: &impl AsFd) -> Result<(u64, u64), String> {
     Ok((nix::sys::stat::major(stat.st_rdev), nix::sys::stat::minor(stat.st_rdev)))
 }
 
+fn render_node_dev_from_drm_properties(
+    has_render: vk::Bool32,
+    render_major: i64,
+    render_minor: i64,
+) -> Option<libc::dev_t> {
+    if has_render == 0 || render_major < 0 || render_minor < 0 {
+        return None;
+    }
+    Some(nix::sys::stat::makedev(render_major as u64, render_minor as u64))
+}
+
 fn find_physical_device(
     instance: &VulkanInstance,
     node_major: u64,
     node_minor: u64,
-) -> Result<vk::PhysicalDevice, String> {
+) -> Result<(vk::PhysicalDevice, Option<libc::dev_t>), String> {
     let devices = unsafe { instance.instance.enumerate_physical_devices() }
         .map_err(|error| format!("failed to enumerate vulkan physical devices: {error}"))?;
     for physical in devices {
@@ -1011,8 +1028,13 @@ fn find_physical_device(
             node_minor,
         );
         if matches_primary || matches_render {
+            let render_node_dev = render_node_dev_from_drm_properties(
+                drm_properties.has_render,
+                drm_properties.render_major,
+                drm_properties.render_minor,
+            );
             log::info!("vulkan device {name} matches drm {node_major}:{node_minor}");
-            return Ok(physical);
+            return Ok((physical, render_node_dev));
         }
     }
     Err(format!("no vulkan physical device matches drm node {node_major}:{node_minor}"))
@@ -1137,7 +1159,9 @@ fn require_xrgb8888(formats: &FormatSet) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::same_node;
+    use ash::vk;
+
+    use super::{render_node_dev_from_drm_properties, same_node};
 
     #[test]
     fn physical_device_matches_either_drm_node() {
@@ -1146,6 +1170,17 @@ mod tests {
         assert!(!same_node(0, 226, 128, 226, 128));
         assert!(!same_node(1, 226, 128, 226, 129));
         assert!(!same_node(1, -1, 128, 226, 128));
+    }
+
+    #[test]
+    fn render_node_dev_from_drm_properties_validates_flags_and_bounds() {
+        assert_eq!(render_node_dev_from_drm_properties(0, 226, 128), None);
+        assert_eq!(render_node_dev_from_drm_properties(vk::TRUE, -1, 128), None);
+        assert_eq!(render_node_dev_from_drm_properties(vk::TRUE, 226, -1), None);
+        assert_eq!(
+            render_node_dev_from_drm_properties(vk::TRUE, 226, 128),
+            Some(nix::sys::stat::makedev(226, 128))
+        );
     }
 }
 

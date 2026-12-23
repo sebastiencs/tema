@@ -133,6 +133,7 @@ pub struct EglContext {
     pub opengl_formats: HashMap<DrmFourcc, OpenGlFormat>,
     opengl_extensions: BTreeSet<String>,
     device_id: RenderDeviceId,
+    render_node_dev: Option<libc::dev_t>,
     /// `3` when the driver created an OpenGL ES 3 context, otherwise `2`.
     pub(super) client_version: i32,
     supports_unpack_row_length: bool,
@@ -143,6 +144,10 @@ pub struct EglContext {
 impl EglContext {
     pub fn device_id(&self) -> RenderDeviceId {
         self.device_id
+    }
+
+    pub fn render_node_dev(&self) -> Option<libc::dev_t> {
+        self.render_node_dev
     }
 
     pub(super) fn handle(&self) -> Rc<EglContextHandle> {
@@ -276,6 +281,21 @@ impl EglContext {
             && extensions.contains("EGL_ANDROID_native_fence_sync");
         log::info!("EGL native render fence support: {}", supports_native_render_fence);
 
+        let render_node_path = egl.query_render_node_path(display);
+        let render_node_dev = render_node_path
+            .as_deref()
+            .and_then(super::loader::stat_char_device);
+        if let (Some(path), Some(dev)) = (&render_node_path, render_node_dev) {
+            log::info!(
+                "EGL render node: {} ({}:{})",
+                path.display(),
+                nix::sys::stat::major(dev),
+                nix::sys::stat::minor(dev)
+            );
+        } else if let Some(path) = &render_node_path {
+            log::debug!("EGL render node {} is not a readable character device", path.display());
+        }
+
         let handle = Rc::new(EglContextHandle {
             egl: egl.clone(),
             display,
@@ -295,6 +315,7 @@ impl EglContext {
             opengl_formats,
             opengl_extensions,
             device_id: RenderDeviceId::next(),
+            render_node_dev,
             client_version,
             supports_unpack_row_length,
             supports_read_format_bgra,

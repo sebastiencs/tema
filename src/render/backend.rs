@@ -304,6 +304,16 @@ pub trait Renderer: Debug {
 
     fn capabilities(&self) -> &RendererCapabilities;
 
+    /// DRM render node `dev_t` backing this renderer, when known.
+    ///
+    /// On split display/render KMSRO devices (e.g. `apple-drm` + `asahi`/`drm_aurora`),
+    /// the GBM allocator fd is the display-only primary node while EGL/Vulkan renders
+    /// on a separate `renderD*` node. Returning that render node lets dmabuf feedback
+    /// advertise the real render device to clients.
+    fn render_node_dev(&self) -> Option<libc::dev_t> {
+        None
+    }
+
     /// DRM formats this renderer can sample from a client buffer.
     fn sampleable_formats(&self) -> &[FormatSupport] {
         &self.capabilities().sample_formats

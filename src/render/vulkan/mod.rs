@@ -209,6 +209,10 @@ impl Renderer for VulkanRenderer {
         &self.device.formats.capabilities
     }
 
+    fn render_node_dev(&self) -> Option<libc::dev_t> {
+        self.device.render_node_dev()
+    }
+
     fn accepts_shm_format(&self, fourcc: DrmFourcc) -> bool {
         let Some(format) = crate::drm::client_format(fourcc) else {
             return false;

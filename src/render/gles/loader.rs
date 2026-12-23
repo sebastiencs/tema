@@ -1,9 +1,26 @@
-use std::{ffi::CStr, sync::Mutex};
+use std::{ffi::CStr, os::unix::ffi::OsStrExt, sync::Mutex};
 
 use khronos_types::{egl, gl};
 
 use crate::drm::Modifier;
 pub(super) const EGL_PLATFORM_GBM_KHR: u32 = 0x31D7;
+pub(super) const EGL_DEVICE_EXT: egl::Int = 0x322C;
+pub(super) const EGL_DRM_RENDER_NODE_FILE_EXT: egl::Int = 0x3377;
+
+pub(super) fn has_extension_token(extensions: &str, wanted: &str) -> bool {
+    extensions
+        .split_ascii_whitespace()
+        .any(|token| token == wanted)
+}
+
+pub(super) fn stat_char_device(path: &std::path::Path) -> Option<libc::dev_t> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.file_type().is_char_device() {
+        return None;
+    }
+    Some(metadata.rdev() as libc::dev_t)
+}
 
 fn load_methods() -> Result<(), String> {
     use khronos_types::{egl::load as load_egl, gl::load as load_gl};
@@ -324,6 +341,68 @@ impl EGL {
 
         Ok((modifiers, external_only))
     }
+
+    pub(super) fn query_display_device_ext(
+        &self,
+        display: egl::Display,
+    ) -> Option<*mut std::ffi::c_void> {
+        type QueryDisplayAttribExt =
+            unsafe extern "system" fn(egl::Display, egl::Int, *mut egl::EGLAttrib) -> egl::Boolean;
+
+        let exts = self.query_string(None, egl::EXTENSIONS).ok()?;
+        if !has_extension_token(&exts.to_string_lossy(), "EGL_EXT_device_query") {
+            return None;
+        }
+        let proc = unsafe { egl::GetProcAddress(c"eglQueryDisplayAttribEXT".as_ptr()) };
+        if proc.is_null() {
+            return None;
+        }
+        let query_display_attrib: QueryDisplayAttribExt = unsafe { std::mem::transmute(proc) };
+        let mut device_attrib: egl::EGLAttrib = 0;
+        let result = unsafe { query_display_attrib(display, EGL_DEVICE_EXT, &mut device_attrib) };
+        if result != egl::TRUE as egl::Boolean || device_attrib == 0 {
+            let _ = Self::last_error();
+            return None;
+        }
+        Some(device_attrib as *mut std::ffi::c_void)
+    }
+
+    pub(super) fn query_device_string_ext(
+        &self,
+        device: *mut std::ffi::c_void,
+        name: egl::Int,
+    ) -> Option<&'static CStr> {
+        type QueryDeviceStringExt =
+            unsafe extern "system" fn(*mut std::ffi::c_void, egl::Int) -> *const std::ffi::c_char;
+
+        let proc = unsafe { egl::GetProcAddress(c"eglQueryDeviceStringEXT".as_ptr()) };
+        if proc.is_null() {
+            return None;
+        }
+        let query_device_string: QueryDeviceStringExt = unsafe { std::mem::transmute(proc) };
+        let ptr = unsafe { query_device_string(device, name) };
+        if ptr.is_null() {
+            let _ = Self::last_error();
+            return None;
+        }
+        Some(unsafe { CStr::from_ptr(ptr) })
+    }
+
+    pub(super) fn query_render_node_path(
+        &self,
+        display: egl::Display,
+    ) -> Option<std::path::PathBuf> {
+        let device = self.query_display_device_ext(display)?;
+        let device_exts = self.query_device_string_ext(device, egl::EXTENSIONS)?;
+        if !has_extension_token(&device_exts.to_string_lossy(), "EGL_EXT_device_drm_render_node") {
+            return None;
+        }
+        let path_cstr = self.query_device_string_ext(device, EGL_DRM_RENDER_NODE_FILE_EXT)?;
+        if path_cstr.to_bytes().is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path_cstr.to_bytes())))
+    }
 }
 
 static EGL_INSTANCE: Mutex<Option<EGL>> = Mutex::new(None);
@@ -350,4 +429,33 @@ pub(super) fn initialized_egl() -> Result<EGL, String> {
 #[derive(Copy, Clone, Debug)]
 pub struct ImageKHR {
     pub(super) ptr: *mut std::ffi::c_void,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{has_extension_token, stat_char_device};
+
+    #[test]
+    fn has_extension_token_matches_exact_whitespace_delimited_tokens() {
+        assert!(has_extension_token("EGL_EXT_device_query", "EGL_EXT_device_query"));
+        assert!(has_extension_token(
+            "  EGL_EXT_platform_base   EGL_EXT_device_query\tEGL_KHR_debug ",
+            "EGL_EXT_device_query"
+        ));
+        assert!(!has_extension_token(
+            "EGL_EXT_device_query_extra EGL_KHR_device_query",
+            "EGL_EXT_device_query"
+        ));
+        assert!(!has_extension_token("", "EGL_EXT_device_query"));
+    }
+
+    #[test]
+    fn stat_char_device_accepts_char_device_and_rejects_regular_and_missing_paths() {
+        let dev = stat_char_device(Path::new("/dev/null")).expect("/dev/null is a char device");
+        assert_ne!(dev, 0);
+        assert_eq!(stat_char_device(Path::new("Cargo.toml")), None);
+        assert_eq!(stat_char_device(Path::new("/nonexistent/tema-render-node-test-path")), None);
+    }
 }

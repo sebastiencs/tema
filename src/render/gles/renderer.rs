@@ -227,6 +227,10 @@ impl Renderer for GlesRenderer {
         &self.capabilities
     }
 
+    fn render_node_dev(&self) -> Option<libc::dev_t> {
+        self.context.render_node_dev()
+    }
+
     fn accepts_shm_format(&self, fourcc: drm::buffer::DrmFourcc) -> bool {
         match client_format(fourcc).map(|format| format.kind) {
             Some(crate::drm::FormatKind::Rgb8) => true,
