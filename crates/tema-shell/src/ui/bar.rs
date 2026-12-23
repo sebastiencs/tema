@@ -16,7 +16,7 @@ use crate::{
     ipc::TemaState,
     mpris::{format_media_label, PlaybackStatus},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
-    telemetry::{format_rate_bps, TelemetrySnapshot},
+    telemetry::{format_rate_bps_fixed, TelemetrySnapshot},
     tray::TrayItem,
     ui::{
         anim::{lerp_rgba, MotionFloat},
@@ -1065,19 +1065,22 @@ fn format_stats_text(
 ) -> String {
     let mut parts = Vec::with_capacity(4);
     if show_cpu {
-        parts.push(format!("\u{f4bc} {:.0}%", stats.cpu_pct));
+        parts.push(format!("\u{f4bc} {:>2.0}%", stats.cpu_pct));
     }
     if show_memory {
-        parts.push(format!("\u{efc5} {:.0}%", stats.ram_pct));
+        parts.push(format!("\u{efc5} {:>2.0}%", stats.ram_pct));
     }
     if show_temp {
         if let Some(t) = stats.temp_c {
-            parts.push(format!("\u{f2c9} {t:.0}°C"));
+            parts.push(format!("\u{f2c9} {:>2.0}°C", t));
         }
     }
     if show_net {
-        let rate = format_rate_bps(stats.net_rx_bps.saturating_add(stats.net_tx_bps));
-        parts.push(format!("\u{f04c5} {rate}"));
+        parts.push(format!(
+            "↓{} ↑{}",
+            format_rate_bps_fixed(stats.net_rx_bps),
+            format_rate_bps_fixed(stats.net_tx_bps),
+        ));
     }
     if parts.is_empty() {
         "Stats".to_string()
@@ -1642,7 +1645,7 @@ mod tests {
 
         assert_eq!(
             format_stats_text(&snap, true, true, true, true),
-            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C  \u{f04c5} 2.0 KB/s"
+            "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C  ↓1.5K/s ↑512B/s"
         );
         assert_eq!(format_stats_text(&snap, true, false, false, false), "\u{f4bc} 14%");
         assert_eq!(format_stats_text(&snap, false, false, false, false), "Stats");
@@ -1650,9 +1653,22 @@ mod tests {
         let no_temp = TelemetrySnapshot { temp_c: None, ..snap.clone() };
         assert_eq!(
             format_stats_text(&no_temp, true, true, true, true),
-            "\u{f4bc} 14%  \u{efc5} 32%  \u{f04c5} 2.0 KB/s"
+            "\u{f4bc} 14%  \u{efc5} 32%  ↓1.5K/s ↑512B/s"
         );
         assert_eq!(format_stats_text(&no_temp, false, false, true, false), "Stats");
+
+        let single_digit = TelemetrySnapshot {
+            cpu_pct: 4.1,
+            ram_pct: 7.2,
+            temp_c: Some(9.3),
+            net_rx_bps: 0,
+            net_tx_bps: 9_950_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_stats_text(&single_digit, true, true, true, true),
+            "\u{f4bc}  4%  \u{efc5}  7%  \u{f2c9}  9°C  ↓  0B/s ↑ 10M/s"
+        );
 
         let config = ShellConfig::default();
         let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
