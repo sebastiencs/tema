@@ -129,6 +129,14 @@ impl WaylandObject for ExtImageCopyCaptureManagerV1 {
                     ExtImageCopyCaptureSessionV1::new(session, target, options & paint != 0, None),
                 );
                 state.capture.track_session(resolved, target, None);
+                if let CaptureTarget::Toplevel(key) = target {
+                    capture::complete_offscreen_toplevel_frame_callbacks(
+                        state,
+                        key,
+                        crate::utils::monotonic_time_msec(),
+                        dispatcher,
+                    );
+                }
                 let size = capture::image_copy_buffer_size(state, target, None);
                 let dmabuf =
                     crate::capture_dmabuf::session_dmabuf_constraints(state, target, false);

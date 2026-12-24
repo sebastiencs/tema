@@ -9626,6 +9626,8 @@ fn sample_pending_toplevel_captures(
     drm_id: DrmId,
     drm_crtc_id: u32,
     output_id: OutputId,
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
 ) {
     if !crate::capture::toplevel_sample_pending(&state.capture, output_id) {
         return;
@@ -9678,6 +9680,12 @@ fn sample_pending_toplevel_captures(
     };
     let timestamp = crate::capture::capture_timestamp_now();
     for mut item in rendered {
+        crate::capture::complete_offscreen_toplevel_frame_callbacks(
+            state,
+            item.key,
+            frame_time_msec,
+            dispatcher,
+        );
         if let Some(gpu) = item.gpu.take() {
             crate::capture::apply_dmabuf_toplevel(
                 &mut state.capture,
@@ -10302,6 +10310,8 @@ impl DrmOutputModel {
                                             self.drm_id,
                                             drm_crtc_id,
                                             self.output_id,
+                                            frame_time_msec,
+                                            dispatcher,
                                         );
                                         crate::capture::start_capture_fence_waiters(
                                             state, dispatcher,
@@ -11026,7 +11036,14 @@ impl DrmOutputModel {
             state.refresh_output_color(self.output_id);
             request_output_color_redraws(state, dispatcher);
         }
-        sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
+        sample_pending_toplevel_captures(
+            state,
+            self.drm_id,
+            drm_crtc_id,
+            self.output_id,
+            frame_time_msec,
+            dispatcher,
+        );
         crate::capture::start_capture_fence_waiters(state, dispatcher);
         crate::capture::publish_screencopy(state, dispatcher);
         crate::capture::publish_ext_frames(state, dispatcher);

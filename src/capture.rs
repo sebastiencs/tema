@@ -2190,6 +2190,86 @@ pub(crate) fn peek_toplevel_snapshots(
     snapshots
 }
 
+/// Complete pending `wl_surface.frame` callbacks for an off-workspace toplevel being captured.
+///
+/// Active-workspace windows receive frame callbacks from the output VBlank; inactive-workspace
+/// windows are excluded from `in_frame_surfaces`, so without this they sleep indefinitely while
+/// a preview or screencast captures them.
+pub(crate) fn complete_offscreen_toplevel_frame_callbacks(
+    state: &mut State,
+    key: ToplevelKey,
+    time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    if state.session_lock.input_gated() {
+        return;
+    }
+    let Some(root) = toplevel_root_surface(state, key) else {
+        return;
+    };
+    if crate::scene::visibility::root_is_globally_visible(state, root) {
+        return;
+    }
+    let mut surfaces = Vec::new();
+    collect_toplevel_surface_ids(state, root, 0, &mut surfaces);
+    let mut per_client =
+        BTreeMap::<ClientId, Vec<Resolved<crate::protocol_generated::WlCallbackId>>>::new();
+    for surface in surfaces {
+        let callbacks = surface
+            .try_ref_mut(state)
+            .map(|s| s.take_frame_callbacks())
+            .unwrap_or_default();
+        for callback in callbacks {
+            per_client
+                .entry(callback.client_id())
+                .or_default()
+                .push(callback);
+        }
+    }
+    for (client_id, callbacks) in per_client {
+        dispatcher.dispatch_to(
+            client_id,
+            crate::clients::ClientAction::CompleteFrameCallbacks { callbacks, time_msec },
+        );
+    }
+}
+
+fn collect_toplevel_surface_ids(
+    state: &State,
+    surface: Resolved<crate::protocol_generated::WlSurfaceId>,
+    depth: usize,
+    out: &mut Vec<Resolved<crate::protocol_generated::WlSurfaceId>>,
+) {
+    if depth > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH {
+        return;
+    }
+    let Some(surface_obj) = surface.try_ref(state) else {
+        return;
+    };
+    out.push(surface);
+    let stack = surface_obj.current_stack().to_vec();
+    let xdg_surface = surface_obj.xdg_surface();
+    for entry in stack {
+        if let crate::wayland_objects::wl_surface::StackEntry::Child(child) = entry {
+            collect_toplevel_surface_ids(state, child, depth + 1, out);
+        }
+    }
+    if let Some(xdg_id) = xdg_surface {
+        if let Some(xdg) = xdg_id.try_ref(state) {
+            let popups: Vec<_> = xdg.popup_children().to_vec();
+            for popup in popups {
+                if let Some(popup_surface) = popup
+                    .try_ref(state)
+                    .and_then(|p| p.xdg_surface().try_ref(state))
+                    .map(|xdg| xdg.wl_surface())
+                {
+                    collect_toplevel_surface_ids(state, popup_surface, depth + 1, out);
+                }
+            }
+        }
+    }
+}
+
 fn peek_surface_snapshots(
     state: &State,
     surface: Resolved<crate::protocol_generated::WlSurfaceId>,
@@ -8014,5 +8094,42 @@ mod tests {
         let scale = crate::state::FractionalScale::from_v120(120);
         assert!(cursor_snapshot_for_seat(&mut state, SeatId::TOMBSTONE, scale).is_none());
         assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn complete_offscreen_toplevel_frame_callbacks_completes_only_inactive_workspace() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let backend = crate::state::BackendOutputRef::new(DrmId::from(0usize));
+        let output = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 1, 0, 0, 200, 100,
+        ));
+        let group = state.workspace_group_for_output(output).unwrap();
+        let ws1 = state.active_workspace_for_output(output).unwrap();
+        let ws2 = state.create_workspace(Some(group), None);
+        let (surface, key) = mapped_window(&mut client, &mut state, &mut dispatcher);
+        let _ = state.assign_root_surface_to_workspace(surface, ws1);
+
+        // Active workspace: must leave pending frame callbacks for the normal output VBlank.
+        surface
+            .ref_mut(&mut state)
+            .test_push_frame_callback_and_feedback();
+        let mut dispatcher = Dispatcher::default();
+        complete_offscreen_toplevel_frame_callbacks(&mut state, key, 1234, &mut dispatcher);
+        assert_eq!(surface.rref(&state).test_frame_callback_count(), 1);
+        assert!(!dispatcher.test_has_queued_action::<ClientAction>(|action| {
+            matches!(action, ClientAction::CompleteFrameCallbacks { .. })
+        }));
+
+        // Move window to inactive workspace ws2: must drain and dispatch CompleteFrameCallbacks.
+        let _ = state.assign_root_surface_to_workspace(surface, ws2);
+        complete_offscreen_toplevel_frame_callbacks(&mut state, key, 5678, &mut dispatcher);
+        assert_eq!(surface.rref(&state).test_frame_callback_count(), 0);
+        assert!(dispatcher.test_has_queued_action::<ClientAction>(|action| {
+            matches!(
+                action,
+                ClientAction::CompleteFrameCallbacks { callbacks, time_msec: 5678 }
+                    if callbacks.len() == 1
+            )
+        }));
     }
 }
