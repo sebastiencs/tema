@@ -14,7 +14,7 @@ use crate::{
     config::{AnimationStyle, BarConfig, BarModule, Rgba, ShellConfig},
     dbus::DbusSnapshot,
     ipc::TemaState,
-    mpris::{format_media_label, PlaybackStatus},
+    mpris::{format_media_label, player_icon_glyph, PlaybackStatus},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     telemetry::{format_rate_bps_fixed, TelemetrySnapshot},
     tray::TrayItem,
@@ -29,6 +29,7 @@ const MAX_TITLE_CHARS: usize = 42;
 const MAX_MEDIA_CHARS: usize = 36;
 const MAX_WORKSPACE_BADGES: u32 = 32;
 const TRAY_ICON_SENTINEL_BASE: u64 = u64::MAX - 1_000_000;
+const MEDIA_ART_SENTINEL: HitId = HitId(u64::MAX - 2_000_000);
 
 /// Semantic action associated with an interactive [`BarView`] hit target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +52,8 @@ pub struct BarView {
     audio_hit_steps: HashMap<HitId, u8>,
     dbus: DbusSnapshot,
     media_hit_ids: HashSet<HitId>,
+    has_media_art: bool,
+    media_art_rect: Option<RectF>,
     tray_hit_items: HashMap<HitId, usize>,
     tray_icon_rects: Vec<(RectF, String)>,
 }
@@ -76,6 +79,8 @@ impl BarView {
             audio_hit_steps: HashMap::new(),
             dbus: DbusSnapshot::default(),
             media_hit_ids: HashSet::new(),
+            has_media_art: false,
+            media_art_rect: None,
             tray_hit_items: HashMap::new(),
             tray_icon_rects: Vec::new(),
         }
@@ -104,6 +109,26 @@ impl BarView {
     /// Return `true` if `id` corresponds to a media pill from the most recent layout pass.
     pub fn is_media_hit(&self, id: HitId) -> bool {
         self.media_hit_ids.contains(&id)
+    }
+
+    /// Inform `BarView` whether a GPU texture is ready for the active media track's `art_url`.
+    pub fn set_has_media_art(&mut self, has_art: bool) {
+        self.has_media_art = has_art;
+    }
+
+    /// Physical rect of the `18×18` logical px media art slot inside the media pill, when visible
+    /// and `has_media_art` is `true`.
+    pub fn media_art_rect(&self) -> Option<RectF> {
+        self.media_art_rect
+    }
+
+    /// Physical horizontal center of the media pill (used to anchor `MediaPopupView`).
+    pub fn media_pill_center_x(&self) -> Option<f32> {
+        self.last_layout.hit_rects.iter().find_map(|hr| {
+            self.media_hit_ids
+                .contains(&hr.id)
+                .then_some(hr.rect.x + hr.rect.width * 0.5)
+        })
     }
 
     /// Return `true` if `id` corresponds to the stats pill from the most recent layout pass.
@@ -216,6 +241,7 @@ impl BarView {
 
         self.audio_hit_steps.clear();
         self.media_hit_ids.clear();
+        self.media_art_rect = None;
         self.hit_actions.clear();
         self.tray_hit_items.clear();
         self.tray_icon_rects.clear();
@@ -292,9 +318,12 @@ impl BarView {
 
         self.last_layout = compute_layout(&root, phys_w.max(1.0), phys_h.max(1.0), text);
 
-        if !tray_icon_sentinels.is_empty() {
+        if !tray_icon_sentinels.is_empty() || self.has_media_art {
             self.last_layout.hit_rects.retain(|hr| {
-                if let Some(service) = tray_icon_sentinels.remove(&hr.id) {
+                if hr.id == MEDIA_ART_SENTINEL {
+                    self.media_art_rect = Some(hr.rect);
+                    false
+                } else if let Some(service) = tray_icon_sentinels.remove(&hr.id) {
                     self.tray_icon_rects.push((hr.rect, service));
                     false
                 } else {
@@ -916,6 +945,75 @@ impl BarView {
                     content: UiContent::Container(badges),
                 })
             }
+            BarModule::Media => {
+                if self.dbus.media.player_name.is_none()
+                    || self.dbus.media.title.is_empty()
+                    || matches!(self.dbus.media.status, PlaybackStatus::Stopped)
+                {
+                    return None;
+                }
+                let is_playing = self.dbus.media.status == PlaybackStatus::Playing;
+                let left_node = if self.has_media_art {
+                    let art_px = 18.0 * scale;
+                    UiNode {
+                        style: Style {
+                            size: Size {
+                                width: Dimension::length(art_px),
+                                height: Dimension::length(art_px),
+                            },
+                            flex_shrink: 0.0,
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: Some(MEDIA_ART_SENTINEL),
+                        content: UiContent::Container(Vec::new()),
+                    }
+                } else {
+                    let icon_color =
+                        if is_playing { config.theme.highlight } else { config.theme.muted };
+                    UiNode {
+                        style: Style { flex_shrink: 0.0, ..Default::default() },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Text(TextSpec {
+                            text: player_icon_glyph(self.dbus.media.player_name.as_deref())
+                                .to_string(),
+                            font_family: config.theme.font.clone(),
+                            font_size_px: 12.0 * scale,
+                            bold: false,
+                            color: icon_color,
+                        }),
+                    }
+                };
+                let text_color = if is_playing { config.theme.text } else { config.theme.muted };
+                let label_node = UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: format_media_label(&self.dbus.media, MAX_MEDIA_CHARS),
+                        font_family: config.theme.font.clone(),
+                        font_size_px: 12.0 * scale,
+                        bold: false,
+                        color: text_color,
+                    }),
+                };
+                Some(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        gap: Size {
+                            width: LengthPercentage::length(6.0 * scale),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(vec![left_node, label_node]),
+                })
+            }
             other => {
                 let (label, color, bold) = module_text_spec(
                     other,
@@ -1126,7 +1224,12 @@ fn module_text_spec(
                 return None;
             }
             let label = format_media_label(&dbus.media, MAX_MEDIA_CHARS);
-            Some((label, config.theme.text, false))
+            let color = if dbus.media.status == PlaybackStatus::Playing {
+                config.theme.text
+            } else {
+                config.theme.muted
+            };
+            Some((label, color, false))
         }
         BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => Some((
             format_stats_text(stats, *show_cpu, *show_memory, *show_temp, *show_net),
@@ -1869,7 +1972,7 @@ mod tests {
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
 
-        // Playing track renders "artist — title" in theme.text and registers media hit id.
+        // Playing track renders fallback glyph + "artist — title" in theme.text and registers media hit id.
         bar.set_dbus_snapshot(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
@@ -1888,8 +1991,43 @@ mod tests {
         assert!(!bar.is_media_hit(bar.last_layout().hit_rects[0].id));
 
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
         let media_hit = bar.last_layout().hit_rects[0].id;
+        let media_rect = bar.last_layout().hit_rects[0].rect;
         assert!(bar.is_media_hit(media_hit));
+        assert_eq!(bar.media_pill_center_x(), Some(media_rect.x + media_rect.width * 0.5));
+        assert!(bar.media_art_rect().is_none());
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.highlight);
+                let expected = text.shape_line(
+                    player_icon_glyph(Some("org.mpris.MediaPlayer2.mpv")),
+                    &config.theme.font,
+                    12.0,
+                    false,
+                    None,
+                );
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected player glyph Text op, got {other:?}"),
+        }
+        match &bar.last_layout().draw_ops[2] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected =
+                    text.shape_line("Kavinsky — Nightcall", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected title Text op, got {other:?}"),
+        }
+
+        // When album art texture is available, reserves an 18x18 art rect (stripped from hit_rects).
+        bar.set_has_media_art(true);
+        bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        let art_rect = bar.media_art_rect().expect("media art rect");
+        assert!((art_rect.width - 18.0).abs() < 0.5);
+        assert!((art_rect.height - 18.0).abs() < 0.5);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
                 assert_eq!(*color, config.theme.text);
@@ -1897,10 +2035,11 @@ mod tests {
                     text.shape_line("Kavinsky — Nightcall", &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
-            other => panic!("expected Text op, got {other:?}"),
+            other => panic!("expected title Text op, got {other:?}"),
         }
+        bar.set_has_media_art(false);
 
-        // Paused long track truncates to 36 chars in theme.text.
+        // Paused long track truncates to 36 chars in theme.muted and dims glyph to theme.muted.
         let long_media = MediaState {
             player_name: Some("org.mpris.MediaPlayer2.spotify".into()),
             title: "A Very Long Song Title That Exceeds Thirty Six Characters".into(),
@@ -1914,16 +2053,21 @@ mod tests {
         bar.set_dbus_snapshot(DbusSnapshot { media: long_media, ..Default::default() });
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, .. } => assert_eq!(*color, config.theme.muted),
+            other => panic!("expected muted player glyph Text op, got {other:?}"),
+        }
+        match &bar.last_layout().draw_ops[2] {
             DrawOp::Text { color, shaped, .. } => {
-                assert_eq!(*color, config.theme.text);
+                assert_eq!(*color, config.theme.muted);
                 let expected =
                     text.shape_line(&expected_label, &config.theme.font, 12.0, false, None);
                 assert_eq!(shaped.width, expected.width);
             }
-            other => panic!("expected Text op, got {other:?}"),
+            other => panic!("expected muted title Text op, got {other:?}"),
         }
 
-        // Stopped track auto-hides completely.
+        // Stopped track auto-hides completely even if has_media_art is true.
+        bar.set_has_media_art(true);
         bar.set_dbus_snapshot(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
@@ -1939,6 +2083,8 @@ mod tests {
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
         assert!(!bar.is_media_hit(media_hit));
+        assert!(bar.media_art_rect().is_none());
+        assert_eq!(bar.media_pill_center_x(), None);
 
         // Rebuilding without Media clears media_hit_ids.
         media_only_cfg.center.clear();

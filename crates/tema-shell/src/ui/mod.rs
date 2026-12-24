@@ -3,6 +3,7 @@ pub mod backdrop;
 pub mod bar;
 pub mod control_center;
 pub mod layout;
+pub mod media;
 pub mod monitor;
 pub mod notifications;
 pub mod password;
@@ -21,6 +22,10 @@ pub use {
     layout::{
         compute_layout, fade_rgba, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground,
         UiContent, UiNode,
+    },
+    media::{
+        MediaPopupAction, MediaPopupView, MEDIA_BASE_LOGICAL_H, MEDIA_LOGICAL_W,
+        MEDIA_SWITCHER_EXTRA_H,
     },
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
