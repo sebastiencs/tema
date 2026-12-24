@@ -1877,6 +1877,7 @@ mod tests {
                 artist: "Kavinsky".into(),
                 art_url: None,
                 status: PlaybackStatus::Playing,
+                ..MediaState::default()
             },
             ..Default::default()
         });
@@ -1906,6 +1907,7 @@ mod tests {
             artist: "The Band".into(),
             art_url: None,
             status: PlaybackStatus::Paused,
+            ..MediaState::default()
         };
         let expected_label = format_media_label(&long_media, 36);
         assert_eq!(expected_label.chars().count(), 36);
@@ -1929,6 +1931,7 @@ mod tests {
                 artist: String::new(),
                 art_url: None,
                 status: PlaybackStatus::Stopped,
+                ..MediaState::default()
             },
             ..Default::default()
         });
