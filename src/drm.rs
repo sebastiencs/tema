@@ -15944,7 +15944,7 @@ mod window_animation_tests {
             .unwrap()
             .workspaces
             .clone();
-        assert_eq!(workspaces.len(), 4);
+        assert_eq!(workspaces.len(), crate::config::DEFAULT_WORKSPACES_PER_OUTPUT);
 
         let mut dispatcher = Dispatcher::default();
         crate::config::execute_action(
@@ -15968,7 +15968,8 @@ mod window_animation_tests {
         );
         assert!(state.workspace_is_active(workspaces[0]));
 
-        assert!(state.activate_workspace(workspaces[3]));
+        let last = *workspaces.last().unwrap();
+        assert!(state.activate_workspace(last));
         assert_eq!(
             state.activate_adjacent_workspace(
                 crate::seats::SeatId::SEAT0,
@@ -15984,7 +15985,7 @@ mod window_animation_tests {
             ),
             Some(group_id)
         );
-        assert!(state.workspace_is_active(workspaces[3]));
+        assert!(state.workspace_is_active(last));
         assert_eq!(
             state
                 .workspace_groups
@@ -15992,7 +15993,7 @@ mod window_animation_tests {
                 .unwrap()
                 .workspaces
                 .len(),
-            4
+            crate::config::DEFAULT_WORKSPACES_PER_OUTPUT
         );
     }
 

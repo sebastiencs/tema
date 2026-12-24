@@ -44,6 +44,11 @@ general {
     // scanout can engage. Overlay-layer surfaces stay visible above fullscreen. Applies on reload.
     fullscreen-hides-top-layer #true
 
+    // Number of workspaces created per output (1..=32, default 10).
+    // A per-output `workspaces` setting inside `output "<name>"` replaces this for that connector.
+    // Applies on reload (adds missing workspaces; prunes empty trailing workspaces).
+    workspaces 10
+
     // Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;
     // inner gap is space between sibling tiles. Fullscreen ignores gaps.
     outer-gap 10
@@ -188,7 +193,7 @@ binds {
     // Turn every output off. A key press, click, scroll, touch or pointer motion
     // turns them back on; releasing the binding's keys does not.
     // "Super+Shift+P" { power-off-outputs; }
-    // Each output starts with four workspaces. Page Up and Page Down wrap through that list.
+    // Each output starts with `general.workspaces` workspaces (default 10). Page Up and Page Down wrap through that list.
     "Super+Page_Up" { workspace-next; }
     "Super+Page_Down" { workspace-previous; }
     // Number keys select a workspace by its one-based index. Shift moves the focused window there.
@@ -223,6 +228,7 @@ gestures {
 // - scale: fixed scale per DRM output name, or "auto".
 // - tearing: replace general.allow-tearing for one connector.
 // - vrr: replace general.vrr for one connector ("on", "off", or "auto").
+// - workspaces: replace general.workspaces for one connector (1..=32).
 // - color: SDR/HDR image description per connector. Omitted connectors use tf "gamma22",
 //   primaries "srgb", sdr-white 80, and bitdepth 8. tf "srgb" is the IEC 61966-2-1 piecewise
 //   curve. primaries "edid" reads the base-block chromaticities and falls back to sRGB when
@@ -237,6 +243,7 @@ gestures {
 //     scale "auto"
 //     tearing #false
 //     vrr "auto"
+//     workspaces 6
 //     color {
 //         tf "gamma22"
 //         primaries "edid"

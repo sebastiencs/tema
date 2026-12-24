@@ -1345,7 +1345,7 @@ pub struct State {
     pub(crate) idle_policy: crate::idle_policy::IdlePolicyState,
 }
 
-const INITIAL_WORKSPACES_PER_OUTPUT: usize = 4;
+const INITIAL_WORKSPACES_PER_OUTPUT: usize = crate::config::DEFAULT_WORKSPACES_PER_OUTPUT;
 
 fn workspace_transition_direction(
     group: &WorkspaceGroup,
@@ -1954,8 +1954,17 @@ impl State {
         if self.adopt_workspaces_for_output(output_id, group_id) {
             return group_id;
         }
+        let initial_count = self
+            .outputs
+            .try_get(output_id)
+            .map(|output| self.config.output_workspaces(&output.name))
+            .unwrap_or(self.config.general.workspaces)
+            .clamp(
+                crate::config::MIN_WORKSPACES_PER_OUTPUT,
+                crate::config::MAX_WORKSPACES_PER_OUTPUT,
+            );
         let mut first_workspace = None;
-        for _ in 0..INITIAL_WORKSPACES_PER_OUTPUT {
+        for _ in 0..initial_count {
             let workspace_id = self.create_workspace(Some(group_id), None);
             first_workspace.get_or_insert(workspace_id);
         }
@@ -5207,6 +5216,84 @@ impl State {
         self.workspaces.remove(workspace_id).is_some()
     }
 
+    /// Reconcile every output's workspace group count with `self.config.output_workspaces`:
+    /// adds missing workspaces when the configured count increased, and prunes empty trailing
+    /// workspaces when it decreased (never dropping a workspace that still has windows).
+    /// Returns the IDs of workspace groups whose workspace list changed.
+    pub fn sync_output_workspaces_with_config(&mut self) -> Vec<WorkspaceGroupId> {
+        let targets: Vec<(WorkspaceGroupId, usize)> = self
+            .output_workspace_groups
+            .iter()
+            .filter_map(|(&output_id, &group_id)| {
+                let output = self.outputs.try_get(output_id)?;
+                let target = self.config.output_workspaces(&output.name).clamp(
+                    crate::config::MIN_WORKSPACES_PER_OUTPUT,
+                    crate::config::MAX_WORKSPACES_PER_OUTPUT,
+                );
+                Some((group_id, target))
+            })
+            .collect();
+
+        let mut seen = BTreeSet::new();
+        let mut changed_groups = Vec::new();
+        for (group_id, target) in targets {
+            if !seen.insert(group_id) {
+                continue;
+            }
+            let mut changed = false;
+
+            loop {
+                let len = self
+                    .workspace_groups
+                    .try_get(group_id)
+                    .map(|g| g.workspaces.len())
+                    .unwrap_or(0);
+                if len >= target {
+                    break;
+                }
+                self.create_workspace(Some(group_id), None);
+                changed = true;
+            }
+
+            loop {
+                let Some((len, last, fallback, is_active)) =
+                    self.workspace_groups.try_get(group_id).and_then(|g| {
+                        let len = g.workspaces.len();
+                        if len <= target || len <= 1 {
+                            return None;
+                        }
+                        let last = *g.workspaces.last()?;
+                        let fallback = g.workspaces[len - 2];
+                        let is_active = g.active_workspace == Some(last);
+                        Some((len, last, fallback, is_active))
+                    })
+                else {
+                    break;
+                };
+                let _ = len;
+                let has_windows = self
+                    .workspaces
+                    .try_get(last)
+                    .is_some_and(|ws| !ws.root_surfaces.is_empty());
+                if has_windows {
+                    break;
+                }
+                if is_active {
+                    self.activate_workspace(fallback);
+                }
+                if !self.remove_workspace(last) {
+                    break;
+                }
+                changed = true;
+            }
+
+            if changed {
+                changed_groups.push(group_id);
+            }
+        }
+        changed_groups
+    }
+
     pub fn insert_object<O: Object>(&mut self, object: O) -> ObjectId {
         self.objects.insert(Box::new(object))
     }
@@ -8083,8 +8170,8 @@ mod tests {
             .workspaces
             .try_get(*group.workspaces.last().unwrap())
             .unwrap();
-        assert_eq!(last.name, "4");
-        assert_eq!(last.coordinates, vec![4]);
+        assert_eq!(last.name, super::INITIAL_WORKSPACES_PER_OUTPUT.to_string());
+        assert_eq!(last.coordinates, vec![super::INITIAL_WORKSPACES_PER_OUTPUT as u32]);
     }
 
     #[test]

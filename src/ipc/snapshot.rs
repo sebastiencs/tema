@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(output.scale, stored.scale.as_f64());
         assert_eq!(output.active_workspace.as_deref(), Some("workspace-1"));
 
-        assert_eq!(snapshot.workspaces.len(), 4);
+        assert_eq!(snapshot.workspaces.len(), crate::config::DEFAULT_WORKSPACES_PER_OUTPUT);
         assert_eq!(
             snapshot
                 .workspaces
@@ -449,6 +449,7 @@ mod tests {
     #[test]
     fn workspaces_follow_output_name_and_disabled_outputs_stay_listed() {
         let mut state = state_for_tests();
+        state.config.general.workspaces = 4;
         let later = insert_named_output(&mut state, "B");
         let _earlier = insert_named_output(&mut state, "A");
         state.outputs.try_get_mut(later).unwrap().enabled = false;

@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(output.scale, FractionalScale::TWO);
         assert!(output.global_name.is_some());
         let group = state.workspace_group_for_output(first).unwrap();
-        // INITIAL_WORKSPACES_PER_OUTPUT in state.rs.
+        // DEFAULT_WORKSPACES_PER_OUTPUT in config.rs.
         assert_eq!(
             state
                 .workspace_groups
@@ -964,7 +964,7 @@ mod tests {
                 .unwrap()
                 .workspaces
                 .len(),
-            4
+            crate::config::DEFAULT_WORKSPACES_PER_OUTPUT
         );
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::RegistryGlobalAdded { .. })

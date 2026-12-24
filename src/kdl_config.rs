@@ -519,6 +519,10 @@ fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Resu
                 mark_seen(&mut seen, name, "general")?;
                 out.vrr = single_string(node, &ctx)?;
             }
+            "workspaces" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.workspaces = single_u32(node, &ctx)? as usize;
+            }
             "exec-once" => {
                 reject_properties(node, &ctx)?;
                 reject_children(node, &ctx)?;
@@ -936,6 +940,10 @@ fn parse_output(
             "vrr" => {
                 out.vrr
                     .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
+            "workspaces" => {
+                out.workspaces
+                    .insert(connector.to_string(), single_u32(node, &ctx)? as usize);
             }
             "color" => {
                 let children = require_block(node, &ctx)?;

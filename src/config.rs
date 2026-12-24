@@ -170,6 +170,7 @@ pub struct RuntimeConfig {
     output_scales: BTreeMap<String, OutputScaleSetting>,
     output_tearing: BTreeMap<String, bool>,
     output_vrr: BTreeMap<String, VrrMode>,
+    output_workspaces: BTreeMap<String, usize>,
     output_color: BTreeMap<String, OutputColorConfig>,
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
@@ -442,6 +443,10 @@ pub struct SessionManagementConfig {
     pub enabled: bool,
 }
 
+pub const DEFAULT_WORKSPACES_PER_OUTPUT: usize = 10;
+pub const MIN_WORKSPACES_PER_OUTPUT: usize = 1;
+pub const MAX_WORKSPACES_PER_OUTPUT: usize = 32;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralConfig {
     pub cursor_theme: String,
@@ -454,6 +459,7 @@ pub struct GeneralConfig {
     pub send_content_type: bool,
     pub fullscreen_hides_top_layer: bool,
     pub vrr: VrrMode,
+    pub workspaces: usize,
     pub exec_once: Vec<String>,
 }
 
@@ -978,6 +984,7 @@ pub(crate) struct OutputConfigFile {
     pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
     pub(crate) tearing: BTreeMap<String, bool>,
     pub(crate) vrr: BTreeMap<String, String>,
+    pub(crate) workspaces: BTreeMap<String, usize>,
     pub(crate) color: BTreeMap<String, OutputColorFile>,
 }
 
@@ -1153,6 +1160,7 @@ pub(crate) struct GeneralConfigFile {
     pub(crate) send_content_type: bool,
     pub(crate) fullscreen_hides_top_layer: bool,
     pub(crate) vrr: String,
+    pub(crate) workspaces: usize,
     pub(crate) exec_once: Vec<String>,
 }
 
@@ -1256,6 +1264,14 @@ impl RuntimeConfig {
             output_vrr.insert(name, mode);
         }
 
+        let general_workspaces =
+            parse_workspace_count(parsed.general.workspaces, "general.workspaces")?;
+        let mut output_workspaces = BTreeMap::new();
+        for (name, count) in parsed.output.workspaces {
+            let validated = parse_workspace_count(count, &format!("output.{name}.workspaces"))?;
+            output_workspaces.insert(name, validated);
+        }
+
         let border = BorderDecorationConfig {
             size: sanitize_non_negative_i32(parsed.decorations.border.size),
             active_start_color: parse_rgba_color(&parsed.decorations.border.active_start_color)
@@ -1354,6 +1370,7 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
+                workspaces: general_workspaces,
                 exec_once: parse_exec_once(parsed.general.exec_once)?,
             },
             xwayland: XwaylandConfig {
@@ -1388,6 +1405,7 @@ impl RuntimeConfig {
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
+            output_workspaces,
             output_color: output_colors_from_file(parsed.output.color)?,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
@@ -1412,6 +1430,7 @@ impl RuntimeConfig {
                 send_content_type: GeneralConfig::default_send_content_type(),
                 fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
                 vrr: GeneralConfig::default_vrr(),
+                workspaces: GeneralConfig::default_workspaces(),
                 exec_once: Vec::new(),
             },
             xwayland: XwaylandConfig::default(),
@@ -1426,6 +1445,7 @@ impl RuntimeConfig {
             output_scales: BTreeMap::new(),
             output_tearing: BTreeMap::new(),
             output_vrr: BTreeMap::new(),
+            output_workspaces: BTreeMap::new(),
             output_color: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
@@ -1477,6 +1497,19 @@ impl RuntimeConfig {
     /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.
     pub fn output_vrr_entry(&self, output_name: &str) -> Option<VrrMode> {
         self.output_vrr.get(output_name).copied()
+    }
+
+    /// Per-output workspace count override when present, otherwise `general.workspaces`.
+    pub fn output_workspaces(&self, output_name: &str) -> usize {
+        self.output_workspaces
+            .get(output_name)
+            .copied()
+            .unwrap_or(self.general.workspaces)
+    }
+
+    /// The per-output `workspaces` entry for this connector, without the `general.workspaces` fallback.
+    pub fn output_workspaces_entry(&self, output_name: &str) -> Option<usize> {
+        self.output_workspaces.get(output_name).copied()
     }
 
     pub fn binding_for_key(&self, keyboard: &KeyboardState, key: u32) -> Option<CompositorAction> {
@@ -1619,6 +1652,10 @@ impl GeneralConfig {
     pub fn default_vrr() -> VrrMode {
         VrrMode::On
     }
+
+    pub fn default_workspaces() -> usize {
+        DEFAULT_WORKSPACES_PER_OUTPUT
+    }
 }
 
 impl Default for DecorationsConfig {
@@ -1743,9 +1780,19 @@ impl Default for GeneralConfigFile {
             send_content_type: GeneralConfig::default_send_content_type(),
             fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
             vrr: "on".to_string(),
+            workspaces: GeneralConfig::default_workspaces(),
             exec_once: Vec::new(),
         }
     }
+}
+
+fn parse_workspace_count(raw: usize, key: &str) -> anyhow::Result<usize> {
+    if !(MIN_WORKSPACES_PER_OUTPUT..=MAX_WORKSPACES_PER_OUTPUT).contains(&raw) {
+        bail!(
+            "invalid {key} `{raw}`; expected an integer in {MIN_WORKSPACES_PER_OUTPUT}..={MAX_WORKSPACES_PER_OUTPUT}"
+        );
+    }
+    Ok(raw)
 }
 
 fn parse_exec_once(raw: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -2214,6 +2261,8 @@ pub fn reload_from_disk(
     let before_sleep_presence_changed =
         state.config.idle.before_sleep.is_some() != next.idle.before_sleep.is_some();
     let input_changed = state.config.input != next.input;
+    let workspaces_changed = next.general.workspaces != state.config.general.workspaces
+        || next.output_workspaces != state.config.output_workspaces;
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
@@ -2244,6 +2293,12 @@ pub fn reload_from_disk(
         crate::session::sync_session_manager_global(state, dispatcher);
     }
     apply_output_settings(state, dispatcher);
+    if workspaces_changed {
+        let changed_groups = state.sync_output_workspaces_with_config();
+        for group_id in changed_groups {
+            publish_workspace_group(state, dispatcher, group_id);
+        }
+    }
     if night_light_changed {
         state.apply_night_light_config(state.config.night_light, dispatcher);
     }
@@ -6034,18 +6089,26 @@ mod tests {
             .unwrap()
             .workspaces
             .clone();
-        assert_eq!(workspaces.len(), 4);
+        assert_eq!(workspaces.len(), DEFAULT_WORKSPACES_PER_OUTPUT);
         assert_eq!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 1), Some(workspaces[0]));
-        assert_eq!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 4), Some(workspaces[3]));
+        assert_eq!(
+            workspace_at_index(
+                &state,
+                crate::seats::SeatId::SEAT0,
+                DEFAULT_WORKSPACES_PER_OUTPUT as u32
+            ),
+            Some(workspaces[DEFAULT_WORKSPACES_PER_OUTPUT - 1])
+        );
         assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 0).is_none());
-        assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 5).is_none());
+        let out_of_bounds = (DEFAULT_WORKSPACES_PER_OUTPUT + 1) as u32;
+        assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, out_of_bounds).is_none());
 
         let before = state.active_workspace_for_output(output);
         execute_action(
             &mut state,
             &mut Dispatcher::default(),
             crate::seats::SeatId::SEAT0,
-            CompositorAction::WorkspaceIndex { index: 5 },
+            CompositorAction::WorkspaceIndex { index: out_of_bounds },
         );
         assert_eq!(state.active_workspace_for_output(output), before);
     }
@@ -7116,5 +7179,97 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("input.device[0]"), "{err:#}");
+    }
+
+    #[test]
+    fn workspaces_config_defaults_overrides_validation_and_reload() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::default();
+        assert_eq!(defaults.general.workspaces, DEFAULT_WORKSPACES_PER_OUTPUT);
+        assert_eq!(defaults.general.workspaces, 10);
+        assert_eq!(defaults.output_workspaces("DP-1"), 10);
+        assert_eq!(defaults.output_workspaces_entry("DP-1"), None);
+
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            general {
+                workspaces 6
+            }
+            output "DP-1" {
+                workspaces 8
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(parsed.general.workspaces, 6);
+        assert_eq!(parsed.output_workspaces("DP-1"), 8);
+        assert_eq!(parsed.output_workspaces_entry("DP-1"), Some(8));
+        assert_eq!(parsed.output_workspaces("eDP-1"), 6);
+
+        assert!(RuntimeConfig::parse_for_test("general { workspaces 0; }\n", &xkb).is_err());
+        assert!(RuntimeConfig::parse_for_test("general { workspaces 33; }\n", &xkb).is_err());
+        assert!(RuntimeConfig::parse_for_test("output \"DP-1\" { workspaces 0; }\n", &xkb).is_err());
+
+        let dir = std::env::temp_dir()
+            .join(format!("tema-workspaces-reload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.kdl");
+        fs::write(&path, "general { workspaces 6; }\n").unwrap();
+
+        let initial = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = crate::test_support::state_for_tests_with_config(initial);
+        let output_id = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+        ));
+        // Default test output name is "HDMI-A-1", which inherits general.workspaces (6).
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        assert_eq!(state.workspace_groups[group_id].workspaces.len(), 6);
+
+        // Reload to grow from 6 -> 9.
+        let mut dispatcher = Dispatcher::default();
+        fs::write(&path, "general { workspaces 9; }\n").unwrap();
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap()
+        );
+        assert_eq!(state.workspace_groups[group_id].workspaces.len(), 9);
+
+        // Activate workspace 9 (empty), then shrink to 5: active trailing workspace switches
+        // to workspace 5 and empty trailing workspaces 6..=9 are pruned.
+        let ws9 = state.workspace_groups[group_id].workspaces[8];
+        assert!(state.activate_workspace(ws9));
+        fs::write(&path, "general { workspaces 5; }\n").unwrap();
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap()
+        );
+        assert_eq!(state.workspace_groups[group_id].workspaces.len(), 5);
+        assert_eq!(
+            state.workspace_groups[group_id].active_workspace,
+            Some(state.workspace_groups[group_id].workspaces[4])
+        );
+
+        // Put a surface on workspace 4, then shrink to 2 via per-output override:
+        // pruning stops at occupied workspace 4.
+        let ws4 = state.workspace_groups[group_id].workspaces[3];
+        let fake_surface = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            crate::protocol_generated::WlSurfaceId::from(999u32),
+            crate::state::ObjectId::from(0usize),
+        );
+        state.workspaces[ws4].root_surfaces.insert(fake_surface);
+        let output_name = state.outputs[output_id].name.clone();
+        fs::write(&path, format!("output \"{output_name}\" {{ workspaces 2; }}\n")).unwrap();
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap()
+        );
+        assert_eq!(state.workspace_groups[group_id].workspaces.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
