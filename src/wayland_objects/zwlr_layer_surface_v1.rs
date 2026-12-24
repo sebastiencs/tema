@@ -8,7 +8,6 @@ use crate::{
         XdgPopupId, ZwlrLayerShellV1Id, ZwlrLayerSurfaceV1Id,
     },
     region::RectI,
-    seat::refresh_keyboard_focus_with_snapshot,
     state::{ObjectId, OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay,
@@ -764,7 +763,7 @@ impl Resolved<ZwlrLayerSurfaceV1Id> {
             };
             if needs_refresh {
                 for seat in state.seats.ids() {
-                    refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
+                    crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
                 }
             }
             return;
@@ -787,7 +786,7 @@ impl Resolved<ZwlrLayerSurfaceV1Id> {
         );
         if needs_refresh {
             for seat in state.seats.ids() {
-                refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
+                crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
             }
         }
     }
@@ -2755,5 +2754,117 @@ mod tests {
             vec![(u32::from(layer_id), zwlr_layer_surface_v1::Error::InvalidSurfaceState as u32)]
         );
         assert!(popup.rref(&state).parent_layer_surface().is_none());
+    }
+
+    #[test]
+    fn mapping_and_unmapping_kb_none_overlay_keeps_window_keyboard_focus() {
+        let mut state = state_for_tests();
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let output_id = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 1, 0, 0, 1280, 800,
+        ));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let mut client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+
+        let (window_root, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(20u32), client.client_id(), 6),
+        );
+        state.register_root_surface(window_root);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, window_root);
+        window_root
+            .ref_mut(&mut state)
+            .test_map(ObjectId::from(20usize), 0, 0, 600, 600);
+        crate::test_support::insert_window(&mut state, window_root);
+        let _ = state.assign_root_surface_to_workspace(window_root, workspace_id);
+        state.managed_window_mut(window_root).unwrap().mapped = true;
+
+        crate::input::focus::set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(crate::input::SurfaceFocus::new(window_root)),
+        );
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
+
+        let (layer_root, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(21u32), client.client_id(), 6),
+        );
+        state.register_root_surface(layer_root);
+        layer_root
+            .ref_mut(&mut state)
+            .test_map(ObjectId::from(21usize), 0, 700, 300, 100);
+        let layer_id = ZwlrLayerSurfaceV1Id::from(10u32);
+        let mut layer = ZwlrLayerSurfaceV1::new(
+            layer_id,
+            fake_layer_manager(9_999),
+            4,
+            layer_root,
+            Some(output_id),
+            LayerShellLayer::Overlay,
+            "tema-shell-preview".to_string(),
+        );
+        layer.assigned_output_id = Some(output_id);
+        layer.initial_commit_complete = true;
+        layer.initial_commit_requested = true;
+        layer.current.keyboard_interactivity =
+            zwlr_layer_surface_v1::KeyboardInteractivity::None as u32;
+        layer.committed = layer.current;
+        let (layer_resolved, _) = client.insert_object(&mut state, layer);
+        state.register_layer_surface_object(layer_resolved);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let mut surface = layer_root.ref_mut(&mut state);
+            surface
+                .set_role(
+                    crate::wayland_objects::wl_surface::Role::LayerSurface,
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+            surface.set_layer_surface_impl(layer_resolved);
+        }
+
+        // Pointer is over the KB_NONE overlay (outside the focused window).
+        state.seats.seat0.pointer_pos = (100.0, 750.0);
+        crate::input::focus::refresh_pointer_focus_only(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
+
+        // Mapping the KB_NONE overlay must NOT steal or clear keyboard focus.
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            layer_resolved.apply_commit(
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+                &LayerCommitCapture { map: true, ..Default::default() },
+            );
+        }
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
+
+        // Unmapping the KB_NONE overlay must also keep keyboard focus on the window.
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            layer_resolved.apply_commit(
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+                &LayerCommitCapture { unmap: true, ..Default::default() },
+            );
+        }
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
     }
 }

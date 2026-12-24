@@ -1855,7 +1855,7 @@ fn map_bar_for_output(
             bar_cfg.height,
             anchor,
             bar_cfg.height as i32,
-            zwlr_layer_surface_v1::KB_ON_DEMAND,
+            zwlr_layer_surface_v1::KB_NONE,
         )
         .map_err(|e| format!("create_layer_surface bar: {e}"))?;
 
