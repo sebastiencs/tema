@@ -27,7 +27,7 @@ const GLIDE_DURATION: Duration = Duration::from_millis(160);
 const MAX_PREVIEW_CARDS: usize = 5;
 const THUMB_HEIGHT_LOGICAL: u32 = 200;
 const MIN_THUMB_WIDTH_LOGICAL: u32 = 136;
-const MAX_THUMB_WIDTH_LOGICAL: u32 = 340;
+const MAX_THUMB_WIDTH_LOGICAL: u32 = 400;
 const DEFAULT_THUMB_WIDTH_LOGICAL: u32 = 250;
 const OUTER_PAD_LOGICAL: u32 = 14;
 const HEADER_HEIGHT_LOGICAL: u32 = 18;
@@ -453,7 +453,7 @@ impl WorkspacePreviewView {
             let fitted = fit_aspect_rect(*rect, tex.width(), tex.height());
             renderer.draw_texture(fitted, thumb_radius, tex, tint);
             renderer.draw_rounded_rect(
-                *rect,
+                fitted,
                 rounded_style(
                     Rgba::new(0, 0, 0, 0),
                     thumb_radius,
@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(card_thumb_width_logical(Some(3.0 / 4.0), 248), 150);
         assert_eq!(card_thumb_width_logical(Some(4.0 / 3.0), 248), 267);
         assert_eq!(card_thumb_width_logical(Some(16.0 / 10.0), 248), 320);
-        assert_eq!(card_thumb_width_logical(Some(16.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(16.0 / 9.0), 248), 356);
         assert_eq!(card_thumb_width_logical(Some(21.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
 
         let cards = vec![
