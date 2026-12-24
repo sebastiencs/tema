@@ -64,8 +64,19 @@ color-management {
 xwayland {
     enabled #true
 
-    // "downscaled" lets X apps render at full resolution on HiDPI outputs.
-    // They must scale themselves (set GDK_SCALE=2 for GTK).
+    // How X11 apps are scaled on HiDPI outputs (scale > 1.0). On 1.0 outputs
+    // both modes behave identically.
+    //
+    // - "default": X apps render at logical resolution (1x) and tema upscales
+    //   them to the output. Every X11 app (including legacy apps, Wine, Java,
+    //   Tk) gets the right physical size automatically, at the cost of softer/
+    //   blurry text on HiDPI displays.
+    // - "downscaled": X apps render at an integer multiple S = ceil(max_scale)
+    //   and tema downscales them to the output. Text, UI, and 3D/games are
+    //   much sharper on HiDPI displays. tema automatically sets Xft.dpi (96*S)
+    //   and Xcursor.size (cursor-size*S) in RESOURCE_MANAGER, but toolkits
+    //   that ignore Xft.dpi must scale themselves (e.g. GDK_SCALE=2 for GTK,
+    //   QT_AUTO_SCREEN_SCALE_FACTOR=1 for Qt) and legacy X11 apps may look small.
     scaling-mode "default"
 }
 
