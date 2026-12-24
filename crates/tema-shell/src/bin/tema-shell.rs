@@ -25,7 +25,8 @@ use tema_shell::{
     ctl::{self, CtlReply, CtlRequest, CtlServer},
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
-    mpris::MediaCommand,
+    media_art::{ArtEntry, MediaArtLoader},
+    mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
     notifications::{
         Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
@@ -41,11 +42,11 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
-        ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
-        PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
-        PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
+        ControlCenterDrawer, ControlCenterView, MediaPopupAction, MediaPopupView, MonitorAction,
+        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
+        PopupBackdrop, PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
         WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
-        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -59,6 +60,8 @@ use tema_shell::{
 
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
 const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
+const MEDIA_PROGRESS_TICK: Duration = Duration::from_secs(1);
+const MEDIA_POSITION_REFRESH: Duration = Duration::from_secs(5);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 const NOTIF_MARGIN_GAP: i32 = 12;
 const POPUP_BAR_GAP: i32 = 8;
@@ -413,6 +416,32 @@ struct MonitorSurface {
     closing: bool,
 }
 
+struct MediaSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_pos: BarPosition,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: MediaPopupView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
+}
+
+#[derive(Default)]
+struct MediaArtTextureCache {
+    url: Option<String>,
+    texture: Option<GlesTexture>,
+}
+
 struct CaptureJob {
     toplevel_id: String,
     source_id: u32,
@@ -572,6 +601,71 @@ fn cleanup_monitor(monitor: &mut MonitorSurface, client: &mut WaylandClient) {
         client.destroy_buffer(buf.buffer_id);
     }
     client.destroy_layer_surface(&monitor.ids);
+}
+
+fn cleanup_media(media: &mut MediaSurface, client: &mut WaylandClient) {
+    media.targets.clear();
+    media.swapchain.clear(client);
+    for buf in media.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&media.ids);
+}
+
+fn close_media_popup(
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut media) = media_popup.take() {
+        cleanup_media(&mut media, client);
+    }
+    media_hover.reset_popup();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_media_popup(
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    media_state: &MediaState,
+    media_art_tex: &MediaArtTextureCache,
+    now: Instant,
+) -> Result<(), String> {
+    media_hover.grace = None;
+    media_hover.pinned = false;
+    let Some(media) = media_popup.as_mut() else {
+        return Ok(());
+    };
+    media.view.set_pinned(false);
+    let Some((w, h)) = media.configured else {
+        close_media_popup(media_popup, media_hover, client);
+        return Ok(());
+    };
+    if media.closing {
+        return Ok(());
+    }
+    media.closing = true;
+    media.view.set_open(false, config.animations.style, now);
+    if media.view.is_fully_closed() {
+        close_media_popup(media_popup, media_hover, client);
+        return Ok(());
+    }
+    present_media_popup(
+        client,
+        gpu,
+        media,
+        config,
+        media_state,
+        media_art_tex,
+        now,
+        None,
+        w,
+        h,
+        media.view.has_active_animations(),
+    )
 }
 
 fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
@@ -817,6 +911,51 @@ fn pixmap_hash(w: u32, h: u32, rgba: &[u8]) -> u64 {
     h.hash(&mut hasher);
     rgba.hash(&mut hasher);
     hasher.finish()
+}
+
+fn sync_media_art_texture(
+    art_url: Option<&str>,
+    media_art: &MediaArtLoader,
+    cache: &mut MediaArtTextureCache,
+    gpu: Option<&mut GpuState>,
+) -> bool {
+    let Some(url) = art_url else {
+        let had_tex = cache.texture.is_some();
+        cache.url = None;
+        cache.texture = None;
+        return had_tex;
+    };
+    if cache.url.as_deref() == Some(url) && cache.texture.is_some() {
+        return false;
+    }
+    let had_tex = cache.texture.is_some();
+    if cache.url.as_deref() != Some(url) {
+        cache.texture = None;
+        cache.url = None;
+    }
+    match media_art.request_and_get(url) {
+        ArtEntry::Ready(img) => {
+            let Some(gpu) = gpu else {
+                return had_tex;
+            };
+            match gpu
+                .renderer
+                .upload_rgba_texture(img.width, img.height, &img.rgba)
+            {
+                Ok(tex) => {
+                    cache.url = Some(url.to_string());
+                    cache.texture = Some(tex);
+                    true
+                }
+                Err(err) => {
+                    log::debug!("upload media art texture ({url}) failed: {err}");
+                    cache.url = Some(url.to_string());
+                    had_tex
+                }
+            }
+        }
+        ArtEntry::Loading | ArtEntry::Failed => had_tex,
+    }
 }
 
 fn sync_tray_icon_textures(
@@ -1235,6 +1374,7 @@ fn present_bar(
     config: &ShellConfig,
     tema: &TemaState,
     tray_icon_textures: &HashMap<String, GlesTexture>,
+    media_art_tex: &MediaArtTextureCache,
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
@@ -1287,6 +1427,11 @@ fn present_bar(
                 gpu.renderer
                     .draw_texture(fitted, 3.0 * scale, tex, Rgba::rgb(0xFF, 0xFF, 0xFF));
             }
+        }
+        if let (Some(rect), Some(tex)) = (bar.view.media_art_rect(), media_art_tex.texture.as_ref())
+        {
+            gpu.renderer
+                .draw_texture(rect, 4.0 * scale, tex, Rgba::rgb(0xFF, 0xFF, 0xFF));
         }
         gpu.renderer.end_frame();
 
@@ -1459,6 +1604,106 @@ fn present_monitor(
             )
             .map_err(|e| format!("present solid monitor: {e}"))?;
         monitor.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_media_popup(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    media: &mut MediaSurface,
+    config: &ShellConfig,
+    media_state: &MediaState,
+    media_art_tex: &MediaArtTextureCache,
+    now: Instant,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&media.ids, media.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            media.ids.surface_id,
+            &mut media.swapchain,
+            &mut media.swapchain_generation,
+            &mut media.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = media.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        let has_art_texture = media_art_tex.texture.is_some();
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        media.view.layout(
+            config,
+            media.bar_pos,
+            media_state,
+            has_art_texture,
+            now,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.text,
+        );
+        media.view.render(&mut gpu.renderer, &mut gpu.text);
+        if let (Some(rect), Some(tex)) = (media.view.art_rect(), media_art_tex.texture.as_ref()) {
+            gpu.renderer.draw_texture(
+                rect,
+                10.0 * scale,
+                tex,
+                fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), media.view.open_progress()),
+            );
+        }
+        gpu.renderer.end_frame();
+
+        if request_frame && !media.frame_pending {
+            client.request_frame(media.ids.surface_id);
+            media.frame_pending = true;
+        }
+
+        let wl_buffer_id = media.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &media.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !media.frame_pending {
+            client.request_frame(media.ids.surface_id);
+            media.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &media.ids,
+                serial,
+                logical_w,
+                logical_h,
+                media.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid media popup: {e}"))?;
+        media.shm_buffers.push(buf);
     }
 
     Ok(())
@@ -2040,6 +2285,8 @@ fn sync_polkit_modal(
     polkit: &PolkitState,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -2071,6 +2318,7 @@ fn sync_polkit_modal(
         close_preview_popup(preview_popup, client);
         close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        close_media_popup(media_popup, media_hover, client);
         close_tray_menu_popup(
             tray_menu_popup,
             backdrop,
@@ -2262,6 +2510,8 @@ fn handle_bar_hover(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     preview_popup: &mut Option<PreviewSurface>,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     preview_aspect_ratios: &HashMap<String, f32>,
 ) -> Result<(), String> {
     let (preview_enabled, preview_live, card_width) = workspaces_preview_settings(config);
@@ -2291,6 +2541,9 @@ fn handle_bar_hover(
     if cards.is_empty() {
         request_close_preview(preview_popup, client, gpu, config, now)?;
         return Ok(());
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
     }
 
     let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, card_width);
@@ -2432,6 +2685,8 @@ fn handle_bar_monitor_hover(
     gpu: Option<&mut GpuState>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -2454,6 +2709,8 @@ fn handle_bar_monitor_hover(
             open_monitor_popup(
                 monitor_popup,
                 monitor_hover,
+                media_popup,
+                media_hover,
                 control_center,
                 preview_popup,
                 tray_menu_popup,
@@ -2479,17 +2736,18 @@ fn handle_bar_monitor_hover(
     Ok(())
 }
 
-fn monitor_popup_horizontal_alignment(
+fn popup_horizontal_alignment(
     bar_pos: BarPosition,
     default_anchor: Anchor,
-    stats_center_phys: Option<f32>,
+    pill_center_phys: Option<f32>,
     scale: f32,
     output_logical_w: Option<u32>,
+    popup_logical_w: u32,
 ) -> (Anchor, i32, i32) {
-    if let (Some(center_phys), Some(output_logical_w)) = (stats_center_phys, output_logical_w) {
+    if let (Some(center_phys), Some(output_logical_w)) = (pill_center_phys, output_logical_w) {
         let center_logical = (center_phys / scale).round() as i32;
-        let max_left = (output_logical_w as i32 - BENTO_LOGICAL_W as i32 - 12).max(12);
-        let left_margin = (center_logical - (BENTO_LOGICAL_W as i32 / 2)).clamp(12, max_left);
+        let max_left = (output_logical_w as i32 - popup_logical_w as i32 - 12).max(12);
+        let left_margin = (center_logical - (popup_logical_w as i32 / 2)).clamp(12, max_left);
         let anchor = match bar_pos {
             BarPosition::Top => Anchor::TOP | Anchor::LEFT,
             BarPosition::Bottom => Anchor::BOTTOM | Anchor::LEFT,
@@ -2500,10 +2758,46 @@ fn monitor_popup_horizontal_alignment(
     }
 }
 
+fn monitor_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    stats_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+) -> (Anchor, i32, i32) {
+    popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        stats_center_phys,
+        scale,
+        output_logical_w,
+        BENTO_LOGICAL_W,
+    )
+}
+
+fn media_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    media_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+) -> (Anchor, i32, i32) {
+    popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        media_center_phys,
+        scale,
+        output_logical_w,
+        MEDIA_LOGICAL_W,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -2528,6 +2822,9 @@ fn open_monitor_popup(
 
     if preview_popup.is_some() {
         request_close_preview(preview_popup, client, gpu.as_deref_mut(), config, now)?;
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
     }
     close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     close_tray_menu_popup(
@@ -2675,6 +2972,8 @@ fn open_monitor_popup(
 fn toggle_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -2728,6 +3027,8 @@ fn toggle_monitor_popup(
     open_monitor_popup(
         monitor_popup,
         monitor_hover,
+        media_popup,
+        media_hover,
         control_center,
         preview_popup,
         tray_menu_popup,
@@ -2749,10 +3050,329 @@ fn toggle_monitor_popup(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_bar_media_hover(
+    bar_idx: usize,
+    hit: Option<HitId>,
+    now: Instant,
+    config: &ShellConfig,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    dbus: &DbusRuntime,
+    media_state: &MediaState,
+    media_art_tex: &MediaArtTextureCache,
+    bars: &[BarSurface],
+) -> Result<(), String> {
+    let over_media = hit.is_some_and(|id| bars[bar_idx].view.is_media_hit(id));
+    if over_media && polkit_modal.is_none() {
+        let was_hovered_pill = media_hover.hovered_pill;
+        media_hover.on_enter_pill();
+        if !was_hovered_pill {
+            let pinned = media_hover.pinned;
+            let target_output = Some((bars[bar_idx].output_id, bars[bar_idx].output_name.clone()));
+            open_media_popup(
+                media_popup,
+                media_hover,
+                monitor_popup,
+                monitor_hover,
+                control_center,
+                preview_popup,
+                tray_menu_popup,
+                pending_tray_menu_anchor,
+                backdrop,
+                polkit_modal,
+                collector,
+                client,
+                gpu,
+                config,
+                dbus,
+                media_state,
+                media_art_tex,
+                target_output,
+                bars,
+                pinned,
+                now,
+            )?;
+        }
+    } else if media_hover.hovered_pill {
+        media_hover.on_leave_pill(media_popup.as_ref().is_some_and(|m| !m.closing), now);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_media_popup(
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    media_state: &MediaState,
+    media_art_tex: &MediaArtTextureCache,
+    target_output: Option<(u32, Option<String>)>,
+    bars: &[BarSurface],
+    pinned: bool,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some()
+        || media_state.player_name.is_none()
+        || media_state.status == PlaybackStatus::Stopped
+    {
+        return Ok(());
+    }
+
+    if preview_popup.is_some() {
+        request_close_preview(preview_popup, client, gpu.as_deref_mut(), config, now)?;
+    }
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    if media_popup
+        .as_ref()
+        .is_some_and(|m| m.output_id != output_id)
+    {
+        close_media_popup(media_popup, media_hover, client);
+    }
+
+    if let Some(media) = media_popup.as_mut() {
+        let was_closing = media.closing;
+        let pin_changed = media_hover.pinned != pinned;
+        media_hover.grace = None;
+        media_hover.pinned = pinned;
+        media.closing = false;
+        media.view.set_pinned(pinned);
+        media.view.set_open(true, config.animations.style, now);
+        if was_closing {
+            dbus.send_media(MediaCommand::RefreshPosition);
+        }
+        if was_closing || pin_changed {
+            if let Some((w, h)) = media.configured {
+                present_media_popup(
+                    client,
+                    gpu,
+                    media,
+                    config,
+                    media_state,
+                    media_art_tex,
+                    now,
+                    None,
+                    w,
+                    h,
+                    media.view.has_active_animations(),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    let (bar_pos, default_anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name.as_deref());
+    let target_bar = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .or_else(|| bars.first());
+    let (media_center_phys, bar_scale, output_logical_w) = match target_bar {
+        Some(bar) => (
+            bar.view.media_pill_center_x(),
+            effective_scale(&bar.ids, bar.scale_120),
+            bar.configured.map(|(w, _)| w),
+        ),
+        None => (None, 1.0, None),
+    };
+    let (anchor, right_margin, left_margin) = media_popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        media_center_phys,
+        bar_scale,
+        output_logical_w,
+    );
+
+    let initial_h = MediaPopupView::preferred_logical_height(media_state);
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-media",
+            MEDIA_LOGICAL_W,
+            initial_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface media: {e}"))?;
+
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        top_margin,
+        right_margin,
+        bottom_margin,
+        left_margin,
+    );
+
+    dbus.send_media(MediaCommand::RefreshPosition);
+
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut view = MediaPopupView::new();
+    view.set_pinned(pinned);
+    view.set_open(true, config.animations.style, now);
+    media_hover.grace = None;
+    media_hover.pinned = pinned;
+
+    *media_popup = Some(MediaSurface {
+        output_id,
+        output_name,
+        bar_pos,
+        ids,
+        configured: None,
+        logical_size: (MEDIA_LOGICAL_W, initial_h),
+        scale_120: initial_scale_120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        closing: false,
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_media_popup(
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    media_state: &MediaState,
+    media_art_tex: &MediaArtTextureCache,
+    target_output: Option<(u32, Option<String>)>,
+    bars: &[BarSurface],
+    now: Instant,
+) -> Result<(), String> {
+    if media_popup.as_ref().is_some_and(|m| !m.closing) {
+        media_hover.grace = None;
+        media_hover.pinned = !media_hover.pinned;
+        if media_hover.pinned {
+            let media = media_popup.as_mut().expect("checked");
+            media.view.set_pinned(true);
+            if let Some((w, h)) = media.configured {
+                present_media_popup(
+                    client,
+                    gpu,
+                    media,
+                    config,
+                    media_state,
+                    media_art_tex,
+                    now,
+                    None,
+                    w,
+                    h,
+                    media.view.has_active_animations(),
+                )?;
+            }
+        } else {
+            request_close_media_popup(
+                media_popup,
+                media_hover,
+                client,
+                gpu,
+                config,
+                media_state,
+                media_art_tex,
+                now,
+            )?;
+        }
+        return Ok(());
+    }
+
+    open_media_popup(
+        media_popup,
+        media_hover,
+        monitor_popup,
+        monitor_hover,
+        control_center,
+        preview_popup,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        backdrop,
+        polkit_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        dbus,
+        media_state,
+        media_art_tex,
+        target_output,
+        bars,
+        true,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn toggle_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -2789,6 +3409,9 @@ fn toggle_control_center(
     close_preview_popup(preview_popup, client);
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
     }
     close_tray_menu_popup(
         tray_menu_popup,
@@ -3031,6 +3654,8 @@ fn sync_open_tray_menu(
     pending_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     backdrop: &mut PopupBackdrop,
@@ -3105,6 +3730,9 @@ fn sync_open_tray_menu(
     close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
     }
 
     let anchor = pending_anchor
@@ -3218,11 +3846,14 @@ fn reload_config(
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
     polkit_modal: &Option<PolkitModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     tray_icon_textures: &HashMap<String, GlesTexture>,
+    media_art_tex: &MediaArtTextureCache,
     notif_surface: &mut Option<NotificationSurface>,
     audio: &AudioBackend,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
@@ -3260,6 +3891,7 @@ fn reload_config(
                         config,
                         tema,
                         tray_icon_textures,
+                        media_art_tex,
                         None,
                         w,
                         new_h,
@@ -3425,6 +4057,55 @@ fn reload_config(
                     }
                 }
             }
+            if let Some(media) = media_popup.as_mut() {
+                let (bar_pos, default_anchor, top_margin, bottom_margin) =
+                    notification_anchor_and_margins(config, media.output_name.as_deref());
+                if bar_pos != media.bar_pos {
+                    close_media_popup(media_popup, media_hover, client);
+                } else {
+                    let target_bar = media
+                        .output_id
+                        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+                        .or_else(|| bars.first());
+                    let (media_center_phys, bar_scale, output_logical_w) = match target_bar {
+                        Some(bar) => (
+                            bar.view.media_pill_center_x(),
+                            effective_scale(&bar.ids, bar.scale_120),
+                            bar.configured.map(|(w, _)| w),
+                        ),
+                        None => (None, 1.0, None),
+                    };
+                    let (_anchor, right_margin, left_margin) = media_popup_horizontal_alignment(
+                        bar_pos,
+                        default_anchor,
+                        media_center_phys,
+                        bar_scale,
+                        output_logical_w,
+                    );
+                    client.set_layer_margins(
+                        media.ids.layer_surface_id,
+                        top_margin,
+                        right_margin,
+                        bottom_margin,
+                        left_margin,
+                    );
+                    if let Some((w, h)) = media.configured {
+                        present_media_popup(
+                            client,
+                            gpu.as_deref_mut(),
+                            media,
+                            config,
+                            &dbus_snap.media,
+                            media_art_tex,
+                            Instant::now(),
+                            None,
+                            w,
+                            h,
+                            media.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
             Ok(true)
         }
         Err(err) => {
@@ -3461,6 +4142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("ctl socket bind: {e}"))?;
     let audio = AudioBackend::start();
     let dbus = DbusRuntime::start();
+    let mut media_art = MediaArtLoader::start();
     let mut dbus_snap = dbus.snapshot();
     let mut pending_expired: HashSet<u32> = HashSet::new();
 
@@ -3473,12 +4155,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut collector = TelemetryCollector::new();
     collector.sample(boot_now);
     let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
+    let mut next_media_progress_at: Option<Instant> = None;
+    let mut next_media_refresh_at: Option<Instant> = None;
 
     let mut wallpapers = Vec::new();
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
     let mut monitor_popup: Option<MonitorSurface> = None;
     let mut monitor_hover = MonitorHoverState::default();
+    let mut media_popup: Option<MediaSurface> = None;
+    let mut media_hover = MonitorHoverState::default();
+    let mut media_art_tex = MediaArtTextureCache::default();
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
@@ -3489,6 +4176,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut notif_surface: Option<NotificationSurface> = None;
     let mut polkit_modal: Option<PolkitModalSurface> = None;
     let mut cancelled_polkit_cookie: Option<String> = None;
+
+    sync_media_art_texture(
+        dbus_snap.media.art_url.as_deref(),
+        &media_art,
+        &mut media_art_tex,
+        gpu.as_mut(),
+    );
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -3514,6 +4208,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             &dbus,
         )?;
         bar.view.set_telemetry(collector.snapshot().clone());
+        bar.view.set_has_media_art(media_art_tex.texture.is_some());
         bars.push(bar);
     }
 
@@ -3537,7 +4232,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let dbus_fd = dbus
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(6);
+        let media_art_fd = media_art
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(7);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -3550,6 +4248,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         if let Some(fd) = dbus_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = media_art_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -3565,6 +4266,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         if let Some(deadline) = monitor_hover.grace {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if let Some(deadline) = media_hover.grace {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if media_popup.as_ref().is_some_and(|m| !m.closing)
+            && dbus_snap.media.status == PlaybackStatus::Playing
+        {
+            let refresh_deadline =
+                *next_media_refresh_at.get_or_insert(now + MEDIA_POSITION_REFRESH);
+            timeout_ms = timeout_ms.min(ms_until_deadline(refresh_deadline, now));
+            if dbus_snap.media.length_us.is_some_and(|len| len > 0) {
+                let progress_deadline =
+                    *next_media_progress_at.get_or_insert(now + MEDIA_PROGRESS_TICK);
+                timeout_ms = timeout_ms.min(ms_until_deadline(progress_deadline, now));
+            } else {
+                next_media_progress_at = None;
+            }
+        } else {
+            next_media_refresh_at = None;
+            next_media_progress_at = None;
         }
         if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
             timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
@@ -3683,6 +4404,36 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
+        if media_popup.as_ref().is_some_and(|m| !m.closing)
+            && dbus_snap.media.status == PlaybackStatus::Playing
+        {
+            if next_media_progress_at.is_some_and(|d| now >= d) {
+                next_media_progress_at = Some(now + MEDIA_PROGRESS_TICK);
+                if dbus_snap.media.length_us.is_some_and(|len| len > 0) {
+                    if let Some(media) = media_popup.as_mut() {
+                        if let Some((w, h)) = media.configured {
+                            present_media_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                media,
+                                &config,
+                                &dbus_snap.media,
+                                &media_art_tex,
+                                now,
+                                None,
+                                w,
+                                h,
+                                media.view.has_active_animations(),
+                            )?;
+                        }
+                    }
+                }
+            }
+            if next_media_refresh_at.is_some_and(|d| now >= d) {
+                next_media_refresh_at = Some(now + MEDIA_POSITION_REFRESH);
+                dbus.send_media(MediaCommand::RefreshPosition);
+            }
+        }
 
         let events = client
             .dispatch_pending()
@@ -3715,6 +4466,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus,
                         )?;
                         bar.view.set_telemetry(collector.snapshot().clone());
+                        bar.view.set_has_media_art(media_art_tex.texture.is_some());
                         bars.push(bar);
                     }
                     if notif_surface.is_none() {
@@ -3741,6 +4493,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut collector,
                             &mut client,
                         );
+                    }
+                    if media_popup
+                        .as_ref()
+                        .is_some_and(|m| m.output_id == Some(wl_output_id))
+                    {
+                        close_media_popup(&mut media_popup, &mut media_hover, &mut client);
                     }
                     if control_center
                         .as_ref()
@@ -3830,6 +4588,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             tema_ipc.state(),
                             &tray_icon_textures,
+                            &media_art_tex,
                             Some(serial),
                             width,
                             height,
@@ -3875,6 +4634,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 w,
                                 h,
                                 monitor.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { media.logical_size.0 } else { width };
+                        let h = if height == 0 { media.logical_size.1 } else { height };
+                        media.configured = Some((w, h));
+                        let cfg_now = Instant::now();
+                        media.view.step_animations(cfg_now);
+                        if media.view.is_fully_closed() {
+                            close_media_popup(&mut media_popup, &mut media_hover, &mut client);
+                        } else {
+                            present_media_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                media,
+                                &config,
+                                &dbus_snap.media,
+                                &media_art_tex,
+                                cfg_now,
+                                Some(serial),
+                                w,
+                                h,
+                                media.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(cc) = control_center
@@ -4060,6 +4845,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         );
                         continue;
                     }
+                    if media_popup
+                        .as_ref()
+                        .is_some_and(|m| m.ids.surface_id == surface_id)
+                    {
+                        close_media_popup(&mut media_popup, &mut media_hover, &mut client);
+                        continue;
+                    }
                     if control_center
                         .as_ref()
                         .is_some_and(|cc| cc.ids.surface_id == surface_id)
@@ -4137,6 +4929,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 tema_ipc.state(),
                                 &tray_icon_textures,
+                                &media_art_tex,
                                 None,
                                 w,
                                 h,
@@ -4167,6 +4960,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 w,
                                 h,
                                 monitor.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        media.scale_120 = scale_120;
+                        if let Some((w, h)) = media.configured {
+                            present_media_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                media,
+                                &config,
+                                &dbus_snap.media,
+                                &media_art_tex,
+                                Instant::now(),
+                                None,
+                                w,
+                                h,
+                                media.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(cc) = control_center
@@ -4275,6 +5088,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut handled = false;
                     let mut released_bar_idx = None;
                     let mut released_monitor = false;
+                    let mut released_media = false;
                     let mut released_cc = false;
                     let mut released_menu = false;
                     let mut released_preview = false;
@@ -4301,6 +5115,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if monitor.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_monitor = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(media) = media_popup.as_mut() {
+                                if media.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_media = true;
                                 }
                             }
                         }
@@ -4389,6 +5211,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     if !handled {
+                        if let Some(media) = media_popup.as_mut() {
+                            if let Some(pos) = media
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                media.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_media = true;
+                            }
+                        }
+                    }
+                    if !handled {
                         if let Some(cc) = control_center.as_mut() {
                             if let Some(pos) = cc
                                 .shm_buffers
@@ -4471,6 +5307,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &config,
                                         tema_ipc.state(),
                                         &tray_icon_textures,
+                                        &media_art_tex,
                                         None,
                                         w,
                                         h,
@@ -4503,6 +5340,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 monitor,
                                                 &config,
                                                 &collector,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_media {
+                        if let Some(media) = media_popup.as_mut() {
+                            if (media.view.has_active_animations() || media.closing)
+                                && !media.frame_pending
+                            {
+                                let release_now = Instant::now();
+                                let changed = media.view.step_animations(release_now);
+                                if media.view.is_fully_closed() {
+                                    close_media_popup(
+                                        &mut media_popup,
+                                        &mut media_hover,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = media.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = media.configured {
+                                            present_media_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                media,
+                                                &config,
+                                                &dbus_snap.media,
+                                                &media_art_tex,
+                                                release_now,
                                                 None,
                                                 w,
                                                 h,
@@ -4711,6 +5584,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    &media_art_tex,
                                     None,
                                     w,
                                     h,
@@ -4727,6 +5601,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &mut media_popup,
+                            &mut media_hover,
                             &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
@@ -4738,6 +5614,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             &mut monitor_popup,
                             &mut monitor_hover,
+                            &mut media_popup,
+                            &mut media_hover,
                             &mut control_center,
                             &mut preview_popup,
                             &mut tray_menu_popup,
@@ -4749,6 +5627,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut next_sample_at,
                             &mut bars,
                             &mut bars_dirty,
+                        )?;
+                        handle_bar_media_hover(
+                            bar_idx,
+                            hit,
+                            enter_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut media_popup,
+                            &mut media_hover,
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &dbus_snap.media,
+                            &media_art_tex,
+                            &bars,
                         )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
@@ -4788,6 +5689,44 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         monitor.last_cursor_shape = Some(shape);
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let enter_now = Instant::now();
+                        media_hover.on_enter_popup();
+                        if media.closing && !media_hover.pinned {
+                            media.closing = false;
+                            media
+                                .view
+                                .set_open(true, config.animations.style, enter_now);
+                            if let Some((w, h)) = media.configured {
+                                present_media_popup(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    media,
+                                    &config,
+                                    &dbus_snap.media,
+                                    &media_art_tex,
+                                    enter_now,
+                                    None,
+                                    w,
+                                    h,
+                                    media.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        media.pointer_enter_serial = Some(serial);
+                        media.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&media.ids, media.scale_120);
+                        let hit = media.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        media.last_cursor_shape = Some(shape);
                     } else if let Some(cc) = control_center
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -4922,6 +5861,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    &media_art_tex,
                                     None,
                                     w,
                                     h,
@@ -4940,6 +5880,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             monitor_popup.as_ref().is_some_and(|m| !m.closing),
                             leave_now,
                         );
+                        media_hover.on_leave_pill(
+                            media_popup.as_ref().is_some_and(|m| !m.closing),
+                            leave_now,
+                        );
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -4948,6 +5892,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         monitor.last_cursor_shape = None;
                         monitor.pointer_pos = None;
                         monitor_hover.on_leave_popup(!monitor.closing, leave_now);
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        media.pointer_enter_serial = None;
+                        media.last_cursor_shape = None;
+                        media.pointer_pos = None;
+                        media_hover.on_leave_popup(!media.closing, leave_now);
                     } else if let Some(cc) = control_center
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -5032,6 +5984,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    &media_art_tex,
                                     None,
                                     w,
                                     h,
@@ -5048,6 +6001,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &mut media_popup,
+                            &mut media_hover,
                             &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
@@ -5059,6 +6014,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             &mut monitor_popup,
                             &mut monitor_hover,
+                            &mut media_popup,
+                            &mut media_hover,
                             &mut control_center,
                             &mut preview_popup,
                             &mut tray_menu_popup,
@@ -5070,6 +6027,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut next_sample_at,
                             &mut bars,
                             &mut bars_dirty,
+                        )?;
+                        handle_bar_media_hover(
+                            bar_idx,
+                            hit,
+                            motion_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut media_popup,
+                            &mut media_hover,
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &dbus_snap.media,
+                            &media_art_tex,
+                            &bars,
                         )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
@@ -5089,6 +6069,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if monitor.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 monitor.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        media.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&media.ids, media.scale_120);
+                        let hit = media.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = media.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if media.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                media.last_cursor_shape = Some(shape);
                             }
                         }
                     } else if let Some(cc) = control_center
@@ -5365,6 +6363,94 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         &config,
                                                         click_now,
                                                     )?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(media) = media_popup
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !media.closing {
+                                if let Some((x, y)) = media.pointer_pos {
+                                    let scale = effective_scale(&media.ids, media.scale_120);
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    let action = media
+                                        .view
+                                        .hit_test(phys_x, phys_y)
+                                        .and_then(|hit| media.view.action_for_hit(hit).cloned());
+                                    if let Some(action) = action {
+                                        match action {
+                                            MediaPopupAction::Previous => {
+                                                dbus.send_media(MediaCommand::Previous);
+                                            }
+                                            MediaPopupAction::PlayPause => {
+                                                dbus.send_media(MediaCommand::PlayPause);
+                                            }
+                                            MediaPopupAction::Next => {
+                                                dbus.send_media(MediaCommand::Next);
+                                            }
+                                            MediaPopupAction::TogglePin => {
+                                                let click_now = Instant::now();
+                                                media_hover.grace = None;
+                                                media_hover.pinned = !media_hover.pinned;
+                                                media.view.set_pinned(media_hover.pinned);
+                                                if media_hover.pinned {
+                                                    if let Some((w, h)) = media.configured {
+                                                        present_media_popup(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            media,
+                                                            &config,
+                                                            &dbus_snap.media,
+                                                            &media_art_tex,
+                                                            click_now,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            media.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                } else {
+                                                    request_close_media_popup(
+                                                        &mut media_popup,
+                                                        &mut media_hover,
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        &config,
+                                                        &dbus_snap.media,
+                                                        &media_art_tex,
+                                                        click_now,
+                                                    )?;
+                                                }
+                                            }
+                                            MediaPopupAction::SelectPlayer(bus_name) => {
+                                                dbus.send_media(MediaCommand::SelectPlayer(
+                                                    bus_name,
+                                                ));
+                                            }
+                                            MediaPopupAction::Seek => {
+                                                if dbus_snap.media.can_seek {
+                                                    if let Some(length_us) = dbus_snap
+                                                        .media
+                                                        .length_us
+                                                        .filter(|&len| len > 0)
+                                                    {
+                                                        if let Some(target_us) =
+                                                            media.view.seek_position_us_for_x(
+                                                                phys_x, length_us,
+                                                            )
+                                                        {
+                                                            dbus.send_media(
+                                                                MediaCommand::SetPosition(
+                                                                    target_us,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -5668,9 +6754,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 if is_media {
                                     match button {
-                                        0x110 => dbus.send_media(MediaCommand::PlayPause),
-                                        0x111 => dbus.send_media(MediaCommand::Next),
-                                        0x112 => dbus.send_media(MediaCommand::Previous),
+                                        0x110 => {
+                                            if polkit_modal.is_some() {
+                                                continue;
+                                            }
+                                            toggle_media_popup(
+                                                &mut media_popup,
+                                                &mut media_hover,
+                                                &mut monitor_popup,
+                                                &mut monitor_hover,
+                                                &mut control_center,
+                                                &mut preview_popup,
+                                                &mut tray_menu_popup,
+                                                &mut pending_tray_menu_anchor,
+                                                &mut backdrop,
+                                                &polkit_modal,
+                                                &mut collector,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                &dbus,
+                                                &dbus_snap.media,
+                                                &media_art_tex,
+                                                Some((output_id, output_name)),
+                                                &bars,
+                                                Instant::now(),
+                                            )?;
+                                        }
+                                        0x111 => dbus.send_media(MediaCommand::PlayPause),
+                                        0x112 => dbus.send_media(MediaCommand::Next),
                                         _ => {}
                                     }
                                 } else if let Some((item, (cx, cy), bar_w, bar_pos, bar_h)) =
@@ -5706,6 +6818,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         &mut monitor_popup,
                                                         &mut monitor_hover,
                                                         &mut collector,
+                                                        &mut client,
+                                                    );
+                                                }
+                                                if media_popup.is_some() {
+                                                    close_media_popup(
+                                                        &mut media_popup,
+                                                        &mut media_hover,
                                                         &mut client,
                                                     );
                                                 }
@@ -5756,6 +6875,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 toggle_monitor_popup(
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
+                                                    &mut media_popup,
+                                                    &mut media_hover,
                                                     &mut control_center,
                                                     &mut preview_popup,
                                                     &mut tray_menu_popup,
@@ -5783,6 +6904,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut control_center,
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
+                                                    &mut media_popup,
+                                                    &mut media_hover,
                                                     &mut preview_popup,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
@@ -5902,6 +7025,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 esc_now,
                             )?;
                         }
+                        if media_popup.is_some() {
+                            request_close_media_popup(
+                                &mut media_popup,
+                                &mut media_hover,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                &dbus_snap.media,
+                                &media_art_tex,
+                                esc_now,
+                            )?;
+                        }
                         if preview_popup.is_some() {
                             request_close_preview(
                                 &mut preview_popup,
@@ -5927,6 +7062,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    &media_art_tex,
                                     None,
                                     w,
                                     h,
@@ -5958,6 +7094,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         monitor,
                                         &config,
                                         &collector,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(media) = media_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        media.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = media.view.step_animations(frame_now);
+                        if media.view.is_fully_closed() {
+                            close_media_popup(&mut media_popup, &mut media_hover, &mut client);
+                        } else {
+                            let active = media.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = media.configured {
+                                    present_media_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        media,
+                                        &config,
+                                        &dbus_snap.media,
+                                        &media_art_tex,
+                                        frame_now,
                                         None,
                                         w,
                                         h,
@@ -6333,6 +7498,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 )?;
             }
         }
+        if media_hover
+            .grace
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            media_hover.grace = None;
+            if !media_hover.pinned && !media_hover.hovered_pill && !media_hover.hovered_popup {
+                request_close_media_popup(
+                    &mut media_popup,
+                    &mut media_hover,
+                    &mut client,
+                    gpu.as_mut(),
+                    &config,
+                    &dbus_snap.media,
+                    &media_art_tex,
+                    grace_now,
+                )?;
+            }
+        }
 
         if audio.drain_wakeup() {
             let state = audio.state();
@@ -6346,6 +7529,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         tema_ipc.state(),
                         &tray_icon_textures,
+                        &media_art_tex,
                         None,
                         w,
                         h,
@@ -6389,8 +7573,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut tray_icon_textures,
                 &mut tray_icon_hashes,
             );
+            sync_media_art_texture(
+                dbus_snap.media.art_url.as_deref(),
+                &media_art,
+                &mut media_art_tex,
+                gpu.as_mut(),
+            );
             let open_menu = dbus_snap.tray.open_menu.clone();
             for bar in &mut bars {
+                bar.view.set_has_media_art(media_art_tex.texture.is_some());
                 bar.view.set_dbus_snapshot(dbus_snap.clone());
                 if let Some((w, h)) = bar.configured {
                     present_bar(
@@ -6400,6 +7591,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         tema_ipc.state(),
                         &tray_icon_textures,
+                        &media_art_tex,
                         None,
                         w,
                         h,
@@ -6422,6 +7614,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &dbus_snap.polkit,
                 &mut monitor_popup,
                 &mut monitor_hover,
+                &mut media_popup,
+                &mut media_hover,
                 &mut control_center,
                 &mut preview_popup,
                 &mut tray_menu_popup,
@@ -6440,6 +7634,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut pending_tray_menu_anchor,
                 &mut monitor_popup,
                 &mut monitor_hover,
+                &mut media_popup,
+                &mut media_hover,
                 &mut control_center,
                 &mut preview_popup,
                 &mut backdrop,
@@ -6451,6 +7647,48 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &dbus,
                 wakeup_now,
             )?;
+            let media_unavailable = dbus_snap.media.player_name.is_none()
+                || dbus_snap.media.status == PlaybackStatus::Stopped;
+            if media_unavailable {
+                if media_popup.is_some() {
+                    request_close_media_popup(
+                        &mut media_popup,
+                        &mut media_hover,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &dbus_snap.media,
+                        &media_art_tex,
+                        wakeup_now,
+                    )?;
+                }
+            } else if let Some(media) = media_popup.as_mut() {
+                if !media.closing {
+                    let new_h = MediaPopupView::preferred_logical_height(&dbus_snap.media);
+                    if media.logical_size != (MEDIA_LOGICAL_W, new_h) {
+                        media.logical_size = (MEDIA_LOGICAL_W, new_h);
+                        client.set_layer_size(media.ids.layer_surface_id, MEDIA_LOGICAL_W, new_h);
+                        if let Some((w, _)) = media.configured {
+                            media.configured = Some((w, new_h));
+                        }
+                    }
+                    if let Some((w, h)) = media.configured {
+                        present_media_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            media,
+                            &config,
+                            &dbus_snap.media,
+                            &media_art_tex,
+                            wakeup_now,
+                            None,
+                            w,
+                            h,
+                            media.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
             if let Some(cc) = control_center.as_mut() {
                 let audio_state = audio.state();
                 sync_control_center_height(cc, &audio_state, &dbus_snap, &mut client);
@@ -6468,6 +7706,37 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         h,
                         cc.view.has_active_animations(),
                     )?;
+                }
+            }
+        }
+
+        if media_art.drain_wakeup() {
+            if sync_media_art_texture(
+                dbus_snap.media.art_url.as_deref(),
+                &media_art,
+                &mut media_art_tex,
+                gpu.as_mut(),
+            ) {
+                for bar in &mut bars {
+                    bar.view.set_has_media_art(media_art_tex.texture.is_some());
+                }
+                bars_dirty = true;
+                if let Some(media) = media_popup.as_mut() {
+                    if let Some((w, h)) = media.configured {
+                        present_media_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            media,
+                            &config,
+                            &dbus_snap.media,
+                            &media_art_tex,
+                            Instant::now(),
+                            None,
+                            w,
+                            h,
+                            media.view.has_active_animations(),
+                        )?;
+                    }
                 }
             }
         }
@@ -6493,11 +7762,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut preview_popup,
                 &mut tray_menu_popup,
                 &mut control_center,
+                &mut media_popup,
+                &mut media_hover,
                 &polkit_modal,
                 &mut backdrop,
                 &dbus,
                 &mut pending_tray_menu_anchor,
                 &tray_icon_textures,
+                &media_art_tex,
                 &mut notif_surface,
                 &audio,
                 &dbus_snap,
@@ -6554,11 +7826,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut preview_popup,
                         &mut tray_menu_popup,
                         &mut control_center,
+                        &mut media_popup,
+                        &mut media_hover,
                         &polkit_modal,
                         &mut backdrop,
                         &dbus,
                         &mut pending_tray_menu_anchor,
                         &tray_icon_textures,
+                        &media_art_tex,
                         &mut notif_surface,
                         &audio,
                         &dbus_snap,
@@ -6619,6 +7894,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     toggle_monitor_popup(
                         &mut monitor_popup,
                         &mut monitor_hover,
+                        &mut media_popup,
+                        &mut media_hover,
                         &mut control_center,
                         &mut preview_popup,
                         &mut tray_menu_popup,
@@ -6662,6 +7939,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut control_center,
                         &mut monitor_popup,
                         &mut monitor_hover,
+                        &mut media_popup,
+                        &mut media_hover,
                         &mut preview_popup,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
@@ -6697,6 +7976,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         tema_ipc.state(),
                         &tray_icon_textures,
+                        &media_art_tex,
                         None,
                         w,
                         h,
@@ -6724,6 +8004,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut client,
     );
     close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
+    close_media_popup(&mut media_popup, &mut media_hover, &mut client);
     close_tray_menu_popup(
         &mut tray_menu_popup,
         &mut backdrop,
@@ -6736,6 +8017,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     );
     close_notification_surface(&mut notif_surface, &mut client);
     tray_icon_textures.clear();
+    media_art_tex.url = None;
+    media_art_tex.texture = None;
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
     }
@@ -6744,16 +8027,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
     let _ = client.flush();
     drop(tray_icon_textures);
+    drop(media_art_tex);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(preview_popup);
     drop(control_center);
     drop(monitor_popup);
+    drop(media_popup);
     drop(notif_surface);
     drop(bars);
     drop(wallpapers);
     drop(ctl_server);
     drop(gpu);
+    media_art.shutdown();
     drop(audio);
     drop(dbus);
     Ok(())
@@ -7090,5 +8376,66 @@ mod tests {
         assert!(!hover.pinned);
         assert!(!hover.hovered_popup);
         assert_eq!(hover.grace, None);
+    }
+
+    #[test]
+    fn media_popup_horizontal_alignment_centers_on_pill_and_clamps_to_edges() {
+        // Centers below top bar media pill at 2.0x HiDPI scale.
+        let (anchor, right_m, left_m) = media_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            Some(1920.0),
+            2.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 960 - (MEDIA_LOGICAL_W as i32 / 2));
+
+        // Clamps to left edge (12 px) when media pill is near left edge.
+        let (anchor, right_m, left_m) = media_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(40.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 12);
+
+        // Clamps to right edge when media pill is near right edge.
+        let (anchor, right_m, left_m) = media_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(1880.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1920 - MEDIA_LOGICAL_W as i32 - 12);
+
+        // Falls back to default anchor with 12 px margin when center or output width is missing.
+        assert_eq!(
+            media_popup_horizontal_alignment(
+                BarPosition::Top,
+                Anchor::TOP | Anchor::RIGHT,
+                None,
+                1.0,
+                Some(1920),
+            ),
+            (Anchor::TOP | Anchor::RIGHT, 12, 0)
+        );
+        assert_eq!(
+            media_popup_horizontal_alignment(
+                BarPosition::Bottom,
+                Anchor::BOTTOM | Anchor::RIGHT,
+                Some(960.0),
+                1.0,
+                None,
+            ),
+            (Anchor::BOTTOM | Anchor::RIGHT, 12, 0)
+        );
     }
 }
