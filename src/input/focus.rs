@@ -85,7 +85,7 @@ fn set_keyboard_focus_with_snapshot(
             crate::seat::empty_keys(),
             modifiers,
         );
-        let keys = state.seats[seat].keyboard.pressed_keys();
+        let keys = state.seats[seat].client_pressed_keys();
         dispatch_client_event(
             dispatcher,
             seat,
@@ -2273,6 +2273,37 @@ mod tests {
                 .map(|focus| focus.surface),
             Some(top_exclusive)
         );
+    }
+
+    #[test]
+    fn keyboard_enter_excludes_keys_intercepted_by_compositor_bindings() {
+        use crate::seats::SeatId;
+
+        let mut state = state_for_tests();
+        let xkb = crate::xkb::Xkb::new();
+        state.config = crate::config::RuntimeConfig::parse_for_test(
+            r#"
+            binds {
+                "Super+bracketleft" { workspace-previous; }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let mut dispatcher = Dispatcher::default();
+
+        // Hold Super (125), then trigger Super+[ (26) which intercepts key 26.
+        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, SeatId::SEAT0, 125, 1, 1);
+        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, SeatId::SEAT0, 26, 1, 2);
+
+        // `client_pressed_keys` must include Super (125) and exclude intercepted `[` (26).
+        assert_eq!(state.seats.seat0.client_pressed_keys().to_u32s(), vec![125]);
+
+        // Releasing `[` clears the interception; releasing Super clears pressed keys.
+        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, SeatId::SEAT0, 26, 0, 3);
+        assert_eq!(state.seats.seat0.client_pressed_keys().to_u32s(), vec![125]);
+        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, SeatId::SEAT0, 125, 0, 4);
+        assert!(state.seats.seat0.client_pressed_keys().to_u32s().is_empty());
     }
 
     fn workspace_state_changed(dispatcher: &Dispatcher) -> usize {

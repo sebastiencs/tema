@@ -1760,6 +1760,15 @@ impl SeatState {
         self.intercepted_keyboard_keys.remove(&key)
     }
 
+    /// Pressed keys visible to clients: excludes keys intercepted by compositor bindings
+    /// whose release events will also be swallowed, so `wl_keyboard.enter` never leaves a
+    /// binding key stuck pressed in the newly focused client (e.g. XWayland auto-repeating).
+    pub(crate) fn client_pressed_keys(&self) -> Array {
+        let mut keys = self.keyboard.pressed_keys().to_u32s();
+        keys.retain(|key| !self.intercepted_keyboard_keys.contains(key));
+        Array::from_u32s(&keys)
+    }
+
     fn intercept_pointer_button(&mut self, button: u32) {
         self.intercepted_pointer_buttons.insert(button);
     }
@@ -2522,7 +2531,7 @@ pub fn handle_keyboard_key_at(
 
     let keymap = state.xkb.keymap_blob();
     let modifiers = state.seats[seat].keyboard.modifiers();
-    let mut held_keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
+    let mut held_keys = state.seats[seat].client_pressed_keys().to_u32s();
     if key_state == 1 {
         held_keys.retain(|pressed| *pressed != key);
     }
