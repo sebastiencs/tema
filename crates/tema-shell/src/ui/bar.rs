@@ -948,8 +948,8 @@ impl BarView {
                         background: UiBackground::None,
                         hit_id: None,
                         content: UiContent::Container(vec![
-                            text_node,
                             x11_badge_node(&config.theme, scale),
+                            text_node,
                         ]),
                     })
                 } else {
@@ -2189,12 +2189,12 @@ mod tests {
             ..Default::default()
         };
         bar.layout(&config, &bar_cfg, "eDP-1", &xw_tema, 1280.0, 38.0, 1.0, &mut text);
-        // Outer pill + title Text + X11 badge RoundedRect + X11 Text.
+        // Outer pill + X11 badge RoundedRect + X11 Text + title Text.
         assert_eq!(bar.last_layout().draw_ops.len(), 4);
 
         let expected_x11 = text.shape_line("X11", &config.theme.font, 9.5, true, None);
         assert!(matches!(
-            &bar.last_layout().draw_ops[2],
+            &bar.last_layout().draw_ops[1],
             DrawOp::RoundedRect { style, .. }
                 if style.fill == fade_rgba(config.theme.accent, 0.35)
                     && style.border_color == config.theme.accent
@@ -2202,7 +2202,7 @@ mod tests {
                     && (style.border_width - 1.0).abs() < 1e-3
         ));
         assert!(matches!(
-            &bar.last_layout().draw_ops[3],
+            &bar.last_layout().draw_ops[2],
             DrawOp::Text { shaped, color, .. }
                 if *color == config.theme.secondary_text
                     && (shaped.width - expected_x11.width).abs() < 1e-3

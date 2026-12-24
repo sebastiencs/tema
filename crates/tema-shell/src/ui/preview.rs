@@ -707,13 +707,18 @@ fn build_card_node(
         content: UiContent::Container(Vec::new()),
     };
 
-    let mut footer_children = vec![
-        status_dot,
-        text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(title_max_w)),
-    ];
+    let mut footer_children = vec![status_dot];
     if card.xwayland {
         footer_children.push(x11_badge_node(theme, s));
     }
+    footer_children.push(text_node(
+        title_text,
+        theme,
+        11.5 * s,
+        card.focused,
+        title_color,
+        Some(title_max_w),
+    ));
 
     let footer_row = UiNode {
         style: Style {
@@ -1387,7 +1392,7 @@ mod tests {
             badge_rect.x + badge_rect.width <= card_right + 0.5,
             "badge overflows card: {badge_rect:?} vs card_right {card_right}"
         );
-        // Find the footer title text specifically (before the badge text).
+        // Find the footer title text specifically (to the right of the X11 badge).
         let title_text = view
             .last_layout()
             .draw_ops
@@ -1404,8 +1409,8 @@ mod tests {
             .last()
             .expect("card title Text");
         assert!(
-            title_text.0 + title_text.1 <= badge_rect.x + 0.5,
-            "title overlaps X11 badge: title=({}, w={}), badge={badge_rect:?}",
+            badge_rect.x + badge_rect.width <= title_text.0 + 0.5,
+            "X11 badge overlaps title: badge={badge_rect:?}, title=({}, w={})",
             title_text.0,
             title_text.1
         );
