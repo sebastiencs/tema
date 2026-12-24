@@ -423,6 +423,7 @@ pub struct SeatState {
     /// xkb state, pressed keys and modifiers of this seat. Keymap: `State::xkb`.
     pub(crate) keyboard: crate::xkb::KeyboardState,
     pub(crate) pointer_pos: (f64, f64),
+    pointer_positioned: bool,
     pub(crate) pointer_focus: Option<SurfaceFocusPick>,
     last_pointer_enter: Option<PointerEnterState>,
     pub(crate) keyboard_focus: Option<SurfaceFocus>,
@@ -516,6 +517,7 @@ impl SeatState {
             serial,
             keyboard,
             pointer_pos: (0.0, 0.0),
+            pointer_positioned: false,
             pointer_focus: None,
             last_pointer_enter: None,
             keyboard_focus: None,
@@ -1962,6 +1964,7 @@ pub fn handle_pointer_motion(
     let seat_state = &mut state.seats[seat];
     seat_state.pointer_pos.0 += dx;
     seat_state.pointer_pos.1 += dy;
+    seat_state.pointer_positioned = true;
     crate::input::pointer_confine::confine_pointer_motion(state, seat, old_pointer_pos);
     clamp_pointer_to_outputs(state, seat);
     let new_pointer_pos = state.seats[seat].pointer_position();
@@ -2236,6 +2239,7 @@ pub fn handle_pointer_motion_absolute_at(
     }
     let old_pointer_pos = state.seats[seat].pointer_position();
     state.seats[seat].pointer_pos = (x, y);
+    state.seats[seat].pointer_positioned = true;
     crate::input::pointer_confine::confine_pointer_motion(state, seat, old_pointer_pos);
     clamp_pointer_to_outputs(state, seat);
     let new_pointer_pos = state.seats[seat].pointer_position();
@@ -2912,6 +2916,32 @@ fn send_relative_pointer_motion(
             dy_unaccel: dy_unaccel as f32,
         },
     );
+}
+
+/// Place every seat whose pointer has not been positioned yet at the logical
+/// center of the first enabled output in `output_ids`.
+pub(crate) fn center_unpositioned_pointers(state: &mut State, output_ids: &[OutputId]) {
+    let Some(center) = output_ids.iter().copied().find_map(|output_id| {
+        let output = state.outputs.try_get(output_id)?;
+        if !output.enabled {
+            return None;
+        }
+        let bounds = state.output_bounds(output_id)?;
+        (bounds.width > 0 && bounds.height > 0).then_some((
+            bounds.x as f64 + bounds.width as f64 / 2.0,
+            bounds.y as f64 + bounds.height as f64 / 2.0,
+        ))
+    }) else {
+        return;
+    };
+
+    for seat_id in state.seats.ids() {
+        let seat = &mut state.seats[seat_id];
+        if !seat.pointer_positioned {
+            seat.pointer_pos = center;
+            seat.pointer_positioned = true;
+        }
+    }
 }
 
 pub(crate) fn clamp_pointer_to_outputs(state: &mut State, seat: crate::seats::SeatId) {
@@ -11221,5 +11251,54 @@ mod implicit_pointer_grab_tests {
             scene.state.seats.seat0.implicit_pointer_grab,
             Some(SurfaceFocus::new(scene.first))
         );
+    }
+
+    #[test]
+    fn center_unpositioned_pointers_centers_on_first_enabled_output_once() {
+        let mut state = state_for_tests();
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(1usize));
+        let mut disabled =
+            crate::test_support::test_output_with_crtc_name(backend, 1, 0, 0, 800, 600);
+        disabled.enabled = false;
+        let disabled_id = state.insert_output(disabled);
+        let first_id = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 2, 100, 200, 1200, 800,
+        ));
+        let second_id = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 3, 1300, 200, 1000, 600,
+        ));
+
+        super::center_unpositioned_pointers(&mut state, &[disabled_id, first_id]);
+        assert_eq!(state.seats.seat0.pointer_position(), (700.0, 600.0));
+
+        // Hotplugging another output must not re-warp an already positioned pointer.
+        super::center_unpositioned_pointers(&mut state, &[second_id]);
+        assert_eq!(state.seats.seat0.pointer_position(), (700.0, 600.0));
+    }
+
+    #[test]
+    fn center_unpositioned_pointers_respects_prior_motion() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(1usize));
+        let output_id = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 1, 0, 0, 1000, 600,
+        ));
+
+        super::handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            12.0,
+            34.0,
+            12.0,
+            34.0,
+            1,
+            1_000,
+        );
+        assert_eq!(state.seats.seat0.pointer_position(), (12.0, 34.0));
+
+        super::center_unpositioned_pointers(&mut state, &[output_id]);
+        assert_eq!(state.seats.seat0.pointer_position(), (12.0, 34.0));
     }
 }

@@ -657,6 +657,7 @@ impl Udev {
             output_ids.push(output_id);
         }
         sync_output_nodes_for_backend(state, drm_id);
+        crate::seat::center_unpositioned_pointers(state, &output_ids);
         dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
         // Both output models are queued to start, and the layout now has the
         // refreshed mode. The first frame is a full clear; nothing else asks
