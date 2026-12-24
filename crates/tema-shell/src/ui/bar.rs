@@ -27,7 +27,7 @@ use crate::{
 const HOVER_DURATION: Duration = Duration::from_millis(120);
 const MAX_TITLE_CHARS: usize = 42;
 const MAX_MEDIA_CHARS: usize = 36;
-const MAX_WORKSPACE_BADGES: u32 = 12;
+const MAX_WORKSPACE_BADGES: u32 = 32;
 const TRAY_ICON_SENTINEL_BASE: u64 = u64::MAX - 1_000_000;
 
 /// Semantic action associated with an interactive [`BarView`] hit target.
@@ -442,6 +442,9 @@ impl BarView {
                 next_hit_id,
                 active_ids,
             );
+            if badges.is_empty() {
+                return None;
+            }
             return Some(pill_container_node(
                 config,
                 pill_h,
@@ -562,7 +565,7 @@ impl BarView {
     #[allow(clippy::too_many_arguments)]
     fn build_workspace_badges(
         &mut self,
-        count: u32,
+        count: Option<u32>,
         config: &ShellConfig,
         output_name: &str,
         tema: &TemaState,
@@ -581,7 +584,13 @@ impl BarView {
             .map(|ws| ws.index)
             .max()
             .unwrap_or(0);
-        let badge_count = count.max(max_ws_index).clamp(1, MAX_WORKSPACE_BADGES);
+        let badge_count = match count {
+            Some(min_count) => min_count.max(max_ws_index).clamp(1, MAX_WORKSPACE_BADGES),
+            None => max_ws_index.min(MAX_WORKSPACE_BADGES),
+        };
+        if badge_count == 0 {
+            return Vec::new();
+        }
 
         let badge_h = (pill_h - 8.0 * scale).max(1.0);
         let badge_radius = badge_h * 0.28;
@@ -877,20 +886,8 @@ impl BarView {
                     content: UiContent::Container(slots),
                 })
             }
-            BarModule::Workspaces { count, .. } => Some(UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    gap: Size {
-                        width: LengthPercentage::length(4.0 * scale),
-                        height: LengthPercentage::ZERO,
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(self.build_workspace_badges(
+            BarModule::Workspaces { count, .. } => {
+                let badges = self.build_workspace_badges(
                     *count,
                     config,
                     output_name,
@@ -899,8 +896,26 @@ impl BarView {
                     scale,
                     next_hit_id,
                     active_ids,
-                )),
-            }),
+                );
+                if badges.is_empty() {
+                    return None;
+                }
+                Some(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        gap: Size {
+                            width: LengthPercentage::length(4.0 * scale),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(badges),
+                })
+            }
             other => {
                 let (label, color, bold) = module_text_spec(
                     other,
@@ -1212,24 +1227,23 @@ mod tests {
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let out = bar.last_layout();
 
-        // Default config has 6 visible top-level pills when Tray and idle Media are hidden, where
-        // Workspaces delegates HitIds to its 5 badges:
-        // 5 (Workspaces) + 1 (Title) + 4 (right) = 10 hit_rects.
-        assert_eq!(out.hit_rects.len(), 10);
+        // Default config hides Tray, idle Media, and empty Workspaces when TemaState has no
+        // workspaces yet: 1 (Title) + 4 (right) = 5 hit_rects.
+        assert_eq!(out.hit_rects.len(), 5);
 
-        // 6 top-level pill RoundedRects + 5 workspace badge RoundedRects = 11 RoundedRects.
+        // 5 top-level pill RoundedRects.
         let rect_count = out
             .draw_ops
             .iter()
             .filter(|op| matches!(op, DrawOp::RoundedRect { .. }))
             .count();
-        assert_eq!(rect_count, 11);
+        assert_eq!(rect_count, 5);
 
         // Hit-test inside first and last pills, and outside in the padding gutter.
         let first_id = out.hit_rects[0].id;
         let first_rect = out.hit_rects[0].rect;
-        let last_id = out.hit_rects[9].id;
-        let last_rect = out.hit_rects[9].rect;
+        let last_id = out.hit_rects[4].id;
+        let last_rect = out.hit_rects[4].rect;
         assert!(first_rect.x >= 12.0);
         assert!(last_rect.x > first_rect.x);
         assert_eq!(
@@ -1243,8 +1257,8 @@ mod tests {
         assert_eq!(bar.hit_test(2.0, 19.0), None);
         assert_eq!(bar.hovered(), None);
 
-        // Hovering Title pill (hit_rects[5]) starts a 120 ms animation and transitions border accent -> highlight.
-        let title_id = out.hit_rects[5].id;
+        // Hovering Title pill (hit_rects[0]) starts a 120 ms animation and transitions border accent -> highlight.
+        let title_id = out.hit_rects[0].id;
         let t0 = Instant::now();
         assert!(bar.set_hovered(Some(title_id), t0));
         assert_eq!(bar.hovered(), Some(title_id));
@@ -1266,7 +1280,7 @@ mod tests {
                 DrawOp::RoundedRect { style, .. } => Some(style),
                 _ => None,
             })
-            .nth(6)
+            .nth(0)
             .expect("Title pill RoundedRect");
         assert_eq!(title_rect_op.border_color, config.theme.highlight);
 
@@ -1287,7 +1301,7 @@ mod tests {
                 DrawOp::RoundedRect { style, .. } => Some(style),
                 _ => None,
             })
-            .nth(6)
+            .nth(0)
             .expect("Title pill RoundedRect");
         assert_eq!(title_rect_op.border_color, config.theme.accent);
     }
@@ -1318,10 +1332,10 @@ mod tests {
             Some(("\u{f0581}  --%".to_string(), config.theme.muted, false))
         );
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        // Default config (Tray and idle Media hidden): 5 (Workspaces) + 1 (Title)
-        // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 7.
-        assert_eq!(bar.last_layout().hit_rects.len(), 10);
-        let audio_pill_id = bar.last_layout().hit_rects[7].id;
+        // Default config (Tray, idle Media, and empty Workspaces hidden): 1 (Title)
+        // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 2.
+        assert_eq!(bar.last_layout().hit_rects.len(), 5);
+        let audio_pill_id = bar.last_layout().hit_rects[2].id;
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), Some(3));
         assert_eq!(bar.audio_step_for_hit(bar.last_layout().hit_rects[0].id), None);
 
@@ -1721,9 +1735,9 @@ mod tests {
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
-        // Default config keeps Pill(Audio, Battery) intact when no battery is present (Tray & idle Media hidden).
+        // Default config keeps Pill(Audio, Battery) intact when no battery is present (Tray, idle Media, empty Workspaces hidden).
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        assert_eq!(bar.last_layout().hit_rects.len(), 10);
+        assert_eq!(bar.last_layout().hit_rects.len(), 5);
 
         // Standalone Battery and Pill([Battery]) are omitted completely when !is_present.
         let mut battery_only_cfg = default_bar_cfg.clone();
@@ -1844,7 +1858,7 @@ mod tests {
 
         // Idle Media is auto-hidden in default config and standalone Media bar.
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        assert_eq!(bar.last_layout().hit_rects.len(), 10);
+        assert_eq!(bar.last_layout().hit_rects.len(), 5);
 
         let mut media_only_cfg = default_bar_cfg.clone();
         media_only_cfg.left.clear();
@@ -1867,8 +1881,8 @@ mod tests {
             ..Default::default()
         });
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
-        assert_eq!(bar.last_layout().hit_rects.len(), 11);
-        let default_media_id = bar.last_layout().hit_rects[6].id;
+        assert_eq!(bar.last_layout().hit_rects.len(), 6);
+        let default_media_id = bar.last_layout().hit_rects[1].id;
         assert!(bar.is_media_hit(default_media_id));
         assert!(!bar.is_media_hit(bar.last_layout().hit_rects[0].id));
 

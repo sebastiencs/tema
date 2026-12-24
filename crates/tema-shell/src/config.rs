@@ -46,7 +46,7 @@ impl Rgba {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BarModule {
     Tray,
-    Workspaces { count: u32, preview_enabled: bool, preview_live: bool, card_width: u32 },
+    Workspaces { count: Option<u32>, preview_enabled: bool, preview_live: bool, card_width: u32 },
     Title,
     Media,
     Stats { interval_ms: u32, show_cpu: bool, show_memory: bool, show_temp: bool, show_net: bool },
@@ -76,7 +76,7 @@ impl Default for BarConfig {
             left: vec![
                 BarModule::Tray,
                 BarModule::Workspaces {
-                    count: 5,
+                    count: None,
                     preview_enabled: true,
                     preview_live: true,
                     card_width: 248,
@@ -526,7 +526,7 @@ fn parse_bar_module_shorthand(name: &str, field: &str) -> Result<BarModule, Conf
     match normalize_key(name).as_str() {
         "tray" => Ok(BarModule::Tray),
         "workspaces" => Ok(BarModule::Workspaces {
-            count: 5,
+            count: None,
             preview_enabled: true,
             preview_live: true,
             card_width: 248,
@@ -591,7 +591,7 @@ fn ensure_no_entries(node: &KdlNode, field: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_workspaces_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
-    let mut count = 5;
+    let mut count = None;
     let mut preview_enabled = true;
     let mut preview_live = true;
     let mut card_width = 248;
@@ -601,7 +601,7 @@ fn parse_workspaces_node(node: &KdlNode, field: &str) -> Result<BarModule, Confi
             return Err(invalid(field, "unexpected positional argument"));
         };
         match normalize_key(prop.value()).as_str() {
-            "count" => count = expect_u32(&format!("{field}.count"), entry.value())?,
+            "count" => count = Some(expect_u32(&format!("{field}.count"), entry.value())?),
             other => {
                 return Err(invalid(
                     format!("{field}.{other}"),
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(
             cfg.bar.center,
             vec![BarModule::Workspaces {
-                count: 8,
+                count: Some(8),
                 preview_enabled: true,
                 preview_live: false,
                 card_width: 300,

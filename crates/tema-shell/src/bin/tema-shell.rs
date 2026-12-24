@@ -6847,7 +6847,7 @@ mod tests {
         cfg.bar.center = vec![BarModule::Pill {
             spacing: 6,
             children: vec![BarModule::Workspaces {
-                count: 6,
+                count: Some(6),
                 preview_enabled: false,
                 preview_live: false,
                 card_width: 300,
