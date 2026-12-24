@@ -565,12 +565,20 @@ struct ControlCenterSurface {
     closing: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingZoneCrop {
+    rect: (u32, u32, u32, u32),
+    surf_phys_w: u32,
+    surf_phys_h: u32,
+}
+
 struct PendingScreenshot {
     mode: ScreenshotMode,
     output_id: Option<u32>,
     run_at: Instant,
     delay_secs: u8,
     target_toplevel_id: Option<String>,
+    crop: Option<PendingZoneCrop>,
 }
 
 struct ActiveScreenshotCapture {
@@ -580,6 +588,7 @@ struct ActiveScreenshotCapture {
     session_id: u32,
     frame_id: Option<u32>,
     shm_buf: Option<ShmCaptureBuffer>,
+    crop: Option<PendingZoneCrop>,
 }
 
 struct ScreenshotOverlaySurface {
@@ -592,9 +601,6 @@ struct ScreenshotOverlaySurface {
     swapchain: DmabufSwapchain,
     swapchain_generation: u64,
     shm_buffers: Vec<ShmBuffer>,
-    captured_rgba: Vec<u8>,
-    captured_w: u32,
-    captured_h: u32,
     view: ScreenshotOverlayView,
     pick_delay_secs: u8,
     pointer_enter_serial: Option<u32>,
@@ -602,6 +608,34 @@ struct ScreenshotOverlaySurface {
     pointer_pos: Option<(f64, f64)>,
     frame_pending: bool,
     dirty: bool,
+}
+
+fn screenshot_initial_delay(
+    mode: ScreenshotMode,
+    delay_secs: u8,
+    had_open_popup: bool,
+) -> Duration {
+    match mode {
+        ScreenshotMode::Window | ScreenshotMode::Zone => {
+            if had_open_popup {
+                Duration::from_millis(220)
+            } else {
+                Duration::ZERO
+            }
+        }
+        ScreenshotMode::Full => {
+            let base = Duration::from_secs(u64::from(delay_secs));
+            if had_open_popup {
+                base.max(Duration::from_millis(220))
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn screenshot_post_pick_delay(delay_secs: u8) -> Duration {
+    Duration::from_secs(u64::from(delay_secs)).max(Duration::from_millis(120))
 }
 
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
@@ -796,9 +830,6 @@ fn open_screenshot_overlay(
     bars: &[BarSurface],
     tema: &TemaState,
     output_id: Option<u32>,
-    captured_rgba: Vec<u8>,
-    captured_w: u32,
-    captured_h: u32,
     view: ScreenshotOverlayView,
     pick_delay_secs: u8,
 ) -> Result<(), String> {
@@ -834,9 +865,6 @@ fn open_screenshot_overlay(
         swapchain,
         swapchain_generation,
         shm_buffers: Vec::new(),
-        captured_rgba,
-        captured_w,
-        captured_h,
         view,
         pick_delay_secs,
         pointer_enter_serial: None,
@@ -958,6 +986,7 @@ fn capture_window_output_fallback(
                         session_id,
                         frame_id: None,
                         shm_buf: None,
+                        crop: None,
                     });
                 }
                 Err(err) => log::warn!("fallback output capture failed: {err}"),
@@ -988,7 +1017,7 @@ fn start_screenshot_capture(
         .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
 
     match pending.mode {
-        ScreenshotMode::Full | ScreenshotMode::Zone => {
+        ScreenshotMode::Full => {
             if !client.can_capture_outputs() {
                 log::warn!(
                     "cannot capture output screenshot: missing ext_output_image_capture_source_manager_v1"
@@ -1002,15 +1031,54 @@ fn start_screenshot_capture(
             match client.create_output_capture_session(out_id) {
                 Ok((source_id, session_id)) => {
                     *active_screenshot_capture = Some(ActiveScreenshotCapture {
-                        mode: pending.mode,
+                        mode: ScreenshotMode::Full,
                         output_id: Some(out_id),
                         source_id,
                         session_id,
                         frame_id: None,
                         shm_buf: None,
+                        crop: None,
                     });
                 }
                 Err(err) => log::warn!("failed to create output capture session: {err}"),
+            }
+        }
+        ScreenshotMode::Zone => {
+            if !client.can_capture_outputs() {
+                log::warn!(
+                    "cannot capture output screenshot: missing ext_output_image_capture_source_manager_v1"
+                );
+                return;
+            }
+            let Some(out_id) = output_id else {
+                log::warn!("cannot capture output screenshot: no Wayland output available");
+                return;
+            };
+            if let Some(crop) = pending.crop {
+                match client.create_output_capture_session(out_id) {
+                    Ok((source_id, session_id)) => {
+                        *active_screenshot_capture = Some(ActiveScreenshotCapture {
+                            mode: ScreenshotMode::Zone,
+                            output_id: Some(out_id),
+                            source_id,
+                            session_id,
+                            frame_id: None,
+                            shm_buf: None,
+                            crop: Some(crop),
+                        });
+                    }
+                    Err(err) => log::warn!("failed to create output capture session: {err}"),
+                }
+            } else if let Err(err) = open_screenshot_overlay(
+                screenshot_overlay,
+                client,
+                bars,
+                tema_ipc.state(),
+                Some(out_id),
+                ScreenshotOverlayView::new(),
+                pending.delay_secs,
+            ) {
+                log::warn!("failed to open zone screenshot overlay: {err}");
             }
         }
         ScreenshotMode::Window => {
@@ -1026,6 +1094,7 @@ fn start_screenshot_capture(
                                     session_id,
                                     frame_id: None,
                                     shm_buf: None,
+                                    crop: None,
                                 });
                                 return;
                             }
@@ -1066,9 +1135,6 @@ fn start_screenshot_capture(
                     bars,
                     tema_ipc.state(),
                     output_id,
-                    Vec::new(),
-                    0,
-                    0,
                     ScreenshotOverlayView::new_window_pick(targets),
                     pending.delay_secs,
                 ) {
@@ -1104,6 +1170,7 @@ fn start_screenshot_capture(
                                 session_id,
                                 frame_id: None,
                                 shm_buf: None,
+                                crop: None,
                             });
                             return;
                         }
@@ -6212,25 +6279,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         );
                                         let _ = client.flush();
                                         let click_now = Instant::now();
+                                        let delay = screenshot_post_pick_delay(delay_secs);
                                         if let Some(toplevel_id) = target_toplevel_id {
-                                            let delay = Duration::from_secs(u64::from(delay_secs))
-                                                .max(Duration::from_millis(120));
                                             pending_screenshot = Some(PendingScreenshot {
                                                 mode: ScreenshotMode::Window,
                                                 output_id,
                                                 run_at: click_now + delay,
                                                 delay_secs,
                                                 target_toplevel_id: Some(toplevel_id),
+                                                crop: None,
                                             });
                                         } else {
                                             log::warn!(
                                                 "clicked window has no foreign_toplevel_id; falling back to output capture"
                                             );
-                                            capture_window_output_fallback(
+                                            pending_screenshot = Some(PendingScreenshot {
+                                                mode: ScreenshotMode::Full,
                                                 output_id,
-                                                &mut active_screenshot_capture,
-                                                &mut client,
-                                            );
+                                                run_at: click_now + delay,
+                                                delay_secs,
+                                                target_toplevel_id: None,
+                                                crop: None,
+                                            });
                                         }
                                     }
                                 } else if let Some(ov) = screenshot_overlay.as_mut() {
@@ -6264,38 +6334,31 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 .and_then(|ov| ov.view.on_release());
                             if let Some(rect) = selection {
                                 if let Some(mut ov) = screenshot_overlay.take() {
-                                    let (lw, lh) =
-                                        ov.configured.unwrap_or((ov.captured_w, ov.captured_h));
-                                    let (_, surf_phys_w, surf_phys_h) =
-                                        compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
-                                    let crop = scale_crop_rect(
-                                        rect,
-                                        surf_phys_w,
-                                        surf_phys_h,
-                                        ov.captured_w,
-                                        ov.captured_h,
-                                    );
-                                    let captured_rgba = std::mem::take(&mut ov.captured_rgba);
-                                    let captured_w = ov.captured_w;
-                                    let captured_h = ov.captured_h;
+                                    let output_id = ov.output_id;
+                                    let delay_secs = ov.pick_delay_secs;
+                                    let surf_phys = ov.configured.map(|(lw, lh)| {
+                                        let (_, surf_phys_w, surf_phys_h) =
+                                            compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
+                                        (surf_phys_w, surf_phys_h)
+                                    });
                                     cleanup_screenshot_overlay_surface(&mut ov, &mut client);
                                     drop(ov);
                                     let _ = client.flush();
-                                    match screenshot::save_and_copy_screenshot(
-                                        &captured_rgba,
-                                        captured_w,
-                                        captured_h,
-                                        Some(crop),
-                                    ) {
-                                        Ok(path) => {
-                                            log::info!(
-                                                "saved zone screenshot to {}",
-                                                path.display()
-                                            );
-                                        }
-                                        Err(err) => {
-                                            log::error!("failed to save zone screenshot: {err}");
-                                        }
+                                    if let Some((surf_phys_w, surf_phys_h)) = surf_phys {
+                                        let release_now = Instant::now();
+                                        let delay = screenshot_post_pick_delay(delay_secs);
+                                        pending_screenshot = Some(PendingScreenshot {
+                                            mode: ScreenshotMode::Zone,
+                                            output_id,
+                                            run_at: release_now + delay,
+                                            delay_secs,
+                                            target_toplevel_id: None,
+                                            crop: Some(PendingZoneCrop {
+                                                rect,
+                                                surf_phys_w,
+                                                surf_phys_h,
+                                            }),
+                                        });
                                     }
                                 }
                             } else if let Some(ov) = screenshot_overlay.as_mut() {
@@ -6661,18 +6724,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     click_now,
                                                 )?;
-                                                let delay = if mode == ScreenshotMode::Window {
-                                                    Duration::from_millis(220)
-                                                } else {
-                                                    Duration::from_secs(u64::from(delay_secs))
-                                                        .max(Duration::from_millis(220))
-                                                };
+                                                let delay = screenshot_initial_delay(
+                                                    mode, delay_secs, true,
+                                                );
                                                 pending_screenshot = Some(PendingScreenshot {
                                                     mode,
                                                     output_id,
                                                     run_at: click_now + delay,
                                                     delay_secs,
                                                     target_toplevel_id: None,
+                                                    crop: None,
                                                 });
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
@@ -7557,18 +7618,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                                 ScreenshotMode::Zone => {
-                                    open_screenshot_overlay(
-                                        &mut screenshot_overlay,
-                                        &mut client,
-                                        &bars,
-                                        tema_ipc.state(),
-                                        cap.output_id,
-                                        rgba,
-                                        w,
-                                        h,
-                                        ScreenshotOverlayView::new(),
-                                        0,
-                                    )?;
+                                    let crop = cap.crop.map(|pending_crop| {
+                                        scale_crop_rect(
+                                            pending_crop.rect,
+                                            pending_crop.surf_phys_w,
+                                            pending_crop.surf_phys_h,
+                                            w,
+                                            h,
+                                        )
+                                    });
+                                    match screenshot::save_and_copy_screenshot(&rgba, w, h, crop) {
+                                        Ok(path) => {
+                                            log::info!(
+                                                "saved zone screenshot to {}",
+                                                path.display()
+                                            );
+                                        }
+                                        Err(err) => {
+                                            log::error!("failed to save zone screenshot: {err}");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8162,26 +8231,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let output_id = focused_output_id
                         .or_else(|| bars.first().map(|b| b.output_id))
                         .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
-                    let effective_delay = if mode == ScreenshotMode::Window {
-                        if had_open_popup {
-                            Duration::from_millis(220)
-                        } else {
-                            Duration::ZERO
-                        }
-                    } else {
-                        let base_delay = Duration::from_secs(u64::from(delay_secs));
-                        if had_open_popup {
-                            base_delay.max(Duration::from_millis(220))
-                        } else {
-                            base_delay
-                        }
-                    };
+                    let effective_delay =
+                        screenshot_initial_delay(mode, delay_secs, had_open_popup);
                     pending_screenshot = Some(PendingScreenshot {
                         mode,
                         output_id,
                         run_at: ctl_now + effective_delay,
                         delay_secs,
                         target_toplevel_id: None,
+                        crop: None,
                     });
                 }
                 CtlRequest::Quit => {
@@ -8725,6 +8783,36 @@ mod tests {
             scale_crop_rect((100, 50, 200, 100), 1280, 720, 2560, 1440),
             CropRect { x: 200, y: 100, width: 400, height: 200 }
         );
+    }
+
+    #[test]
+    fn screenshot_delay_waits_after_selection_for_zone_and_window() {
+        // Zone and Window open their selection overlay immediately (only waiting
+        // for any open popup to finish closing) regardless of configured delay.
+        assert_eq!(
+            screenshot_initial_delay(ScreenshotMode::Zone, 5, true),
+            Duration::from_millis(220)
+        );
+        assert_eq!(screenshot_initial_delay(ScreenshotMode::Zone, 5, false), Duration::ZERO);
+        assert_eq!(
+            screenshot_initial_delay(ScreenshotMode::Window, 5, true),
+            Duration::from_millis(220)
+        );
+        assert_eq!(screenshot_initial_delay(ScreenshotMode::Window, 5, false), Duration::ZERO);
+
+        // Full screenshot waits the full configured delay upfront.
+        assert_eq!(screenshot_initial_delay(ScreenshotMode::Full, 5, true), Duration::from_secs(5));
+        assert_eq!(
+            screenshot_initial_delay(ScreenshotMode::Full, 0, true),
+            Duration::from_millis(220)
+        );
+        assert_eq!(screenshot_initial_delay(ScreenshotMode::Full, 0, false), Duration::ZERO);
+
+        // Post-pick delay honors configured seconds with a 120ms floor so the
+        // overlay unmaps before capture.
+        assert_eq!(screenshot_post_pick_delay(0), Duration::from_millis(120));
+        assert_eq!(screenshot_post_pick_delay(3), Duration::from_secs(3));
+        assert_eq!(screenshot_post_pick_delay(10), Duration::from_secs(10));
     }
 
     #[test]
