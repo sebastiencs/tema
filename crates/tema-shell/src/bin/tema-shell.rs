@@ -1006,7 +1006,7 @@ fn start_screenshot_capture(
     client: &mut WaylandClient,
     bars: &[BarSurface],
     tema_ipc: &TemaIpcClient,
-) {
+) -> Option<PendingScreenshot> {
     cleanup_active_screenshot_capture(active_screenshot_capture, client);
     cleanup_screenshot_overlay(screenshot_overlay, client);
 
@@ -1022,11 +1022,11 @@ fn start_screenshot_capture(
                 log::warn!(
                     "cannot capture output screenshot: missing ext_output_image_capture_source_manager_v1"
                 );
-                return;
+                return None;
             }
             let Some(out_id) = output_id else {
                 log::warn!("cannot capture output screenshot: no Wayland output available");
-                return;
+                return None;
             };
             match client.create_output_capture_session(out_id) {
                 Ok((source_id, session_id)) => {
@@ -1048,13 +1048,21 @@ fn start_screenshot_capture(
                 log::warn!(
                     "cannot capture output screenshot: missing ext_output_image_capture_source_manager_v1"
                 );
-                return;
+                return None;
             }
             let Some(out_id) = output_id else {
                 log::warn!("cannot capture output screenshot: no Wayland output available");
-                return;
+                return None;
             };
             if let Some(crop) = pending.crop {
+                if let Some(orig_id) = pending.output_id {
+                    if out_id != orig_id {
+                        log::warn!(
+                            "canceling zone screenshot: target output {orig_id} is no longer available"
+                        );
+                        return None;
+                    }
+                }
                 match client.create_output_capture_session(out_id) {
                     Ok((source_id, session_id)) => {
                         *active_screenshot_capture = Some(ActiveScreenshotCapture {
@@ -1096,7 +1104,7 @@ fn start_screenshot_capture(
                                     shm_buf: None,
                                     crop: None,
                                 });
-                                return;
+                                return None;
                             }
                             Err(err) => {
                                 log::warn!(
@@ -1111,7 +1119,7 @@ fn start_screenshot_capture(
                     );
                 }
                 capture_window_output_fallback(output_id, active_screenshot_capture, client);
-                return;
+                return None;
             }
 
             let output_name = resolved_output_name(output_id, bars, client);
@@ -1145,11 +1153,39 @@ fn start_screenshot_capture(
                                 ov.view.rescale_targets(actual_scale / initial_scale);
                             }
                         }
-                        return;
+                        return None;
                     }
                     Err(err) => {
                         log::warn!("failed to open window pick overlay ({err}), falling back");
                     }
+                }
+            }
+
+            if pending.delay_secs > 0 {
+                let focused_toplevel_id = tema_ipc
+                    .state()
+                    .focused_window
+                    .as_ref()
+                    .and_then(|w| w.foreign_toplevel_id.clone());
+                let run_at = Instant::now() + Duration::from_secs(u64::from(pending.delay_secs));
+                if let Some(toplevel_id) = focused_toplevel_id {
+                    return Some(PendingScreenshot {
+                        mode: ScreenshotMode::Window,
+                        output_id,
+                        run_at,
+                        delay_secs: 0,
+                        target_toplevel_id: Some(toplevel_id),
+                        crop: None,
+                    });
+                } else {
+                    return Some(PendingScreenshot {
+                        mode: ScreenshotMode::Full,
+                        output_id,
+                        run_at,
+                        delay_secs: 0,
+                        target_toplevel_id: None,
+                        crop: None,
+                    });
                 }
             }
 
@@ -1172,7 +1208,7 @@ fn start_screenshot_capture(
                                 shm_buf: None,
                                 crop: None,
                             });
-                            return;
+                            return None;
                         }
                         Err(err) => {
                             log::warn!(
@@ -1185,6 +1221,7 @@ fn start_screenshot_capture(
             capture_window_output_fallback(output_id, active_screenshot_capture, client);
         }
     }
+    None
 }
 
 fn select_preview_dmabuf_format(
@@ -6359,6 +6396,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 surf_phys_h,
                                             }),
                                         });
+                                    } else {
+                                        log::warn!(
+                                            "dropping zone screenshot: overlay was never configured"
+                                        );
                                     }
                                 }
                             } else if let Some(ov) = screenshot_overlay.as_mut() {
@@ -7730,7 +7771,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .is_some_and(|p| grace_now >= p.run_at)
         {
             if let Some(pending) = pending_screenshot.take() {
-                start_screenshot_capture(
+                pending_screenshot = start_screenshot_capture(
                     pending,
                     &mut active_screenshot_capture,
                     &mut screenshot_overlay,
@@ -8176,7 +8217,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         || tray_menu_popup.is_some()
                         || pending_tray_menu_anchor.is_some()
                         || monitor_popup.is_some()
-                        || preview_popup.is_some();
+                        || preview_popup.is_some()
+                        || screenshot_overlay.is_some();
                     if had_open_popup {
                         let audio_state = audio.state();
                         request_close_backdrop_popups(
@@ -8214,6 +8256,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 ctl_now,
                             )?;
+                        }
+                        if screenshot_overlay.is_some() {
+                            cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                            let _ = client.flush();
                         }
                     }
                     let focused_output_id = tema_ipc
