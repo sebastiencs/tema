@@ -153,8 +153,33 @@ float sdRoundedBox(vec2 p, vec2 half_size, float radius) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+vec4 sample_filtered(sampler2D tex, vec2 uv) {
+    vec2 dx = dFdx(uv);
+    vec2 dy = dFdy(uv);
+    vec2 tex_size = vec2(textureSize(tex, 0));
+    vec2 footprint = max(abs(dx) + abs(dy), vec2(0.0)) * tex_size;
+    float max_scale = max(footprint.x, footprint.y);
+    if (max_scale <= 1.5) {
+        return texture(tex, uv);
+    }
+    // 4x4 stratified bilinear taps covering the output pixel's UV footprint
+    // with symmetric tent weights [0.15, 0.35, 0.35, 0.15] per axis.
+    const float offsets[4] = float[4](-0.375, -0.125, 0.125, 0.375);
+    const float weights[4] = float[4](0.15, 0.35, 0.35, 0.15);
+    vec4 acc = vec4(0.0);
+    for (int y = 0; y < 4; y++) {
+        float wy = weights[y];
+        vec2 oy = dy * offsets[y];
+        for (int x = 0; x < 4; x++) {
+            float w = wy * weights[x];
+            acc += texture(tex, uv + dx * offsets[x] + oy) * w;
+        }
+    }
+    return acc;
+}
+
 void main() {
-    vec4 color = texture(u_tex, v_uv) * u_color;
+    vec4 color = sample_filtered(u_tex, v_uv) * u_color;
     if (u_clip_radius > 0.0) {
         vec2 half_size = u_clip_rect.zw * 0.5;
         vec2 center = u_clip_rect.xy + half_size;
@@ -1215,5 +1240,13 @@ mod tests {
         }
         assert!(SPARKLINE_FRAG_SHADER.contains("precision highp float;"));
         assert!(SPARKLINE_FRAG_SHADER.contains("out vec4 frag_color;"));
+    }
+
+    #[test]
+    fn textured_frag_shader_includes_footprint_downscale_filter() {
+        assert!(TEXTURED_FRAG_SHADER.contains("sample_filtered"));
+        assert!(TEXTURED_FRAG_SHADER.contains("dFdx("));
+        assert!(TEXTURED_FRAG_SHADER.contains("dFdy("));
+        assert!(TEXTURED_FRAG_SHADER.contains("textureSize("));
     }
 }
