@@ -252,6 +252,7 @@ impl WaylandObject for ZwpInputMethodV2 {
                     );
                     return Ok(());
                 }
+                state.unassign_root_surface_workspace(surface);
                 let popup = client
                     .insert_object(state, ZwpInputPopupSurfaceV2::new(id, surface, !live))
                     .0;

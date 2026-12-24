@@ -202,6 +202,7 @@ impl WaylandObject for WlPointer {
                                 return Ok(());
                             }
                         }
+                        state.unassign_root_surface_workspace(surface);
                         // The hotspot arrives in the client's wire units. The
                         // cursor surface's attach offset is already logical:
                         // its commit divided that offset by S.

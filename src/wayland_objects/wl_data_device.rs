@@ -305,16 +305,19 @@ fn start_drag(
         None => None,
         Some(icon) => {
             let icon = client.resolve_or_disconnect(icon, state, dispatcher)?;
-            let icon_surface = icon.ref_mut(state);
-            if icon_surface.set_dnd_icon_role().is_err() {
-                client.protocol_violation_disconnect(
-                    dispatcher,
-                    device_id.into(),
-                    wl_data_device::Error::Role as u32,
-                    "drag icon surface already has another role",
-                );
-                return Ok(());
+            {
+                let icon_surface = icon.ref_mut(state);
+                if icon_surface.set_dnd_icon_role().is_err() {
+                    client.protocol_violation_disconnect(
+                        dispatcher,
+                        device_id.into(),
+                        wl_data_device::Error::Role as u32,
+                        "drag icon surface already has another role",
+                    );
+                    return Ok(());
+                }
             }
+            state.unassign_root_surface_workspace(icon);
             Some(icon)
         }
     };

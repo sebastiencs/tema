@@ -1694,17 +1694,14 @@ impl State {
         if self.surface_has_non_workspace_role(surface) {
             return None;
         }
-        self.root_surface_workspaces
-            .get(&surface)
-            .copied()
-            .or_else(|| {
-                let parent_surface = self.popup_parent_surface(surface)?;
-                let parent_root = self.root_surface_for_surface(parent_surface)?;
-                if self.surface_has_non_workspace_role(parent_root) {
-                    return None;
-                }
-                self.root_surface_workspaces.get(&parent_root).copied()
-            })
+        if let Some(parent_surface) = self.popup_parent_surface(surface) {
+            let parent_root = self.root_surface_for_surface(parent_surface)?;
+            if self.surface_has_non_workspace_role(parent_root) {
+                return None;
+            }
+            return self.root_surface_workspaces.get(&parent_root).copied();
+        }
+        self.root_surface_workspaces.get(&surface).copied()
     }
 
     pub fn managed_window_state(&self, window: WindowId) -> Option<&ManagedWindowState> {
@@ -2495,6 +2492,11 @@ impl State {
         surface: Resolved<WlSurfaceId>,
         workspace_id: WorkspaceId,
     ) -> bool {
+        if self.surface_has_non_workspace_role(surface)
+            || self.popup_parent_surface(surface).is_some()
+        {
+            return false;
+        }
         if self.root_surface_workspaces.get(&surface).copied() == Some(workspace_id) {
             return false;
         }
@@ -2594,10 +2596,7 @@ impl State {
     }
 
     pub fn unassign_root_surface_workspace(&mut self, surface: Resolved<WlSurfaceId>) {
-        if let Some(workspace_id) = self.root_surface_workspaces.remove(&surface) {
-            if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
-                workspace.root_surfaces.remove(&surface);
-            }
+        if let Some(workspace_id) = self.clear_root_surface_workspace_assignment(surface) {
             tiling::mark_workspace_dirty(self, workspace_id);
         }
     }
@@ -2606,7 +2605,9 @@ impl State {
         &mut self,
         surface: Resolved<WlSurfaceId>,
     ) -> Option<WorkspaceId> {
-        if self.surface_has_non_workspace_role(surface) {
+        if self.surface_has_non_workspace_role(surface)
+            || self.popup_parent_surface(surface).is_some()
+        {
             return None;
         }
         if let Some(workspace_id) = self.root_surface_workspace(surface) {
@@ -7624,6 +7625,7 @@ mod tests {
 
         assert_eq!(state.root_surface_workspace(surface), None);
         assert_eq!(state.ensure_root_surface_workspace(surface), None);
+        assert!(!state.assign_root_surface_to_workspace(surface, workspaces[1]));
         assert!(!state
             .workspaces
             .try_get(workspaces[0])
@@ -7631,15 +7633,22 @@ mod tests {
             .root_surfaces
             .contains(&surface));
 
-        // Start a slide transition and verify the layer surface gets zero translation
-        // while a normal window on workspace 0 gets a non-zero translation.
-        state.config.animations = crate::config::RuntimeConfig::parse_for_test(
-            "animations { workspaces enabled=#true speed=5.0 style=\"slide\" }\n",
-            &crate::xkb::Xkb::new(),
-        )
-        .unwrap()
-        .animations;
+        // Register a normal window on workspace 1 so we can verify the slide
+        // transition produces a non-zero offset for workspace windows while the
+        // layer surface stays at zero translation.
+        let normal_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(92u32), ClientId::from_raw(9), 6));
+        let normal_surface = root(&state, normal_object_id);
+        state.register_root_surface(normal_surface);
+        assert!(state.assign_root_surface_to_workspace(normal_surface, workspaces[1]));
+
+        state.config.animations.set_workspace_duration_msec(250);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::Slide { edge: None });
         assert!(state.activate_workspace(workspaces[1]));
+        assert_ne!(state.workspace_translation_x_for_root(normal_surface, Some((98.0, 1412.0))), 0);
         assert_eq!(state.workspace_translation_x_for_root(surface, Some((98.0, 1412.0))), 0);
         assert_eq!(state.logical_pointer_for_surface(surface, (98.0, 1412.0)), (98.0, 1412.0));
     }
