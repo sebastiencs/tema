@@ -33,8 +33,8 @@ use tema_shell::{
     },
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
     render::{
-        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
-        RectF, SwapchainError, TextEngine,
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
+        GlesTexture, RectF, SwapchainError, TextEngine,
     },
     screenshot::{self, CropRect, ScreenshotMode},
     system::{PowerAction, SystemCommand},
@@ -49,10 +49,10 @@ use tema_shell::{
         BENTO_LOGICAL_W, CC_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
-        client::{LayerSurfaceIds, ShellEvent, WaylandClient},
+        client::{CaptureConstraints, LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
             wl_pointer, wl_shm, wp_cursor_shape_device_v1, zwlr_layer_shell_v1,
-            zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888,
+            zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
     },
@@ -61,6 +61,7 @@ use tema_shell::{
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
 const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
+const MAX_PREVIEW_TEXTURE_CACHE: usize = 24;
 const NOTIF_MARGIN_GAP: i32 = 12;
 const POPUP_BAR_GAP: i32 = 8;
 
@@ -268,6 +269,7 @@ fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
 
 struct GpuState {
     _gbm: Rc<GbmAllocator>,
+    drm_device: libc::dev_t,
     wallpaper: WallpaperRenderer,
     renderer: GlesRenderer,
     text: TextEngine,
@@ -276,6 +278,10 @@ struct GpuState {
 impl GpuState {
     fn gbm(&self) -> &GbmAllocator {
         &self._gbm
+    }
+
+    fn drm_device(&self) -> libc::dev_t {
+        self.drm_device
     }
 }
 
@@ -318,7 +324,13 @@ fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<Gp
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { _gbm: gbm, wallpaper, renderer, text: TextEngine::new() })
+    Some(GpuState {
+        _gbm: gbm,
+        drm_device: dev,
+        wallpaper,
+        renderer,
+        text: TextEngine::new(),
+    })
 }
 
 struct BarSurface {
@@ -405,12 +417,20 @@ struct MonitorSurface {
     closing: bool,
 }
 
+struct DmabufCaptureBuffer {
+    bo: GbmBo,
+    buffer_id: u32,
+    width: u32,
+    height: u32,
+}
+
 struct CaptureJob {
     toplevel_id: String,
     source_id: u32,
     session_id: u32,
     frame_id: Option<u32>,
     shm_buf: Option<ShmCaptureBuffer>,
+    dmabuf_buf: Option<DmabufCaptureBuffer>,
 }
 
 struct TrayMenuSurface {
@@ -464,6 +484,7 @@ struct PreviewSurface {
     cards: Vec<PreviewCardData>,
     card_width: u32,
     textures: HashMap<String, GlesTexture>,
+    refreshed_toplevels: HashSet<String>,
     targets: Vec<Option<EglRenderTarget>>,
     swapchain: DmabufSwapchain,
     swapchain_generation: u64,
@@ -611,6 +632,10 @@ fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
     }
     client.destroy_capture_session(job.source_id, job.session_id);
     if let Some(buf) = job.shm_buf {
+        client.destroy_buffer(buf.buffer_id);
+        drop(buf);
+    }
+    if let Some(buf) = job.dmabuf_buf {
         client.destroy_buffer(buf.buffer_id);
         drop(buf);
     }
@@ -1085,11 +1110,76 @@ fn start_screenshot_capture(
     }
 }
 
-fn cleanup_preview(preview: &mut PreviewSurface, client: &mut WaylandClient) {
+fn select_preview_dmabuf_format(
+    constraints: &CaptureConstraints,
+    gpu_device: libc::dev_t,
+) -> Option<(u32, &[u64])> {
+    if constraints.width == 0
+        || constraints.height == 0
+        || constraints.dmabuf_device != Some(gpu_device)
+    {
+        return None;
+    }
+    for fourcc in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888] {
+        if let Some(mods) = constraints.dmabuf_modifiers_for(fourcc) {
+            if !mods.is_empty() {
+                return Some((fourcc, mods));
+            }
+        }
+    }
+    None
+}
+
+fn try_prepare_dmabuf_capture(
+    gpu: &GpuState,
+    client: &mut WaylandClient,
+    constraints: &CaptureConstraints,
+) -> Result<Option<DmabufCaptureBuffer>, String> {
+    let Some((fourcc, mods)) = select_preview_dmabuf_format(constraints, gpu.drm_device()) else {
+        return Ok(None);
+    };
+    let bo = gpu
+        .gbm()
+        .allocate_format(constraints.width, constraints.height, fourcc, mods)
+        .map_err(|e| format!("allocate_format: {e}"))?;
+    let planes = bo
+        .export_planes()
+        .map_err(|e| format!("export_planes: {e}"))?;
+    let buffer_id = client
+        .import_dmabuf_buffer(bo.width(), bo.height(), bo.fourcc(), bo.modifier(), &planes)
+        .map_err(|e| format!("import_dmabuf_buffer: {e}"))?;
+    Ok(Some(DmabufCaptureBuffer {
+        bo,
+        buffer_id,
+        width: constraints.width,
+        height: constraints.height,
+    }))
+}
+
+fn stash_preview_textures<T>(
+    cache: &mut HashMap<String, T>,
+    textures: &mut HashMap<String, T>,
+    max_entries: usize,
+) {
+    for (id, tex) in textures.drain() {
+        cache.insert(id, tex);
+    }
+    while cache.len() > max_entries {
+        if let Some(k) = cache.keys().next().cloned() {
+            cache.remove(&k);
+        }
+    }
+}
+
+fn cleanup_preview(
+    preview: &mut PreviewSurface,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    client: &mut WaylandClient,
+) {
     for job in preview.capture_jobs.drain(..) {
         cleanup_capture_job(job, client);
     }
-    preview.textures.clear();
+    stash_preview_textures(preview_texture_cache, &mut preview.textures, MAX_PREVIEW_TEXTURE_CACHE);
     preview.targets.clear();
     preview.swapchain.clear(client);
     for buf in preview.shm_buffers.drain(..) {
@@ -1098,14 +1188,19 @@ fn cleanup_preview(preview: &mut PreviewSurface, client: &mut WaylandClient) {
     client.destroy_layer_surface(&preview.ids);
 }
 
-fn close_preview_popup(preview_popup: &mut Option<PreviewSurface>, client: &mut WaylandClient) {
+fn close_preview_popup(
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    client: &mut WaylandClient,
+) {
     if let Some(mut preview) = preview_popup.take() {
-        cleanup_preview(&mut preview, client);
+        cleanup_preview(&mut preview, preview_texture_cache, client);
     }
 }
 
 fn request_close_preview(
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -1116,7 +1211,7 @@ fn request_close_preview(
     };
     preview.close_at = None;
     let Some((w, h)) = preview.configured else {
-        close_preview_popup(preview_popup, client);
+        close_preview_popup(preview_popup, preview_texture_cache, client);
         return Ok(());
     };
     if preview.closing {
@@ -1125,7 +1220,7 @@ fn request_close_preview(
     preview.closing = true;
     preview.view.set_open(false, config.animations.style, now);
     if preview.view.is_fully_closed() {
-        close_preview_popup(preview_popup, client);
+        close_preview_popup(preview_popup, preview_texture_cache, client);
         return Ok(());
     }
     present_preview(client, gpu, preview, config, None, w, h, preview.view.has_active_animations())
@@ -2542,6 +2637,7 @@ fn sync_polkit_modal(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -2568,7 +2664,7 @@ fn sync_polkit_modal(
 
     if !same_cookie {
         close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
-        close_preview_popup(preview_popup, client);
+        close_preview_popup(preview_popup, preview_texture_cache, client);
         close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
         close_tray_menu_popup(
@@ -2729,7 +2825,7 @@ fn start_preview_captures(
         let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
             continue;
         };
-        if preview.textures.contains_key(toplevel_id)
+        if preview.refreshed_toplevels.contains(toplevel_id)
             || preview
                 .capture_jobs
                 .iter()
@@ -2748,6 +2844,7 @@ fn start_preview_captures(
                     session_id,
                     frame_id: None,
                     shm_buf: None,
+                    dmabuf_buf: None,
                 });
             }
             Err(err) => {
@@ -2767,6 +2864,7 @@ fn handle_bar_hover(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     preview_aspect_ratios: &HashMap<String, f32>,
 ) -> Result<(), String> {
     let (preview_enabled, preview_live, card_width) = workspaces_preview_settings(config);
@@ -2778,7 +2876,7 @@ fn handle_bar_hover(
         });
 
     if !preview_enabled {
-        close_preview_popup(preview_popup, client);
+        close_preview_popup(preview_popup, preview_texture_cache, client);
         return Ok(());
     }
 
@@ -2794,7 +2892,7 @@ fn handle_bar_hover(
     let cards =
         collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx, preview_aspect_ratios);
     if cards.is_empty() {
-        request_close_preview(preview_popup, client, gpu, config, now)?;
+        request_close_preview(preview_popup, preview_texture_cache, client, gpu, config, now)?;
         return Ok(());
     }
 
@@ -2806,7 +2904,7 @@ fn handle_bar_hover(
         .as_ref()
         .is_some_and(|p| p.output_id != bar.output_id)
     {
-        close_preview_popup(preview_popup, client);
+        close_preview_popup(preview_popup, preview_texture_cache, client);
     }
 
     if let Some(preview) = preview_popup.as_mut() {
@@ -2836,7 +2934,19 @@ fn handle_bar_hover(
         for job in preview.capture_jobs.drain(..) {
             cleanup_capture_job(job, client);
         }
-        preview.textures.clear();
+        stash_preview_textures(
+            preview_texture_cache,
+            &mut preview.textures,
+            MAX_PREVIEW_TEXTURE_CACHE,
+        );
+        preview.refreshed_toplevels.clear();
+        for card in &cards {
+            if let Some(id) = card.foreign_toplevel_id.as_deref() {
+                if let Some(tex) = preview_texture_cache.remove(id) {
+                    preview.textures.insert(id.to_string(), tex);
+                }
+            }
+        }
         preview.workspace_index = ws_idx;
         preview.cards = cards;
         preview.card_width = card_width;
@@ -2890,6 +3000,15 @@ fn handle_bar_hover(
         )
         .map_err(|e| format!("create_layer_surface preview: {e}"))?;
 
+    let mut textures = HashMap::new();
+    for card in &cards {
+        if let Some(id) = card.foreign_toplevel_id.as_deref() {
+            if let Some(tex) = preview_texture_cache.remove(id) {
+                textures.insert(id.to_string(), tex);
+            }
+        }
+    }
+
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
     let mut preview = PreviewSurface {
@@ -2905,7 +3024,8 @@ fn handle_bar_hover(
         scale_120: bar.scale_120,
         cards,
         card_width,
-        textures: HashMap::new(),
+        textures,
+        refreshed_toplevels: HashSet::new(),
         targets: Vec::new(),
         swapchain,
         swapchain_generation,
@@ -2939,6 +3059,7 @@ fn handle_bar_monitor_hover(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -2961,6 +3082,7 @@ fn handle_bar_monitor_hover(
                 monitor_hover,
                 control_center,
                 preview_popup,
+                preview_texture_cache,
                 tray_menu_popup,
                 pending_tray_menu_anchor,
                 backdrop,
@@ -3011,6 +3133,7 @@ fn open_monitor_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -3032,7 +3155,14 @@ fn open_monitor_popup(
     }
 
     if preview_popup.is_some() {
-        request_close_preview(preview_popup, client, gpu.as_deref_mut(), config, now)?;
+        request_close_preview(
+            preview_popup,
+            preview_texture_cache,
+            client,
+            gpu.as_deref_mut(),
+            config,
+            now,
+        )?;
     }
     close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     close_tray_menu_popup(
@@ -3182,6 +3312,7 @@ fn toggle_monitor_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -3235,6 +3366,7 @@ fn toggle_monitor_popup(
         monitor_hover,
         control_center,
         preview_popup,
+        preview_texture_cache,
         tray_menu_popup,
         pending_tray_menu_anchor,
         backdrop,
@@ -3259,6 +3391,7 @@ fn toggle_control_center(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -3291,7 +3424,7 @@ fn toggle_control_center(
         );
     }
 
-    close_preview_popup(preview_popup, client);
+    close_preview_popup(preview_popup, preview_texture_cache, client);
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
@@ -3538,6 +3671,7 @@ fn sync_open_tray_menu(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
@@ -3606,7 +3740,7 @@ fn sync_open_tray_menu(
         &mut None,
         false,
     );
-    close_preview_popup(preview_popup, client);
+    close_preview_popup(preview_popup, preview_texture_cache, client);
     close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -3721,6 +3855,7 @@ fn reload_config(
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
     preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -3774,11 +3909,11 @@ fn reload_config(
             }
             let (preview_enabled, _, card_width) = workspaces_preview_settings(config);
             if !preview_enabled {
-                close_preview_popup(preview_popup, client);
+                close_preview_popup(preview_popup, preview_texture_cache, client);
             } else if let Some(preview) = preview_popup.as_mut() {
                 let bar_cfg = config.bar_for_output(preview.output_name.as_deref());
                 if bar_cfg.position != preview.bar_position {
-                    close_preview_popup(preview_popup, client);
+                    close_preview_popup(preview_popup, preview_texture_cache, client);
                 } else {
                     match bar_cfg.position {
                         BarPosition::Top => {
@@ -3987,6 +4122,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
+    let mut preview_texture_cache: HashMap<String, GlesTexture> = HashMap::new();
     let mut tray_menu_popup: Option<TrayMenuSurface> = None;
     let mut pending_tray_menu_anchor: Option<TrayMenuAnchor> = None;
     let mut tray_icon_textures: HashMap<String, GlesTexture> = HashMap::new();
@@ -4115,7 +4251,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &preview_aspect_ratios,
                 );
                 if cards.is_empty() {
-                    close_preview_popup(&mut preview_popup, &mut client);
+                    close_preview_popup(
+                        &mut preview_popup,
+                        &mut preview_texture_cache,
+                        &mut client,
+                    );
                 } else {
                     preview.cards = cards;
                     let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(
@@ -4290,7 +4430,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|p| p.output_id == wl_output_id)
                     {
-                        close_preview_popup(&mut preview_popup, &mut client);
+                        close_preview_popup(
+                            &mut preview_popup,
+                            &mut preview_texture_cache,
+                            &mut client,
+                        );
                     }
                     if tray_menu_popup
                         .as_ref()
@@ -4481,7 +4625,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         preview.configured = Some((w, h));
                         preview.view.step_animations(Instant::now());
                         if preview.view.is_fully_closed() {
-                            close_preview_popup(&mut preview_popup, &mut client);
+                            close_preview_popup(
+                                &mut preview_popup,
+                                &mut preview_texture_cache,
+                                &mut client,
+                            );
                         } else {
                             sync_preview_margins(preview, &mut client);
                             present_preview(
@@ -4646,7 +4794,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|p| p.ids.surface_id == surface_id)
                     {
-                        close_preview_popup(&mut preview_popup, &mut client);
+                        close_preview_popup(
+                            &mut preview_popup,
+                            &mut preview_texture_cache,
+                            &mut client,
+                        );
                         continue;
                     }
                     if notif_surface
@@ -5199,7 +5351,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 let changed = preview.view.step_animations(Instant::now());
                                 if preview.view.is_fully_closed() {
-                                    close_preview_popup(&mut preview_popup, &mut client);
+                                    close_preview_popup(
+                                        &mut preview_popup,
+                                        &mut preview_texture_cache,
+                                        &mut client,
+                                    );
                                 } else {
                                     let active = preview.view.has_active_animations();
                                     if changed || active {
@@ -5348,6 +5504,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &mut preview_texture_cache,
                             &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
@@ -5361,6 +5518,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_hover,
                             &mut control_center,
                             &mut preview_popup,
+                            &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
                             &mut backdrop,
@@ -5706,6 +5864,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                            &mut preview_texture_cache,
                             &preview_aspect_ratios,
                         )?;
                         handle_bar_monitor_hover(
@@ -5719,6 +5878,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_hover,
                             &mut control_center,
                             &mut preview_popup,
+                            &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
                             &mut backdrop,
@@ -6467,6 +6627,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         }
                                         request_close_preview(
                                             &mut preview_popup,
+                                            &mut preview_texture_cache,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -6590,6 +6751,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             if let Some(menu_path) = item.menu_path {
                                                 close_preview_popup(
                                                     &mut preview_popup,
+                                                    &mut preview_texture_cache,
                                                     &mut client,
                                                 );
                                                 close_control_center(
@@ -6656,6 +6818,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut monitor_hover,
                                                     &mut control_center,
                                                     &mut preview_popup,
+                                                    &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
                                                     &mut backdrop,
@@ -6682,6 +6845,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
                                                     &mut preview_popup,
+                                                    &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
                                                     &mut backdrop,
@@ -6807,6 +6971,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if preview_popup.is_some() {
                             request_close_preview(
                                 &mut preview_popup,
+                                &mut preview_texture_cache,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -6947,7 +7112,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let frame_now = Instant::now();
                         let changed = preview.view.step_animations(frame_now);
                         if preview.view.is_fully_closed() {
-                            close_preview_popup(&mut preview_popup, &mut client);
+                            close_preview_popup(
+                                &mut preview_popup,
+                                &mut preview_texture_cache,
+                                &mut client,
+                            );
                         } else {
                             let active = preview.view.has_active_animations();
                             if changed || active {
@@ -7052,7 +7221,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::ToplevelClosed { identifier, .. } => {
                     if !identifier.is_empty() {
+                        preview_texture_cache.remove(&identifier);
                         if let Some(preview) = preview_popup.as_mut() {
+                            preview.textures.remove(&identifier);
+                            preview.refreshed_toplevels.remove(&identifier);
                             while let Some(pos) = preview
                                 .capture_jobs
                                 .iter()
@@ -7073,6 +7245,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let preview = preview_popup.as_mut().expect("checked");
                         if preview.capture_jobs[pos].frame_id.is_some() {
                             continue;
+                        }
+                        if let Some(gpu_state) = gpu.as_ref() {
+                            match try_prepare_dmabuf_capture(gpu_state, &mut client, &constraints) {
+                                Ok(Some(dmabuf_buf)) => {
+                                    let frame_id = client.start_capture_frame(
+                                        session_id,
+                                        dmabuf_buf.buffer_id,
+                                        constraints.width,
+                                        constraints.height,
+                                    );
+                                    preview.capture_jobs[pos].frame_id = Some(frame_id);
+                                    preview.capture_jobs[pos].dmabuf_buf = Some(dmabuf_buf);
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    log::debug!(
+                                        "DMA-BUF capture setup ({}x{}, session={session_id}) failed: {err}; falling back to wl_shm",
+                                        constraints.width,
+                                        constraints.height
+                                    );
+                                }
+                            }
                         }
                         let format = if constraints.width == 0 || constraints.height == 0 {
                             None
@@ -7186,16 +7381,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }) {
                         let preview = preview_popup.as_mut().expect("checked");
                         let job = preview.capture_jobs.remove(pos);
-                        if let Some(buf) = job.shm_buf.as_ref() {
-                            let aspect = buf.width as f32 / buf.height.max(1) as f32;
-                            preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
-                            for card in &mut preview.cards {
-                                if card.foreign_toplevel_id.as_deref()
-                                    == Some(job.toplevel_id.as_str())
-                                {
-                                    card.aspect_ratio = Some(aspect);
+                        preview.refreshed_toplevels.insert(job.toplevel_id.clone());
+                        let captured_dims = if let Some(buf) = job.dmabuf_buf.as_ref() {
+                            if let Some(gpu_state) = gpu.as_ref() {
+                                match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
+                                    Ok(tex) => {
+                                        preview.textures.insert(job.toplevel_id.clone(), tex);
+                                    }
+                                    Err(err) => {
+                                        log::debug!(
+                                            "import_dmabuf_texture({}) failed: {err}",
+                                            job.toplevel_id
+                                        );
+                                    }
                                 }
                             }
+                            Some((buf.width, buf.height))
+                        } else if let Some(buf) = job.shm_buf.as_ref() {
                             if let Some(gpu_state) = gpu.as_mut() {
                                 let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
                                 match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
@@ -7208,6 +7410,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             job.toplevel_id
                                         );
                                     }
+                                }
+                            }
+                            Some((buf.width, buf.height))
+                        } else {
+                            None
+                        };
+                        if let Some((buf_w, buf_h)) = captured_dims {
+                            let aspect = buf_w as f32 / buf_h.max(1) as f32;
+                            preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
+                            for card in &mut preview.cards {
+                                if card.foreign_toplevel_id.as_deref()
+                                    == Some(job.toplevel_id.as_str())
+                                {
+                                    card.aspect_ratio = Some(aspect);
                                 }
                             }
                             let (new_w, new_h) = WorkspacePreviewView::preferred_size_for_cards(
@@ -7361,6 +7577,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             request_close_preview(
                 &mut preview_popup,
+                &mut preview_texture_cache,
                 &mut client,
                 gpu.as_mut(),
                 &config,
@@ -7476,6 +7693,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut monitor_hover,
                 &mut control_center,
                 &mut preview_popup,
+                &mut preview_texture_cache,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut backdrop,
@@ -7494,6 +7712,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut monitor_hover,
                 &mut control_center,
                 &mut preview_popup,
+                &mut preview_texture_cache,
                 &mut backdrop,
                 &mut collector,
                 &mut client,
@@ -7543,6 +7762,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut bars,
                 &mut wallpapers,
                 &mut preview_popup,
+                &mut preview_texture_cache,
                 &mut tray_menu_popup,
                 &mut control_center,
                 &polkit_modal,
@@ -7604,6 +7824,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut bars,
                         &mut wallpapers,
                         &mut preview_popup,
+                        &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut control_center,
                         &polkit_modal,
@@ -7673,6 +7894,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut monitor_hover,
                         &mut control_center,
                         &mut preview_popup,
+                        &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
                         &mut backdrop,
@@ -7715,6 +7937,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut monitor_popup,
                         &mut monitor_hover,
                         &mut preview_popup,
+                        &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
                         &mut backdrop,
@@ -7774,6 +7997,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if preview_popup.is_some() {
                             request_close_preview(
                                 &mut preview_popup,
+                                &mut preview_texture_cache,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -7853,7 +8077,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &mut client,
     );
-    close_preview_popup(&mut preview_popup, &mut client);
+    close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
     close_control_center(
         &mut control_center,
         &mut backdrop,
@@ -7876,6 +8100,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     cleanup_active_screenshot_capture(&mut active_screenshot_capture, &mut client);
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     tray_icon_textures.clear();
+    preview_texture_cache.clear();
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
     }
@@ -7884,6 +8109,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
     let _ = client.flush();
     drop(tray_icon_textures);
+    drop(preview_texture_cache);
     drop(screenshot_overlay);
     drop(tray_menu_popup);
     drop(polkit_modal);
@@ -8351,5 +8577,90 @@ mod tests {
             scale_crop_rect((100, 50, 200, 100), 1280, 720, 2560, 1440),
             CropRect { x: 200, y: 100, width: 400, height: 200 }
         );
+    }
+
+    #[test]
+    fn select_preview_dmabuf_format_prefers_argb_then_xrgb() {
+        let gpu_dev: libc::dev_t = 0x00e2_0080;
+        let other_dev: libc::dev_t = 0x00e2_0081;
+
+        // Prefers ARGB8888 over XRGB8888 when both have non-empty modifiers.
+        let both = CaptureConstraints {
+            width: 800,
+            height: 600,
+            shm_formats: vec![],
+            dmabuf_device: Some(gpu_dev),
+            dmabuf_formats: vec![
+                (DRM_FORMAT_XRGB8888, vec![10]),
+                (DRM_FORMAT_ARGB8888, vec![20, 21]),
+            ],
+        };
+        assert_eq!(
+            select_preview_dmabuf_format(&both, gpu_dev),
+            Some((DRM_FORMAT_ARGB8888, &[20, 21][..]))
+        );
+
+        // Falls back to XRGB8888 when ARGB8888 is absent or has empty modifiers.
+        let xrgb_only = CaptureConstraints {
+            width: 800,
+            height: 600,
+            shm_formats: vec![],
+            dmabuf_device: Some(gpu_dev),
+            dmabuf_formats: vec![(DRM_FORMAT_ARGB8888, vec![]), (DRM_FORMAT_XRGB8888, vec![42])],
+        };
+        assert_eq!(
+            select_preview_dmabuf_format(&xrgb_only, gpu_dev),
+            Some((DRM_FORMAT_XRGB8888, &[42][..]))
+        );
+
+        // Rejects device mismatch or None.
+        assert_eq!(select_preview_dmabuf_format(&both, other_dev), None);
+        let no_dev = CaptureConstraints { dmabuf_device: None, ..both.clone() };
+        assert_eq!(select_preview_dmabuf_format(&no_dev, gpu_dev), None);
+
+        // Rejects empty modifiers across both formats.
+        let empty_mods = CaptureConstraints {
+            dmabuf_formats: vec![(DRM_FORMAT_ARGB8888, vec![]), (DRM_FORMAT_XRGB8888, vec![])],
+            ..both.clone()
+        };
+        assert_eq!(select_preview_dmabuf_format(&empty_mods, gpu_dev), None);
+
+        // Rejects zero dimensions.
+        let zero_w = CaptureConstraints { width: 0, ..both.clone() };
+        let zero_h = CaptureConstraints { height: 0, ..both.clone() };
+        assert_eq!(select_preview_dmabuf_format(&zero_w, gpu_dev), None);
+        assert_eq!(select_preview_dmabuf_format(&zero_h, gpu_dev), None);
+
+        // Rejects unsupported formats.
+        let unsupported =
+            CaptureConstraints { dmabuf_formats: vec![(0x3033_5241, vec![0])], ..both };
+        assert_eq!(select_preview_dmabuf_format(&unsupported, gpu_dev), None);
+    }
+
+    #[test]
+    fn stash_preview_textures_caps_at_max_entries() {
+        let mut cache: HashMap<String, u32> = HashMap::new();
+        cache.insert("tl-1".to_string(), 1);
+        cache.insert("tl-2".to_string(), 2);
+
+        let mut textures: HashMap<String, u32> = HashMap::new();
+        textures.insert("tl-2".to_string(), 20);
+        textures.insert("tl-3".to_string(), 30);
+        textures.insert("tl-4".to_string(), 40);
+
+        stash_preview_textures(&mut cache, &mut textures, 3);
+        assert!(textures.is_empty());
+        assert!(cache.len() <= 3);
+        assert_eq!(cache.len(), 3);
+        if let Some(&v) = cache.get("tl-2") {
+            assert_eq!(v, 20);
+        }
+
+        let mut more: HashMap<String, u32> = HashMap::new();
+        more.insert("tl-5".to_string(), 50);
+        more.insert("tl-6".to_string(), 60);
+        stash_preview_textures(&mut cache, &mut more, 3);
+        assert!(more.is_empty());
+        assert_eq!(cache.len(), 3);
     }
 }
