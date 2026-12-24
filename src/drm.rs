@@ -12568,6 +12568,11 @@ fn import_client_texture_parts(
             }
         };
     }
+    // TODO(async-shm): For *visible* large wl_shm surfaces (software-rendered apps),
+    // synchronous CPU->GPU upload here still runs on the compositor's main render thread.
+    // Move SHM uploads onto an async staging-buffer transfer path gated on the surface
+    // commit timeline (similar to jay's `async_shmem_texture`) so visible SHM commits
+    // never stall frame pacing.
     let Some(sample) = buffer.shm_buffer_sample() else {
         log::warn!("shm wl_buffer has no readable pixels");
         return None;
@@ -12708,6 +12713,55 @@ fn push_scene_items_from_snapshots(
     );
 }
 
+/// Walk a single window's back-to-front surface snapshots in reverse (front-to-back) and mark
+/// any surface whose bounds are completely covered by opaque surfaces stacked above it in the
+/// same tree. Skipping these before `import_texture` avoids uploading invisible buffers (such as
+/// Firefox's 27 MB GTK3 `wl_shm` parent surface sitting completely behind its opaque WebRender
+/// DMABUF subsurface) and eliminates GPU overdraw.
+fn occluded_snapshot_indices(
+    snapshots: &[crate::wayland_objects::wl_surface::SurfaceRenderState],
+    output_bounds: RectI,
+    content_mapping: Option<crate::render::RectMapping>,
+) -> Vec<bool> {
+    let mut occluded = vec![false; snapshots.len()];
+    if snapshots.len() <= 1 {
+        return occluded;
+    }
+    let mut covering_opaque = DamageRegion::new();
+    for (idx, surface_state) in snapshots.iter().enumerate().rev() {
+        let Some(bounds) =
+            RectI::new(surface_state.x, surface_state.y, surface_state.width, surface_state.height)
+        else {
+            continue;
+        };
+        if !bounds_visible_on_output(bounds, output_bounds, content_mapping) {
+            continue;
+        }
+        let mut visible = DamageRegion::from_rect(bounds);
+        if content_mapping.is_none() {
+            visible.intersect_rect(output_bounds);
+        }
+        visible.subtract_region(&covering_opaque);
+        if visible.is_empty() {
+            occluded[idx] = true;
+            continue;
+        }
+        if surface_state.alpha_multiplier == u32::MAX {
+            let mut surface_opaque = if surface_state.buffer.content.format().has_alpha {
+                surface_state.opaque_region.clone()
+            } else {
+                DamageRegion::from_rect(bounds)
+            };
+            surface_opaque.intersect_rect(bounds);
+            if content_mapping.is_none() {
+                surface_opaque.intersect_rect(output_bounds);
+            }
+            covering_opaque.add_region(&surface_opaque);
+        }
+    }
+    occluded
+}
+
 fn push_scene_items_from_snapshots_with(
     items: &mut Vec<SceneItem>,
     objects: &mut crate::state::IndexMap<ObjectId, Box<dyn Object>>,
@@ -12730,7 +12784,11 @@ fn push_scene_items_from_snapshots_with(
     ) -> Option<Rc<dyn Texture>>,
     mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
 ) {
-    for surface_state in snapshots {
+    let occluded = occluded_snapshot_indices(&snapshots, output_bounds, content_mapping);
+    for (idx, surface_state) in snapshots.into_iter().enumerate() {
+        if occluded[idx] {
+            continue;
+        }
         let buffer = &surface_state.buffer.content;
         let Some(bounds) =
             RectI::new(surface_state.x, surface_state.y, surface_state.width, surface_state.height)
@@ -19004,6 +19062,140 @@ mod render_recipe_tests {
         assert_eq!(renderer.shm_invalidations(), &[key]);
         assert_eq!(renderer.dmabuf_invalidations(), &[dmabuf_id]);
         assert_eq!(renderer.cached_shm_revision(key), None);
+    }
+
+    #[test]
+    fn occluded_parent_snapshot_skips_texture_import_when_covered_by_opaque_subsurface() {
+        use crate::{
+            clients::{ClientId, Resolved},
+            state::ObjectId,
+            wayland_objects::wl_surface::WlSurface,
+        };
+
+        let mut state = crate::test_support::state_for_tests();
+        let make_surface_snapshot = |state: &mut crate::state::State,
+                                     wl_raw: u32,
+                                     buf_obj_raw: usize,
+                                     bounds: RectI,
+                                     opaque_region: DamageRegion,
+                                     alpha_multiplier: u32| {
+            let obj_id = state.insert_object(WlSurface::new(
+                crate::protocol_generated::WlSurfaceId::from(wl_raw),
+                ClientId::from_raw(1),
+                6,
+            ));
+            let key = Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::WlSurfaceId::from(wl_raw),
+                obj_id,
+            );
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(obj_id)
+                .unwrap()
+                .test_map(
+                    ObjectId::from(buf_obj_raw),
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                );
+            let mut snaps = Vec::new();
+            super::collect_surface_snapshots(state, key, 0, 0, true, &mut snaps);
+            let mut snap = snaps.pop().expect("mapped snapshot");
+            snap.opaque_region = opaque_region;
+            snap.alpha_multiplier = alpha_multiplier;
+            (key, snap)
+        };
+
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let full_bounds = RectI::new(100, 100, 800, 600).unwrap();
+        let (_, parent) = make_surface_snapshot(
+            &mut state,
+            10,
+            100,
+            full_bounds,
+            DamageRegion::from_rect(full_bounds),
+            u32::MAX,
+        );
+        let (sub_key, opaque_sub) = make_surface_snapshot(
+            &mut state,
+            11,
+            101,
+            full_bounds,
+            DamageRegion::from_rect(full_bounds),
+            u32::MAX,
+        );
+
+        // 1. Parent completely covered by opaque subsurface -> parent is occluded.
+        let snapshots = vec![parent.clone(), opaque_sub.clone()];
+        assert_eq!(
+            super::occluded_snapshot_indices(&snapshots, output_bounds, None),
+            vec![true, false]
+        );
+
+        let mut items = Vec::new();
+        let mut import_calls = 0usize;
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots,
+            false,
+            None,
+            false,
+            128, // Even during fade (alpha < 255), intra-window occlusion skips parent upload.
+            None,
+            crate::state::FractionalScale::ONE,
+            None,
+            false,
+            None,
+            false,
+            |_| None,
+            |_, _| {
+                import_calls += 1;
+                Some(crate::render::inert_texture())
+            },
+            |_| false,
+        );
+        assert_eq!(import_calls, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state.surface_key, Some(sub_key));
+
+        // 2. Translucent subsurface (empty opaque_region) does NOT occlude parent.
+        let mut translucent_sub = opaque_sub.clone();
+        translucent_sub.opaque_region = DamageRegion::new();
+        assert_eq!(
+            super::occluded_snapshot_indices(
+                &[parent.clone(), translucent_sub],
+                output_bounds,
+                None
+            ),
+            vec![false, false]
+        );
+
+        // 3. Subsurface with alpha_multiplier < u32::MAX does NOT occlude parent.
+        let mut faded_sub = opaque_sub.clone();
+        faded_sub.alpha_multiplier = u32::MAX / 2;
+        assert_eq!(
+            super::occluded_snapshot_indices(&[parent.clone(), faded_sub], output_bounds, None),
+            vec![false, false]
+        );
+
+        // 4. Smaller opaque subsurface does NOT fully occlude parent.
+        let smaller = RectI::new(100, 100, 400, 600).unwrap();
+        let (_, partial_sub) = make_surface_snapshot(
+            &mut state,
+            12,
+            102,
+            smaller,
+            DamageRegion::from_rect(smaller),
+            u32::MAX,
+        );
+        assert_eq!(
+            super::occluded_snapshot_indices(&[parent, partial_sub], output_bounds, None),
+            vec![false, false]
+        );
     }
 
     #[test]

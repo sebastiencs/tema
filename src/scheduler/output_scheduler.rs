@@ -1,7 +1,17 @@
 use std::{
     os::fd::{AsFd, AsRawFd},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
+
+fn frame_timing_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TEMA_FRAME_TIMING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
 
 use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
 
@@ -471,6 +481,7 @@ impl OutputScheduler {
                 self.consecutive_discards = 0;
                 self.retry_backoff_until = None;
                 self.presented_frames = self.presented_frames.saturating_add(1);
+                let prev_present = self.last_actual_present;
                 self.last_actual_present = Some(sample.present_time);
                 self.last_present_error_ns = self.last_predicted_present.map(|predicted| {
                     if sample.present_time >= predicted {
@@ -479,6 +490,48 @@ impl OutputScheduler {
                         -(predicted.duration_since(sample.present_time).as_nanos() as i128)
                     }
                 });
+                if frame_timing_log_enabled() {
+                    let dt_us = prev_present
+                        .map(|prev| {
+                            sample
+                                .present_time
+                                .saturating_duration_since(prev)
+                                .as_micros()
+                        })
+                        .unwrap_or(0);
+                    let snap = self.clock.snapshot();
+                    let err_us = self.last_present_error_ns.map(|ns| ns / 1000);
+                    if let Some(timing) = sample.timing {
+                        log::info!(
+                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} path={:?} scene_us={} render_us={} commit_us={} submit_to_present_us={:?} budgets_us=({},{}) mode={:?} vrr={}",
+                            self.output_id,
+                            sample.sequence,
+                            dt_us,
+                            err_us,
+                            timing.path,
+                            timing.scene_build_duration.as_micros(),
+                            timing.render_submit_duration.as_micros(),
+                            timing.commit_duration.as_micros(),
+                            timing.submit_to_present.map(|d| d.as_micros()),
+                            snap.render_budget.as_micros(),
+                            snap.submit_budget.as_micros(),
+                            snap.mode,
+                            snap.vrr_enabled,
+                        );
+                    } else {
+                        log::info!(
+                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} timing=none budgets_us=({},{}) mode={:?} vrr={}",
+                            self.output_id,
+                            sample.sequence,
+                            dt_us,
+                            err_us,
+                            snap.render_budget.as_micros(),
+                            snap.submit_budget.as_micros(),
+                            snap.mode,
+                            snap.vrr_enabled,
+                        );
+                    }
+                }
                 if crate::logger::ENABLE_NOISY_LOG {
                     log::debug!(
                         "output scheduler {:?}: presented sequence={} refresh_constant={} total_presented={} present_error_ns={:?} render_budget_us={} submit_budget_us={}",

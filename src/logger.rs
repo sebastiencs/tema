@@ -9,16 +9,32 @@ struct MyLogger {
     file: Option<std::fs::File>,
     /// Monotonic clock origin for easy delta between log lines (e.g. client commits).
     start: std::time::Instant,
+    max_level: log::LevelFilter,
+}
+
+fn parse_log_level(raw: Option<&str>) -> log::LevelFilter {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return log::LevelFilter::Trace;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "off" | "none" => log::LevelFilter::Off,
+        "error" => log::LevelFilter::Error,
+        "warn" | "warning" => log::LevelFilter::Warn,
+        "info" => log::LevelFilter::Info,
+        "debug" => log::LevelFilter::Debug,
+        "trace" => log::LevelFilter::Trace,
+        _ => log::LevelFilter::Trace,
+    }
 }
 
 impl MyLogger {
     #[allow(unused)]
-    fn new() -> std::io::Result<Self> {
+    fn new(max_level: log::LevelFilter) -> std::io::Result<Self> {
         let start = std::time::Instant::now();
-        return Ok(Self { file: None, start });
+        return Ok(Self { file: None, start, max_level });
 
         if crate::utils::is_x11() {
-            return Ok(Self { file: None, start });
+            return Ok(Self { file: None, start, max_level });
         }
 
         let file = std::fs::OpenOptions::new()
@@ -32,7 +48,7 @@ impl MyLogger {
         // let file = None;
 
         redirect_to_file(file.as_ref())?;
-        Ok(Self { file, start })
+        Ok(Self { file, start, max_level })
     }
 }
 
@@ -64,11 +80,14 @@ fn redirect_to_file(_: Option<&std::fs::File>) -> std::io::Result<()> {
 }
 
 impl log::Log for MyLogger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.max_level
     }
 
     fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         use owo_colors::{OwoColorize, Style};
 
         let mono = self.start.elapsed();
@@ -131,10 +150,12 @@ pub fn install() -> std::io::Result<()> {
         return Ok(());
     }
 
-    let logger = MyLogger::new()?;
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let max_level = parse_log_level(rust_log.as_deref());
+    let logger = MyLogger::new(max_level)?;
     log::set_boxed_logger(Box::new(logger))
         .map_err(|error| std::io::Error::other(format!("logger was already installed: {error}")))?;
-    log::set_max_level(log::LevelFilter::Trace);
+    log::set_max_level(max_level);
     Ok(())
 
     // let mut builder = Builder::from_default_env();
@@ -153,5 +174,19 @@ mod tests {
         super::install().expect("logger");
         log::info!("flush");
         log::logger().flush();
+    }
+
+    #[test]
+    fn parse_log_level_respects_rust_log_and_defaults_to_trace() {
+        assert_eq!(super::parse_log_level(None), log::LevelFilter::Trace);
+        assert_eq!(super::parse_log_level(Some("")), log::LevelFilter::Trace);
+        assert_eq!(super::parse_log_level(Some("off")), log::LevelFilter::Off);
+        assert_eq!(super::parse_log_level(Some("NONE")), log::LevelFilter::Off);
+        assert_eq!(super::parse_log_level(Some("error")), log::LevelFilter::Error);
+        assert_eq!(super::parse_log_level(Some("Warn")), log::LevelFilter::Warn);
+        assert_eq!(super::parse_log_level(Some("info")), log::LevelFilter::Info);
+        assert_eq!(super::parse_log_level(Some("debug")), log::LevelFilter::Debug);
+        assert_eq!(super::parse_log_level(Some("trace")), log::LevelFilter::Trace);
+        assert_eq!(super::parse_log_level(Some("bogus")), log::LevelFilter::Trace);
     }
 }
