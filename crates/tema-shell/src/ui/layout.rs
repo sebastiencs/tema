@@ -5,7 +5,7 @@ use taffy::{
 };
 
 use crate::{
-    config::Rgba,
+    config::{Rgba, ThemeConfig},
     render::{GlesRenderer, GradientKind, RectF, RoundedRectStyle, ShapedText, TextEngine},
 };
 
@@ -160,6 +160,49 @@ impl LayoutOutput {
                 DrawOp::Text { x, y, shaped, color } => renderer.draw_text(*x, *y, shaped, *color),
             }
         }
+    }
+}
+
+/// Subtle pill badge marking an Xwayland-backed window in bars and workspace previews.
+pub(crate) fn x11_badge_node(theme: &ThemeConfig, scale: f32) -> UiNode {
+    let border_width = 1.0 * scale;
+    let pad_x = 4.0 * scale;
+    let pad_y = 1.0 * scale;
+    UiNode {
+        style: Style {
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            border: taffy::Rect {
+                left: LengthPercentage::length(border_width),
+                right: LengthPercentage::length(border_width),
+                top: LengthPercentage::length(border_width),
+                bottom: LengthPercentage::length(border_width),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: fade_rgba(theme.accent, 0.35),
+            radius: 4.0 * scale,
+            border_width,
+            border_color: theme.accent,
+            shadow_radius: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_color: Rgba::new(0, 0, 0, 0),
+        }),
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: "X11".to_string(),
+            font_family: theme.font.clone(),
+            font_size_px: 9.5 * scale,
+            bold: true,
+            color: theme.secondary_text,
+        }),
     }
 }
 

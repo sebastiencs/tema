@@ -2888,6 +2888,7 @@ fn collect_preview_cards(
                         .filter(|r| r.width > 0 && r.height > 0)
                         .map(|r| r.width as f32 / r.height as f32)
                 }),
+            xwayland: w.xwayland,
         })
         .collect()
 }
@@ -8389,16 +8390,19 @@ mod tests {
             workspace_index: ws,
             foreign_toplevel_id: Some(format!("tl-{id}")),
             rect: None,
+            xwayland: false,
         };
 
+        let mut xw_win = make_win(3, Some(2), None);
+        xw_win.xwayland = true;
         let state = TemaState {
             windows: vec![
                 make_win(1, Some(2), Some("DP-1")),
                 make_win(2, Some(2), Some("HDMI-A-1")),
-                make_win(3, Some(2), None),
+                xw_win.clone(),
                 make_win(4, Some(1), Some("DP-1")),
             ],
-            focused_window: Some(make_win(3, Some(2), None)),
+            focused_window: Some(xw_win),
             ..Default::default()
         };
 
@@ -8409,9 +8413,11 @@ mod tests {
         assert_eq!(dp1_cards.len(), 2);
         assert_eq!(dp1_cards[0].window_id, 1);
         assert!(!dp1_cards[0].focused);
+        assert!(!dp1_cards[0].xwayland);
         assert_eq!(dp1_cards[0].aspect_ratio, Some(16.0 / 9.0));
         assert_eq!(dp1_cards[1].window_id, 3);
         assert!(dp1_cards[1].focused);
+        assert!(dp1_cards[1].xwayland);
         assert_eq!(dp1_cards[1].aspect_ratio, None);
 
         let unnamed_bar_cards = collect_preview_cards(&state, None, 2, &aspect_ratios);
@@ -8450,6 +8456,7 @@ mod tests {
             workspace_index: Some(1),
             foreign_toplevel_id: Some(format!("tl-{id}")),
             rect,
+            xwayland: false,
         };
 
         let state = TemaState {

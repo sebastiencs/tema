@@ -452,6 +452,7 @@ mod tests {
             workspace_index: Some(1),
             foreign_toplevel_id: None,
             rect: None,
+            xwayland: false,
         }
     }
 

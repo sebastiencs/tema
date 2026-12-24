@@ -20,7 +20,10 @@ use crate::{
     tray::TrayItem,
     ui::{
         anim::{lerp_rgba, MotionFloat},
-        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+        layout::{
+            compute_layout, x11_badge_node, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
+        },
     },
 };
 
@@ -38,13 +41,19 @@ pub enum BarAction {
     ToggleControlCenter,
 }
 
+struct CachedFocusedWindow {
+    id: u64,
+    title: String,
+    xwayland: bool,
+}
+
 /// Stateful styled bar view owning per-pill hover animations and the latest `taffy` layout.
 pub struct BarView {
     hovered: Option<HitId>,
     anim_style: AnimationStyle,
     hover_anims: HashMap<HitId, MotionFloat>,
     hit_actions: HashMap<HitId, BarAction>,
-    last_focused_window: Option<(u64, String)>,
+    last_focused_window: Option<CachedFocusedWindow>,
     stats: TelemetrySnapshot,
     last_layout: LayoutOutput,
     audio: AudioState,
@@ -202,14 +211,18 @@ impl BarView {
         if let Some(w) = &tema.focused_window {
             let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
             if !raw.is_empty() {
-                self.last_focused_window = Some((w.id, truncate_title(raw)));
-            } else if let Some((id, _)) = &self.last_focused_window {
-                if tema.windows.iter().all(|win| win.id != *id) {
+                self.last_focused_window = Some(CachedFocusedWindow {
+                    id: w.id,
+                    title: truncate_title(raw),
+                    xwayland: w.xwayland,
+                });
+            } else if let Some(cached) = &self.last_focused_window {
+                if tema.windows.iter().all(|win| win.id != cached.id) {
                     self.last_focused_window = None;
                 }
             }
-        } else if let Some((id, _)) = &self.last_focused_window {
-            if tema.windows.iter().all(|win| win.id != *id) {
+        } else if let Some(cached) = &self.last_focused_window {
+            if tema.windows.iter().all(|win| win.id != cached.id) {
                 self.last_focused_window = None;
             }
         }
@@ -905,6 +918,44 @@ impl BarView {
                     active_ids,
                 )),
             }),
+            BarModule::Title => {
+                let (label, color, xwayland) =
+                    title_spec(config, tema, self.last_focused_window.as_ref());
+                let text_node = UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: label,
+                        font_family: config.theme.font.clone(),
+                        font_size_px: 12.0 * scale,
+                        bold: false,
+                        color,
+                    }),
+                };
+                if xwayland {
+                    Some(UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::CENTER,
+                            gap: Size {
+                                width: LengthPercentage::length(6.0 * scale),
+                                height: LengthPercentage::ZERO,
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(vec![
+                            text_node,
+                            x11_badge_node(&config.theme, scale),
+                        ]),
+                    })
+                } else {
+                    Some(text_node)
+                }
+            }
             other => {
                 let (label, color, bold) = module_text_spec(
                     other,
@@ -1027,21 +1078,31 @@ fn truncate_title(raw: &str) -> String {
     }
 }
 
-fn title_text_and_color(
+fn title_spec(
     config: &ShellConfig,
     tema: &TemaState,
-    last_focused_window: Option<&(u64, String)>,
-) -> (String, Rgba) {
+    last_focused_window: Option<&CachedFocusedWindow>,
+) -> (String, Rgba, bool) {
     if let Some(w) = &tema.focused_window {
         let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
         if !raw.is_empty() {
-            return (truncate_title(raw), config.theme.text);
+            return (truncate_title(raw), config.theme.text, w.xwayland);
         }
     }
-    if let Some((_, label)) = last_focused_window {
-        return (label.clone(), config.theme.text);
+    if let Some(cached) = last_focused_window {
+        return (cached.title.clone(), config.theme.text, cached.xwayland);
     }
-    ("Desktop".to_string(), config.theme.muted)
+    ("Desktop".to_string(), config.theme.muted, false)
+}
+
+#[cfg(test)]
+fn title_text_and_color(
+    config: &ShellConfig,
+    tema: &TemaState,
+    last_focused_window: Option<&CachedFocusedWindow>,
+) -> (String, Rgba) {
+    let (title, color, _) = title_spec(config, tema, last_focused_window);
+    (title, color)
 }
 
 fn contains_stats(module: &BarModule) -> bool {
@@ -1097,14 +1158,14 @@ fn module_text_spec(
     module: &BarModule,
     config: &ShellConfig,
     tema: &TemaState,
-    last_focused_window: Option<&(u64, String)>,
+    last_focused_window: Option<&CachedFocusedWindow>,
     stats: &TelemetrySnapshot,
     audio: &AudioState,
     dbus: &DbusSnapshot,
 ) -> Option<(String, Rgba, bool)> {
     match module {
         BarModule::Title => {
-            let (title, color) = title_text_and_color(config, tema, last_focused_window);
+            let (title, color, _) = title_spec(config, tema, last_focused_window);
             Some((title, color, false))
         }
         BarModule::Media => {
@@ -1203,6 +1264,7 @@ mod tests {
             workspace_index: Some(1),
             foreign_toplevel_id: None,
             rect: None,
+            xwayland: false,
         }
     }
 
@@ -2093,5 +2155,70 @@ mod tests {
         let scaled_top = bar.last_layout().hit_rects[0].rect;
         assert_eq!(scaled_top.y, 16.0);
         assert_eq!(scaled_top.height, 60.0);
+    }
+
+    #[test]
+    fn bar_view_title_shows_x11_badge_only_when_xwayland_is_true() {
+        use crate::ui::layout::fade_rgba;
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Title];
+        bar_cfg.center.clear();
+        bar_cfg.right.clear();
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        let wayland_win = make_window("Alacritty", "Alacritty");
+        let wayland_tema = TemaState {
+            focused_window: Some(wayland_win.clone()),
+            windows: vec![wayland_win],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &wayland_tema, 1280.0, 38.0, 1.0, &mut text);
+        // Outer pill RoundedRect + title Text only (no X11 badge).
+        assert_eq!(bar.last_layout().draw_ops.len(), 2);
+
+        let mut xw_win = make_window("XTerm", "XTerm");
+        xw_win.id = 2;
+        xw_win.xwayland = true;
+        let xw_tema = TemaState {
+            focused_window: Some(xw_win.clone()),
+            windows: vec![xw_win.clone()],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &xw_tema, 1280.0, 38.0, 1.0, &mut text);
+        // Outer pill + title Text + X11 badge RoundedRect + X11 Text.
+        assert_eq!(bar.last_layout().draw_ops.len(), 4);
+
+        let expected_x11 = text.shape_line("X11", &config.theme.font, 9.5, true, None);
+        assert!(matches!(
+            &bar.last_layout().draw_ops[2],
+            DrawOp::RoundedRect { style, .. }
+                if style.fill == fade_rgba(config.theme.accent, 0.35)
+                    && style.border_color == config.theme.accent
+                    && (style.radius - 4.0).abs() < 1e-3
+                    && (style.border_width - 1.0).abs() < 1e-3
+        ));
+        assert!(matches!(
+            &bar.last_layout().draw_ops[3],
+            DrawOp::Text { shaped, color, .. }
+                if *color == config.theme.secondary_text
+                    && (shaped.width - expected_x11.width).abs() < 1e-3
+        ));
+
+        // Cached last_focused_window preserves the X11 badge while popup drops focus.
+        let popup_tema = TemaState {
+            focused_window: None,
+            windows: vec![xw_win],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &popup_tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().draw_ops.len(), 4);
+
+        // Once the window closes, fallback "Desktop" has no X11 badge.
+        bar.layout(&config, &bar_cfg, "eDP-1", &TemaState::default(), 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().draw_ops.len(), 2);
     }
 }

@@ -15,8 +15,8 @@ use crate::{
     ui::{
         anim::MotionFloat,
         layout::{
-            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
-            UiNode,
+            compute_layout, fade_rgba, x11_badge_node, HitId, LayoutOutput, TextSpec, UiBackground,
+            UiContent, UiNode,
         },
     },
 };
@@ -46,6 +46,7 @@ pub struct PreviewCardData {
     pub foreign_toplevel_id: Option<String>,
     pub focused: bool,
     pub aspect_ratio: Option<f32>,
+    pub xwayland: bool,
 }
 
 /// Interactive action produced when clicking inside [`WorkspacePreviewView`].
@@ -102,6 +103,7 @@ impl PreviewLayoutCacheKey {
             card.foreign_toplevel_id.hash(&mut hasher);
             card.focused.hash(&mut hasher);
             card.aspect_ratio.map(f32::to_bits).hash(&mut hasher);
+            card.xwayland.hash(&mut hasher);
         }
 
         Self(hasher.finish())
@@ -637,10 +639,12 @@ fn build_card_node(
 ) -> UiNode {
     let dot_size = 6.0 * s;
     let dot_gap = 6.0 * s;
-    let title_max_w = (card_w - dot_size - dot_gap).max(1.0);
-    let max_chars = ((cw_logical.saturating_sub(12) as f32) / 7.5)
+    let badge_reserve = if card.xwayland { 38.0 * s + dot_gap } else { 0.0 };
+    let title_max_w = (card_w - dot_size - dot_gap - badge_reserve).max(1.0);
+    let char_reserve_px = if card.xwayland { 54 } else { 12 };
+    let max_chars = ((cw_logical.saturating_sub(char_reserve_px) as f32) / 7.5)
         .floor()
-        .max(12.0) as usize;
+        .max(8.0) as usize;
 
     let title_raw = if card.title.is_empty() {
         if card.app_id.is_empty() {
@@ -703,6 +707,14 @@ fn build_card_node(
         content: UiContent::Container(Vec::new()),
     };
 
+    let mut footer_children = vec![
+        status_dot,
+        text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(title_max_w)),
+    ];
+    if card.xwayland {
+        footer_children.push(x11_badge_node(theme, s));
+    }
+
     let footer_row = UiNode {
         style: Style {
             display: Display::Flex,
@@ -720,10 +732,7 @@ fn build_card_node(
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![
-            status_dot,
-            text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(title_max_w)),
-        ]),
+        content: UiContent::Container(footer_children),
     };
 
     UiNode {
@@ -776,6 +785,7 @@ mod tests {
                 foreign_toplevel_id: Some("tl-1".to_string()),
                 focused: true,
                 aspect_ratio: None,
+                xwayland: false,
             },
             PreviewCardData {
                 window_id: 102,
@@ -784,6 +794,7 @@ mod tests {
                 foreign_toplevel_id: Some("tl-2".to_string()),
                 focused: false,
                 aspect_ratio: None,
+                xwayland: false,
             },
             PreviewCardData {
                 window_id: 103,
@@ -792,6 +803,7 @@ mod tests {
                 foreign_toplevel_id: None,
                 focused: false,
                 aspect_ratio: None,
+                xwayland: false,
             },
         ]
     }
@@ -1099,6 +1111,7 @@ mod tests {
                 foreign_toplevel_id: Some("tl-p".to_string()),
                 focused: false,
                 aspect_ratio: Some(3.0 / 4.0),
+                xwayland: false,
             },
             PreviewCardData {
                 window_id: 2,
@@ -1107,6 +1120,7 @@ mod tests {
                 foreign_toplevel_id: Some("tl-d".to_string()),
                 focused: true,
                 aspect_ratio: None,
+                xwayland: false,
             },
             PreviewCardData {
                 window_id: 3,
@@ -1115,6 +1129,7 @@ mod tests {
                 foreign_toplevel_id: Some("tl-l".to_string()),
                 focused: false,
                 aspect_ratio: Some(16.0 / 10.0),
+                xwayland: false,
             },
         ];
 
@@ -1290,5 +1305,109 @@ mod tests {
         cards[0].title = "Alacritty — updated".to_string();
         cached_view.layout(&config, 2, &cards, card_width, phys_w, phys_h, scale, &mut text_cached);
         assert_eq!(cached_view.layout_recompute_count, 2);
+    }
+
+    #[test]
+    fn preview_view_renders_x11_badge_only_for_xwayland_cards() {
+        let config = ShellConfig::default();
+        let card_width = 248_u32;
+        let wayland_card = PreviewCardData {
+            window_id: 1,
+            title: "Very long Xwayland application window title that should truncate cleanly"
+                .into(),
+            app_id: "app".to_string(),
+            foreign_toplevel_id: Some("tl-1".to_string()),
+            focused: false,
+            aspect_ratio: None,
+            xwayland: false,
+        };
+        let mut xwayland_card = wayland_card.clone();
+        xwayland_card.xwayland = true;
+
+        let cards_wl = [wayland_card];
+        let cards_xw = [xwayland_card];
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards_wl, card_width);
+        let phys_w = log_w as f32;
+        let phys_h = log_h as f32;
+
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        view.layout(&config, 1, &cards_wl, card_width, phys_w, phys_h, 1.0, &mut text);
+        let badge_fill = fade_rgba(config.theme.accent, 0.35);
+        assert!(!view.last_layout().draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. } if style.fill == badge_fill
+        )));
+        let wl_ops_count = view.last_layout().draw_ops.len();
+
+        // Toggling xwayland invalidates the cache and adds the X11 badge RoundedRect + Text.
+        view.layout(&config, 1, &cards_xw, card_width, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
+        assert_eq!(view.last_layout().draw_ops.len(), wl_ops_count + 2);
+
+        let badge_rect = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if style.fill == badge_fill
+                        && style.border_color == config.theme.accent
+                        && (style.radius - 4.0).abs() < 1e-3 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("X11 badge RoundedRect");
+
+        let expected_x11 = text.shape_line("X11", &config.theme.font, 9.5, true, None);
+        assert!(view.last_layout().draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { shaped, color, .. }
+                if *color == config.theme.secondary_text
+                    && (shaped.width - expected_x11.width).abs() < 1e-3
+        )));
+
+        // Truncated card title ends strictly before the X11 badge, and badge fits within the card.
+        let title_op = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                DrawOp::Text { x, shaped, color, .. } if *color == config.theme.secondary_text => {
+                    Some((*x, shaped.width))
+                }
+                _ => None,
+            });
+        assert!(title_op.is_some());
+        let card_right = OUTER_PAD_LOGICAL as f32 + card_width as f32;
+        assert!(
+            badge_rect.x + badge_rect.width <= card_right + 0.5,
+            "badge overflows card: {badge_rect:?} vs card_right {card_right}"
+        );
+        // Find the footer title text specifically (before the badge text).
+        let title_text = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { x, shaped, color, .. }
+                    if *color == config.theme.secondary_text
+                        && (shaped.width - expected_x11.width).abs() > 1e-3 =>
+                {
+                    Some((*x, shaped.width))
+                }
+                _ => None,
+            })
+            .last()
+            .expect("card title Text");
+        assert!(
+            title_text.0 + title_text.1 <= badge_rect.x + 0.5,
+            "title overlaps X11 badge: title=({}, w={}), badge={badge_rect:?}",
+            title_text.0,
+            title_text.1
+        );
     }
 }

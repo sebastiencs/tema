@@ -240,6 +240,9 @@ pub struct Window {
     /// Output-local logical content rectangle `(x, y, width, height)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<WindowRect>,
+    /// True when the window is backed by Xwayland rather than native Wayland. Absent on older servers.
+    #[serde(default)]
+    pub xwayland: bool,
 }
 
 /// Output-local logical rectangle of a mapped window.
@@ -507,6 +510,7 @@ mod tests {
             workspace_index: None,
             foreign_toplevel_id: None,
             rect: None,
+            xwayland: false,
         }
     }
 
@@ -635,11 +639,11 @@ mod tests {
         );
         assert_json(
             &Reply::Ok(Response::Windows(vec![window()])),
-            r#"{"ok":{"windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}]}}"#,
+            r#"{"ok":{"windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}]}}"#,
         );
         assert_json(
             &Reply::Ok(Response::FocusedWindow(Some(window()))),
-            r#"{"ok":{"focused_window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}}}"#,
+            r#"{"ok":{"focused_window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}}}"#,
         );
         assert_json(&Reply::Ok(Response::FocusedWindow(None)), r#"{"ok":{"focused_window":null}}"#);
         assert_json(&Reply::Ok(Response::Subscribed), r#"{"ok":"subscribed"}"#);
@@ -661,7 +665,7 @@ mod tests {
 
         assert_json(
             &Event::FocusedWindow { window: Some(window()) },
-            r#"{"event":"focused_window","window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}}"#,
+            r#"{"event":"focused_window","window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}}"#,
         );
         assert_json(
             &Event::FocusedWindow { window: None },
@@ -669,7 +673,7 @@ mod tests {
         );
         assert_json(
             &Event::Windows { windows: vec![window()] },
-            r#"{"event":"windows","windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}]}"#,
+            r#"{"event":"windows","windows":[{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}]}"#,
         );
         assert_eq!(serde_json::from_str::<Topic>(r#""windows""#).unwrap(), Topic::Windows);
         assert_json(
@@ -704,11 +708,12 @@ mod tests {
         nulls.output = None;
         assert_json(
             &nulls,
-            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}"#,
+            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}"#,
         );
         let older = r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false}"#;
         assert_eq!(serde_json::from_str::<Window>(older).unwrap().sandbox, None);
         assert_eq!(serde_json::from_str::<Window>(older).unwrap().content_type, "none");
+        assert!(!serde_json::from_str::<Window>(older).unwrap().xwayland);
         let mut disabled = output();
         disabled.active_workspace = None;
         assert_json(
@@ -758,12 +763,27 @@ mod tests {
         assert_eq!(window.tag, None);
         assert_eq!(window.description, None);
         assert_eq!(window.icon, None);
+        assert!(!window.xwayland);
 
         let error = serde_json::from_str::<Request>(r#"{"request":"foo"}"#).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("foo"), "{message}");
         assert!(serde_json::from_str::<Event>(r#"{"event":"keyboard_layout"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"request":"subscribe"}"#).is_err());
+    }
+
+    #[test]
+    fn xwayland_defaults_to_false_and_round_trips_when_true() {
+        let older = r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false}"#;
+        let decoded: Window = serde_json::from_str(older).unwrap();
+        assert!(!decoded.xwayland);
+
+        let mut xw = window();
+        xw.xwayland = true;
+        assert_json(
+            &xw,
+            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":true}"#,
+        );
     }
 
     #[test]

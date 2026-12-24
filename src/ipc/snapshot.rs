@@ -150,6 +150,10 @@ fn window_info(state: &State, window: WindowId) -> Option<proto::Window> {
             .filter(|&index| index > 0),
         foreign_toplevel_id: Some(info.identifier),
         rect: window_rect(state, window, workspace_id),
+        xwayland: state
+            .window_root_surface(window)
+            .and_then(|root| root.try_ref(state))
+            .is_some_and(|surface| surface.has_xwayland_role()),
     })
 }
 
@@ -842,5 +846,54 @@ mod tests {
             .focused_window
             .expect("focused window");
         assert_eq!(win.rect, Some(proto::WindowRect { x: 40, y: 60, width: 640, height: 480 }));
+    }
+
+    #[test]
+    fn xwayland_role_window_reports_xwayland_true_and_wayland_reports_false() {
+        let wayland = mapped_window("nvim — ~/src", "Alacritty");
+        let wayland_snapshot = build(&wayland.state);
+        assert!(
+            !wayland_snapshot
+                .focused_window
+                .expect("focused wayland window")
+                .xwayland
+        );
+        assert!(!wayland_snapshot.windows[0].xwayland);
+
+        let mut state = state_for_tests();
+        insert_named_output(&mut state, "DP-1");
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let (root, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(30), client.client_id(), 6),
+        );
+        assert!(root.ref_mut(&mut state).assign_xwayland_role());
+        state.register_root_surface(root);
+        let xdg_surface_id = XdgSurfaceId::from(31);
+        let xdg_surface =
+            Resolved::new(client.client_id(), xdg_surface_id, ObjectId::from(1_000_001usize));
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(32), xdg_surface, 7, window),
+        );
+        state.insert_window(window, root, toplevel.object_id());
+        state
+            .objects
+            .try_ref_object_mut::<XdgToplevel>(toplevel.object_id())
+            .unwrap()
+            .test_set_identity("xterm", "XTerm");
+        capture::map_window(&mut state, &mut dispatcher, window);
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(root));
+
+        let xw_snapshot = build(&state);
+        assert!(
+            xw_snapshot
+                .focused_window
+                .expect("focused xwayland window")
+                .xwayland
+        );
+        assert_eq!(xw_snapshot.windows.len(), 1);
+        assert!(xw_snapshot.windows[0].xwayland);
     }
 }
