@@ -2297,6 +2297,25 @@ pub fn reload_from_disk(
     Ok(changed)
 }
 
+pub fn dispatch_cursor_environment(general: &GeneralConfig, dispatcher: &mut Dispatcher) {
+    let size = general.cursor_size.max(1).to_string();
+    let theme = general.cursor_theme.trim();
+    let mut export = vec![("XCURSOR_SIZE".to_string(), size.clone())];
+    dispatcher.dispatch(ProcessManagerAction::SetEnv {
+        key: "XCURSOR_SIZE".to_string(),
+        value: Some(size),
+    });
+    if !theme.is_empty() {
+        let theme = theme.to_string();
+        dispatcher.dispatch(ProcessManagerAction::SetEnv {
+            key: "XCURSOR_THEME".to_string(),
+            value: Some(theme.clone()),
+        });
+        export.push(("XCURSOR_THEME".to_string(), theme));
+    }
+    dispatcher.dispatch(ProcessManagerAction::ExportEnv { vars: export });
+}
+
 pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     let general = state.config.general.clone();
     let mut changed_seat0 = false;
@@ -2312,6 +2331,7 @@ pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
         }
     }
     if changed_seat0 {
+        dispatch_cursor_environment(&general, dispatcher);
         dispatcher.dispatch(crate::xwayland::XwaylandAction::RefreshHints);
     }
 }
@@ -6620,6 +6640,7 @@ mod tests {
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
         state.config.general.cursor_size = 32;
+        state.config.general.cursor_theme = "Bibata".to_string();
         apply_general_settings(&mut state, &mut dispatcher);
         assert_eq!(
             dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|action| {
@@ -6627,6 +6648,23 @@ mod tests {
             }),
             1
         );
+        let process_actions = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert!(process_actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::SetEnv { key, value: Some(v) }
+                if key == "XCURSOR_SIZE" && v == "32"
+        )));
+        assert!(process_actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::SetEnv { key, value: Some(v) }
+                if key == "XCURSOR_THEME" && v == "Bibata"
+        )));
+        assert!(process_actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::ExportEnv { vars }
+                if vars.iter().any(|(k, v)| k == "XCURSOR_SIZE" && v == "32")
+                    && vars.iter().any(|(k, v)| k == "XCURSOR_THEME" && v == "Bibata")
+        )));
         let _ = dispatcher.test_take_queued_actions::<crate::xwayland::XwaylandAction>();
         apply_general_settings(&mut state, &mut dispatcher);
         assert_eq!(
@@ -6635,6 +6673,9 @@ mod tests {
             }),
             0
         );
+        assert!(dispatcher
+            .test_take_queued_actions::<ProcessManagerAction>()
+            .is_empty());
     }
 
     #[test]

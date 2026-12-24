@@ -105,7 +105,7 @@ fn the_claim_matches_the_encoded_requests_and_uses_the_resource_base() {
     );
     assert_eq!(&sent[..expected.len()], expected.as_slice());
     assert_eq!(sent.len(), expected.len() + 1);
-    assert_eq!(sent.last().unwrap()[0], 43);
+    assert_eq!(sent.last().unwrap()[0], 20);
 }
 
 #[test]
@@ -196,13 +196,48 @@ fn a_pict_formats_error_skips_the_cursor() {
 }
 
 #[test]
-fn default_mode_queues_no_resource_manager_read() {
-    let (_wm, _state, mut dispatcher, _surfaces) = drive_to_ready(None);
+fn default_mode_writes_cursor_hints_without_touching_dpi() {
+    let (mut wm, mut state, mut dispatcher, surfaces) = drive_prepared(None, |state| {
+        state.config.general.cursor_size = 16;
+        state.config.general.cursor_theme = "Adwaita".to_string();
+    });
     let io = drain_io(&mut dispatcher);
     let sent = testing::split_requests(&io.writes[0].0);
-    assert!(sent
+    let index = sent
         .iter()
-        .all(|request| request.first().copied() != Some(20)));
+        .position(|request| request.first().copied() == Some(20))
+        .expect("GetProperty");
+    let sequence = u16::try_from(10 + NAMES.len() + index + 1).unwrap();
+    ack_write(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        io.writes.into_iter().next().unwrap().1,
+    );
+    feed_read(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        io.reads.into_iter().next().unwrap(),
+        testing::property_reply(
+            sequence,
+            8,
+            Atom::STRING,
+            0,
+            b"Xft.antialias:\t1\nXft.dpi:\t144\n",
+        ),
+    );
+    pump_events(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let io = drain_io(&mut dispatcher);
+    let merged = String::from_utf8_lossy(&io.writes[0].0);
+    assert!(merged.contains("Xft.antialias:\t1"), "{merged}");
+    assert!(merged.contains("Xft.dpi:\t144"), "{merged}");
+    assert!(merged.contains("Xcursor.size:\t16"), "{merged}");
+    assert!(merged.contains("Xcursor.theme:\tAdwaita"), "{merged}");
+    let WmPhase::Ready(ready) = &wm.phase else { panic!("ready") };
+    assert!(!ready.hints_written);
 }
 
 #[test]
@@ -303,6 +338,7 @@ fn downscaled_hints_merge_dpi_and_cursor_size() {
         let WmPhase::Ready(ready) = &wm.phase else { panic!("ready") };
         assert!(!ready.hints_written);
     }
+    let read = io.reads.into_iter().next().expect("x11 read");
     ack_write(
         &mut wm,
         &mut state,
@@ -311,7 +347,8 @@ fn downscaled_hints_merge_dpi_and_cursor_size() {
         io.writes.into_iter().next().unwrap().1,
     );
 
-    let before = wm.conn.test_next_sequence();
+    state.config.general.cursor_size = 16;
+    let sequence = wm.conn.test_next_sequence();
     let mut ctx = WmCtx {
         run: 1,
         state: &mut state,
@@ -320,8 +357,35 @@ fn downscaled_hints_merge_dpi_and_cursor_size() {
         client: None,
     };
     wm.handle(WmEvent::RefreshHints, &mut ctx).unwrap();
-    assert_eq!(wm.conn.test_next_sequence(), before);
-    assert!(drain_io(&mut dispatcher).writes.is_empty());
+    let io = drain_io(&mut dispatcher);
+    let sent = testing::split_requests(&io.writes[0].0);
+    assert_eq!(sent[0].first().copied(), Some(20));
+    ack_write(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        io.writes.into_iter().next().unwrap().1,
+    );
+    feed_read(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        read,
+        testing::property_reply(
+            u16::try_from(sequence).unwrap(),
+            8,
+            Atom::STRING,
+            0,
+            b"Xft.antialias:\t1\nXft.dpi:\t144\nXcursor.size:\t24\n",
+        ),
+    );
+    pump_events(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let io = drain_io(&mut dispatcher);
+    let updated = String::from_utf8_lossy(&io.writes[0].0);
+    assert!(updated.contains("Xft.dpi:\t144"), "{updated}");
+    assert!(updated.contains("Xcursor.size:\t16"), "{updated}");
 }
 
 #[test]

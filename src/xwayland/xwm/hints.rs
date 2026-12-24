@@ -1,8 +1,10 @@
-//! `RESOURCE_MANAGER` hints for downscaled X clients.
+//! `RESOURCE_MANAGER` hints for X clients.
 //!
-//! In downscaled mode the root property gains `Xft.dpi` and `Xcursor.size` at
-//! `96 * S` and `cursor_size * S`. Other lines stay. Default mode leaves the
-//! property alone until a previous downscaled write has to be put back.
+//! `Xcursor.size` and `Xcursor.theme` are always written so X11 clients match
+//! `[general] cursor_size` and `cursor_theme` (scaled by `S` in downscaled
+//! mode). `Xft.dpi` is written at `96 * S` in downscaled mode, and restored to
+//! `96` when leaving downscaled mode; default mode otherwise leaves `Xft.dpi`
+//! untouched. Other lines stay.
 
 use crate::{
     config::XwaylandScalingMode,
@@ -65,10 +67,6 @@ impl Wm {
         let WmPhase::Ready(ready) = &mut self.phase else { return Ok(()) };
         ready.hints_fetch = ready.hints_fetch.saturating_add(1);
         let generation = ready.hints_fetch;
-        let downscaled = ctx.state.config.xwayland.scaling_mode == XwaylandScalingMode::Downscaled;
-        if !downscaled && !ready.hints_written {
-            return Ok(());
-        }
         let root = ready.root;
         let run = ctx.run;
         let redispatch = Redispatcher::to::<Xwayland>(move |result| XwaylandAction::Wm {
@@ -107,17 +105,24 @@ impl Wm {
             return Ok(());
         };
         let downscaled = ctx.state.config.xwayland.scaling_mode == XwaylandScalingMode::Downscaled;
+        let write_dpi = downscaled || ready.hints_written;
         let cursor = ctx.state.config.general.cursor_size.max(1);
+        let theme = ctx.state.config.general.cursor_theme.trim();
         let scale = ctx.wire_scale().get();
         let (dpi, cursor_px) = if downscaled {
             (96u32.saturating_mul(scale), cursor.saturating_mul(scale))
         } else {
             (96, cursor)
         };
-        let merged = merge_resources(
-            &existing,
-            &[("Xft.dpi", dpi.to_string()), ("Xcursor.size", cursor_px.to_string())],
-        );
+        let mut updates = Vec::with_capacity(3);
+        if write_dpi {
+            updates.push(("Xft.dpi", dpi.to_string()));
+        }
+        updates.push(("Xcursor.size", cursor_px.to_string()));
+        if !theme.is_empty() {
+            updates.push(("Xcursor.theme", theme.to_string()));
+        }
+        let merged = merge_resources(&existing, &updates);
         let change =
             change_property_u8s(root, Atom::RESOURCE_MANAGER, Atom::STRING, merged.as_bytes());
         self.send_request(&change.request())?;

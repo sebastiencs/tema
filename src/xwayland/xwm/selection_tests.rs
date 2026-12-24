@@ -1300,7 +1300,9 @@ fn an_existing_primary_selection_is_owned_at_ready() {
         expected
     };
     let sent = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
-    expect_requests(sent, expected);
+    assert_eq!(&sent[..expected.len()], expected.as_slice());
+    assert_eq!(sent.len(), expected.len() + 1);
+    assert_eq!(sent.last().unwrap()[0], 20);
 }
 
 fn own_clipboard(

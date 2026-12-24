@@ -382,8 +382,9 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     let config_watcher =
         Box::new(config::ConfigWatcher::try_new(&state.config).map_err(StartupError::Config)?);
 
-    let import_environment = state.config.general.import_environment;
-    let exec_once = state.config.general.exec_once.clone();
+    let general = state.config.general.clone();
+    let import_environment = general.import_environment;
+    let exec_once = general.exec_once.clone();
     state.ipc_enabled = ipc_server.is_some();
     state.session_store =
         session_store::SessionStore::default_path().map(session_store::SessionStore::load);
@@ -431,6 +432,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     dispatcher.dispatch(process::ProcessManagerAction::ExportEnv {
         vars: process::activation_environment(),
     });
+    config::dispatch_cursor_environment(&general, &mut dispatcher);
     dispatcher.start::<xwayland::Xwayland>();
     dispatcher.start::<libinput::Libinput>();
     dispatcher.start::<scheduler::IdleScheduler>();
