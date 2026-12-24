@@ -51,14 +51,16 @@ use tema_shell::{
     wayland::{
         client::{CaptureConstraints, LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
-            wl_pointer, wl_shm, wp_cursor_shape_device_v1, zwlr_layer_shell_v1,
-            zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
+            ext_image_copy_capture_frame_v1, wl_pointer, wl_shm, wp_cursor_shape_device_v1,
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888,
+            DRM_FORMAT_XRGB8888,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
     },
 };
 
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
+const LIVE_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 const MAX_PREVIEW_TEXTURE_CACHE: usize = 24;
@@ -430,7 +432,10 @@ struct CaptureJob {
     session_id: u32,
     frame_id: Option<u32>,
     shm_buf: Option<ShmCaptureBuffer>,
-    dmabuf_buf: Option<DmabufCaptureBuffer>,
+    dmabuf_slots: [Option<DmabufCaptureBuffer>; 2],
+    active_slot: usize,
+    next_capture_at: Option<Instant>,
+    pending_constraints: Option<CaptureConstraints>,
 }
 
 struct TrayMenuSurface {
@@ -626,7 +631,15 @@ fn cleanup_monitor(monitor: &mut MonitorSurface, client: &mut WaylandClient) {
     client.destroy_layer_surface(&monitor.ids);
 }
 
-fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
+fn cleanup_dmabuf_slots(slots: &mut [Option<DmabufCaptureBuffer>; 2], client: &mut WaylandClient) {
+    for slot in slots.iter_mut() {
+        if let Some(buf) = slot.take() {
+            client.destroy_buffer(buf.buffer_id);
+        }
+    }
+}
+
+fn cleanup_capture_job(mut job: CaptureJob, client: &mut WaylandClient) {
     if let Some(frame_id) = job.frame_id {
         client.destroy_capture_frame(frame_id);
     }
@@ -635,10 +648,7 @@ fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
         client.destroy_buffer(buf.buffer_id);
         drop(buf);
     }
-    if let Some(buf) = job.dmabuf_buf {
-        client.destroy_buffer(buf.buffer_id);
-        drop(buf);
-    }
+    cleanup_dmabuf_slots(&mut job.dmabuf_slots, client);
 }
 
 fn cleanup_active_screenshot_capture(
@@ -1154,6 +1164,105 @@ fn try_prepare_dmabuf_capture(
         width: constraints.width,
         height: constraints.height,
     }))
+}
+
+fn next_preview_capture_deadline(closing: bool, jobs: &[CaptureJob]) -> Option<Instant> {
+    if closing {
+        return None;
+    }
+    jobs.iter().filter_map(|job| job.next_capture_at).min()
+}
+
+fn apply_preview_capture_constraints(
+    job: &mut CaptureJob,
+    constraints: &CaptureConstraints,
+    gpu: Option<&GpuState>,
+    client: &mut WaylandClient,
+) -> bool {
+    cleanup_dmabuf_slots(&mut job.dmabuf_slots, client);
+    job.active_slot = 0;
+    job.next_capture_at = None;
+    job.pending_constraints = None;
+
+    if let Some(gpu_state) = gpu {
+        match try_prepare_dmabuf_capture(gpu_state, client, constraints) {
+            Ok(Some(slot0)) => {
+                let slot1 = match try_prepare_dmabuf_capture(gpu_state, client, constraints) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        log::debug!(
+                            "DMA-BUF ping-pong second buffer ({}x{}, session={}) failed: {err}; using single-buffer DMA-BUF",
+                            constraints.width,
+                            constraints.height,
+                            job.session_id
+                        );
+                        None
+                    }
+                };
+                let frame_id = client.start_capture_frame(
+                    job.session_id,
+                    slot0.buffer_id,
+                    slot0.width,
+                    slot0.height,
+                );
+                job.frame_id = Some(frame_id);
+                job.dmabuf_slots = [Some(slot0), slot1];
+                job.active_slot = 0;
+                return true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::debug!(
+                    "DMA-BUF capture setup ({}x{}, session={}) failed: {err}; falling back to wl_shm",
+                    constraints.width,
+                    constraints.height,
+                    job.session_id
+                );
+            }
+        }
+    }
+
+    let format = if constraints.width == 0 || constraints.height == 0 {
+        None
+    } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
+        Some(wl_shm::FORMAT_XRGB8888)
+    } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
+        Some(wl_shm::FORMAT_ARGB8888)
+    } else {
+        None
+    };
+    let Some(fmt) = format else {
+        log::debug!(
+            "unsupported or empty capture constraints for session={}: {:?}",
+            job.session_id,
+            constraints
+        );
+        return false;
+    };
+    if let Some(prev) = job.shm_buf.take() {
+        client.destroy_buffer(prev.buffer_id);
+    }
+    match client.create_capture_shm_buffer(constraints.width, constraints.height, fmt) {
+        Ok(buf) => {
+            let frame_id = client.start_capture_frame(
+                job.session_id,
+                buf.buffer_id,
+                constraints.width,
+                constraints.height,
+            );
+            job.frame_id = Some(frame_id);
+            job.shm_buf = Some(buf);
+            true
+        }
+        Err(err) => {
+            log::debug!(
+                "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
+                constraints.width,
+                constraints.height
+            );
+            false
+        }
+    }
 }
 
 fn stash_preview_textures<T>(
@@ -2844,7 +2953,10 @@ fn start_preview_captures(
                     session_id,
                     frame_id: None,
                     shm_buf: None,
-                    dmabuf_buf: None,
+                    dmabuf_slots: [None, None],
+                    active_slot: 0,
+                    next_capture_at: None,
+                    pending_constraints: None,
                 });
             }
             Err(err) => {
@@ -4206,6 +4318,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
             timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+        }
+        if let Some(capture_at) = preview_popup
+            .as_ref()
+            .and_then(|p| next_preview_capture_deadline(p.closing, &p.capture_jobs))
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
         }
         if let Some(deadline) = monitor_hover.grace {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
@@ -7244,73 +7362,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }) {
                         let preview = preview_popup.as_mut().expect("checked");
                         if preview.capture_jobs[pos].frame_id.is_some() {
+                            preview.capture_jobs[pos].pending_constraints = Some(constraints);
                             continue;
                         }
-                        if let Some(gpu_state) = gpu.as_ref() {
-                            match try_prepare_dmabuf_capture(gpu_state, &mut client, &constraints) {
-                                Ok(Some(dmabuf_buf)) => {
-                                    let frame_id = client.start_capture_frame(
-                                        session_id,
-                                        dmabuf_buf.buffer_id,
-                                        constraints.width,
-                                        constraints.height,
-                                    );
-                                    preview.capture_jobs[pos].frame_id = Some(frame_id);
-                                    preview.capture_jobs[pos].dmabuf_buf = Some(dmabuf_buf);
-                                    continue;
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    log::debug!(
-                                        "DMA-BUF capture setup ({}x{}, session={session_id}) failed: {err}; falling back to wl_shm",
-                                        constraints.width,
-                                        constraints.height
-                                    );
-                                }
-                            }
-                        }
-                        let format = if constraints.width == 0 || constraints.height == 0 {
-                            None
-                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
-                            Some(wl_shm::FORMAT_XRGB8888)
-                        } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
-                            Some(wl_shm::FORMAT_ARGB8888)
-                        } else {
-                            None
-                        };
-                        let Some(fmt) = format else {
-                            log::debug!(
-                                "unsupported or empty capture constraints for session={session_id}: {:?}",
-                                constraints
-                            );
+                        if !apply_preview_capture_constraints(
+                            &mut preview.capture_jobs[pos],
+                            &constraints,
+                            gpu.as_ref(),
+                            &mut client,
+                        ) {
                             let job = preview.capture_jobs.remove(pos);
                             cleanup_capture_job(job, &mut client);
-                            continue;
-                        };
-                        match client.create_capture_shm_buffer(
-                            constraints.width,
-                            constraints.height,
-                            fmt,
-                        ) {
-                            Ok(buf) => {
-                                let frame_id = client.start_capture_frame(
-                                    session_id,
-                                    buf.buffer_id,
-                                    constraints.width,
-                                    constraints.height,
-                                );
-                                preview.capture_jobs[pos].frame_id = Some(frame_id);
-                                preview.capture_jobs[pos].shm_buf = Some(buf);
-                            }
-                            Err(err) => {
-                                log::debug!(
-                                    "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
-                                    constraints.width,
-                                    constraints.height
-                                );
-                                let job = preview.capture_jobs.remove(pos);
-                                cleanup_capture_job(job, &mut client);
-                            }
                         }
                     } else if active_screenshot_capture
                         .as_ref()
@@ -7380,48 +7442,63 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .position(|job| job.frame_id == Some(frame_id))
                     }) {
                         let preview = preview_popup.as_mut().expect("checked");
-                        let job = preview.capture_jobs.remove(pos);
-                        preview.refreshed_toplevels.insert(job.toplevel_id.clone());
-                        let captured_dims = if let Some(buf) = job.dmabuf_buf.as_ref() {
+                        let toplevel_id = preview.capture_jobs[pos].toplevel_id.clone();
+                        preview.refreshed_toplevels.insert(toplevel_id.clone());
+                        let active_slot = preview.capture_jobs[pos].active_slot;
+                        let is_dmabuf =
+                            preview.capture_jobs[pos].dmabuf_slots[active_slot].is_some();
+                        let captured_dims = if is_dmabuf {
+                            client.destroy_capture_frame(frame_id);
+                            let job = &mut preview.capture_jobs[pos];
+                            job.frame_id = None;
+                            let buf = job.dmabuf_slots[active_slot].as_ref().expect("checked");
                             if let Some(gpu_state) = gpu.as_ref() {
                                 match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
                                     Ok(tex) => {
-                                        preview.textures.insert(job.toplevel_id.clone(), tex);
+                                        preview.textures.insert(toplevel_id.clone(), tex);
                                     }
                                     Err(err) => {
                                         log::debug!(
-                                            "import_dmabuf_texture({}) failed: {err}",
-                                            job.toplevel_id
+                                            "import_dmabuf_texture({toplevel_id}) failed: {err}"
                                         );
                                     }
                                 }
                             }
-                            Some((buf.width, buf.height))
-                        } else if let Some(buf) = job.shm_buf.as_ref() {
-                            if let Some(gpu_state) = gpu.as_mut() {
-                                let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
-                                match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
-                                    Ok(tex) => {
-                                        preview.textures.insert(job.toplevel_id.clone(), tex);
-                                    }
-                                    Err(err) => {
-                                        log::debug!(
-                                            "upload_rgba_texture({}) failed: {err}",
-                                            job.toplevel_id
-                                        );
-                                    }
-                                }
+                            let dims = (buf.width, buf.height);
+                            if job.dmabuf_slots[job.active_slot ^ 1].is_some() {
+                                job.active_slot ^= 1;
                             }
-                            Some((buf.width, buf.height))
+                            job.next_capture_at =
+                                Some(Instant::now() + LIVE_PREVIEW_REFRESH_INTERVAL);
+                            Some(dims)
                         } else {
-                            None
+                            let job = preview.capture_jobs.remove(pos);
+                            let dims = if let Some(buf) = job.shm_buf.as_ref() {
+                                if let Some(gpu_state) = gpu.as_mut() {
+                                    let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
+                                    match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
+                                        Ok(tex) => {
+                                            preview.textures.insert(toplevel_id.clone(), tex);
+                                        }
+                                        Err(err) => {
+                                            log::debug!(
+                                                "upload_rgba_texture({toplevel_id}) failed: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Some((buf.width, buf.height))
+                            } else {
+                                None
+                            };
+                            cleanup_capture_job(job, &mut client);
+                            dims
                         };
                         if let Some((buf_w, buf_h)) = captured_dims {
                             let aspect = buf_w as f32 / buf_h.max(1) as f32;
-                            preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
+                            preview_aspect_ratios.insert(toplevel_id.clone(), aspect);
                             for card in &mut preview.cards {
-                                if card.foreign_toplevel_id.as_deref()
-                                    == Some(job.toplevel_id.as_str())
+                                if card.foreign_toplevel_id.as_deref() == Some(toplevel_id.as_str())
                                 {
                                     card.aspect_ratio = Some(aspect);
                                 }
@@ -7438,7 +7515,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
-                        cleanup_capture_job(job, &mut client);
                         if let Some((w, h)) = preview.configured {
                             sync_preview_margins(preview, &mut client);
                             present_preview(
@@ -7505,8 +7581,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .position(|job| job.frame_id == Some(frame_id))
                         {
                             log::debug!("capture frame failed: frame={frame_id} reason={reason}");
-                            let job = preview.capture_jobs.remove(pos);
-                            cleanup_capture_job(job, &mut client);
+                            if reason == ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS
+                                && preview.capture_jobs[pos]
+                                    .dmabuf_slots
+                                    .iter()
+                                    .any(Option::is_some)
+                            {
+                                client.destroy_capture_frame(frame_id);
+                                let job = &mut preview.capture_jobs[pos];
+                                job.frame_id = None;
+                                cleanup_dmabuf_slots(&mut job.dmabuf_slots, &mut client);
+                                job.next_capture_at = None;
+                                if let Some(constraints) = job.pending_constraints.take() {
+                                    if !apply_preview_capture_constraints(
+                                        job,
+                                        &constraints,
+                                        gpu.as_ref(),
+                                        &mut client,
+                                    ) {
+                                        let job = preview.capture_jobs.remove(pos);
+                                        cleanup_capture_job(job, &mut client);
+                                    }
+                                }
+                            } else {
+                                let job = preview.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                            }
                             continue;
                         }
                     }
@@ -7583,6 +7683,47 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 grace_now,
             )?;
+        }
+        if let Some(preview) = preview_popup.as_mut().filter(|p| !p.closing) {
+            let mut idx = 0;
+            while idx < preview.capture_jobs.len() {
+                let due = {
+                    let job = &preview.capture_jobs[idx];
+                    job.frame_id.is_none() && job.next_capture_at.is_some_and(|at| grace_now >= at)
+                };
+                if !due {
+                    idx += 1;
+                    continue;
+                }
+                let remove = {
+                    let job = &mut preview.capture_jobs[idx];
+                    job.next_capture_at = None;
+                    if let Some(constraints) = job.pending_constraints.take() {
+                        !apply_preview_capture_constraints(
+                            job,
+                            &constraints,
+                            gpu.as_ref(),
+                            &mut client,
+                        )
+                    } else {
+                        if let Some(buf) = job.dmabuf_slots[job.active_slot].as_ref() {
+                            job.frame_id = Some(client.start_capture_frame(
+                                job.session_id,
+                                buf.buffer_id,
+                                buf.width,
+                                buf.height,
+                            ));
+                        }
+                        false
+                    }
+                };
+                if remove {
+                    let job = preview.capture_jobs.remove(idx);
+                    cleanup_capture_job(job, &mut client);
+                } else {
+                    idx += 1;
+                }
+            }
         }
         if monitor_hover
             .grace
@@ -8662,5 +8803,31 @@ mod tests {
         stash_preview_textures(&mut cache, &mut more, 3);
         assert!(more.is_empty());
         assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn next_preview_capture_deadline_picks_earliest_and_skips_closing() {
+        let t0 = Instant::now();
+        let make_job = |id: &str, next_capture_at: Option<Instant>| CaptureJob {
+            toplevel_id: id.to_string(),
+            source_id: 1,
+            session_id: 2,
+            frame_id: None,
+            shm_buf: None,
+            dmabuf_slots: [None, None],
+            active_slot: 0,
+            next_capture_at,
+            pending_constraints: None,
+        };
+
+        let unarmed = vec![make_job("tl-1", None), make_job("tl-2", None)];
+        assert_eq!(next_preview_capture_deadline(false, &unarmed), None);
+
+        let t1 = t0 + Duration::from_millis(50);
+        let t2 = t0 + Duration::from_millis(20);
+        let armed =
+            vec![make_job("tl-1", None), make_job("tl-2", Some(t1)), make_job("tl-3", Some(t2))];
+        assert_eq!(next_preview_capture_deadline(false, &armed), Some(t2));
+        assert_eq!(next_preview_capture_deadline(true, &armed), None);
     }
 }
