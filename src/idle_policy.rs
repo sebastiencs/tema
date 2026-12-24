@@ -39,11 +39,12 @@ pub(crate) fn sync_config(state: &mut State, dispatcher: &mut Dispatcher, now: I
         state.idle_policy.dimmed_by_idle = false;
     }
 
+    let session_active = state.session_active;
     let inhibited = state.idle_inhibitors_honored;
     let timeouts = state.config.idle.timeouts.clone();
     let mut entries = Vec::with_capacity(timeouts.len());
     for (i, config) in timeouts.into_iter().enumerate() {
-        let deadline = if config.ignore_inhibitors || !inhibited {
+        let deadline = if session_active && (config.ignore_inhibitors || !inhibited) {
             let at = now + Duration::from_secs(config.timeout_secs);
             dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
                 id: IdleDeadlineId::PolicyTimeout(i),
@@ -59,8 +60,10 @@ pub(crate) fn sync_config(state: &mut State, dispatcher: &mut Dispatcher, now: I
 }
 
 /// Called on real user activity: runs `on_resume` for every fired entry (in order),
-/// auto-clears `state.dim_brightness` if still set by idle, and re-arms all entries from `now`.
+/// auto-clears `state.dim_brightness` if still set by idle, and re-arms all entries from `now`
+/// (when `state.session_active` is true).
 pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+    let session_active = state.session_active;
     let inhibited = state.idle_inhibitors_honored;
     let mut resume_actions = Vec::new();
     for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
@@ -70,7 +73,7 @@ pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: I
                 resume_actions.push(action);
             }
         }
-        if entry.config.ignore_inhibitors || !inhibited {
+        if session_active && (entry.config.ignore_inhibitors || !inhibited) {
             let at = now + Duration::from_secs(entry.config.timeout_secs);
             entry.deadline = Some(at);
             dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
@@ -97,9 +100,34 @@ pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: I
     }
 }
 
+/// Called when `state.session_active` changes (e.g. VT switch):
+/// - When inactive (`false`): clears all scheduled idle deadlines so timeouts do not fire
+///   while the user is on another VT.
+/// - When active (`true`): treats VT return as user activity, undimming/resuming any
+///   previously fired entries and arming all timeouts fresh from `now`.
+pub(crate) fn on_session_active_changed(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    now: Instant,
+) {
+    if state.session_active {
+        on_activity(state, dispatcher, now);
+    } else {
+        for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
+            entry.deadline = None;
+            dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
+                id: IdleDeadlineId::PolicyTimeout(i),
+            });
+        }
+    }
+}
+
 /// Called when `state.idle_inhibitors_honored` flips: pauses (`ClearDeadline`) non-ignoring
-/// unfired entries when inhibited, or re-arms them from `now` when uninhibited.
+/// unfired entries when inhibited, or re-arms them from `now` when uninhibited (and session active).
 pub(crate) fn on_inhibit_changed(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+    if !state.session_active {
+        return;
+    }
     let inhibited = state.idle_inhibitors_honored;
     for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
         if entry.config.ignore_inhibitors || entry.fired {
@@ -124,6 +152,9 @@ pub(crate) fn on_inhibit_changed(state: &mut State, dispatcher: &mut Dispatcher,
 /// Called from `IdleScheduler` on `Evaluate`/`Fired`: fires every unfired entry whose
 /// `deadline <= now` (and is not currently inhibited unless `ignore_inhibitors`), in index order.
 pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+    if !state.session_active {
+        return;
+    }
     let inhibited = state.idle_inhibitors_honored;
     let mut to_fire = Vec::new();
     for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
@@ -482,5 +513,91 @@ mod tests {
         assert!(d0 <= after + Duration::from_secs(45));
         assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(1)), None);
         assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(2)), None);
+    }
+
+    #[test]
+    fn inactive_session_pauses_timeouts_and_resume_rearms_and_undims() {
+        let mut state = state_for_tests();
+        let _output_id = insert_test_output(&mut state);
+        let dim_brightness = NightBrightness::from_f32(0.3).unwrap();
+        state.config.idle.timeouts = vec![
+            IdleTimeoutConfig {
+                timeout_secs: 180,
+                on_timeout: CompositorAction::Dim { brightness: dim_brightness },
+                on_resume: None,
+                ignore_inhibitors: false,
+            },
+            IdleTimeoutConfig {
+                timeout_secs: 300,
+                on_timeout: CompositorAction::PowerOffOutputs,
+                on_resume: Some(CompositorAction::PowerOnOutputs),
+                ignore_inhibitors: true,
+            },
+        ];
+
+        let mut scheduler = IdleScheduler::new();
+        let mut dispatcher = Dispatcher::default();
+        let t0 = Instant::now();
+        super::sync_config(&mut state, &mut dispatcher, t0);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)),
+            Some(t0 + Duration::from_secs(180))
+        );
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(1)),
+            Some(t0 + Duration::from_secs(300))
+        );
+
+        // Switch to another VT before any timeout fires: all deadlines (even ignore_inhibitors)
+        // must be cleared and evaluate must not fire while inactive.
+        state.session_active = false;
+        super::on_session_active_changed(&mut state, &mut dispatcher, t0 + Duration::from_secs(10));
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)), None);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(1)), None);
+
+        super::evaluate(&mut state, &mut dispatcher, t0 + Duration::from_secs(600));
+        assert_eq!(state.dim_brightness, None);
+
+        // Inhibitor changes while inactive must not re-arm deadlines.
+        state.idle_inhibitors_honored = false;
+        super::on_inhibit_changed(&mut state, &mut dispatcher, t0 + Duration::from_secs(605));
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)), None);
+
+        // Switch back to tema VT: deadlines re-arm fresh from return time.
+        let t_return = t0 + Duration::from_secs(700);
+        state.session_active = true;
+        super::on_session_active_changed(&mut state, &mut dispatcher, t_return);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)),
+            Some(t_return + Duration::from_secs(180))
+        );
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(1)),
+            Some(t_return + Duration::from_secs(300))
+        );
+
+        // If already dimmed before leaving VT, returning to the VT automatically undims.
+        super::evaluate(&mut state, &mut dispatcher, t_return + Duration::from_secs(180));
+        assert_eq!(state.dim_brightness, Some(dim_brightness));
+        state.session_active = false;
+        super::on_session_active_changed(
+            &mut state,
+            &mut dispatcher,
+            t_return + Duration::from_secs(190),
+        );
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        let t_return2 = t_return + Duration::from_secs(200);
+        state.session_active = true;
+        super::on_session_active_changed(&mut state, &mut dispatcher, t_return2);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.dim_brightness, None);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)),
+            Some(t_return2 + Duration::from_secs(180))
+        );
     }
 }

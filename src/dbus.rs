@@ -900,6 +900,7 @@ impl Dbus {
             dispatcher.dispatch(UdevAction::SessionActive);
             dispatcher.dispatch(crate::libinput::LibinputAction::SessionActive);
         }
+        crate::idle_policy::on_session_active_changed(state, dispatcher, Instant::now());
         crate::drm::kick_visual_animation_pump(dispatcher);
         for (output_id, _) in state.outputs.iter() {
             dispatcher.dispatch_to(
@@ -1019,7 +1020,7 @@ impl Dbus {
         }
     }
 
-    fn switch_vt(&mut self, state: &State, vt: u32, dispatcher: &mut Dispatcher) {
+    fn switch_vt(&mut self, state: &mut State, vt: u32, dispatcher: &mut Dispatcher) {
         if !self.took_control || self.released_control {
             log::debug!("not switching to VT {vt}: session control is not held");
             return;

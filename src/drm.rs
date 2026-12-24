@@ -644,6 +644,10 @@ pub struct Drm {
     scanout_feedback_dirty: bool,
     /// The GPU renderer reported unrecoverable device loss.
     device_lost: bool,
+    /// Set when `reset_outputs_for_vt_switch` clears CRTC state before `Seat.SwitchTo`
+    /// and cleared on `PauseDevice`, `SwitchTo` error, or in-place restore. Prevents
+    /// new KMS frame commits during the `SwitchTo` → `PauseDevice` window.
+    vt_switch_pending: bool,
 }
 
 impl Drop for Drm {
@@ -2961,6 +2965,27 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<Pa
     Some(PauseResetPlan { full, full_flags, nonmodeset_fallback, nonmodeset_flags })
 }
 
+fn commit_pause_reset_with_retry<F>(blocking: bool, mut commit: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let max_attempts = if blocking { 4 } else { 1 };
+    for attempt in 0..max_attempts {
+        match commit() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if blocking
+                    && err.raw_os_error() == Some(libc::EINTR)
+                    && attempt + 1 < max_attempts =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("max_attempts is always >= 1")
+}
+
 fn color_matrix_fixed_point(value: f32) -> u64 {
     let scaled = (value.abs() as f64 * (1u64 << 32) as f64).round() as u64;
     if value.is_sign_negative() {
@@ -4102,7 +4127,6 @@ impl Drm {
         let ctm_dirty = output.color_state.ctm_dirty;
         let gamma_lut = output.color_state.gamma_lut.clone();
         let ctm = output.color_state.ctm;
-        let ctm_blob_id = output.color_state.ctm_blob_id;
 
         let mut pending = PendingColorBlobs::default();
 
@@ -4145,7 +4169,7 @@ impl Drm {
             }
         }
 
-        if ctm_dirty || ctm.is_some() {
+        if ctm_dirty {
             let Some(property) = color_props.ctm else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -4154,25 +4178,17 @@ impl Drm {
             };
             match ctm {
                 Some(ctm) => {
-                    if ctm_dirty || ctm_blob_id.is_none() {
-                        let mut raw = ColorCtm { matrix: [0; 9] };
-                        for (index, value) in ctm.values.into_iter().enumerate() {
-                            raw.matrix[index] = color_matrix_fixed_point(value);
-                        }
-                        let blob_id = self
-                            .fd
-                            .kms()
-                            .create_blob_typed(&raw)
-                            .map(|id| u64::from(id.raw()))?;
-                        pending.ctm_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                        changes.set(crtc_handle, property, blob_id);
-                    } else {
-                        changes.set(
-                            crtc_handle,
-                            property,
-                            ctm_blob_id.expect("non-dirty CTM must have an existing blob id"),
-                        );
+                    let mut raw = ColorCtm { matrix: [0; 9] };
+                    for (index, value) in ctm.values.into_iter().enumerate() {
+                        raw.matrix[index] = color_matrix_fixed_point(value);
                     }
+                    let blob_id = self
+                        .fd
+                        .kms()
+                        .create_blob_typed(&raw)
+                        .map(|id| u64::from(id.raw()))?;
+                    pending.ctm_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                    changes.set(crtc_handle, property, blob_id);
                 }
                 None => {
                     changes.set(crtc_handle, property, 0u64);
@@ -4418,6 +4434,7 @@ impl Drm {
             event_generation: 0,
             scanout_feedback_dirty: false,
             device_lost: false,
+            vt_switch_pending: false,
         };
         let drm_output_ids = drm_backend.outputs.keys().copied().collect::<Vec<_>>();
         for drm_output_id in drm_output_ids {
@@ -4665,7 +4682,9 @@ impl Drm {
         let Some(plan) = output_pause_reset_plan(&output.in_use, blocking) else {
             return;
         };
-        if let Err(err) = self.fd.kms().atomic_commit(&plan.full, plan.full_flags, 0) {
+        if let Err(err) = commit_pause_reset_with_retry(blocking, || {
+            self.fd.kms().atomic_commit(&plan.full, plan.full_flags, 0)
+        }) {
             log::debug!(
                 "best-effort pause reset failed for {}: {err:?}",
                 output.in_use.connector.interface_name
@@ -4673,11 +4692,11 @@ impl Drm {
             let permission_denied = matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM));
             if !permission_denied {
                 if let Some(fallback) = plan.nonmodeset_fallback {
-                    if let Err(fallback_err) =
+                    if let Err(fallback_err) = commit_pause_reset_with_retry(blocking, || {
                         self.fd
                             .kms()
                             .atomic_commit(&fallback, plan.nonmodeset_flags, 0)
-                    {
+                    }) {
                         log::debug!(
                             "best-effort non-modeset pause fallback failed for {}: {fallback_err:?}",
                             output.in_use.connector.interface_name
@@ -4699,6 +4718,7 @@ impl Drm {
     }
 
     fn best_effort_reset_outputs_for_pause(&mut self) {
+        self.vt_switch_pending = false;
         self.arm_outputs_for_restore();
         for output in self.outputs.values() {
             self.commit_pause_reset_plan(output, false);
@@ -4708,11 +4728,13 @@ impl Drm {
     /// Synchronously reset CRTC color/VRR/HDR properties before asking logind to switch VTs.
     ///
     /// Logind drops DRM master before delivering `PauseDevice`, so clearing `CTM`, LUTs, VRR, and
-    /// HDR here is the last point where we still hold DRM master. We intentionally do not re-arm
-    /// `color_state` yet so any frame presented before `PauseDevice` arrives does not re-apply
-    /// `CTM`; `best_effort_reset_outputs_for_pause` (on pause) or
-    /// `rearm_outputs_after_vt_switch_error` (on `SwitchTo` error) re-arms them.
-    fn best_effort_reset_outputs_for_vt_switch(&self) {
+    /// HDR here is the last point where we still hold DRM master. We also set `vt_switch_pending`
+    /// so no new KMS frame is committed during the `SwitchTo` → `PauseDevice` window;
+    /// `best_effort_reset_outputs_for_pause` (on pause), `rearm_outputs_after_vt_switch_error`
+    /// (on `SwitchTo` error), or `restore_outputs_in_place` (on resume) clears the flag and
+    /// re-arms color state.
+    fn best_effort_reset_outputs_for_vt_switch(&mut self) {
+        self.vt_switch_pending = true;
         for output in self.outputs.values() {
             self.commit_pause_reset_plan(output, true);
         }
@@ -4810,6 +4832,7 @@ impl Drm {
         &mut self,
     ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>)>
     {
+        self.vt_switch_pending = false;
         let crtc_ids: Vec<u32> = self
             .outputs
             .iter()
@@ -9983,7 +10006,12 @@ impl DrmOutputModel {
         {
             return;
         }
-        if !state.session_active {
+        if !state.session_active
+            || state
+                .drm
+                .try_get(self.drm_id)
+                .is_some_and(|drm| drm.vt_switch_pending)
+        {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted {
@@ -11387,9 +11415,12 @@ pub(crate) fn quiesce_backend(state: &mut State, dispatcher: &mut Dispatcher, dr
     }
 }
 
-pub(crate) fn reset_outputs_for_vt_switch(state: &State) {
-    for (_, drm) in state.drm.iter() {
-        drm.best_effort_reset_outputs_for_vt_switch();
+pub(crate) fn reset_outputs_for_vt_switch(state: &mut State) {
+    let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
+    for drm_id in drm_ids {
+        if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            drm.best_effort_reset_outputs_for_vt_switch();
+        }
     }
 }
 
@@ -11397,6 +11428,7 @@ pub(crate) fn rearm_outputs_after_vt_switch_error(state: &mut State, dispatcher:
     let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
     for drm_id in drm_ids {
         if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            drm.vt_switch_pending = false;
             drm.arm_outputs_for_restore();
         }
     }
@@ -24020,6 +24052,55 @@ mod property_blob_tests {
         assert!(color_state.ctm_dirty);
         assert_eq!(color_state.gamma_lut.as_deref(), Some(lut.as_slice()));
         assert_eq!(color_state.ctm, Some(ctm));
+    }
+
+    #[test]
+    fn commit_pause_reset_with_retry_retries_eintr_only_when_blocking() {
+        let mut blocking_calls = 0usize;
+        let result = super::commit_pause_reset_with_retry(true, || {
+            blocking_calls += 1;
+            if blocking_calls < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(blocking_calls, 3);
+
+        let mut nonblocking_calls = 0usize;
+        let result = super::commit_pause_reset_with_retry(false, || {
+            nonblocking_calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINTR));
+        assert_eq!(nonblocking_calls, 1);
+
+        let mut non_eintr_calls = 0usize;
+        let result = super::commit_pause_reset_with_retry(true, || {
+            non_eintr_calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(non_eintr_calls, 1);
+    }
+
+    #[test]
+    fn apply_committed_color_blobs_preserves_ctm_blob_when_not_dirty() {
+        let mut color_state = OutputColorState {
+            gamma_lut: None,
+            ctm: Some(ColorTransformMatrix::identity()),
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            gamma_blob_id: None,
+            ctm_blob_id: Some(77),
+        };
+        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, None, false);
+        assert_eq!(old_gamma, None);
+        assert_eq!(old_ctm, None);
+        assert_eq!(color_state.ctm_blob_id, Some(77));
+        assert!(!color_state.ctm_dirty);
     }
 }
 
