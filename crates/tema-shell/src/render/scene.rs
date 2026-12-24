@@ -153,29 +153,61 @@ float sdRoundedBox(vec2 p, vec2 half_size, float radius) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+vec4 srgb_premul_to_linear(vec4 c) {
+    if (c.a <= 0.001) {
+        return vec4(0.0);
+    }
+    vec3 rgb = max(c.rgb / c.a, vec3(0.0));
+    return vec4(pow(rgb, vec3(2.2)) * c.a, c.a);
+}
+
+vec4 linear_premul_to_srgb(vec4 c) {
+    float a = clamp(c.a, 0.0, 1.0);
+    if (a <= 0.001) {
+        return vec4(0.0);
+    }
+    vec3 rgb = clamp(c.rgb / a, vec3(0.0), vec3(1.0));
+    return vec4(pow(rgb, vec3(1.0 / 2.2)) * a, a);
+}
+
 vec4 sample_filtered(sampler2D tex, vec2 uv) {
     vec2 dx = dFdx(uv);
     vec2 dy = dFdy(uv);
     vec2 tex_size = vec2(textureSize(tex, 0));
-    vec2 footprint = max(abs(dx) + abs(dy), vec2(0.0)) * tex_size;
+    vec2 footprint = (abs(dx) + abs(dy)) * tex_size;
     float max_scale = max(footprint.x, footprint.y);
     if (max_scale <= 1.5) {
         return texture(tex, uv);
     }
-    // 4x4 stratified bilinear taps covering the output pixel's UV footprint
-    // with symmetric tent weights [0.15, 0.35, 0.35, 0.15] per axis.
+    // 4x4 stratified bilinear taps in linear light with zero-extra-tap
+    // inner-vs-outer unsharp contrast boost for crisp light-on-dark text.
     const float offsets[4] = float[4](-0.375, -0.125, 0.125, 0.375);
     const float weights[4] = float[4](0.15, 0.35, 0.35, 0.15);
-    vec4 acc = vec4(0.0);
+    vec4 full_acc = vec4(0.0);
+    vec4 inner_acc = vec4(0.0);
+    vec4 outer_acc = vec4(0.0);
     for (int y = 0; y < 4; y++) {
         float wy = weights[y];
         vec2 oy = dy * offsets[y];
+        bool iy = (y == 1 || y == 2);
         for (int x = 0; x < 4; x++) {
             float w = wy * weights[x];
-            acc += texture(tex, uv + dx * offsets[x] + oy) * w;
+            vec4 lin = srgb_premul_to_linear(texture(tex, uv + dx * offsets[x] + oy));
+            full_acc += lin * w;
+            if (iy && (x == 1 || x == 2)) {
+                inner_acc += lin;
+            } else {
+                outer_acc += lin;
+            }
         }
     }
-    return acc;
+    vec4 inner_avg = inner_acc * 0.25;
+    vec4 outer_avg = outer_acc * (1.0 / 12.0);
+    vec4 sharpened = vec4(
+        max(full_acc.rgb + 0.35 * (inner_avg.rgb - outer_avg.rgb), vec3(0.0)),
+        full_acc.a
+    );
+    return linear_premul_to_srgb(sharpened);
 }
 
 void main() {
