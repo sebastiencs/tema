@@ -234,6 +234,7 @@ mod tests {
             .unwrap()
             .test_map(ObjectId::from(41usize), 0, 0, 100, 80);
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(&mut state, surface);
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
         (state, client, dispatcher, surface, pointer)
@@ -679,6 +680,7 @@ mod tests {
             .unwrap()
             .test_map(ObjectId::from(object), x, y, w, h);
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(state, surface);
         surface
     }
 
@@ -743,20 +745,37 @@ mod tests {
 
     #[test]
     fn naming_a_popup_of_the_focused_toplevel_is_accepted() {
-        let (mut state, client, dispatcher, surface, pointer) = base();
+        let mut state = state_for_tests();
+        let (mut client, dispatcher) = test_client_and_dispatcher(CLIENT);
         let cid = ClientId::from_raw(CLIENT);
-        let wm_base = Resolved::new(cid, XdgWmBaseId::from(1), ObjectId::from(1usize));
-
-        let root_xdg_object =
-            state.insert_object(XdgSurface::new(XdgSurfaceId::from(40), wm_base, surface, 7));
-        let root_xdg = Resolved::new(cid, XdgSurfaceId::from(40), root_xdg_object);
+        let (surface, _) =
+            client.insert_object(&mut state, WlSurface::new(WlSurfaceId::from(4), cid, 6));
         surface
             .try_ref_mut(&mut state)
             .unwrap()
-            .set_xdg_surface_impl(root_xdg);
+            .test_map(ObjectId::from(41usize), 0, 0, 100, 80);
+        state.register_root_surface(surface);
+        let (pointer, _) =
+            client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
+        let wm_base = Resolved::new(cid, XdgWmBaseId::from(1), ObjectId::from(1usize));
+
+        let (root_xdg, _root_toplevel) =
+            crate::test_support::attach_test_xdg_toplevel(&mut state, surface);
 
         let popup_wl_object = state.insert_object(WlSurface::new(WlSurfaceId::from(63), cid, 6));
         let popup_wl = Resolved::new(cid, WlSurfaceId::from(63), popup_wl_object);
+        {
+            let mut tmp_dispatcher = Dispatcher::default();
+            let mut client_dispatcher = client.test_dispatcher(&mut tmp_dispatcher);
+            popup_wl
+                .try_ref_mut(&mut state)
+                .unwrap()
+                .set_role(
+                    crate::wayland_objects::wl_surface::Role::XdgSurface,
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
         popup_wl
             .try_ref_mut(&mut state)
             .unwrap()
@@ -799,7 +818,7 @@ mod tests {
         }
         state
             .objects
-            .get_mut(root_xdg_object)
+            .get_mut(root_xdg.object_id())
             .downcast_mut::<crate::wayland_objects::xdg_surface::XdgSurface>()
             .unwrap()
             .add_popup_child(popup);

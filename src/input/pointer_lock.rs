@@ -443,6 +443,7 @@ mod tests {
                 SurfacePointerConstraint::Lock(lock),
             );
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(&mut state, surface);
         state.seats.seat0.pointer_pos = pointer;
         state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(surface),

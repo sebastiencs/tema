@@ -721,6 +721,7 @@ mod tests {
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
         crate::test_support::insert_window(state, surface);
+        crate::test_support::attach_test_xdg_toplevel(state, surface);
         surface
     }
 
@@ -733,6 +734,16 @@ mod tests {
         let surface_object_id = state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
         let wl_surface = Resolved::new(client_id, wl_surface_id, surface_object_id);
         state.register_root_surface(wl_surface);
+        let client = crate::clients::Client::new_for_tests(client_id);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        state
+            .objects
+            .get_mut(surface_object_id)
+            .downcast_mut::<WlSurface>()
+            .unwrap()
+            .set_role(crate::wayland_objects::wl_surface::Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
         let xdg_surface_object_id = state.insert_object(XdgSurface::new(
             xdg_surface_id,
             Resolved::new(client_id, XdgWmBaseId::from(1), ObjectId::from(1usize)),
@@ -863,6 +874,23 @@ mod tests {
             WlSurfaceId::from(61),
             XdgSurfaceId::from(62),
         );
+        let parent_window = crate::test_support::insert_window(&mut state, parent_wl);
+        let parent_toplevel_id = crate::protocol_generated::XdgToplevelId::from(66);
+        let parent_toplevel_oid = state.insert_object(
+            crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
+                parent_toplevel_id,
+                parent_xdg,
+                7,
+                parent_window,
+            ),
+        );
+        let parent_toplevel = Resolved::new(client_id, parent_toplevel_id, parent_toplevel_oid);
+        parent_toplevel
+            .ref_mut(&mut state)
+            .bind_object_id(parent_toplevel_oid);
+        parent_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(parent_toplevel);
         let (popup_wl, popup_xdg) = insert_test_xdg_surface(
             &mut state,
             client_id,
@@ -1664,6 +1692,7 @@ mod tests {
             Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(10u32), window_obj);
         state.register_root_surface(window_surface);
         crate::test_support::insert_window(&mut state, window_surface);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, window_surface);
         state.assign_root_surface_to_workspace(window_surface, ws);
 
         let layer_obj =

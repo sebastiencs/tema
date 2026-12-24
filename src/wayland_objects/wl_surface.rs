@@ -10353,6 +10353,7 @@ mod tests {
             );
             state.register_root_surface(surface);
             crate::test_support::insert_window(state, surface);
+            crate::test_support::attach_test_xdg_toplevel(state, surface);
             let _ = state.assign_root_surface_to_workspace(surface, ws);
             let window = state.window_for_root(surface).unwrap();
             state
@@ -10361,7 +10362,8 @@ mod tests {
                 .unwrap()
                 .layout
                 .floating
-                .stack = vec![window];
+                .stack
+                .push(window);
             state.managed_window_mut(surface).unwrap().mapped = true;
             surface
         };
@@ -10466,6 +10468,7 @@ mod tests {
             );
             state.register_root_surface(surface);
             crate::test_support::insert_window(state, surface);
+            crate::test_support::attach_test_xdg_toplevel(state, surface);
             let _ = state.assign_root_surface_to_workspace(surface, ws);
             let window = state.window_for_root(surface).unwrap();
             state
@@ -10474,7 +10477,8 @@ mod tests {
                 .unwrap()
                 .layout
                 .floating
-                .stack = vec![window];
+                .stack
+                .push(window);
             state.managed_window_mut(surface).unwrap().mapped = true;
             surface
         };

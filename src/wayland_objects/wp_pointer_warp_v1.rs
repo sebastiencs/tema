@@ -131,6 +131,7 @@ mod tests {
             .unwrap()
             .test_map(ObjectId::from(41usize), 0, 0, 100, 80);
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(&mut state, surface);
         let (manager, _) =
             client.insert_object(&mut state, WpPointerWarpV1 { id: WpPointerWarpV1Id::from(6) });
         client.insert_object(&mut state, WlPointer::new(WlPointerId::from(7), 9));

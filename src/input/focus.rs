@@ -1297,6 +1297,7 @@ mod tests {
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
         state.register_root_surface(surface);
         crate::test_support::insert_window(state, surface);
+        crate::test_support::attach_test_xdg_toplevel(state, surface);
         surface
     }
 

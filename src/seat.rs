@@ -3298,6 +3298,7 @@ mod surface_tree_hit_test_tests {
         let below = insert_surface(&mut state, 2);
         let above = insert_surface(&mut state, 3);
         let root_resolved = root(&state, root_object_id);
+        crate::test_support::mark_test_xwayland_shown(&mut state, root_resolved);
         let below_resolved = root(&state, below);
         let above_resolved = root(&state, above);
         let below_subsurface =
@@ -3350,6 +3351,7 @@ mod surface_tree_hit_test_tests {
         let child = insert_surface(&mut state, 2);
         let grandchild = insert_surface(&mut state, 3);
         let root_resolved = root(&state, root_object_id);
+        crate::test_support::mark_test_xwayland_shown(&mut state, root_resolved);
         let child_resolved = root(&state, child);
         let grandchild_resolved = root(&state, grandchild);
         let child_subsurface =
@@ -3406,6 +3408,10 @@ mod surface_tree_hit_test_tests {
         let mut state = state_for_tests();
         let root_a = insert_surface(&mut state, 1);
         let root_b = insert_surface(&mut state, 2);
+        let root_a_resolved = root(&state, root_a);
+        let root_b_resolved = root(&state, root_b);
+        crate::test_support::mark_test_xwayland_shown(&mut state, root_a_resolved);
+        crate::test_support::mark_test_xwayland_shown(&mut state, root_b_resolved);
 
         {
             let root_a_surface = state
@@ -3910,6 +3916,7 @@ mod xdg_seat_tests {
             .unwrap()
             .test_map(ObjectId::from(40usize), 0, 0, 100, 80);
         state.register_root_surface(surface);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, surface);
         state.seats.seat0.pointer_pos = (10.0, 12.0);
         let popup =
             Resolved::new(client.client_id(), XdgPopupId::from(60), ObjectId::from(60usize));
@@ -4684,6 +4691,25 @@ mod xdg_seat_tests {
             XdgSurfaceId::from(180),
             parent_xdg_object_id,
         );
+        let parent_surface = crate::clients::Resolved::new(
+            client.client_id(),
+            WlSurfaceId::from(170),
+            parent_object_id,
+        );
+        let parent_window = insert_window(state, parent_surface);
+        let (parent_toplevel, _) = client.insert_object(
+            state,
+            XdgToplevel::new(XdgToplevelId::from(183), parent_xdg, 7, parent_window),
+        );
+        parent_toplevel
+            .ref_mut(state)
+            .bind_object_id(parent_toplevel.object_id());
+        state
+            .objects
+            .get_mut(parent_xdg_object_id)
+            .downcast_mut::<XdgSurface>()
+            .unwrap()
+            .test_assign_toplevel_role(parent_toplevel);
         let popup_xdg = crate::clients::Resolved::new(
             client.client_id(),
             XdgSurfaceId::from(181),
@@ -10804,6 +10830,7 @@ mod input_time_tests {
             .unwrap()
             .test_map(ObjectId::from(40usize), 0, 0, 100, 80);
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(state, surface);
         state.seats.seat0.pointer_pos = (10.0, 12.0);
         state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(surface),
@@ -10988,6 +11015,7 @@ mod implicit_pointer_grab_tests {
             .unwrap()
             .test_map(ObjectId::from(id as usize), x, 0, 100, 80);
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(state, surface);
         surface
     }
 

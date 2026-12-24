@@ -258,6 +258,20 @@ mod tests {
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
         state.register_root_surface(surface);
         crate::test_support::insert_window(state, surface);
+        crate::test_support::attach_test_xdg_toplevel(state, surface);
+        surface
+    }
+
+    fn insert_unmanaged_root(
+        state: &mut crate::state::State,
+        raw: u32,
+    ) -> crate::clients::Resolved<WlSurfaceId> {
+        let oid =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
+        let surface =
+            crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
+        state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(state, surface);
         surface
     }
 
@@ -269,7 +283,7 @@ mod tests {
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
         let first = insert_root(&mut state, 41);
         let second = insert_root(&mut state, 42);
-        let unmanaged = insert_root(&mut state, 43);
+        let unmanaged = insert_unmanaged_root(&mut state, 43);
         let _ = state.assign_root_surface_to_workspace(first, workspace_id);
         let _ = state.assign_root_surface_to_workspace(second, workspace_id);
         let first_window = state.window_for_root(first).unwrap();
@@ -293,7 +307,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
         let right = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
-        let unmanaged = insert_root(&mut state, 51);
+        let unmanaged = insert_unmanaged_root(&mut state, 51);
         state
             .objects
             .get_mut(unmanaged.object_id())
@@ -321,7 +335,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
         let right = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
-        let unmanaged = insert_root(&mut state, 53);
+        let unmanaged = insert_unmanaged_root(&mut state, 53);
 
         let scene = crate::scene::build_scene_model(&state);
         let left_view = compose_output(&state, &scene, left, None);

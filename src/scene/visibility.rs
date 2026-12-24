@@ -536,6 +536,7 @@ mod tests {
         let group_id = state.workspace_group_for_output(output_id).unwrap();
         let inactive_workspace = state.create_workspace(Some(group_id), Some("2".to_string()));
         let root = insert_root(&mut state, 74);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, root);
         assert!(state.assign_root_surface_to_workspace(root, inactive_workspace));
 
         assert!(!root_has_protocol_visibility(&state, root));

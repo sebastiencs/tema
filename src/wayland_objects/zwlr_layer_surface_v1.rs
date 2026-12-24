@@ -2229,6 +2229,7 @@ mod tests {
             .insert_object(&mut state, WlSurface::new(window_surface_id, client.client_id(), 6));
         state.register_root_surface(window_root);
         crate::test_support::insert_window(&mut state, window_root);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, window_root);
         state
             .objects
             .get_mut(window_root.object_id())

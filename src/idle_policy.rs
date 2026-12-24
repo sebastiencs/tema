@@ -371,6 +371,7 @@ mod tests {
         let root = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(10), root_obj);
         state.register_root_surface(root);
         crate::test_support::insert_window(&mut state, root);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, root);
         state.managed_window_mut(root).unwrap().mapped = true;
         let inh_obj =
             state.insert_object(ZwpIdleInhibitorV1::new(ZwpIdleInhibitorV1Id::from(20), root));

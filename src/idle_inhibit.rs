@@ -175,6 +175,7 @@ mod tests {
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
         crate::test_support::insert_window(state, surface);
+        crate::test_support::attach_test_xdg_toplevel(state, surface);
         surface
     }
 
@@ -468,13 +469,15 @@ mod tests {
         raw: u32,
     ) -> Resolved<WlSurfaceId> {
         let client = ClientId::from_raw(1);
-        let parent_xdg_id = state.insert_object(XdgSurface::new(
-            XdgSurfaceId::from(raw + 100),
-            Resolved::new(client, XdgWmBaseId::from(1), ObjectId::from(1usize)),
-            parent,
-            7,
-        ));
-        let parent_xdg = Resolved::new(client, XdgSurfaceId::from(raw + 100), parent_xdg_id);
+        let parent_xdg = parent.rref(state).xdg_surface().unwrap_or_else(|| {
+            let parent_xdg_id = state.insert_object(XdgSurface::new(
+                XdgSurfaceId::from(raw + 100),
+                Resolved::new(client, XdgWmBaseId::from(1), ObjectId::from(1usize)),
+                parent,
+                7,
+            ));
+            Resolved::new(client, XdgSurfaceId::from(raw + 100), parent_xdg_id)
+        });
         let popup_surface_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), client, 6));
         let popup_surface = Resolved::new(client, WlSurfaceId::from(raw), popup_surface_id);

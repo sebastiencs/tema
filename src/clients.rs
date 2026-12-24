@@ -5895,6 +5895,8 @@ mod surface_output_refresh_tests {
                     fractional_object_id,
                 ))
                 .unwrap();
+            assert!(surface.assign_xwayland_role());
+            surface.set_xwayland_shown(true);
             surface.test_map(ObjectId::from(999usize), 0, 0, 200, 120);
         }
 
@@ -5931,6 +5933,7 @@ mod surface_output_refresh_tests {
         let (surface, _) =
             client.insert_object(state, WlSurface::new(surface_id, client.client_id(), 6));
         state.register_root_surface(surface);
+        crate::test_support::mark_test_xwayland_shown(state, surface);
         surface
             .ref_mut(state)
             .test_map(ObjectId::from(buffer_id), 0, 0, 20, 20);
@@ -6001,6 +6004,7 @@ mod surface_output_refresh_tests {
         let (surface_resolved, _) = Client::new_for_tests(ClientId::from_raw(9))
             .insert_object(&mut state, WlSurface::new(surface_id, ClientId::from_raw(9), 6));
         state.register_root_surface(surface_resolved);
+        crate::test_support::mark_test_xwayland_shown(&mut state, surface_resolved);
         state
             .objects
             .get_mut(surface_resolved.object_id())

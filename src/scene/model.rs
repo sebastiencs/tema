@@ -122,12 +122,25 @@ fn collect_unmanaged_scene_entries(
         let Some(surface) = root_surface.try_ref(state) else {
             continue;
         };
-        if surface.has_cursor_role()
-            || surface.has_dnd_icon_role()
-            || surface.has_lock_surface_role()
-            || surface.is_hidden_xwayland_surface()
+        if matches!(
+            surface.role(),
+            crate::wayland_objects::wl_surface::Role::None
+                | crate::wayland_objects::wl_surface::Role::Subsurface
+                | crate::wayland_objects::wl_surface::Role::Cursor
+                | crate::wayland_objects::wl_surface::Role::DndIcon
+                | crate::wayland_objects::wl_surface::Role::LockSurface
+                | crate::wayland_objects::wl_surface::Role::LayerSurface
+                | crate::wayland_objects::wl_surface::Role::InputPopup
+        ) || surface.is_hidden_xwayland_surface()
             || surface.layer_surface().is_some()
-            || surface.has_input_popup_role()
+        {
+            continue;
+        }
+        if surface.role() == crate::wayland_objects::wl_surface::Role::XdgSurface
+            && !surface
+                .xdg_surface()
+                .and_then(|xdg| xdg.try_ref(state))
+                .is_some_and(crate::wayland_objects::xdg_surface::XdgSurface::is_toplevel_parent)
         {
             continue;
         }
@@ -243,6 +256,31 @@ mod tests {
     }
 
     #[test]
+    fn excludes_roleless_roots_from_scene_model() {
+        let mut state = state_for_tests();
+        let _surface = insert_root(&mut state, 1);
+
+        let scene = build_scene_model(&state);
+        assert!(scene.entries.is_empty());
+    }
+
+    #[test]
+    fn excludes_bare_xdg_surface_without_toplevel_from_scene_model() {
+        let mut state = state_for_tests();
+        let (wl_surface, _xdg_surface) = insert_test_xdg_surface(&mut state, 3, 4);
+        let client = crate::clients::Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        wl_surface
+            .ref_mut(&mut state)
+            .set_role(crate::wayland_objects::wl_surface::Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+
+        let scene = build_scene_model(&state);
+        assert!(scene.entries.is_empty());
+    }
+
+    #[test]
     fn scene_includes_an_x_root_only_while_it_is_shown() {
         let mut state = state_for_tests();
         let surface = insert_root(&mut state, 30);
@@ -331,6 +369,7 @@ mod tests {
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
         let managed = insert_root(&mut state, 11);
         let unmanaged = insert_root(&mut state, 12);
+        crate::test_support::mark_test_xwayland_shown(&mut state, unmanaged);
         crate::test_support::insert_window(&mut state, managed);
         let _ = state.assign_root_surface_to_workspace(managed, workspace_id);
         let window = state.window_for_root(managed).unwrap();

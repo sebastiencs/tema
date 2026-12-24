@@ -6,14 +6,17 @@ use crate::{
     drm::ARGB8888,
     globals::Globals,
     input::SurfaceFocus,
-    protocol_generated::{WlBufferId, WlSubsurfaceId, WlSurfaceId, XdgSurfaceId, XdgToplevelId},
+    protocol_generated::{
+        WlBufferId, WlSubsurfaceId, WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId,
+    },
     runner::Dispatcher,
     state::{BackendOutputRef, DrmId, FractionalScale, ObjectId, Output, OutputMode, State},
     wayland_objects::{
         wl_buffer::{NewWlBufferParams, WlBuffer},
         wl_shm_pool::shared_memory_from_bytes,
         wl_subsurface::WlSubsurface,
-        wl_surface::WlSurface,
+        wl_surface::{Role, WlSurface},
+        xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
     },
     xkb::Xkb,
 };
@@ -67,6 +70,54 @@ pub fn insert_window(state: &mut State, root: Resolved<WlSurfaceId>) -> crate::w
     let window = state.allocate_window_id();
     state.insert_window(window, root, ObjectId::from(1_000_000usize));
     window
+}
+
+/// Attaches an `xdg_surface` + `xdg_toplevel` role to `wl_surface` for tests.
+pub fn attach_test_xdg_toplevel(
+    state: &mut State,
+    wl_surface: Resolved<WlSurfaceId>,
+) -> (Resolved<XdgSurfaceId>, Resolved<XdgToplevelId>) {
+    static NEXT_TEST_XDG_ID: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(100_000);
+    let xdg_raw = NEXT_TEST_XDG_ID.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    let toplevel_raw = xdg_raw + 1;
+    let client_id = wl_surface.client_id();
+    let client = Client::new_for_tests(client_id);
+    let mut dispatcher = Dispatcher::default();
+    let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+    wl_surface
+        .ref_mut(state)
+        .set_role(Role::XdgSurface, &mut client_dispatcher)
+        .unwrap();
+
+    let xdg_id = XdgSurfaceId::from(xdg_raw);
+    let xdg_oid = state.insert_object(XdgSurface::new(
+        xdg_id,
+        Resolved::new(client_id, XdgWmBaseId::from(1), ObjectId::from(1usize)),
+        wl_surface,
+        7,
+    ));
+    let xdg_surface = Resolved::new(client_id, xdg_id, xdg_oid);
+    wl_surface.ref_mut(state).set_xdg_surface_impl(xdg_surface);
+
+    let window = state
+        .window_for_root(wl_surface)
+        .unwrap_or_else(|| state.allocate_window_id());
+    let toplevel_id = XdgToplevelId::from(toplevel_raw);
+    let toplevel_oid = state.insert_object(XdgToplevel::new(toplevel_id, xdg_surface, 7, window));
+    let toplevel = Resolved::new(client_id, toplevel_id, toplevel_oid);
+    toplevel.ref_mut(state).bind_object_id(toplevel_oid);
+    xdg_surface
+        .ref_mut(state)
+        .test_assign_toplevel_role(toplevel);
+    (xdg_surface, toplevel)
+}
+
+/// Marks an existing root `wl_surface` as a shown unmanaged Xwayland surface for tests.
+pub fn mark_test_xwayland_shown(state: &mut State, surface: Resolved<WlSurfaceId>) {
+    let surface_ref = surface.ref_mut(state);
+    assert!(surface_ref.assign_xwayland_role());
+    surface_ref.set_xwayland_shown(true);
 }
 
 /// Registers `surface` as a root, gives it a window, and makes that window the
