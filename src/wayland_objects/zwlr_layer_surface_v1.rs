@@ -1717,11 +1717,13 @@ mod tests {
         insert_window(&mut state, root_surface);
         state.managed_window_mut(root_surface).unwrap().fullscreen = true;
 
+        let layer_wl_object_id = insert_root_surface(&mut state, 42);
+        let layer_wl_surface = resolved_wl_surface(&state, layer_wl_object_id);
         let mut layer_surface = ZwlrLayerSurfaceV1::new(
             ZwlrLayerSurfaceV1Id::from(41u32),
             fake_layer_manager(2),
             5,
-            root_surface,
+            layer_wl_surface,
             Some(output_id),
             LayerShellLayer::Top,
             "panel".to_string(),
@@ -1739,7 +1741,7 @@ mod tests {
             layer_surface_object_id,
         );
         {
-            let surface = root_surface.ref_mut(&mut state);
+            let surface = layer_wl_surface.ref_mut(&mut state);
             assert!(surface
                 .set_role(
                     crate::wayland_objects::wl_surface::Role::LayerSurface,

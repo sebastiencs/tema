@@ -148,6 +148,7 @@ impl WaylandObject for ZwlrLayerShellV1 {
                         return Ok(());
                     }
                 }
+                state.unassign_root_surface_workspace(surface);
 
                 let version = this.rref(state).version;
                 let layer_surface = ZwlrLayerSurfaceV1::new(

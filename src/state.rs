@@ -1677,13 +1677,32 @@ impl State {
             .and_then(|group_id| self.active_workspace_for_group(group_id))
     }
 
+    fn surface_has_non_workspace_role(&self, surface: Resolved<WlSurfaceId>) -> bool {
+        surface.try_ref(self).is_some_and(|wl_surface| {
+            matches!(
+                wl_surface.role(),
+                crate::wayland_objects::wl_surface::Role::LayerSurface
+                    | crate::wayland_objects::wl_surface::Role::LockSurface
+                    | crate::wayland_objects::wl_surface::Role::InputPopup
+                    | crate::wayland_objects::wl_surface::Role::Cursor
+                    | crate::wayland_objects::wl_surface::Role::DndIcon
+            )
+        })
+    }
+
     pub fn root_surface_workspace(&self, surface: Resolved<WlSurfaceId>) -> Option<WorkspaceId> {
+        if self.surface_has_non_workspace_role(surface) {
+            return None;
+        }
         self.root_surface_workspaces
             .get(&surface)
             .copied()
             .or_else(|| {
                 let parent_surface = self.popup_parent_surface(surface)?;
                 let parent_root = self.root_surface_for_surface(parent_surface)?;
+                if self.surface_has_non_workspace_role(parent_root) {
+                    return None;
+                }
                 self.root_surface_workspaces.get(&parent_root).copied()
             })
     }
@@ -2574,10 +2593,22 @@ impl State {
         Some(workspace_id)
     }
 
+    pub fn unassign_root_surface_workspace(&mut self, surface: Resolved<WlSurfaceId>) {
+        if let Some(workspace_id) = self.root_surface_workspaces.remove(&surface) {
+            if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
+                workspace.root_surfaces.remove(&surface);
+            }
+            tiling::mark_workspace_dirty(self, workspace_id);
+        }
+    }
+
     pub fn ensure_root_surface_workspace(
         &mut self,
         surface: Resolved<WlSurfaceId>,
     ) -> Option<WorkspaceId> {
+        if self.surface_has_non_workspace_role(surface) {
+            return None;
+        }
         if let Some(workspace_id) = self.root_surface_workspace(surface) {
             return Some(workspace_id);
         }
@@ -7555,6 +7586,62 @@ mod tests {
         assert_eq!(visual.clip, None);
         assert_eq!(visual.effects.dim_alpha, 0);
         assert_eq!(visual.effects.opacity_alpha, u8::MAX);
+    }
+
+    #[test]
+    fn layer_surface_has_no_workspace_and_zero_slide_translation() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(1usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 2560, 1440));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces: Vec<WorkspaceId> = state
+            .workspace_groups
+            .try_get(group_id)
+            .unwrap()
+            .workspaces
+            .clone();
+        assert!(workspaces.len() >= 2);
+
+        let object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(96u32), ClientId::from_raw(9), 6));
+        let surface = root(&state, object_id);
+        state.register_root_surface(surface);
+        assert_eq!(state.root_surface_workspace(surface), Some(workspaces[0]));
+
+        {
+            let client = crate::clients::Client::new_for_tests(ClientId::from_raw(9));
+            let mut root_dispatcher = crate::runner::Dispatcher::default();
+            let mut dispatcher = client.test_dispatcher(&mut root_dispatcher);
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap()
+                .set_role(crate::wayland_objects::wl_surface::Role::LayerSurface, &mut dispatcher)
+                .unwrap();
+        }
+        state.unassign_root_surface_workspace(surface);
+
+        assert_eq!(state.root_surface_workspace(surface), None);
+        assert_eq!(state.ensure_root_surface_workspace(surface), None);
+        assert!(!state
+            .workspaces
+            .try_get(workspaces[0])
+            .unwrap()
+            .root_surfaces
+            .contains(&surface));
+
+        // Start a slide transition and verify the layer surface gets zero translation
+        // while a normal window on workspace 0 gets a non-zero translation.
+        state.config.animations = crate::config::RuntimeConfig::parse_for_test(
+            "animations { workspaces enabled=#true speed=5.0 style=\"slide\" }\n",
+            &crate::xkb::Xkb::new(),
+        )
+        .unwrap()
+        .animations;
+        assert!(state.activate_workspace(workspaces[1]));
+        assert_eq!(state.workspace_translation_x_for_root(surface, Some((98.0, 1412.0))), 0);
+        assert_eq!(state.logical_pointer_for_surface(surface, (98.0, 1412.0)), (98.0, 1412.0));
     }
 
     #[test]
