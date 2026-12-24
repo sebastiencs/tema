@@ -165,6 +165,79 @@ pub fn save_and_copy_screenshot(
     Ok(path)
 }
 
+/// Downsample a tightly-packed RGBA8 buffer so it fits within `max_w × max_h`
+/// while preserving aspect ratio. Returns a copy unchanged if already within bounds.
+pub fn resize_rgba_thumbnail(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if src_w == 0 || src_h == 0 {
+        return Err("source image dimensions must be non-zero".to_string());
+    }
+    if max_w == 0 || max_h == 0 {
+        return Err("thumbnail max dimensions must be non-zero".to_string());
+    }
+    let expected_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "source RGBA dimensions overflow".to_string())?;
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "source RGBA length {} does not match {}x{} ({} bytes)",
+            rgba.len(),
+            src_w,
+            src_h,
+            expected_len
+        ));
+    }
+
+    if src_w <= max_w && src_h <= max_h {
+        return Ok((rgba.to_vec(), src_w, src_h));
+    }
+
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+
+    let img = RgbaImage::from_raw(src_w, src_h, rgba.to_vec())
+        .ok_or_else(|| "failed to construct RgbaImage from raw pixels".to_string())?;
+    let resized =
+        image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Triangle);
+    Ok((resized.into_raw(), dst_w, dst_h))
+}
+
+/// Best-effort open a saved screenshot file with `xdg-open` on a detached thread.
+pub fn open_screenshot_file(path: &Path) {
+    let path = path.to_path_buf();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tema-xdg-open".into())
+        .spawn(move || {
+            let mut child = match Command::new("xdg-open")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    log::debug!("xdg-open unavailable for {}: {err}", path.display());
+                    return;
+                }
+            };
+
+            if let Err(err) = child.wait() {
+                log::debug!("failed to wait on xdg-open process: {err}");
+            }
+        })
+    {
+        log::debug!("failed to spawn xdg-open helper thread: {err}");
+    }
+}
+
 fn spawn_wl_copy_png(png: Vec<u8>) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-wl-copy".into())
@@ -249,5 +322,36 @@ mod tests {
         assert!(name.starts_with("tema-"));
         assert!(name.ends_with(".png"));
         assert_eq!(name.len(), "tema-YYYYMMDD-HHMMSS.png".len());
+    }
+
+    #[test]
+    fn resize_rgba_thumbnail_preserves_aspect_and_skips_small_images() {
+        // Landscape 1600x900 -> 480x270 within 480x300.
+        let landscape = vec![42_u8; 1600 * 900 * 4];
+        let (out, w, h) = resize_rgba_thumbnail(&landscape, 1600, 900, 480, 300)
+            .expect("landscape downscale should succeed");
+        assert_eq!((w, h), (480, 270));
+        assert_eq!(out.len(), 480 * 270 * 4);
+
+        // Portrait 600x1200 -> 150x300 within 480x300.
+        let portrait = vec![99_u8; 600 * 1200 * 4];
+        let (out, w, h) = resize_rgba_thumbnail(&portrait, 600, 1200, 480, 300)
+            .expect("portrait downscale should succeed");
+        assert_eq!((w, h), (150, 300));
+        assert_eq!(out.len(), 150 * 300 * 4);
+
+        // Already within bounds (200x100 <= 480x300) -> returned unchanged.
+        let small: Vec<u8> = (0..(200 * 100 * 4)).map(|i| (i % 251) as u8).collect();
+        let (out, w, h) =
+            resize_rgba_thumbnail(&small, 200, 100, 480, 300).expect("no-op copy should succeed");
+        assert_eq!((w, h), (200, 100));
+        assert_eq!(out, small);
+
+        // Error paths: zero dimensions and mismatched byte length.
+        assert!(resize_rgba_thumbnail(&[], 0, 10, 480, 300).is_err());
+        assert!(resize_rgba_thumbnail(&[], 10, 0, 480, 300).is_err());
+        assert!(resize_rgba_thumbnail(&small, 200, 100, 0, 300).is_err());
+        assert!(resize_rgba_thumbnail(&small, 200, 100, 480, 0).is_err());
+        assert!(resize_rgba_thumbnail(&[0_u8; 12], 2, 2, 480, 300).is_err());
     }
 }

@@ -8,6 +8,7 @@ pub mod notifications;
 pub mod password;
 pub mod polkit_modal;
 pub mod preview;
+pub mod screenshot_feedback;
 pub mod screenshot_overlay;
 pub mod tray_menu;
 pub mod wallpaper;
@@ -28,6 +29,10 @@ pub use {
     password::{PasswordEvent, PasswordInput},
     polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
+    screenshot_feedback::{
+        FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackView, COUNTDOWN_HIDE_LEAD,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
+    },
     screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
