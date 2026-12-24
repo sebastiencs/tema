@@ -44,9 +44,11 @@ use tema_shell::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
         ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
         PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
-        PreviewAction, PreviewCardData, ScreenshotOverlayView, ToastAction, TrayMenuAction,
-        TrayMenuView, WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        PreviewAction, PreviewCardData, ScreenshotCountdownView, ScreenshotOverlayView,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
+        WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H,
+        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -610,6 +612,21 @@ struct ScreenshotOverlaySurface {
     dirty: bool,
 }
 
+struct ScreenshotCountdownSurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: ScreenshotCountdownView,
+    last_displayed_secs: u64,
+    frame_pending: bool,
+    dirty: bool,
+}
+
 fn screenshot_initial_delay(
     mode: ScreenshotMode,
     delay_secs: u8,
@@ -636,6 +653,30 @@ fn screenshot_initial_delay(
 
 fn screenshot_post_pick_delay(delay_secs: u8) -> Duration {
     Duration::from_secs(u64::from(delay_secs)).max(Duration::from_millis(120))
+}
+
+fn pending_is_capture_ready(pending: &PendingScreenshot) -> bool {
+    match pending.mode {
+        ScreenshotMode::Full => true,
+        ScreenshotMode::Zone => pending.crop.is_some(),
+        ScreenshotMode::Window => pending.target_toplevel_id.is_some(),
+    }
+}
+
+fn should_show_countdown_for_pending(pending: &PendingScreenshot, now: Instant) -> bool {
+    pending_is_capture_ready(pending)
+        && pending.run_at.saturating_duration_since(now) > Duration::from_millis(500)
+}
+
+fn resolve_screenshot_output_id(
+    output_id: Option<u32>,
+    bars: &[BarSurface],
+    client: &WaylandClient,
+) -> Option<u32> {
+    output_id
+        .filter(|id| client.outputs().iter().any(|o| o.wl_output_id == *id))
+        .or_else(|| bars.first().map(|b| b.output_id))
+        .or_else(|| client.outputs().first().map(|o| o.wl_output_id))
 }
 
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
@@ -835,10 +876,7 @@ fn open_screenshot_overlay(
 ) -> Result<(), String> {
     cleanup_screenshot_overlay(screenshot_overlay, client);
 
-    let resolved_output_id = output_id
-        .filter(|id| client.outputs().iter().any(|o| o.wl_output_id == *id))
-        .or_else(|| bars.first().map(|b| b.output_id))
-        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+    let resolved_output_id = resolve_screenshot_output_id(output_id, bars, client);
 
     let ids = client
         .create_layer_surface(
@@ -873,6 +911,206 @@ fn open_screenshot_overlay(
         frame_pending: false,
         dirty: false,
     });
+    Ok(())
+}
+
+fn cleanup_screenshot_countdown(
+    countdown: &mut Option<ScreenshotCountdownSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut cd) = countdown.take() {
+        cd.targets.clear();
+        cd.swapchain.clear(client);
+        client.destroy_layer_surface(&cd.ids);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_screenshot_countdown(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    countdown: &mut ScreenshotCountdownSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(gpu) = gpu else {
+        countdown.dirty = false;
+        return Ok(());
+    };
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let (scale, phys_w, phys_h) =
+        compute_surface_size(&countdown.ids, countdown.scale_120, logical_w, logical_h);
+
+    let Some(slot_idx) = acquire_gpu_slot(
+        client,
+        gpu.gbm(),
+        &gpu.renderer,
+        countdown.ids.surface_id,
+        &mut countdown.swapchain,
+        &mut countdown.swapchain_generation,
+        &mut countdown.targets,
+        phys_w,
+        phys_h,
+    )?
+    else {
+        countdown.dirty = true;
+        return Ok(());
+    };
+
+    countdown.dirty = false;
+    countdown.last_displayed_secs = countdown.view.display_secs(now);
+    let target = countdown.targets[slot_idx]
+        .as_ref()
+        .expect("render target initialized");
+
+    gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+    countdown.view.render(
+        config,
+        phys_w as f32,
+        phys_h as f32,
+        scale,
+        now,
+        &mut gpu.renderer,
+        &mut gpu.text,
+    );
+    gpu.renderer.end_frame();
+
+    if !countdown.frame_pending {
+        client.request_frame(countdown.ids.surface_id);
+        countdown.frame_pending = true;
+    }
+
+    let wl_buffer_id = countdown.swapchain.slot(slot_idx).wl_buffer_id;
+    client.present_buffer(
+        &countdown.ids,
+        serial,
+        wl_buffer_id,
+        logical_w,
+        logical_h,
+        phys_w,
+        phys_h,
+    );
+
+    Ok(())
+}
+
+fn open_screenshot_countdown(
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&GpuState>,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    output_id: Option<u32>,
+    capture_at: Instant,
+) -> Result<(), String> {
+    cleanup_screenshot_countdown(screenshot_countdown, client);
+    if gpu.is_none() {
+        return Ok(());
+    }
+
+    let resolved_output_id = resolve_screenshot_output_id(output_id, bars, client);
+
+    let ids = client
+        .create_layer_surface(
+            resolved_output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-screenshot-countdown",
+            COUNTDOWN_LOGICAL_W,
+            COUNTDOWN_LOGICAL_H,
+            Anchor::TOP,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface screenshot countdown: {e}"))?;
+
+    client.set_layer_margins(ids.layer_surface_id, COUNTDOWN_TOP_MARGIN, 0, 0, 0);
+    client.set_input_region(ids.surface_id, &[]);
+
+    let initial_scale_120 = resolved_output_scale_120(resolved_output_id, None, bars, tema, client);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *screenshot_countdown = Some(ScreenshotCountdownSurface {
+        ids,
+        output_id: resolved_output_id,
+        scale_120: initial_scale_120,
+        configured: None,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view: ScreenshotCountdownView::new(capture_at),
+        last_displayed_secs: 0,
+        frame_pending: false,
+        dirty: false,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_screenshot_countdown(
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    pending_screenshot: Option<&PendingScreenshot>,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    now: Instant,
+) -> Result<(), String> {
+    let desired_output_id =
+        pending_screenshot.and_then(|p| resolve_screenshot_output_id(p.output_id, bars, client));
+
+    if let Some(cd) = screenshot_countdown.as_mut() {
+        let should_teardown = match pending_screenshot {
+            None => true,
+            Some(pending) => {
+                cd.view.should_hide(now)
+                    || !pending_is_capture_ready(pending)
+                    || cd.view.capture_at() != pending.run_at
+                    || cd.output_id != desired_output_id
+            }
+        };
+        if should_teardown {
+            cleanup_screenshot_countdown(screenshot_countdown, client);
+            let _ = client.flush();
+        } else if cd.view.display_secs(now) != cd.last_displayed_secs {
+            cd.dirty = true;
+            if !cd.frame_pending {
+                if let Some((w, h)) = cd.configured {
+                    present_screenshot_countdown(
+                        client,
+                        gpu.as_deref_mut(),
+                        cd,
+                        config,
+                        None,
+                        w,
+                        h,
+                        now,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if screenshot_countdown.is_none() {
+        if let (Some(gpu_ref), Some(pending)) = (gpu.as_deref(), pending_screenshot) {
+            if should_show_countdown_for_pending(pending, now) {
+                open_screenshot_countdown(
+                    screenshot_countdown,
+                    client,
+                    Some(gpu_ref),
+                    bars,
+                    tema,
+                    desired_output_id,
+                    pending.run_at,
+                )?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1003,18 +1241,16 @@ fn start_screenshot_capture(
     pending: PendingScreenshot,
     active_screenshot_capture: &mut Option<ActiveScreenshotCapture>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
     client: &mut WaylandClient,
     bars: &[BarSurface],
     tema_ipc: &TemaIpcClient,
 ) -> Option<PendingScreenshot> {
     cleanup_active_screenshot_capture(active_screenshot_capture, client);
     cleanup_screenshot_overlay(screenshot_overlay, client);
+    cleanup_screenshot_countdown(screenshot_countdown, client);
 
-    let output_id = pending
-        .output_id
-        .filter(|id| client.outputs().iter().any(|o| o.wl_output_id == *id))
-        .or_else(|| bars.first().map(|b| b.output_id))
-        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+    let output_id = resolve_screenshot_output_id(pending.output_id, bars, client);
 
     match pending.mode {
         ScreenshotMode::Full => {
@@ -4350,6 +4586,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut pending_screenshot: Option<PendingScreenshot> = None;
     let mut active_screenshot_capture: Option<ActiveScreenshotCapture> = None;
     let mut screenshot_overlay: Option<ScreenshotOverlaySurface> = None;
+    let mut screenshot_countdown: Option<ScreenshotCountdownSurface> = None;
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -4438,6 +4675,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         if let Some(pending) = pending_screenshot.as_ref() {
             timeout_ms = timeout_ms.min(ms_until_deadline(pending.run_at, now));
+        }
+        if let Some(cd) = screenshot_countdown.as_ref() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(cd.view.next_wakeup(now), now));
         }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
@@ -4625,6 +4865,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|o| o.output_id == Some(wl_output_id))
                     {
                         cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                    }
+                    if screenshot_countdown
+                        .as_ref()
+                        .is_some_and(|c| c.output_id == Some(wl_output_id))
+                    {
+                        cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
                     }
                     if monitor_popup
                         .as_ref()
@@ -4939,6 +5185,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             w,
                             h,
                         )?;
+                    } else if let Some(cd) = screenshot_countdown
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { COUNTDOWN_LOGICAL_W } else { width };
+                        let h = if height == 0 { COUNTDOWN_LOGICAL_H } else { height };
+                        cd.configured = Some((w, h));
+                        let cfg_now = Instant::now();
+                        if cd.view.should_hide(cfg_now) {
+                            cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+                            let _ = client.flush();
+                        } else {
+                            present_screenshot_countdown(
+                                &mut client,
+                                gpu.as_mut(),
+                                cd,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                cfg_now,
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -5036,6 +5305,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|o| o.ids.surface_id == surface_id)
                     {
                         cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                        continue;
+                    }
+                    if screenshot_countdown
+                        .as_ref()
+                        .is_some_and(|c| c.ids.surface_id == surface_id)
+                    {
+                        cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
                         continue;
                     }
                     let mut idx = 0;
@@ -5225,6 +5501,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 h,
                             )?;
                         }
+                    } else if let Some(cd) = screenshot_countdown
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cd.scale_120 = scale_120;
+                        cd.dirty = true;
+                        if !cd.frame_pending {
+                            if let Some((w, h)) = cd.configured {
+                                let scale_now = Instant::now();
+                                if !cd.view.should_hide(scale_now) {
+                                    present_screenshot_countdown(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cd,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        scale_now,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -5237,6 +5536,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_notif = false;
                     let mut released_polkit = false;
                     let mut released_screenshot_overlay = false;
+                    let mut released_screenshot_countdown = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -5306,6 +5606,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if ov.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_screenshot_overlay = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(cd) = screenshot_countdown.as_mut() {
+                                if cd.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_screenshot_countdown = true;
                                 }
                             }
                         }
@@ -5679,6 +5987,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         w,
                                         h,
                                     )?;
+                                }
+                            }
+                        }
+                    }
+                    if released_screenshot_countdown {
+                        if let Some(cd) = screenshot_countdown.as_mut() {
+                            if cd.dirty && !cd.frame_pending {
+                                if let Some((w, h)) = cd.configured {
+                                    let rel_now = Instant::now();
+                                    if !cd.view.should_hide(rel_now) {
+                                        present_screenshot_countdown(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            cd,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            rel_now,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -6339,6 +6668,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 crop: None,
                                             });
                                         }
+                                        sync_screenshot_countdown(
+                                            &mut screenshot_countdown,
+                                            pending_screenshot.as_ref(),
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &bars,
+                                            tema_ipc.state(),
+                                            click_now,
+                                        )?;
                                     }
                                 } else if let Some(ov) = screenshot_overlay.as_mut() {
                                     if let Some((x, y)) = ov.pointer_pos {
@@ -6396,6 +6735,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 surf_phys_h,
                                             }),
                                         });
+                                        sync_screenshot_countdown(
+                                            &mut screenshot_countdown,
+                                            pending_screenshot.as_ref(),
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &bars,
+                                            tema_ipc.state(),
+                                            release_now,
+                                        )?;
                                     } else {
                                         log::warn!(
                                             "dropping zone screenshot: overlay was never configured"
@@ -6750,6 +7099,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                             .first()
                                                             .map(|o| o.wl_output_id)
                                                     });
+                                                if screenshot_countdown.is_some() {
+                                                    cleanup_screenshot_countdown(
+                                                        &mut screenshot_countdown,
+                                                        &mut client,
+                                                    );
+                                                }
                                                 let audio_state = audio.state();
                                                 let click_now = Instant::now();
                                                 request_close_control_center(
@@ -6776,6 +7131,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     target_toplevel_id: None,
                                                     crop: None,
                                                 });
+                                                sync_screenshot_countdown(
+                                                    &mut screenshot_countdown,
+                                                    pending_screenshot.as_ref(),
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &bars,
+                                                    tema_ipc.state(),
+                                                    click_now,
+                                                )?;
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(
@@ -7438,6 +7803,34 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(cd) = screenshot_countdown
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cd.frame_pending = false;
+                        if cd.dirty {
+                            if let Some((w, h)) = cd.configured {
+                                let frame_now = Instant::now();
+                                if cd.view.should_hide(frame_now) {
+                                    cleanup_screenshot_countdown(
+                                        &mut screenshot_countdown,
+                                        &mut client,
+                                    );
+                                    let _ = client.flush();
+                                } else {
+                                    present_screenshot_countdown(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cd,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        frame_now,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::ToplevelClosed { identifier, .. } => {
@@ -7775,12 +8168,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     pending,
                     &mut active_screenshot_capture,
                     &mut screenshot_overlay,
+                    &mut screenshot_countdown,
                     &mut client,
                     &bars,
                     &tema_ipc,
                 );
             }
         }
+        sync_screenshot_countdown(
+            &mut screenshot_countdown,
+            pending_screenshot.as_ref(),
+            &mut client,
+            gpu.as_mut(),
+            &config,
+            &bars,
+            tema_ipc.state(),
+            Instant::now(),
+        )?;
         if preview_popup
             .as_ref()
             .and_then(|p| p.close_at)
@@ -8218,7 +8622,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         || pending_tray_menu_anchor.is_some()
                         || monitor_popup.is_some()
                         || preview_popup.is_some()
-                        || screenshot_overlay.is_some();
+                        || screenshot_overlay.is_some()
+                        || screenshot_countdown.is_some();
                     if had_open_popup {
                         let audio_state = audio.state();
                         request_close_backdrop_popups(
@@ -8261,6 +8666,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             let _ = client.flush();
                         }
+                        if screenshot_countdown.is_some() {
+                            cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+                            let _ = client.flush();
+                        }
                     }
                     let focused_output_id = tema_ipc
                         .state()
@@ -8287,6 +8696,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         target_toplevel_id: None,
                         crop: None,
                     });
+                    sync_screenshot_countdown(
+                        &mut screenshot_countdown,
+                        pending_screenshot.as_ref(),
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &bars,
+                        tema_ipc.state(),
+                        ctl_now,
+                    )?;
                 }
                 CtlRequest::Quit => {
                     log::info!("ctl quit requested");
@@ -8345,6 +8764,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     close_notification_surface(&mut notif_surface, &mut client);
     cleanup_active_screenshot_capture(&mut active_screenshot_capture, &mut client);
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+    cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
     tray_icon_textures.clear();
     preview_texture_cache.clear();
     for bar in &mut bars {
@@ -8357,6 +8777,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(tray_icon_textures);
     drop(preview_texture_cache);
     drop(screenshot_overlay);
+    drop(screenshot_countdown);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(preview_popup);
@@ -8859,6 +9280,66 @@ mod tests {
         assert_eq!(screenshot_post_pick_delay(0), Duration::from_millis(120));
         assert_eq!(screenshot_post_pick_delay(3), Duration::from_secs(3));
         assert_eq!(screenshot_post_pick_delay(10), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn countdown_shows_only_for_delayed_capture_waits() {
+        let now = Instant::now();
+        let make = |mode, delay_ms, target_toplevel_id, crop| PendingScreenshot {
+            mode,
+            output_id: Some(1),
+            run_at: now + Duration::from_millis(delay_ms),
+            delay_secs: 0,
+            target_toplevel_id,
+            crop,
+        };
+        let zone_crop = Some(PendingZoneCrop {
+            rect: (10, 20, 300, 200),
+            surf_phys_w: 1920,
+            surf_phys_h: 1080,
+        });
+
+        // Popup-close grace (220ms), unmap floor (120ms), and <=500ms boundary never show countdown.
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Full, 220, None, None),
+            now
+        ));
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Zone, 120, None, zone_crop),
+            now
+        ));
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Window, 120, Some("tl-1".to_string()), None),
+            now
+        ));
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Full, 500, None, None),
+            now
+        ));
+
+        // Pre-selection waits for Zone (crop: None) and Window (target_toplevel_id: None) never show countdown.
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Zone, 3000, None, None),
+            now
+        ));
+        assert!(!should_show_countdown_for_pending(
+            &make(ScreenshotMode::Window, 3000, None, None),
+            now
+        ));
+
+        // Capture-ready delayed waits > 500ms show countdown across all modes.
+        assert!(should_show_countdown_for_pending(
+            &make(ScreenshotMode::Full, 3000, None, None),
+            now
+        ));
+        assert!(should_show_countdown_for_pending(
+            &make(ScreenshotMode::Zone, 3000, None, zone_crop),
+            now
+        ));
+        assert!(should_show_countdown_for_pending(
+            &make(ScreenshotMode::Window, 3000, Some("tl-1".to_string()), None),
+            now
+        ));
     }
 
     #[test]
