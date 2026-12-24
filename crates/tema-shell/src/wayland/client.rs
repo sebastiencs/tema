@@ -207,6 +207,17 @@ pub struct CaptureConstraints {
     pub width: u32,
     pub height: u32,
     pub shm_formats: Vec<u32>,
+    pub dmabuf_device: Option<libc::dev_t>,
+    pub dmabuf_formats: Vec<(u32, Vec<u64>)>,
+}
+
+impl CaptureConstraints {
+    pub fn dmabuf_modifiers_for(&self, fourcc: u32) -> Option<&[u64]> {
+        self.dmabuf_formats
+            .iter()
+            .find(|(fmt, _)| *fmt == fourcc)
+            .map(|(_, mods)| mods.as_slice())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1577,8 +1588,40 @@ impl WaylandClient {
                                     entry.shm_formats.push(format);
                                 }
                             }
-                            ext_image_copy_capture_session_v1::Event::DmabufDevice { .. }
-                            | ext_image_copy_capture_session_v1::Event::DmabufFormat { .. } => {}
+                            ext_image_copy_capture_session_v1::Event::DmabufDevice { device } => {
+                                if let Ok(dev) = decode_dev_t(&device) {
+                                    let entry = self
+                                        .pending_capture_constraints
+                                        .entry(msg.object_id)
+                                        .or_default();
+                                    entry.dmabuf_device = Some(dev);
+                                }
+                            }
+                            ext_image_copy_capture_session_v1::Event::DmabufFormat {
+                                format,
+                                modifiers,
+                            } => {
+                                let entry = self
+                                    .pending_capture_constraints
+                                    .entry(msg.object_id)
+                                    .or_default();
+                                let mods = if let Some((_, mods)) = entry
+                                    .dmabuf_formats
+                                    .iter_mut()
+                                    .find(|(fmt, _)| *fmt == format)
+                                {
+                                    mods
+                                } else {
+                                    entry.dmabuf_formats.push((format, Vec::new()));
+                                    &mut entry.dmabuf_formats.last_mut().unwrap().1
+                                };
+                                for chunk in modifiers.chunks_exact(8) {
+                                    let modifier = u64::from_ne_bytes(chunk.try_into().unwrap());
+                                    if !mods.contains(&modifier) {
+                                        mods.push(modifier);
+                                    }
+                                }
+                            }
                             ext_image_copy_capture_session_v1::Event::Done => {
                                 let constraints = self
                                     .pending_capture_constraints
@@ -2947,6 +2990,8 @@ mod tests {
                 width: 320,
                 height: 180,
                 shm_formats: vec![wl_shm::FORMAT_XRGB8888, wl_shm::FORMAT_ARGB8888],
+                dmabuf_device: None,
+                dmabuf_formats: Vec::new(),
             },
         }));
 
@@ -3043,5 +3088,171 @@ mod tests {
             m.object_id == server_handle_id
                 && m.opcode == ext_foreign_toplevel_handle_v1::req::DESTROY
         }));
+    }
+
+    fn setup_capture_session_for_test() -> (WaylandClient, WaylandSocket, u32) {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "zwlr_layer_shell_v1", 4));
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 4, "ext_output_image_capture_source_manager_v1", 1),
+            );
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 5, "ext_image_copy_capture_manager_v1", 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut sync2_id = None;
+            while sync2_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            send_evt(&mut server, evt_callback_done(sync2_id.unwrap()));
+            server
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let mut server = server_thread.join().unwrap();
+
+        let (_source_id, session_id) = client.create_output_capture_session(1).unwrap();
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        (client, server, session_id)
+    }
+
+    #[test]
+    fn client_decodes_capture_dmabuf_device_and_formats() {
+        let (mut client, mut server, session_id) = setup_capture_session_for_test();
+
+        let dev: libc::dev_t = 0x1234;
+        let mod_a: u64 = proto::DRM_FORMAT_MOD_LINEAR;
+        let mod_b: u64 = 0x0200_0000_0000_0001;
+
+        let mut b = MsgBuilder::new();
+        b.u32(640).u32(360);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE),
+        );
+
+        let mut b = MsgBuilder::new();
+        b.array(&dev.to_ne_bytes());
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::DMABUF_DEVICE),
+        );
+
+        let mut mods_payload = Vec::new();
+        mods_payload.extend_from_slice(&mod_a.to_ne_bytes());
+        mods_payload.extend_from_slice(&mod_b.to_ne_bytes());
+        let mut b = MsgBuilder::new();
+        b.u32(proto::DRM_FORMAT_ARGB8888).array(&mods_payload);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::DMABUF_FORMAT),
+        );
+
+        // Send a second DMABUF_FORMAT event with a duplicate modifier.
+        let mut b = MsgBuilder::new();
+        b.u32(proto::DRM_FORMAT_ARGB8888)
+            .array(&mod_a.to_ne_bytes());
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::DMABUF_FORMAT),
+        );
+
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::DONE),
+        );
+
+        let events = client.dispatch_pending().unwrap();
+        let constraints = events
+            .iter()
+            .find_map(|evt| match evt {
+                ShellEvent::CaptureConstraints { session_id: id, constraints }
+                    if *id == session_id =>
+                {
+                    Some(constraints)
+                }
+                _ => None,
+            })
+            .expect("expected CaptureConstraints event");
+
+        assert_eq!(constraints.width, 640);
+        assert_eq!(constraints.height, 360);
+        assert_eq!(constraints.dmabuf_device, Some(dev));
+        assert_eq!(
+            constraints.dmabuf_modifiers_for(proto::DRM_FORMAT_ARGB8888),
+            Some([mod_a, mod_b].as_slice())
+        );
+        assert_eq!(constraints.dmabuf_modifiers_for(proto::DRM_FORMAT_XRGB8888), None);
+    }
+
+    #[test]
+    fn client_ignores_malformed_dmabuf_device_length() {
+        let (mut client, mut server, session_id) = setup_capture_session_for_test();
+
+        let mut b = MsgBuilder::new();
+        b.u32(320).u32(200);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE),
+        );
+
+        let mut b = MsgBuilder::new();
+        b.array(&[1u8, 2, 3]);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::DMABUF_DEVICE),
+        );
+
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::DONE),
+        );
+
+        let events = client.dispatch_pending().unwrap();
+        let constraints = events
+            .iter()
+            .find_map(|evt| match evt {
+                ShellEvent::CaptureConstraints { session_id: id, constraints }
+                    if *id == session_id =>
+                {
+                    Some(constraints)
+                }
+                _ => None,
+            })
+            .expect("expected CaptureConstraints event");
+
+        assert_eq!(constraints.width, 320);
+        assert_eq!(constraints.height, 200);
+        assert_eq!(constraints.dmabuf_device, None);
     }
 }
