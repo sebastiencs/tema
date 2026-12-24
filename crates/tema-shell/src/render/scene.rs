@@ -1,10 +1,11 @@
 use std::{ffi::CStr, rc::Rc};
 
-use khronos_types::gl;
+use khronos_types::{egl, gl};
 
 use {
     super::{
         egl::{EglContext, EglContextHandle, EglError, EglRenderTarget},
+        gbm::GbmBo,
         text::{AtlasDirtyRect, ShapedText, TextEngine},
     },
     crate::config::Rgba,
@@ -241,6 +242,7 @@ pub enum GradientKind {
 pub struct GlesTexture {
     context: Rc<EglContextHandle>,
     texture: gl::GLuint,
+    image: Option<egl::EGLImageKHR>,
     width: u32,
     height: u32,
 }
@@ -263,6 +265,9 @@ impl Drop for GlesTexture {
                 gl::DeleteTextures(1, &texture);
             });
             self.texture = 0;
+        }
+        if let Some(image) = self.image.take() {
+            self.context.destroy_image(image);
         }
     }
 }
@@ -822,7 +827,24 @@ impl GlesRenderer {
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
         }
 
-        Ok(GlesTexture { context: self.egl.handle(), texture, width, height })
+        Ok(GlesTexture {
+            context: self.egl.handle(),
+            texture,
+            image: None,
+            width,
+            height,
+        })
+    }
+
+    pub fn import_dmabuf_texture(&self, bo: &GbmBo) -> Result<GlesTexture, RenderError> {
+        let (texture, image) = self.egl.import_dmabuf_texture(bo)?;
+        Ok(GlesTexture {
+            context: self.egl.handle(),
+            texture,
+            image: Some(image),
+            width: bo.width(),
+            height: bo.height(),
+        })
     }
 
     pub fn draw_texture(&mut self, rect: RectF, radius: f32, tex: &GlesTexture, tint: Rgba) {

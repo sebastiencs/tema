@@ -122,10 +122,11 @@ impl GbmAllocator {
         self.raw
     }
 
-    pub fn allocate_argb8888(
+    pub fn allocate_format(
         &self,
         width: u32,
         height: u32,
+        fourcc: u32,
         modifiers: &[u64],
     ) -> Result<GbmBo, GbmError> {
         if width == 0 || height == 0 {
@@ -138,40 +139,53 @@ impl GbmAllocator {
             .filter(|&m| m != DRM_FORMAT_MOD_INVALID)
             .collect();
 
-        let mut raw_bo = if !valid_modifiers.is_empty() {
+        let raw_bo = if !valid_modifiers.is_empty() {
             unsafe {
                 gbm_bo_create_with_modifiers2(
                     self.raw,
                     width,
                     height,
-                    DRM_FORMAT_ARGB8888,
+                    fourcc,
                     valid_modifiers.as_ptr(),
                     valid_modifiers.len() as libc::c_uint,
                     GBM_BO_USE_RENDERING,
                 )
             }
         } else {
-            std::ptr::null_mut()
+            unsafe { gbm_bo_create(self.raw, width, height, fourcc, GBM_BO_USE_RENDERING) }
         };
-
-        if raw_bo.is_null() {
-            raw_bo = unsafe {
-                gbm_bo_create(self.raw, width, height, DRM_FORMAT_ARGB8888, GBM_BO_USE_RENDERING)
-            };
-        }
 
         if raw_bo.is_null() {
             return Err(GbmError::BoCreate { width, height });
         }
 
         let modifier = unsafe { gbm_bo_get_modifier(raw_bo) };
-        Ok(GbmBo {
-            raw: raw_bo,
-            width,
-            height,
-            fourcc: DRM_FORMAT_ARGB8888,
-            modifier,
-        })
+        Ok(GbmBo { raw: raw_bo, width, height, fourcc, modifier })
+    }
+
+    pub fn allocate_argb8888(
+        &self,
+        width: u32,
+        height: u32,
+        modifiers: &[u64],
+    ) -> Result<GbmBo, GbmError> {
+        match self.allocate_format(width, height, DRM_FORMAT_ARGB8888, modifiers) {
+            Err(GbmError::BoCreate { .. })
+                if modifiers.iter().any(|&m| m != DRM_FORMAT_MOD_INVALID) =>
+            {
+                self.allocate_format(width, height, DRM_FORMAT_ARGB8888, &[])
+            }
+            other => other,
+        }
+    }
+
+    #[cfg(test)]
+    fn dummy_for_tests() -> Self {
+        let file = OpenOptions::new()
+            .read(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        Self { raw: std::ptr::null_mut(), _drm_fd: OwnedFd::from(file) }
     }
 }
 
@@ -385,7 +399,24 @@ impl DmabufSwapchain {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{parse_uevent_devname, DmabufSwapchain, GbmBo, SwapchainError};
+    use super::{
+        parse_uevent_devname, DmabufSwapchain, GbmAllocator, GbmBo, GbmError, SwapchainError,
+        DRM_FORMAT_ARGB8888,
+    };
+
+    #[test]
+    fn allocate_format_rejects_zero_dimensions() {
+        let allocator = GbmAllocator::dummy_for_tests();
+        for (w, h) in [(0, 64), (64, 0), (0, 0)] {
+            let err = allocator
+                .allocate_format(w, h, DRM_FORMAT_ARGB8888, &[])
+                .unwrap_err();
+            assert!(
+                matches!(err, GbmError::InvalidDimensions { width, height } if width == w && height == h),
+                "unexpected error for {w}x{h}: {err:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_uevent_devname_extracts_render_node_path() {

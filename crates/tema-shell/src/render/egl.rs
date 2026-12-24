@@ -133,6 +133,14 @@ impl EglContextHandle {
         self.alive.get()
     }
 
+    pub(crate) fn destroy_image(&self, image: egl::EGLImageKHR) {
+        if !image.is_null() && self.is_alive() {
+            unsafe {
+                let _ = egl::DestroyImageKHR(self.display, image);
+            }
+        }
+    }
+
     pub(crate) fn make_current(&self) -> Result<(), EglError> {
         if !self.alive.get() || self.display == egl::NO_DISPLAY || self.context == egl::NO_CONTEXT {
             return Err(EglError::ContextNotAlive);
@@ -348,9 +356,7 @@ impl EglContext {
         self.handle.make_current()
     }
 
-    pub fn import_render_target(&self, bo: &GbmBo) -> Result<EglRenderTarget, EglError> {
-        self.make_current()?;
-
+    fn create_dmabuf_image(&self, bo: &GbmBo) -> Result<egl::EGLImageKHR, EglError> {
         let width_i32 = i32::try_from(bo.width())
             .map_err(|_| EglError::InvalidDimensions { width: bo.width(), height: bo.height() })?;
         let height_i32 = i32::try_from(bo.height())
@@ -449,6 +455,46 @@ impl EglContext {
         if image == egl::NO_IMAGE_KHR {
             return Err(EglError::EglCall { op: "eglCreateImageKHR", error: last_egl_error() });
         }
+
+        Ok(image)
+    }
+
+    pub(crate) fn import_dmabuf_texture(
+        &self,
+        bo: &GbmBo,
+    ) -> Result<(gl::GLuint, egl::EGLImageKHR), EglError> {
+        self.make_current()?;
+        let image = self.create_dmabuf_image(bo)?;
+
+        let mut texture: gl::GLuint = 0;
+        let tex_err = unsafe {
+            gl::GenTextures(1, &mut texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, texture);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_S as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
+            drain_gl_errors();
+            gl::EGLImageTargetTexture2DOES(gl::TEXTURE_2D as _, image);
+            let err = gl::GetError();
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            err
+        };
+
+        if tex_err != gl::NO_ERROR as gl::GLenum {
+            unsafe {
+                gl::DeleteTextures(1, &texture);
+            }
+            self.handle.destroy_image(image);
+            return Err(EglError::GlCall { op: "glEGLImageTargetTexture2DOES", code: tex_err });
+        }
+
+        Ok((texture, image))
+    }
+
+    pub fn import_render_target(&self, bo: &GbmBo) -> Result<EglRenderTarget, EglError> {
+        self.make_current()?;
+        let image = self.create_dmabuf_image(bo)?;
 
         let mut rbo: gl::GLuint = 0;
         let rbo_err = unsafe {
@@ -552,11 +598,7 @@ impl Drop for EglRenderTarget {
             self.rbo = 0;
         }
         if !self.image.is_null() {
-            if self.context.is_alive() {
-                unsafe {
-                    let _ = egl::DestroyImageKHR(self.context.display, self.image);
-                }
-            }
+            self.context.destroy_image(self.image);
             self.image = std::ptr::null_mut();
         }
     }
