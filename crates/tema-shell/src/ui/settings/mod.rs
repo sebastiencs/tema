@@ -27,6 +27,7 @@ use crate::{
 mod chrome;
 mod pages;
 mod widgets;
+mod wifi;
 use widgets::{rounded_style, uniform_padding};
 
 const SIDEBAR_WIDTH_LOGICAL: f32 = 210.0;
@@ -44,6 +45,9 @@ const HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS: HitId = HitId(7);
 const HIT_SLIDER_SWITCHER_CARD_WIDTH: HitId = HitId(8);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
+const HIT_MODAL_BACKDROP: HitId = HitId(90);
+const HIT_MODAL_CARD: HitId = HitId(91);
+const FIRST_MODAL_HIT_ID: u64 = 5000;
 
 const BAR_HEIGHT_MIN: u32 = 24;
 const BAR_HEIGHT_MAX: u32 = 96;
@@ -217,6 +221,8 @@ pub struct SettingsView {
     content_hits: HashMap<HitId, SettingsAction>,
     slider_rects: Vec<(SettingsSlider, RectF)>,
     modal: Option<SettingsModal>,
+    modal_layout: LayoutOutput,
+    modal_hits: HashMap<HitId, SettingsAction>,
 }
 
 impl Default for SettingsView {
@@ -241,6 +247,8 @@ impl SettingsView {
             content_hits: HashMap::new(),
             slider_rects: Vec::new(),
             modal: None,
+            modal_layout: LayoutOutput::default(),
+            modal_hits: HashMap::new(),
         }
     }
 
@@ -339,6 +347,9 @@ impl SettingsView {
 
     /// Scrolls the content pane by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
     pub fn scroll_by(&mut self, delta_phys_px: f32) -> bool {
+        if self.modal.is_some() {
+            return false;
+        }
         if !delta_phys_px.is_finite() {
             return false;
         }
@@ -372,6 +383,10 @@ impl SettingsView {
 
     /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<SettingsAction> {
+        if self.modal.is_some() {
+            let id = self.modal_layout.hit_test(phys_x, phys_y)?;
+            return self.modal_hits.get(&id).cloned();
+        }
         if rect_contains(self.content_rect, phys_x, phys_y) {
             let id = self.content_layout.hit_test(phys_x, phys_y)?;
             if let Some(slider) = SettingsSlider::from_hit_id(id) {
@@ -386,6 +401,9 @@ impl SettingsView {
     /// Identify which slider track contains `(phys_x, phys_y)` inside the visible content pane
     /// and compute its corresponding value action.
     pub fn slider_at(&self, phys_x: f32, phys_y: f32) -> Option<(SettingsSlider, SettingsAction)> {
+        if self.modal.is_some() {
+            return None;
+        }
         if !rect_contains(self.content_rect, phys_x, phys_y) {
             return None;
         }
@@ -430,6 +448,8 @@ impl SettingsView {
         self.chrome_hits.clear();
         self.content_hits.clear();
         self.slider_rects.clear();
+        self.modal_hits.clear();
+        self.modal_layout = LayoutOutput::default();
 
         let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
         let w = (phys_w as f32).max(1.0);
@@ -512,6 +532,27 @@ impl SettingsView {
             }
         }
         self.content_layout = content_layout;
+
+        if let Some(modal) = &self.modal {
+            let modal_root = match modal {
+                SettingsModal::WifiPassword { ssid, input, show_password, error } => {
+                    widgets::build_wifi_password_modal(
+                        &config.theme,
+                        ssid,
+                        input,
+                        *show_password,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    )
+                }
+            };
+            self.modal_layout = compute_layout(&modal_root, w, h, text);
+        }
     }
 
     /// Recompute layout and paint chrome, clipped scrollable content, and scrollbar thumb.
@@ -555,9 +596,20 @@ impl SettingsView {
                 ),
             );
         }
+
+        if self.modal.is_some() {
+            self.modal_layout.paint(renderer, text);
+        }
     }
 
     fn hover_target_at(&self, phys_x: f32, phys_y: f32) -> Option<HoverTarget> {
+        if self.modal.is_some() {
+            let id = self.modal_layout.hit_test(phys_x, phys_y)?;
+            if id == HIT_MODAL_BACKDROP || id == HIT_MODAL_CARD {
+                return None;
+            }
+            return self.modal_hits.get(&id).cloned().map(HoverTarget::Action);
+        }
         if rect_contains(self.content_rect, phys_x, phys_y) {
             let id = self.content_layout.hit_test(phys_x, phys_y)?;
             if let Some(slider) = SettingsSlider::from_hit_id(id) {
@@ -664,6 +716,8 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::network::WifiAccessPoint;
 
     fn hit_center(view: &SettingsView, target: &SettingsAction) -> Option<(f32, f32)> {
         let hit_id = view
@@ -1098,5 +1152,154 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn wifi_page_emits_toggle_scan_connect_disconnect_and_forget_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState {
+            available: true,
+            enabled: true,
+            device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
+            active_ssid: Some("HomeNet".to_string()),
+            saved_ssids: vec!["Cafe".to_string(), "HomeNet".to_string()],
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "HomeNet".to_string(),
+                    strength: 92,
+                    secured: true,
+                    active: true,
+                    saved: true,
+                },
+                WifiAccessPoint {
+                    ssid: "Cafe".to_string(),
+                    strength: 75,
+                    secured: true,
+                    active: false,
+                    saved: true,
+                },
+                WifiAccessPoint {
+                    ssid: "CorpNet".to_string(),
+                    strength: 55,
+                    secured: true,
+                    active: false,
+                    saved: false,
+                },
+            ],
+            last_error: Some("Previous auth warning".to_string()),
+        };
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+
+        for target in [
+            SettingsAction::ToggleWifi(false),
+            SettingsAction::ScanWifi,
+            SettingsAction::DisconnectWifi,
+            SettingsAction::ForgetWifi("HomeNet".to_string()),
+            SettingsAction::ConnectWifi { ssid: "Cafe".to_string(), secured: true, saved: true },
+            SettingsAction::ForgetWifi("Cafe".to_string()),
+            SettingsAction::ConnectWifi {
+                ssid: "CorpNet".to_string(),
+                secured: true,
+                saved: false,
+            },
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn wifi_password_modal_blocks_background_hits_and_emits_modal_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bar);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
+        let status = SettingsStatus::default();
+
+        // Lay out at small height first so Bar page has active sliders and positive max_scroll.
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
+        assert!(view.max_scroll > 0.0);
+        let (sidebar_cx, sidebar_cy) =
+            hit_center(&view, &SettingsAction::SelectPage(SettingsPage::Wifi))
+                .expect("missing sidebar Wifi hit rect");
+        let slider_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::BarHeight).then_some(*r))
+            .expect("missing BarHeight slider rect");
+        let slider_cx = slider_rect.x + slider_rect.width * 0.5;
+        let slider_cy = slider_rect.y + slider_rect.height * 0.5;
+
+        // Open modal and verify UTF-8 typing + masked/shown cursor state.
+        view.open_wifi_password_modal("CorpNet".to_string());
+        let no_mods = KeyModifiers::default();
+        view.handle_key(0x00e9, "é", no_mods);
+        view.handle_key(0x1f680, "🚀", no_mods);
+        view.handle_key(0xff51, "", no_mods); // Left arrow
+        view.set_modal_error(Some("Incorrect passphrase".to_string()));
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+
+        // Background sidebar hits, sliders, and scrolling are completely blocked.
+        assert_eq!(view.slider_at(slider_cx, slider_cy), None);
+        assert!(!view.scroll_by(24.0));
+        // Even at the sidebar position, hit_test hits the modal backdrop (CancelModal), not SelectPage.
+        assert_eq!(view.hit_test(sidebar_cx, sidebar_cy), Some(SettingsAction::CancelModal));
+
+        // Clicking inside the dialog card outside buttons swallows the click (returns None).
+        let card_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_MODAL_CARD)
+            .expect("missing HIT_MODAL_CARD")
+            .rect;
+        assert_eq!(view.hit_test(card_rect.x + 10.0, card_rect.y + 10.0), None);
+
+        // Hovering the dimmed backdrop or card interior does NOT highlight Cancel or any control.
+        assert!(!view.set_hovered(10.0, 10.0));
+        assert!(view.hovered.is_none());
+        assert!(!view.set_hovered(card_rect.x + 10.0, card_rect.y + 10.0));
+        assert!(view.hovered.is_none());
+
+        // Clicking Cancel, Show, Connect, and dimmed backdrop emits expected modal actions.
+        fn modal_btn_center(view: &SettingsView, action: &SettingsAction) -> (f32, f32) {
+            let hit_id = view
+                .modal_hits
+                .iter()
+                .find_map(|(id, act)| (*id != HIT_MODAL_BACKDROP && act == action).then_some(*id))
+                .unwrap_or_else(|| panic!("missing modal button hit for {action:?}"));
+            let hr = view
+                .modal_layout
+                .hit_rects
+                .iter()
+                .find(|hr| hr.id == hit_id)
+                .expect("missing modal hit rect");
+            (hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5)
+        }
+
+        for action in [
+            SettingsAction::CancelModal,
+            SettingsAction::ToggleShowPassword,
+            SettingsAction::SubmitWifiPassword,
+        ] {
+            let (cx, cy) = modal_btn_center(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action.clone()));
+            assert!(view.set_hovered(cx, cy), "expected hover for modal button {action:?}");
+            assert!(view.clear_hover());
+        }
+
+        // Dimmed backdrop outside card emits CancelModal.
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
     }
 }

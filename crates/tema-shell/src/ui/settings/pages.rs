@@ -32,7 +32,7 @@ pub(super) fn build_page_content(
     page: SettingsPage,
     config: &ShellConfig,
     compositor: &CompositorUiData,
-    _wifi: &WifiState,
+    wifi: &WifiState,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -42,7 +42,9 @@ pub(super) fn build_page_content(
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
     match page {
-        SettingsPage::Wifi => Vec::new(),
+        SettingsPage::Wifi => {
+            super::wifi::build_wifi_page(theme, wifi, hovered, s, border_w, &mut next_hit_id, hits)
+        }
         SettingsPage::Appearance => {
             let presets = [
                 (ThemePreset::ClearNavy, "Clear Navy"),

@@ -8,10 +8,16 @@ use taffy::{
 use crate::{
     config::{Rgba, ThemeConfig, ThemePreset},
     render::RoundedRectStyle,
-    ui::layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
+    ui::{
+        layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
+        text_input::TextInput,
+    },
 };
 
-use super::{HoverTarget, SettingsAction, SettingsSlider};
+use super::{
+    HoverTarget, SettingsAction, SettingsSlider, FIRST_MODAL_HIT_ID, HIT_MODAL_BACKDROP,
+    HIT_MODAL_CARD,
+};
 
 pub(super) fn alloc_hit(
     next_id: &mut u64,
@@ -658,4 +664,201 @@ pub(super) fn slider_card(
     let block =
         slider_block(theme, title, subtitle, value_label, slider, ratio, hovered, s, border_w);
     setting_card(theme, vec![block], s, border_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_wifi_password_modal(
+    theme: &ThemeConfig,
+    ssid: &str,
+    input: &TextInput,
+    show_password: bool,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_hit_id = FIRST_MODAL_HIT_ID;
+
+    let display_text = if show_password {
+        let (before, after) = input.split_at_cursor();
+        format!("{before}|{after}")
+    } else {
+        let total = input.text().chars().count();
+        let cur = input.cursor().min(total);
+        format!("{}|{}", "•".repeat(cur), "•".repeat(total - cur))
+    };
+
+    let input_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            theme.highlight,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            display_text,
+            theme,
+            12.5 * s,
+            false,
+            theme.text,
+        )]),
+    };
+
+    let toggle_btn = pill_button(
+        theme,
+        if show_password { "Hide" } else { "Show" },
+        show_password,
+        Some(SettingsAction::ToggleShowPassword),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+
+    let input_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![input_box, toggle_btn]),
+    };
+
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let connect_btn = pill_button(
+        theme,
+        "Connect",
+        true,
+        Some(SettingsAction::SubmitWifiPassword),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![cancel_btn, connect_btn]),
+    };
+
+    let mut card_children = vec![
+        setting_header(
+            theme,
+            &format!("Connect to \"{ssid}\""),
+            Some("Enter the Wi-Fi passphrase"),
+            s,
+        ),
+        input_row,
+    ];
+    if let Some(err) = error {
+        card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
+    }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(420.0 * s),
+                height: Dimension::auto(),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
 }

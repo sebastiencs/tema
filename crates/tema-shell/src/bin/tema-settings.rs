@@ -20,6 +20,7 @@ use tema_shell::{
     config::{self, ConfigWatcher, ShellConfig},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
+    network::{NetworkCommand, WifiState},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
@@ -29,7 +30,10 @@ use tema_shell::{
         edit_unified_shell_config_file, read_compositor_settings, CompositorSettings,
         CompositorSettingsPatch, OutputScaleSetting, ShellSettingsPatch,
     },
-    ui::{CompositorUiData, SettingsAction, SettingsSlider, SettingsStatus, SettingsView},
+    ui::{
+        CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
+        SettingsStatus, SettingsView,
+    },
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
@@ -411,7 +415,15 @@ fn apply_shell_action(
         | SettingsAction::SetNightLightEnabled(_)
         | SettingsAction::SetNightLightTemperature(_)
         | SettingsAction::SetNightLightBrightness(_)
-        | SettingsAction::SetTouchpadNaturalScroll(_) => return false,
+        | SettingsAction::SetTouchpadNaturalScroll(_)
+        | SettingsAction::ToggleWifi(_)
+        | SettingsAction::ScanWifi
+        | SettingsAction::ConnectWifi { .. }
+        | SettingsAction::DisconnectWifi
+        | SettingsAction::ForgetWifi(_)
+        | SettingsAction::SubmitWifiPassword
+        | SettingsAction::CancelModal
+        | SettingsAction::ToggleShowPassword => return false,
     };
 
     let edit_res = if unified {
@@ -534,7 +546,15 @@ fn apply_compositor_action(
         | SettingsAction::SetLauncherTerminal(_)
         | SettingsAction::SetSwitcherStyle(_)
         | SettingsAction::SetSwitcherAnimation(_)
-        | SettingsAction::SetSwitcherCardWidth(_) => return false,
+        | SettingsAction::SetSwitcherCardWidth(_)
+        | SettingsAction::ToggleWifi(_)
+        | SettingsAction::ScanWifi
+        | SettingsAction::ConnectWifi { .. }
+        | SettingsAction::DisconnectWifi
+        | SettingsAction::ForgetWifi(_)
+        | SettingsAction::SubmitWifiPassword
+        | SettingsAction::CancelModal
+        | SettingsAction::ToggleShowPassword => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -617,6 +637,50 @@ fn apply_setting_action(
     }
 }
 
+fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut WindowState) {
+    match action {
+        SettingsAction::ToggleWifi(enabled) => {
+            dbus.send_network(NetworkCommand::SetWifiEnabled(enabled));
+        }
+        SettingsAction::ScanWifi => {
+            dbus.send_network(NetworkCommand::Scan);
+        }
+        SettingsAction::ConnectWifi { ssid, secured, saved } => {
+            if saved || !secured {
+                dbus.send_network(NetworkCommand::ConnectSsid(ssid));
+            } else {
+                window.dragging_slider = None;
+                window.view.open_wifi_password_modal(ssid);
+            }
+        }
+        SettingsAction::DisconnectWifi => {
+            dbus.send_network(NetworkCommand::Disconnect);
+        }
+        SettingsAction::ForgetWifi(ssid) => {
+            dbus.send_network(NetworkCommand::ForgetSsid(ssid));
+        }
+        SettingsAction::SubmitWifiPassword => {
+            if let Some((ssid, password)) = window.view.wifi_password_credentials() {
+                if password.is_empty() {
+                    window
+                        .view
+                        .set_modal_error(Some("Passphrase cannot be empty".into()));
+                } else {
+                    dbus.send_network(NetworkCommand::ConnectWithPassword { ssid, password });
+                    window.view.close_modal();
+                }
+            }
+        }
+        SettingsAction::CancelModal => {
+            window.view.close_modal();
+        }
+        SettingsAction::ToggleShowPassword => {
+            window.view.toggle_modal_show_password();
+        }
+        _ => {}
+    }
+}
+
 fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
     let connected = tema_ipc.is_connected();
     compositor.ipc_connected = connected;
@@ -638,6 +702,7 @@ fn present_window(
     window: &mut WindowState,
     config: &ShellConfig,
     compositor: &CompositorUiData,
+    wifi: &WifiState,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -671,6 +736,7 @@ fn present_window(
             &mut gpu.text,
             config,
             compositor,
+            wifi,
             &window.status,
             phys_w,
             phys_h,
@@ -941,10 +1007,19 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 ShellEvent::XdgToplevelClosed { surface_id } if surface_id == ids.surface_id => {
                     break 'main_loop Ok(());
                 }
-                ShellEvent::Key { keysym, pressed: true, .. }
-                    if keysym == xkbcommon::xkb::keysyms::KEY_Escape =>
-                {
-                    break 'main_loop Ok(());
+                ShellEvent::Key { keysym, utf8, pressed: true, modifiers } => {
+                    match window.view.handle_key(keysym, &utf8, modifiers) {
+                        SettingsKeyOutcome::Redraw => window.dirty = true,
+                        SettingsKeyOutcome::Action(action) => {
+                            handle_wifi_action(action, &dbus, &mut window);
+                            window.dirty = true;
+                        }
+                        SettingsKeyOutcome::Unhandled => {
+                            if keysym == xkbcommon::xkb::keysyms::KEY_Escape {
+                                break 'main_loop Ok(());
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerEnter { surface_id, serial, x, y }
                     if surface_id == ids.surface_id =>
@@ -1007,6 +1082,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                             match action {
                                 SettingsAction::SelectPage(page) => {
                                     window.view.set_active_page(page);
+                                    if page == SettingsPage::Wifi {
+                                        dbus.send_network(NetworkCommand::Refresh);
+                                    }
                                     window.dirty = true;
                                 }
                                 SettingsAction::CloseWindow => break 'main_loop Ok(()),
@@ -1014,6 +1092,17 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     if let Some(serial) = client.last_pointer_button_serial() {
                                         client.start_xdg_move(ids.toplevel_id, serial);
                                     }
+                                }
+                                act @ (SettingsAction::ToggleWifi(_)
+                                | SettingsAction::ScanWifi
+                                | SettingsAction::ConnectWifi { .. }
+                                | SettingsAction::DisconnectWifi
+                                | SettingsAction::ForgetWifi(_)
+                                | SettingsAction::SubmitWifiPassword
+                                | SettingsAction::CancelModal
+                                | SettingsAction::ToggleShowPassword) => {
+                                    handle_wifi_action(act, &dbus, &mut window);
+                                    window.dirty = true;
                                 }
                                 other => {
                                     window.dirty |= apply_setting_action(
@@ -1071,6 +1160,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &mut window,
                 &config,
                 &compositor_ui,
+                &dbus_snap.wifi,
             ) {
                 break 'main_loop Err(err);
             }
