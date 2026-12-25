@@ -236,7 +236,7 @@ pub(super) fn build_frame_plan_with_core(
     let sole_fullscreen = current_effects.is_empty()
         && items.len() == 1
         && items[0].state.bounds == output_bounds
-        && !super::scene_item_requires_compositor_compositing(&items[0])
+        && !super::scene_item_requires_non_color_compositing(&items[0])
         && items[0].scanout_candidate;
     // A flip still in flight does not change who the candidate is. Clearing it
     // here would send feedback again on every frame.
@@ -246,10 +246,17 @@ pub(super) fn build_frame_plan_with_core(
         let bounds = items[0].state.bounds;
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
+        let color = items[0].color.as_deref().copied();
         items[0]
             .scanout_buffer
             .take()
-            .map(|buffer| super::PendingDirectScanout { bounds, sync, buffer, release_token })
+            .map(|buffer| super::PendingDirectScanout {
+                bounds,
+                sync,
+                buffer,
+                release_token,
+                color,
+            })
     } else {
         None
     };

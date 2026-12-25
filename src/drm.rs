@@ -731,6 +731,8 @@ pub struct DrmOutput {
     pending_modeset: Option<PendingModeset>,
     /// Unset until a real commit succeeds. Startup only TEST_ONLY-commits geometry.
     committed_primary_geometry: Option<PrimaryPlaneGeometry>,
+    /// Whether the currently committed primary plane uses a non-bypass `COLOR_PIPELINE`.
+    committed_primary_color_pipeline: bool,
     /// `None` until a commit records it. `Some(Hidden)` is a committed cursor plane.
     committed_cursor: Option<RecordedCursor>,
     committed_vrr_enabled: Option<bool>,
@@ -1257,6 +1259,7 @@ struct PendingDirectScanout {
     sync: crate::sync::SurfaceSyncState,
     buffer: Rc<crate::buffer_content::BufferContent>,
     release_token: Option<BufferReleaseToken>,
+    color: Option<ColorTransform>,
 }
 
 #[derive(Debug)]
@@ -1265,6 +1268,7 @@ struct DirectScanoutCandidate {
     sync: crate::sync::SurfaceSyncState,
     framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
+    color_pipeline: Option<color_pipeline::PlannedColorPipeline>,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -1643,6 +1647,7 @@ impl Plane {
             hotspot_y: self.hotspot_y,
             color_encoding: self.yuv.color_encoding,
             color_range: self.yuv.color_range,
+            color_pipeline: self.color_pipelines.prop,
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -2755,6 +2760,7 @@ pub struct Plane {
     pub size_hints: Vec<(u32, u32)>,
     pub(super) yuv: YuvPlaneProps,
     pub(super) zpos: Option<u64>,
+    color_pipelines: color_pipeline::PlaneColorPipelines,
 }
 
 impl Plane {
@@ -3206,6 +3212,9 @@ fn append_modeset_request(
         changes.set(plane.handle, property, -1i64);
     }
     if let Some(property) = plane.fb_damage_clips {
+        changes.set(plane.handle, property, 0u64);
+    }
+    if let Some(property) = plane.color_pipelines.prop {
         changes.set(plane.handle, property, 0u64);
     }
     for extra in &in_use.planes {
@@ -4083,6 +4092,15 @@ impl Drm {
                 log::warn!("Failed to enable DRM client capability CursorPlaneHotspot: {:?}", error)
             }
         }
+        match drm
+            .kms()
+            .set_client_cap(ClientCap::PlaneColorPipeline, true)
+        {
+            Ok(()) => log::info!("Enabled DRM client capability: PlaneColorPipeline"),
+            Err(error) => {
+                log::debug!("DRM client capability PlaneColorPipeline unsupported: {:?}", error)
+            }
+        }
 
         let driver: Driver = drm
             .kms()
@@ -4583,6 +4601,7 @@ impl Drm {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_primary_color_pipeline = false;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
@@ -4612,6 +4631,7 @@ impl Drm {
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
+            output.committed_primary_color_pipeline = false;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
@@ -5272,6 +5292,7 @@ impl Drm {
             output.crtc_powered = true;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_primary_color_pipeline = false;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.scanout_backoff.clear();
@@ -6479,6 +6500,7 @@ impl Drm {
                 crtc: mode_blob_id.map(|mode_blob_id| PendingCrtc { mode_blob_id }),
             }),
             committed_primary_geometry: None,
+            committed_primary_color_pipeline: false,
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
@@ -7178,6 +7200,7 @@ impl Drm {
             }
         };
         let zpos = props.get("zpos").map(|(value, _)| *value);
+        let color_pipelines = color_pipeline::probe_plane_color_pipelines(drm, &props);
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -7214,6 +7237,7 @@ impl Drm {
             size_hints,
             yuv,
             zpos,
+            color_pipelines,
         };
 
         Some((handle, plane))
@@ -9760,7 +9784,29 @@ impl DrmOutputModel {
                 .scanout_backoff
                 .advance_frame();
             if let Some(pending) = direct_scanout {
-                if let Some(dmabuf) = pending.buffer.dmabuf() {
+                let color_pipeline = match pending.color {
+                    Some(ref transform) => {
+                        let matched = drm
+                            .output(drm_crtc_id)
+                            .unwrap()
+                            .in_use
+                            .primary_plane()
+                            .0
+                            .color_pipelines
+                            .match_transform(transform);
+                        if matched.is_none() {
+                            log::debug!(
+                                "skipping direct scanout on {:?}: no matching primary plane color pipeline",
+                                self.output_id
+                            );
+                        }
+                        matched.map(Some)
+                    }
+                    None => Some(None),
+                };
+                if let (Some(color_pipeline), Some(dmabuf)) =
+                    (color_pipeline, pending.buffer.dmabuf())
+                {
                     let dmabuf_id = dmabuf.id;
                     if drm
                         .output(drm_crtc_id)
@@ -9793,6 +9839,7 @@ impl DrmOutputModel {
                                     sync: pending.sync,
                                     framebuffer,
                                     release_token: pending.release_token,
+                                    color_pipeline,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
@@ -9808,6 +9855,7 @@ impl DrmOutputModel {
                                     scanout_geometry,
                                     cursor_plane.as_ref(),
                                     false,
+                                    candidate.color_pipeline.is_some(),
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -10151,6 +10199,7 @@ impl DrmOutputModel {
                     render_geometry,
                     cursor_plane.as_ref(),
                     !overlays.is_empty(),
+                    false,
                     Instant::now(),
                 );
                 let release_tokens = items
@@ -10284,6 +10333,7 @@ impl DrmOutputModel {
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
+                                false,
                                 false,
                                 Instant::now(),
                             );
@@ -11942,11 +11992,14 @@ pub(crate) fn render_virtual_output_capture(
     );
 }
 
-fn scene_item_requires_compositor_compositing(item: &SceneItem) -> bool {
-    item.color.is_some()
-        || item.alpha < u8::MAX
+fn scene_item_requires_non_color_compositing(item: &SceneItem) -> bool {
+    item.alpha < u8::MAX
         || item.alpha_multiplier < u32::MAX
         || !matches!(item.mask, SceneItemMask::None)
+}
+
+fn scene_item_requires_compositor_compositing(item: &SceneItem) -> bool {
+    item.color.is_some() || scene_item_requires_non_color_compositing(item)
 }
 
 fn surface_allows_direct_scanout(
@@ -12526,6 +12579,12 @@ fn push_scene_items_from_snapshots(
     let primary_allows_in_fence_fd = output.is_some_and(|output| {
         output.in_use.primary_plane().0.in_fence_fd.is_some() && output.allow_in_fence_fd
     });
+    let has_overlay_color_pipelines = output.is_some_and(|output| {
+        output
+            .in_use
+            .overlay_planes()
+            .any(|plane| !plane.color_pipelines.pipelines.is_empty())
+    });
     push_scene_items_from_snapshots_with(
         items,
         objects,
@@ -12550,6 +12609,18 @@ fn push_scene_items_from_snapshots(
                 primary_plane_supports_dmabuf(output.in_use.primary_plane().0, dmabuf)
             })
         },
+        |transform| {
+            output.is_some_and(|output| {
+                output
+                    .in_use
+                    .primary_plane()
+                    .0
+                    .color_pipelines
+                    .match_transform(transform)
+                    .is_some()
+            })
+        },
+        has_overlay_color_pipelines,
     );
 }
 
@@ -12623,6 +12694,8 @@ fn push_scene_items_from_snapshots_with(
         Option<&WlSurface>,
     ) -> Option<Rc<dyn Texture>>,
     mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
+    mut supports_primary_color_transform: impl FnMut(&ColorTransform) -> bool,
+    has_overlay_color_pipelines: bool,
 ) {
     let occluded = occluded_snapshot_indices(&snapshots, output_bounds, content_mapping);
     for (idx, surface_state) in snapshots.into_iter().enumerate() {
@@ -12704,10 +12777,14 @@ fn push_scene_items_from_snapshots_with(
             night_light,
         );
         let color = color_result.transform().map(Rc::new);
-        // A non-identity or singular transform has to run in the texture shader (or stay off
-        // scanout). KMS has no color pipeline.
-        // YUV needs COLOR_ENCODING and COLOR_RANGE on the plane. Keep it in the shader.
-        let scanout_candidate = color_result.is_identity()
+        // A singular transform has to stay off scanout; a non-identity transform requires
+        // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
+        // YUV needs COLOR_ENCODING and COLOR_RANGE on the primary plane; keep it in the shader.
+        let scanout_candidate = (color_result.is_identity()
+            || color_result
+                .transform()
+                .as_ref()
+                .is_some_and(&mut supports_primary_color_transform))
             && surface_state
                 .representation
                 .allows_direct_scanout(buffer.format().has_alpha)
@@ -12728,7 +12805,8 @@ fn push_scene_items_from_snapshots_with(
         } else {
             None
         };
-        let overlay_buffer = if color_result.is_identity()
+        let overlay_buffer = if (color_result.is_identity()
+            || (color_result.transform().is_some() && has_overlay_color_pipelines))
             && allow_direct_scanout
             && !buffer.format().has_alpha
             && surface_state
@@ -16457,6 +16535,8 @@ mod window_animation_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         items[0].scanout_buffer = Some(scanout_buffer);
@@ -19030,6 +19110,8 @@ mod render_recipe_tests {
                 Some(crate::render::inert_texture())
             },
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(import_calls, 1);
         assert_eq!(items.len(), 1);
@@ -19976,6 +20058,7 @@ mod presentation_timing_tests {
             ctm_dirty: false,
             hdr_dirty: false,
             content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -20942,10 +21025,12 @@ mod presentation_timing_tests {
         let mut item = make_surface_scene_item(30, RectI::new(0, 0, 100, 100).unwrap(), Vec::new());
         item.alpha = 200;
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.alpha = u8::MAX;
         item.alpha_multiplier = 1;
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.alpha_multiplier = u32::MAX;
         item.mask = SceneItemMask::RoundedClip {
@@ -20956,6 +21041,7 @@ mod presentation_timing_tests {
             ),
         };
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.mask = SceneItemMask::None;
         item.alpha = u8::MAX;
@@ -20970,8 +21056,117 @@ mod presentation_timing_tests {
         .transform()
         .map(std::rc::Rc::new);
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(!super::scene_item_requires_non_color_compositing(&item));
         item.color = None;
         assert!(!scene_item_requires_compositor_compositing(&item));
+        assert!(!super::scene_item_requires_non_color_compositing(&item));
+    }
+
+    #[test]
+    fn push_scene_items_color_transform_offload_and_gpu_fallback() {
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            ObjectId::from(100usize),
+        );
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 100,
+            height: 100,
+            format: super::XRGB8888,
+            modifier: Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 400, fd }]),
+            sampling_device: None,
+        };
+        let attached = crate::buffer_content::AttachedBuffer {
+            object: buf_resolved,
+            content: crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false),
+        };
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.windows_scrgb();
+        let surface_snapshot = crate::wayland_objects::wl_surface::SurfaceRenderState {
+            surface: Some(surface_key),
+            content_revision: 1,
+            buffer: attached,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            tex_transform: transform::Mat3::identity(),
+            damage: DamageRegion::from_rect(output_bounds),
+            opaque_region: DamageRegion::from_rect(output_bounds),
+            sync: crate::sync::SurfaceSyncState::default(),
+            presentation_feedbacks: Vec::new(),
+            inherit_root_clip: false,
+            alpha_multiplier: u32::MAX,
+            color_description: state.color_manager.srgb_gamma22(),
+            render_intent: crate::color::RenderIntent::Perceptual,
+            representation: crate::color::ColorRepresentation::default(),
+            release_token: None,
+        };
+
+        // 1. No hardware color pipelines -> scanout/overlay disabled, GPU shader color transform kept.
+        let mut fallback_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut fallback_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot.clone()],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| true,
+            |_| false,
+            false,
+        );
+        assert_eq!(fallback_items.len(), 1);
+        assert!(fallback_items[0].color.is_some());
+        assert!(!fallback_items[0].scanout_candidate);
+        assert!(fallback_items[0].scanout_buffer.is_none());
+        assert!(fallback_items[0].overlay_buffer.is_none());
+
+        // 2. Matching primary and overlay color pipelines -> scanout and overlay eligible.
+        let mut offload_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut offload_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| true,
+            |_| true,
+            true,
+        );
+        assert_eq!(offload_items.len(), 1);
+        assert!(offload_items[0].color.is_some());
+        assert!(offload_items[0].scanout_candidate);
+        assert!(offload_items[0].scanout_buffer.is_some());
+        assert!(offload_items[0].overlay_buffer.is_some());
     }
 
     #[test]
@@ -21092,6 +21287,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -21122,6 +21319,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| None,
             |_| false,
+            |_| false,
+            false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -21154,6 +21353,8 @@ mod presentation_timing_tests {
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].damage.rects(), &[RectI::new(10, 20, 30, 40).unwrap()]);
@@ -21187,6 +21388,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content_revision, surface_rev);
@@ -21264,6 +21467,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert!(items[0].state_has_alpha);
@@ -22017,6 +22222,7 @@ mod crtc_assignment_tests {
             size_hints: Vec::new(),
             yuv: super::YuvPlaneProps::default(),
             zpos: None,
+            color_pipelines: Default::default(),
         };
         (handle, plane)
     }
@@ -22717,6 +22923,7 @@ mod crtc_assignment_tests {
         };
         plane.in_fence_fd = Some(prop(922));
         plane.fb_damage_clips = Some(prop(923));
+        plane.color_pipelines.prop = Some(prop(924));
 
         let props = plane.commit_props();
         assert_eq!(props.handle, plane.handle);
@@ -22724,6 +22931,28 @@ mod crtc_assignment_tests {
         assert_eq!(props.crtc_id, plane.crtc_id);
         assert_eq!(props.in_fence_fd, Some(prop(922)));
         assert_eq!(props.fb_damage_clips, Some(prop(923)));
+        assert_eq!(props.color_pipeline, Some(prop(924)));
+
+        let (_, crtc) = test_crtc(40, 0, true, 140);
+        let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
+        };
+        let mut req = AtomicReq::new();
+        super::append_modeset_request(
+            &mut req,
+            &in_use,
+            1,
+            FbId::new(50).unwrap(),
+            (1920, 1080),
+            None,
+        );
+        assert_eq!(req_prop_value(&req, 140, 924), Some(0));
         assert_eq!(
             props.geometry_props,
             [

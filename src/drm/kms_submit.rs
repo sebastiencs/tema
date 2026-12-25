@@ -12,9 +12,9 @@ use crate::{
 };
 
 use super::{
-    cursor_in_fence_value, cursor_plane_commit_dimensions, dropped_in_fence_wait,
-    einval_counts_as_content_type_rejection, overlay_alloc::PlannedOverlay, pending_modeset_scope,
-    rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
+    color_pipeline::stage_color_pipeline, cursor_in_fence_value, cursor_plane_commit_dimensions,
+    dropped_in_fence_wait, einval_counts_as_content_type_rejection, overlay_alloc::PlannedOverlay,
+    pending_modeset_scope, rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
     stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmOutput,
     ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
     PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
@@ -77,6 +77,7 @@ pub(super) struct PrimaryPlaneProps {
     pub(super) hotspot_y: Option<PropId>,
     pub(super) color_encoding: Option<PropId>,
     pub(super) color_range: Option<PropId>,
+    pub(super) color_pipeline: Option<PropId>,
     pub(super) geometry_props: [PropId; 8],
 }
 
@@ -161,6 +162,7 @@ pub(super) struct AsyncFlipGate {
     pub(super) ctm_dirty: bool,
     pub(super) hdr_dirty: bool,
     pub(super) content_type_dirty: bool,
+    pub(super) plane_color_pipeline_active_or_changing: bool,
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
     pub(super) overlays_active_or_detaching: bool,
@@ -195,6 +197,7 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
         || gate.ctm_dirty
         || gate.hdr_dirty
         || gate.content_type_dirty
+        || gate.plane_color_pipeline_active_or_changing
     {
         return Some(AsyncFlipBlock::Color);
     }
@@ -586,6 +589,7 @@ impl Drm {
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
+        has_primary_color_pipeline: bool,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
@@ -603,6 +607,8 @@ impl Drm {
             ctm_dirty: output.color_state.ctm_dirty,
             hdr_dirty: output.hdr_update().is_some(),
             content_type_dirty: output.content_type_update(now).is_some(),
+            plane_color_pipeline_active_or_changing: has_primary_color_pipeline
+                || output.committed_primary_color_pipeline,
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
             overlays_active_or_detaching: has_overlays
@@ -616,10 +622,17 @@ impl Drm {
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
+        has_primary_color_pipeline: bool,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
-        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, has_overlays, now)
-        else {
+        let Some(gate) = self.async_flip_gate(
+            drm_crtc_id,
+            geometry,
+            cursor,
+            has_overlays,
+            has_primary_color_pipeline,
+            now,
+        ) else {
             return Some(AsyncFlipBlock::Capability);
         };
         async_flip_block_reason(&gate)
@@ -631,10 +644,18 @@ impl Drm {
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
+        has_primary_color_pipeline: bool,
         now: Instant,
     ) -> bool {
-        self.async_flip_block(drm_crtc_id, geometry, cursor, has_overlays, now)
-            .is_none()
+        self.async_flip_block(
+            drm_crtc_id,
+            geometry,
+            cursor,
+            has_overlays,
+            has_primary_color_pipeline,
+            now,
+        )
+        .is_none()
     }
 
     pub(super) fn requested_render_geometry(&self, drm_crtc_id: u32) -> PrimaryPlaneGeometry {
@@ -825,6 +846,7 @@ impl Drm {
                 geometry,
                 cursor_plane.as_ref(),
                 !overlays.is_empty(),
+                false,
                 now,
             ) {
                 let use_damage_rects = ENABLE_DAMAGE
@@ -1006,6 +1028,19 @@ impl Drm {
                     color_range: None,
                 },
             );
+            let mut plane_color_blobs = match stage_color_pipeline(
+                &self.fd,
+                &mut changes,
+                primary_plane.handle,
+                primary_plane.color_pipeline,
+                None,
+            ) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(error);
+                }
+            };
             if let Some(pending) = pending_modeset {
                 if let Some(setting) = self
                     .output(drm_crtc_id)
@@ -1053,6 +1088,19 @@ impl Drm {
                         color_range: overlay.color_range,
                     },
                 );
+                match stage_color_pipeline(
+                    &self.fd,
+                    &mut changes,
+                    overlay.plane_props.handle,
+                    overlay.plane_props.color_pipeline,
+                    overlay.color_pipeline.as_ref(),
+                ) {
+                    Ok(blobs) => plane_color_blobs.extend(blobs),
+                    Err(error) => {
+                        self.wait_cursor_render_from(cursor_plane.take());
+                        return Err(error);
+                    }
+                }
             }
             for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
                 stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
@@ -1205,6 +1253,7 @@ impl Drm {
                         let output = self.output_mut(drm_crtc_id).unwrap();
                         output.committed_overlay_planes = committed_overlay_planes;
                         output.last_overlay_surface_keys = last_overlay_surface_keys;
+                        output.committed_primary_color_pipeline = false;
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
@@ -1249,6 +1298,7 @@ impl Drm {
                 Err(error) => {
                     let content_type_written = color_blobs.content_type_applied.is_some();
                     let hdr_written = color_blobs.hdr_applied.is_some();
+                    drop(plane_color_blobs);
                     drop(color_blobs);
                     drop(damage_blob_guard);
                     let einval = error.raw_os_error() == Some(libc::EINVAL);
@@ -1327,6 +1377,7 @@ impl Drm {
                 scanout_geometry,
                 cursor_plane.as_ref(),
                 false,
+                candidate.color_pipeline.is_some(),
                 now,
             )
         {
@@ -1420,6 +1471,20 @@ impl Drm {
                 color_range: None,
             },
         );
+        let has_primary_color_pipeline = candidate.color_pipeline.is_some();
+        let plane_color_blobs = match stage_color_pipeline(
+            &self.fd,
+            &mut changes,
+            primary_plane.handle,
+            primary_plane.color_pipeline,
+            candidate.color_pipeline.as_ref(),
+        ) {
+            Ok(blobs) => blobs,
+            Err(error) => {
+                self.wait_cursor_render_from(cursor_plane.take());
+                return Err(DirectScanoutSubmitError::Commit(error));
+            }
+        };
         let detached_overlay_planes =
             overlay_planes_to_detach(self.output(drm_crtc_id).unwrap(), &[]);
         for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
@@ -1454,10 +1519,12 @@ impl Drm {
             .atomic_commit(&changes, scanout_flags, submission_id);
         drop(acquire_fence);
         if let Err(error) = commit_result {
+            drop(plane_color_blobs);
             drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(DirectScanoutSubmitError::Commit(error));
         }
+        drop(plane_color_blobs);
         self.finish_output_color_commit(drm_crtc_id, color_blobs);
         self.note_successful_commit(
             drm_crtc_id,
@@ -1469,6 +1536,7 @@ impl Drm {
             let output = self.output_mut(drm_crtc_id).unwrap();
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_primary_color_pipeline = has_primary_color_pipeline;
         }
         let submitted_at = Instant::now();
         let render_submit_duration = Duration::ZERO;
@@ -1609,6 +1677,7 @@ mod tests {
             hotspot_y: with_hotspot.then(|| test_prop(15)),
             color_encoding: with_optional_props.then(|| test_prop(16)),
             color_range: with_optional_props.then(|| test_prop(17)),
+            color_pipeline: None,
             geometry_props: [
                 test_prop(20),
                 test_prop(21),
@@ -1823,6 +1892,7 @@ mod tests {
             ctm_dirty: false,
             hdr_dirty: false,
             content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -1832,6 +1902,11 @@ mod tests {
 
         gate.overlays_active_or_detaching = true;
         assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Overlay));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.overlays_active_or_detaching = false;
+        gate.plane_color_pipeline_active_or_changing = true;
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
         assert!(!async_flip_is_allowed(&gate));
     }
 }

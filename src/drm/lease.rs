@@ -433,6 +433,7 @@ mod tests {
                 size_hints: Vec::new(),
                 yuv: Default::default(),
                 zpos: None,
+                color_pipelines: Default::default(),
             },
         )
     }

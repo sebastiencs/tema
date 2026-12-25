@@ -1,7 +1,7 @@
 use std::{os::fd::OwnedFd, rc::Rc};
 
 use crate::{
-    color::ColorRepresentation,
+    color::{ColorRepresentation, ColorTransform},
     dmabuf::DmaBuf,
     kms::{AtomicCommitFlags, AtomicReq, FbId},
     region::RectI,
@@ -9,10 +9,11 @@ use crate::{
 };
 
 use super::{
+    color_pipeline::{stage_color_pipeline, PlannedColorPipeline},
     kms_submit::{stage_plane_commit, PlaneCommit, PrimaryPlaneGeometry, PrimaryPlaneProps},
     primary_plane_supports_dmabuf,
     render_planner::effect_damage_bounds,
-    scene_item_requires_compositor_compositing, CursorPlaneCandidate, Drm, DrmFrameBuffer,
+    scene_item_requires_non_color_compositing, CursorPlaneCandidate, Drm, DrmFrameBuffer,
     FormatKind, Plane, RecordedFrameElement, SceneItem, SurfaceKey,
 };
 
@@ -32,6 +33,7 @@ pub(super) struct PlannedOverlay {
     pub(super) release_token: Option<BufferReleaseToken>,
     pub(super) color_encoding: Option<u64>,
     pub(super) color_range: Option<u64>,
+    pub(super) color_pipeline: Option<PlannedColorPipeline>,
 }
 
 fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
@@ -59,7 +61,7 @@ pub(super) fn select_overlay_candidate_indices(
     let mut candidates = Vec::new();
     for item_index in (0..items.len()).rev() {
         let item = &items[item_index];
-        if item.overlay_buffer.is_none() || scene_item_requires_compositor_compositing(item) {
+        if item.overlay_buffer.is_none() || scene_item_requires_non_color_compositing(item) {
             continue;
         }
         let bounds = item.state.bounds;
@@ -102,6 +104,16 @@ pub(super) fn plane_supports_overlay(
             Some((Some(encoding), Some(range)))
         }
         FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16 => Some((None, None)),
+    }
+}
+
+pub(super) fn resolve_overlay_color_pipeline(
+    plane: &Plane,
+    color: Option<&ColorTransform>,
+) -> Option<Option<PlannedColorPipeline>> {
+    match color {
+        Some(transform) => plane.color_pipelines.match_transform(transform).map(Some),
+        None => Some(None),
     }
 }
 
@@ -171,13 +183,14 @@ pub(super) fn allocate_overlay_planes(
             continue;
         }
 
-        let Some((plane_idx, plane, (color_encoding, color_range))) =
+        let Some((plane_idx, plane, (color_encoding, color_range), color_pipeline)) =
             overlay_planes.iter().enumerate().find_map(|(idx, plane)| {
                 if used_planes[idx] {
                     return None;
                 }
-                plane_supports_overlay(plane, dmabuf, item.state.representation)
-                    .map(|yuv_props| (idx, plane, yuv_props))
+                let yuv_props = plane_supports_overlay(plane, dmabuf, item.state.representation)?;
+                let color_pipeline = resolve_overlay_color_pipeline(plane, item.color.as_deref())?;
+                Some((idx, plane, yuv_props, color_pipeline))
             })
         else {
             continue;
@@ -209,6 +222,7 @@ pub(super) fn allocate_overlay_planes(
         let candidate_props = plane.commit_props();
 
         let mut req = AtomicReq::new();
+        let mut color_blob_guards = Vec::new();
         stage_plane_commit(
             &mut req,
             &PlaneCommit::Attach {
@@ -223,6 +237,17 @@ pub(super) fn allocate_overlay_planes(
                 color_range: None,
             },
         );
+        match stage_color_pipeline(
+            &drm.fd,
+            &mut req,
+            primary_props.handle,
+            primary_props.color_pipeline,
+            None,
+        ) {
+            Ok(guards) => color_blob_guards.extend(guards),
+            Err(_) => continue,
+        }
+        let mut stage_failed = false;
         for overlay in &accepted {
             stage_plane_commit(
                 &mut req,
@@ -238,6 +263,22 @@ pub(super) fn allocate_overlay_planes(
                     color_range: overlay.color_range,
                 },
             );
+            match stage_color_pipeline(
+                &drm.fd,
+                &mut req,
+                overlay.plane_props.handle,
+                overlay.plane_props.color_pipeline,
+                overlay.color_pipeline.as_ref(),
+            ) {
+                Ok(guards) => color_blob_guards.extend(guards),
+                Err(_) => {
+                    stage_failed = true;
+                    break;
+                }
+            }
+        }
+        if stage_failed {
+            continue;
         }
         stage_plane_commit(
             &mut req,
@@ -253,6 +294,16 @@ pub(super) fn allocate_overlay_planes(
                 color_range,
             },
         );
+        match stage_color_pipeline(
+            &drm.fd,
+            &mut req,
+            candidate_props.handle,
+            candidate_props.color_pipeline,
+            color_pipeline.as_ref(),
+        ) {
+            Ok(guards) => color_blob_guards.extend(guards),
+            Err(_) => continue,
+        }
         for (idx, unused) in overlay_planes.iter().enumerate() {
             if !used_planes[idx] && idx != plane_idx {
                 stage_plane_commit(
@@ -267,12 +318,13 @@ pub(super) fn allocate_overlay_planes(
         }
         drm.append_cursor_plane_changes_for_test(drm_crtc_id, &mut req, cursor);
 
-        if drm
+        let test_ok = drm
             .fd
             .kms()
             .atomic_commit(&req, AtomicCommitFlags::TEST_ONLY, 0)
-            .is_ok()
-        {
+            .is_ok();
+        drop(color_blob_guards);
+        if test_ok {
             used_planes[plane_idx] = true;
             accepted.push(PlannedOverlay {
                 item_index,
@@ -284,6 +336,7 @@ pub(super) fn allocate_overlay_planes(
                 release_token: item.release_token.clone(),
                 color_encoding,
                 color_range,
+                color_pipeline,
             });
         }
     }
@@ -300,7 +353,10 @@ mod tests {
     };
 
     use {
-        super::{plane_supports_overlay, select_overlay_candidate_indices},
+        super::{
+            plane_supports_overlay, resolve_overlay_color_pipeline,
+            select_overlay_candidate_indices,
+        },
         crate::{
             buffer_content::BufferContent,
             clients::{ClientId, Resolved},
@@ -310,11 +366,12 @@ mod tests {
             },
             dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
             drm::{
+                color_pipeline::{ColorPipeline, ColoropKind, DrmColorop, PlaneColorPipelines},
                 known_format, CrtcId, Geometry, Modifier, Plane, PlaneFormat, PlaneId, PlaneType,
                 PropId, Property, RecordedFrameElement, SceneItem, SceneItemContentKey,
                 SceneItemKey, SceneItemMask, SceneItemState, YuvPlaneProps,
             },
-            kms::DrmFourcc,
+            kms::{ColoropId, DrmFourcc},
             protocol_generated::{WlBufferId, WlSurfaceId},
             region::{DamageRegion, RectI},
             render::{EffectElement, FramePhase},
@@ -420,6 +477,7 @@ mod tests {
             size_hints: Vec::new(),
             yuv,
             zpos: Some(2),
+            color_pipelines: Default::default(),
         }
     }
 
@@ -439,7 +497,7 @@ mod tests {
             make_overlay_item(4, rect(1000, 100, 200, 200), DrmFourcc::Nv12);
         // 4: out-of-bounds item (extends past output_bounds)
         let item4_oob = make_overlay_item(5, rect(1800, 100, 200, 200), DrmFourcc::Xrgb8888);
-        // 5: requires compositor compositing (non-identity color transform)
+        // 5: color-transformed surface with an overlay_buffer is eligible for hardware color pipeline matching
         let mut item5_color = make_overlay_item(6, rect(100, 600, 200, 200), DrmFourcc::Xrgb8888);
         let xform = ColorTransform::from_linear_matrix(
             TransferFunction::Gamma22,
@@ -449,6 +507,9 @@ mod tests {
         // 6: no overlay_buffer (e.g. alpha-blended ARGB8888)
         let mut item6_no_buf = make_overlay_item(7, rect(400, 600, 200, 200), DrmFourcc::Xrgb8888);
         item6_no_buf.overlay_buffer = None;
+        // 7: non-color compositor compositing (translucent alpha)
+        let mut item7_alpha = make_overlay_item(8, rect(700, 600, 200, 200), DrmFourcc::Xrgb8888);
+        item7_alpha.alpha = 128;
 
         let items = vec![
             item0_occluded,
@@ -458,6 +519,7 @@ mod tests {
             item4_oob,
             item5_color,
             item6_no_buf,
+            item7_alpha,
         ];
         let frame_elements = vec![
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
@@ -478,15 +540,86 @@ mod tests {
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 4 },
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 5 },
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 6 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 7 },
         ];
 
-        // Front-to-back priority order: item 2 then item 1.
+        // Front-to-back priority order: item 5, item 2, then item 1 (item 7 skipped for alpha).
         assert_eq!(
             select_overlay_candidate_indices(&items, &frame_elements, output, false),
-            vec![2, 1]
+            vec![5, 2, 1]
         );
         // Inhibited returns empty.
         assert!(select_overlay_candidate_indices(&items, &frame_elements, output, true).is_empty());
+    }
+
+    #[test]
+    fn color_transformed_surface_falls_back_to_gpu_when_plane_has_no_matching_pipeline() {
+        let mut plane = dummy_plane(HashMap::new(), YuvPlaneProps::default());
+        let xform = ColorTransform::from_linear_matrix(
+            TransferFunction::Gamma22,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+
+        // Identity (None) requires no hardware pipeline.
+        assert!(matches!(resolve_overlay_color_pipeline(&plane, None), Some(None)));
+
+        // Plane without color pipelines rejects color-transformed overlay -> GPU shader fallback.
+        assert!(resolve_overlay_color_pipeline(&plane, Some(&xform)).is_none());
+
+        // Plane with a pipeline that lacks Gamma22 / Ctm3x4 also rejects -> GPU fallback.
+        let prop = |id: u32| PropId::new(id).unwrap();
+        let cid = |id: u32| ColoropId::new(id).unwrap();
+        plane.color_pipelines = PlaneColorPipelines {
+            prop: Some(prop(50)),
+            pipelines: vec![ColorPipeline {
+                head: cid(100),
+                ops: vec![DrmColorop {
+                    id: cid(100),
+                    bypass_prop: None,
+                    kind: ColoropKind::Multiplier { prop: prop(51) },
+                }],
+            }],
+        };
+        assert!(resolve_overlay_color_pipeline(&plane, Some(&xform)).is_none());
+
+        // Plane with matching Gamma22 decode + Ctm3x4 + Gamma22 inverse succeeds.
+        plane.color_pipelines.pipelines.push(ColorPipeline {
+            head: cid(200),
+            ops: vec![
+                DrmColorop {
+                    id: cid(200),
+                    bypass_prop: Some(prop(60)),
+                    kind: ColoropKind::Curve1d {
+                        prop: prop(61),
+                        srgb_eotf: None,
+                        srgb_inv_eotf: None,
+                        pq_125_eotf: None,
+                        pq_125_inv_eotf: None,
+                        gamma22: Some(0),
+                        gamma22_inv: Some(1),
+                    },
+                },
+                DrmColorop {
+                    id: cid(201),
+                    bypass_prop: Some(prop(62)),
+                    kind: ColoropKind::Ctm3x4 { data_prop: prop(63) },
+                },
+                DrmColorop {
+                    id: cid(202),
+                    bypass_prop: Some(prop(64)),
+                    kind: ColoropKind::Curve1d {
+                        prop: prop(65),
+                        srgb_eotf: None,
+                        srgb_inv_eotf: None,
+                        pq_125_eotf: None,
+                        pq_125_inv_eotf: None,
+                        gamma22: Some(0),
+                        gamma22_inv: Some(1),
+                    },
+                },
+            ],
+        });
+        assert!(matches!(resolve_overlay_color_pipeline(&plane, Some(&xform)), Some(Some(_))));
     }
 
     #[test]
