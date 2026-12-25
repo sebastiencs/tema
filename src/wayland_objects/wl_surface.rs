@@ -13424,6 +13424,800 @@ mod tests {
         assert!(events.contains(&(t_child, "cancel".to_string())));
     }
 
+    fn async_shm_dummy_fd() -> std::os::fd::OwnedFd {
+        std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"))
+    }
+
+    fn async_shm_create_memfd(
+        bytes: &[u8],
+        seal_shrink: bool,
+    ) -> (std::os::fd::OwnedFd, std::rc::Rc<crate::wayland_objects::wl_shm_pool::SharedMemory>)
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let name = std::ffi::CString::new("wl-surface-async-shm-test").unwrap();
+        let flags = if seal_shrink {
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING
+        } else {
+            libc::MFD_CLOEXEC
+        };
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) }, 0);
+
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    bytes[written..].as_ptr().cast(),
+                    bytes.len() - written,
+                    written as libc::off_t,
+                )
+            };
+            assert!(n > 0);
+            written += n as usize;
+        }
+
+        if seal_shrink {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+                0
+            );
+        }
+
+        let shm = crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(
+            fd.as_raw_fd(),
+            bytes.len(),
+        )
+        .unwrap();
+        (fd, shm)
+    }
+
+    fn async_shm_wait_for_completions(
+        worker: &crate::cpu_worker::CpuWorker,
+        expected: usize,
+    ) -> Vec<crate::cpu_worker::CpuJobCompletion> {
+        let fd = worker.eventfd_raw();
+        let mut collected = Vec::with_capacity(expected);
+        while collected.len() < expected {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            loop {
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    panic!("poll failed: {err}");
+                }
+                assert_eq!(rc, 1, "timed out waiting for CpuWorker eventfd");
+                break;
+            }
+            let mut buf = [0u8; 8];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    panic!("read(eventfd) failed: {err}");
+                }
+                break;
+            }
+            collected.extend(worker.drain_completions());
+        }
+        collected
+    }
+
+    fn async_shm_take_poll_ids(dispatcher: &mut Dispatcher) -> Vec<crate::io_uring::ring::RingId> {
+        dispatcher
+            .test_take_queued_actions::<crate::io_uring::model::IoUringAction>()
+            .into_iter()
+            .filter_map(|action| match action {
+                crate::io_uring::model::IoUringAction::Poll { id: Some(ring_id), .. } => {
+                    Some(ring_id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn async_shm_commit_waits_for_worker_then_applies_and_commits_front() {
+        use crate::{
+            cpu_worker::{CpuWorker, RawDstSlice, ShmCopyJob},
+            render::{mock::MockRenderer, AsyncShmPending, AsyncShmStep},
+        };
+
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+
+        let src_bytes: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(11)).collect();
+        let (_fd, shm) = async_shm_create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, src_bytes.len());
+        client.insert_object(
+            &mut state,
+            WlBuffer::new(crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                id: WlBufferId::from(20),
+                offset: 0,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: &crate::drm::ARGB8888,
+                mem: shm,
+            })
+            .unwrap(),
+        );
+
+        let mut dst = vec![0u8; 16];
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(ShmCopyJob {
+                tag: 0,
+                backing,
+                width: 2,
+                height: 2,
+                src_stride: 8,
+                bpp: 4,
+                dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), 8) },
+                rects: vec![RectI::new(0, 0, 2, 2).unwrap()],
+            }),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 0);
+        assert!(surface.rref(&state).on_screen.buffer.is_none());
+        assert_eq!(state.async_shm.active_count(), 1);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .committed_async_shm_fronts()
+            .is_empty());
+
+        let completions = async_shm_wait_for_completions(state.cpu_worker.as_ref().unwrap(), 1);
+        let finished =
+            crate::async_shm::on_cpu_completions(&mut state, &mut dispatcher, completions);
+        assert_eq!(finished.len(), 1);
+        let wakes = dispatcher.test_take_actions_for::<ClientAction, _>(client.client_id());
+        assert_eq!(wakes.len(), 1);
+        assert!(matches!(wakes[0], ClientAction::FlushCommitQueues));
+
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert!(surface.rref(&state).on_screen.buffer.is_some());
+        assert_eq!(dst, src_bytes);
+        let key = surface.rref(&state).shm_texture_key();
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts(),
+            &[(key, 1, Vec::new(), true)]
+        );
+    }
+
+    #[test]
+    fn async_shm_serializes_back_to_back_commits_per_surface() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        insert_request_buffer(&mut client, &mut state, 20);
+        insert_request_buffer(&mut client, &mut state, 21);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+        assert_eq!(state.async_shm.active_count(), 1);
+        let polls = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls.len(), 1);
+        let ring1 = polls[0];
+
+        // Second commit on the same surface queues behind the first and must NOT start its upload yet.
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[21, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(surface.rref(&state).test_queue_len(), 2);
+        assert_eq!(state.async_shm.active_count(), 1);
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].async_shm_events(),
+            &[(AsyncShmTransferId(1), "begin".to_string())]
+        );
+
+        // Complete transfer 1 -> commit 1 applies and commit 2 immediately begins its upload.
+        assert!(crate::async_shm::on_sync_file_ready(
+            &mut state,
+            &mut dispatcher,
+            AsyncShmTransferId(1),
+            ring1,
+            true,
+        )
+        .is_some());
+        let _ = dispatcher.test_take_actions_for::<ClientAction, _>(client.client_id());
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert_eq!(
+            surface
+                .rref(&state)
+                .on_screen
+                .buffer
+                .as_ref()
+                .map(|b| b.object.wayland_id()),
+            Some(WlBufferId::from(20))
+        );
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+        assert_eq!(state.async_shm.active_count(), 1);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(2), "begin".to_string())));
+
+        let polls2 = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls2.len(), 1);
+        assert!(crate::async_shm::on_sync_file_ready(
+            &mut state,
+            &mut dispatcher,
+            AsyncShmTransferId(2),
+            polls2[0],
+            true,
+        )
+        .is_some());
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 2);
+        assert_eq!(
+            surface
+                .rref(&state)
+                .on_screen
+                .buffer
+                .as_ref()
+                .map(|b| b.object.wayland_id()),
+            Some(WlBufferId::from(21))
+        );
+        let key = surface.rref(&state).shm_texture_key();
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts(),
+            &[(key, 1, Vec::new(), true), (key, 2, Vec::new(), true)]
+        );
+    }
+
+    #[test]
+    fn async_shm_damage_only_commit_uploads_and_commits_front() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        insert_request_buffer(&mut client, &mut state, 20);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        // Initial commit completes synchronously (default Ready script) to populate on_screen.buffer.
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        let key = surface.rref(&state).shm_texture_key();
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts(),
+            &[(key, 1, Vec::new(), true)]
+        );
+
+        // Next commit is damage-only (no attach): schedule async upload with Partial damage.
+        {
+            let r = state.test_async_shm_renderers.get_mut(&drm_id).unwrap();
+            r.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+                sync_file: Some(async_shm_dummy_fd()),
+                cpu_job: None,
+            }));
+            r.push_async_shm_step(AsyncShmStep::Ready);
+        }
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            9,
+            &[1, 0, 1, 1],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert_eq!(state.async_shm.active_count(), 1);
+
+        let polls = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls.len(), 1);
+        assert!(crate::async_shm::on_sync_file_ready(
+            &mut state,
+            &mut dispatcher,
+            AsyncShmTransferId(2),
+            polls[0],
+            true,
+        )
+        .is_some());
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 2);
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts(),
+            &[(key, 1, Vec::new(), true), (key, 2, vec![RectI::new(1, 0, 1, 1).unwrap()], false),]
+        );
+    }
+
+    #[test]
+    fn async_shm_synchronized_subsurface_blocks_parent_until_both_ready() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (parent, child) = synchronized_child_of_root_parent(&mut client, &mut state);
+        insert_request_buffer(&mut client, &mut state, 20);
+        insert_request_buffer(&mut client, &mut state, 21);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        // Parent starts first (tid 1), child starts second (tid 2).
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(2),
+            1,
+            &[21, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
+        assert!(child.rref(&state).cached_update.is_some());
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+
+        assert_eq!(parent.rref(&state).test_queue_len(), 1);
+        assert_eq!(state.async_shm.active_count(), 2);
+        let polls = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls.len(), 2);
+
+        // Finishing only parent keeps parent queued because child is still InFlight.
+        assert!(crate::async_shm::on_sync_file_ready(
+            &mut state,
+            &mut dispatcher,
+            AsyncShmTransferId(1),
+            polls[0],
+            true,
+        )
+        .is_some());
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(parent.rref(&state).test_queue_len(), 1);
+        assert_eq!(parent.rref(&state).test_applied_update_seq(), 0);
+        assert_eq!(child.rref(&state).test_applied_update_seq(), 0);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .committed_async_shm_fronts()
+            .is_empty());
+
+        // Finishing child unblocks parent and applies both atomically.
+        assert!(crate::async_shm::on_sync_file_ready(
+            &mut state,
+            &mut dispatcher,
+            AsyncShmTransferId(2),
+            polls[1],
+            true,
+        )
+        .is_some());
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(parent.rref(&state).test_queue_len(), 0);
+        assert_eq!(parent.rref(&state).test_applied_update_seq(), 1);
+        assert_eq!(child.rref(&state).test_applied_update_seq(), 1);
+        assert!(parent.rref(&state).on_screen.buffer.is_some());
+        assert!(child.rref(&state).on_screen.buffer.is_some());
+        let parent_key = parent.rref(&state).shm_texture_key();
+        let child_key = child.rref(&state).shm_texture_key();
+        let fronts = state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts();
+        assert_eq!(fronts.len(), 2);
+        assert!(fronts.contains(&(parent_key, 1, Vec::new(), true)));
+        assert!(fronts.contains(&(child_key, 1, Vec::new(), true)));
+    }
+
+    #[test]
+    fn async_shm_truncated_unsealed_file_disconnects_client_with_invalid_fd() {
+        use {
+            crate::{
+                cpu_worker::{CpuJobOutcome, CpuWorker, RawDstSlice, ShmCopyError, ShmCopyJob},
+                render::{mock::MockRenderer, AsyncShmError, AsyncShmPending, AsyncShmStep},
+            },
+            std::os::fd::AsRawFd,
+        };
+
+        // 1. Async truncation via CpuWorker on an unsealed memfd (queued -> try_apply_head).
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+
+        let src_bytes = vec![0xABu8; 16];
+        let (fd, shm) = async_shm_create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(0, src_bytes.len());
+        client.insert_object(
+            &mut state,
+            WlBuffer::new(crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                id: WlBufferId::from(20),
+                offset: 0,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: &crate::drm::ARGB8888,
+                mem: shm,
+            })
+            .unwrap(),
+        );
+        // Client truncates the unsealed memfd after creating the pool.
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
+
+        let mut dst = vec![0u8; 16];
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(ShmCopyJob {
+                tag: 0,
+                backing,
+                width: 2,
+                height: 2,
+                src_stride: 8,
+                bpp: 4,
+                dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), 8) },
+                rects: vec![RectI::new(0, 0, 2, 2).unwrap()],
+            }),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Failed(AsyncShmError::Truncated));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+
+        let completions = async_shm_wait_for_completions(state.cpu_worker.as_ref().unwrap(), 1);
+        assert_eq!(completions[0].outcome, CpuJobOutcome::Failed(ShmCopyError::Truncated));
+        crate::async_shm::on_cpu_completions(&mut state, &mut dispatcher, completions);
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(state.commit_queues.depth(client.client_id()), 0);
+        assert!(buffer_release_was_sent(&dispatcher, 20));
+        assert!(sent_events(&dispatcher).contains(&(
+            1,
+            0,
+            1,
+            crate::protocol_generated::wl_shm::Error::InvalidFd as u32,
+        )));
+        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
+        }));
+
+        // 2. Immediate truncation on a synchronized child reports wl_shm.invalid_fd on the child.
+        let mut state2 = state_for_tests();
+        let (mut client2, mut dispatcher2) = test_client_and_dispatcher(10);
+        let (_parent, _child) = synchronized_child_of_root_parent(&mut client2, &mut state2);
+        insert_request_buffer(&mut client2, &mut state2, 30);
+        let mut renderer2 = MockRenderer::default();
+        renderer2.set_async_shm_enabled(true);
+        renderer2.push_async_shm_step(AsyncShmStep::Failed(AsyncShmError::Truncated));
+        state2.test_async_shm_renderers.insert(drm_id, renderer2);
+
+        surface_request(
+            &mut client2,
+            &mut state2,
+            &mut dispatcher2,
+            WlSurfaceId::from(2),
+            1,
+            &[30, 0, 0],
+        );
+        surface_request(&mut client2, &mut state2, &mut dispatcher2, WlSurfaceId::from(2), 6, &[]);
+        surface_request(&mut client2, &mut state2, &mut dispatcher2, WlSurfaceId::from(1), 6, &[]);
+
+        assert!(sent_events(&dispatcher2).contains(&(
+            1,
+            0,
+            2,
+            crate::protocol_generated::wl_shm::Error::InvalidFd as u32,
+        )));
+        assert!(dispatcher2.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::Close { id } if *id == client2.client_id())
+        }));
+    }
+
+    #[test]
+    fn async_shm_surface_destroy_cancels_in_flight_upload() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let _surface = insert_plain_root(&mut client, &mut state, 1);
+        insert_request_buffer(&mut client, &mut state, 20);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(state.async_shm.active_count(), 1);
+        let polls = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls.len(), 1);
+
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 0, &[]);
+
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert_eq!(state.commit_queues.depth(client.client_id()), 0);
+        assert!(buffer_release_was_sent(&dispatcher, 20));
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(1), "cancel".to_string())));
+        let io_actions =
+            dispatcher.test_take_queued_actions::<crate::io_uring::model::IoUringAction>();
+        assert!(io_actions.iter().any(|a| matches!(
+            a,
+            crate::io_uring::model::IoUringAction::PollRemove { target } if *target == polls[0]
+        )));
+    }
+
+    #[test]
+    fn async_shm_client_disconnect_cancels_in_flight_upload() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        insert_request_buffer(&mut client, &mut state, 20);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(state.async_shm.active_count(), 1);
+        let polls = async_shm_take_poll_ids(&mut dispatcher);
+        assert_eq!(polls.len(), 1);
+
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client.dispatch_disconnect_for_tests(
+                surface.wayland_id(),
+                &mut state,
+                &mut client_dispatcher,
+            );
+        }
+
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(1), "cancel".to_string())));
+        let io_actions =
+            dispatcher.test_take_queued_actions::<crate::io_uring::model::IoUringAction>();
+        assert!(io_actions.iter().any(|a| matches!(
+            a,
+            crate::io_uring::model::IoUringAction::PollRemove { target } if *target == polls[0]
+        )));
+    }
+
+    #[test]
+    fn async_shm_cursor_surface_commits_synchronously() {
+        use crate::render::{mock::MockRenderer, AsyncShmPending, AsyncShmStep};
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            surface
+                .ref_mut(&mut state)
+                .set_role(Role::Cursor, &mut client_dispatcher)
+                .unwrap();
+        }
+        insert_request_buffer(&mut client, &mut state, 20);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert!(surface.rref(&state).on_screen.buffer.is_some());
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .is_empty());
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .committed_async_shm_fronts()
+            .is_empty());
+    }
+
+    #[test]
+    fn async_shm_drm_hot_unplug_cancels_and_wakes_commit_queue() {
+        use crate::render::{
+            mock::MockRenderer, AsyncShmPending, AsyncShmStep, AsyncShmTransferId,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        insert_request_buffer(&mut client, &mut state, 20);
+
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(async_shm_dummy_fd()),
+            cpu_job: None,
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(surface.rref(&state).test_queue_len(), 1);
+        assert_eq!(state.async_shm.active_count(), 1);
+
+        let cancelled = crate::async_shm::cancel_drm_device(&mut state, &mut dispatcher, drm_id);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(0), "cancel_all".to_string())));
+        let wakes = dispatcher.test_take_actions_for::<ClientAction, _>(client.client_id());
+        assert_eq!(wakes.len(), 1);
+        assert!(matches!(wakes[0], ClientAction::FlushCommitQueues));
+
+        // Simulate device removal before the client flushes its commit queue.
+        state.test_async_shm_renderers.remove(&drm_id);
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert!(surface.rref(&state).on_screen.buffer.is_some());
+    }
+
     mod fifo_and_timing {
         use {
             super::*,
