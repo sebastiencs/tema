@@ -40,6 +40,7 @@ use tema_shell::{
         Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
         CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
     },
+    pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
@@ -54,13 +55,15 @@ use tema_shell::{
         BarAction, BarView, BentoMonitorView, ConfigErrorBannerView, ControlCenterAction,
         ControlCenterDrawer, ControlCenterSlider, ControlCenterView, LauncherIconCache,
         LauncherUiAction, LauncherView, MediaPopupAction, MediaPopupView, MonitorAction,
-        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget, WindowSwitcherAction,
-        WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
-        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W,
-        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        NotificationStackView, PasswordEvent, PasswordInput, PinentryKeyOutcome,
+        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
+        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H,
+        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
+        POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -612,6 +615,26 @@ struct PolkitModalSurface {
     view: PolkitModalView,
     password: PasswordInput,
     last_error_seq: u64,
+    frame_pending: bool,
+    last_frame_at: Instant,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+}
+
+struct PinentryModalSurface {
+    request: PinentryRequest,
+    client: PendingPinentryClient,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_h: u32,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: PinentryModalView,
+    state: PinentryModalState,
     frame_pending: bool,
     last_frame_at: Instant,
     pointer_enter_serial: Option<u32>,
@@ -2382,15 +2405,18 @@ fn close_notification_surface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_backdrop_if_unused(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
 ) {
     if polkit_modal.is_none()
+        && pinentry_modal.is_none()
         && control_center.is_none()
         && tray_menu_popup.is_none()
         && launcher_popup.is_none()
@@ -2468,6 +2494,7 @@ fn close_tray_menu_popup(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
@@ -2481,6 +2508,7 @@ fn close_tray_menu_popup(
         close_backdrop_if_unused(
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -2500,6 +2528,7 @@ fn request_close_tray_menu(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
@@ -2522,6 +2551,7 @@ fn request_close_tray_menu(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -2547,6 +2577,7 @@ fn request_close_tray_menu(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -2679,9 +2710,11 @@ fn cleanup_polkit_modal(modal: &mut PolkitModalSurface, client: &mut WaylandClie
     client.destroy_layer_surface(&modal.ids);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_polkit_modal(
     polkit_modal: &mut Option<PolkitModalSurface>,
     backdrop: &mut PopupBackdrop,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -2692,11 +2725,49 @@ fn close_polkit_modal(
         close_backdrop_if_unused(
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
             client,
         );
+    }
+}
+
+fn cleanup_pinentry_modal(modal: &mut PinentryModalSurface, client: &mut WaylandClient) {
+    modal.targets.clear();
+    modal.swapchain.clear(client);
+    for buf in modal.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&modal.ids);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_pinentry_modal(
+    pinentry_modal: &mut Option<PinentryModalSurface>,
+    reply: Option<PinentryReply>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut modal) = pinentry_modal.take() {
+        cleanup_pinentry_modal(&mut modal, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
+        if let Some(reply) = reply {
+            modal.client.send_reply(reply);
+        }
     }
 }
 
@@ -2738,10 +2809,12 @@ fn finish_control_center_slider_drag(
     was_dragging
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
@@ -2753,6 +2826,7 @@ fn close_control_center(
         close_backdrop_if_unused(
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -2766,6 +2840,7 @@ fn request_close_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
@@ -2785,6 +2860,7 @@ fn request_close_control_center(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -2803,6 +2879,7 @@ fn request_close_control_center(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -2834,11 +2911,13 @@ fn cleanup_launcher(launcher: &mut LauncherSurface, client: &mut WaylandClient) 
     client.destroy_layer_surface(&launcher.ids);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_launcher(
     launcher_popup: &mut Option<LauncherSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     client: &mut WaylandClient,
@@ -2849,6 +2928,7 @@ fn close_launcher(
         close_backdrop_if_unused(
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -2950,6 +3030,7 @@ fn request_close_launcher(
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     client: &mut WaylandClient,
@@ -2968,6 +3049,7 @@ fn request_close_launcher(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -2985,6 +3067,7 @@ fn request_close_launcher(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -3002,6 +3085,7 @@ fn close_backdrop_popups(
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -3011,6 +3095,7 @@ fn close_backdrop_popups(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -3022,6 +3107,7 @@ fn close_backdrop_popups(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -3036,6 +3122,7 @@ fn close_backdrop_popups(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -3054,6 +3141,7 @@ fn request_close_backdrop_popups(
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3070,6 +3158,7 @@ fn request_close_backdrop_popups(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -3087,6 +3176,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -3104,6 +3194,7 @@ fn request_close_backdrop_popups(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -3116,6 +3207,7 @@ fn request_close_backdrop_popups(
     close_backdrop_if_unused(
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -4064,6 +4156,277 @@ fn present_polkit_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_pinentry_modal(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    modal: &mut PinentryModalSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&modal.ids, modal.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            modal.ids.surface_id,
+            &mut modal.swapchain,
+            &mut modal.swapchain_generation,
+            &mut modal.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = modal.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        modal.view.build_and_render(
+            config,
+            &modal.request,
+            &modal.state,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+
+        let wl_buffer_id = modal.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &modal.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &modal.ids,
+                serial,
+                logical_w,
+                logical_h,
+                modal.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid pinentry modal: {e}"))?;
+        modal.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_pinentry_modal(
+    pinentry_modal: &mut Option<PinentryModalSurface>,
+    polkit_modal: &Option<PolkitModalSurface>,
+    request: PinentryRequest,
+    pending_client: PendingPinentryClient,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    switcher_popup: &mut Option<WindowSwitcherSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    dbus: &DbusRuntime,
+) -> Result<(), String> {
+    if polkit_modal.is_some() || pinentry_modal.is_some() {
+        pending_client.send_reply(PinentryReply::Busy);
+        return Ok(());
+    }
+
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    close_window_switcher(switcher_popup, client);
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+        dbus,
+    );
+    close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    close_media_popup(media_popup, media_hover, client);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        control_center,
+        launcher_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        control_center,
+        tray_menu_popup,
+        client,
+    );
+    if screenshot_overlay.is_some() {
+        cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+
+    if let Err(err) = backdrop.open(client, None) {
+        pending_client
+            .send_reply(PinentryReply::Error { message: format!("open pinentry backdrop: {err}") });
+        return Ok(());
+    }
+
+    let view = PinentryModalView::new();
+    let state = PinentryModalState::from_request(&request);
+    let logical_h = view.preferred_height(&request, &state);
+
+    let ids = match client.create_layer_surface(
+        None,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-pinentry",
+        PINENTRY_LOGICAL_W,
+        logical_h,
+        Anchor::empty(),
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            backdrop.close(client);
+            pending_client.send_reply(PinentryReply::Error {
+                message: format!("create_layer_surface pinentry: {err}"),
+            });
+            return Ok(());
+        }
+    };
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let kind = request.kind;
+    *pinentry_modal = Some(PinentryModalSurface {
+        request,
+        client: pending_client,
+        ids,
+        configured: None,
+        logical_h,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        state,
+        frame_pending: false,
+        last_frame_at: Instant::now(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+    });
+    log::info!("opened GPG pinentry modal kind={kind:?} {PINENTRY_LOGICAL_W}x{logical_h}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pinentry_submit(
+    pinentry_modal: &mut Option<PinentryModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    let outcome = {
+        let Some(modal) = pinentry_modal.as_mut() else {
+            return Ok(());
+        };
+        modal.state.try_submit(&modal.request)
+    };
+    match outcome {
+        PinentrySubmitOutcome::Reply(reply) => {
+            finish_pinentry_modal(
+                pinentry_modal,
+                Some(reply),
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                client,
+            );
+        }
+        PinentrySubmitOutcome::MismatchRedraw => {
+            if let Some(modal) = pinentry_modal.as_mut() {
+                let new_h = modal.view.preferred_height(&modal.request, &modal.state);
+                if new_h != modal.logical_h {
+                    modal.logical_h = new_h;
+                    client.set_layer_size(modal.ids.layer_surface_id, PINENTRY_LOGICAL_W, new_h);
+                    modal.configured = modal.configured.map(|(w, _)| (w, new_h));
+                }
+                modal.last_frame_at = Instant::now();
+                if let Some((w, h)) = modal.configured {
+                    present_pinentry_modal(
+                        client,
+                        gpu,
+                        modal,
+                        config,
+                        None,
+                        w,
+                        h,
+                        modal.state.is_animating(),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_notification_surface(
     notif_surface: &mut Option<NotificationSurface>,
     notifs: &NotificationState,
@@ -4222,6 +4585,7 @@ fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f3
 #[allow(clippy::too_many_arguments)]
 fn sync_polkit_modal(
     polkit_modal: &mut Option<PolkitModalSurface>,
+    pinentry_modal: &mut Option<PinentryModalSurface>,
     cancelled_polkit_cookie: &mut Option<String>,
     polkit: &PolkitState,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -4248,6 +4612,7 @@ fn sync_polkit_modal(
         close_polkit_modal(
             polkit_modal,
             backdrop,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -4269,17 +4634,31 @@ fn sync_polkit_modal(
         close_polkit_modal(
             polkit_modal,
             backdrop,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
             client,
         );
+        if pinentry_modal.is_some() {
+            finish_pinentry_modal(
+                pinentry_modal,
+                Some(PinentryReply::Cancelled),
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                client,
+            );
+        }
         close_preview_popup(preview_popup, preview_texture_cache, client);
         close_window_switcher(switcher_popup, client);
         close_control_center(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -4291,6 +4670,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -4303,6 +4683,7 @@ fn sync_polkit_modal(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -4697,6 +5078,7 @@ fn sync_window_switcher(
     tema: &TemaState,
     desktop_entries: &[DesktopEntry],
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     key_repeat: &mut KeyRepeatState,
     control_center: &mut Option<ControlCenterSurface>,
@@ -4716,7 +5098,7 @@ fn sync_window_switcher(
     dbus: &DbusRuntime,
     bars: &[BarSurface],
 ) -> Result<(), String> {
-    if !tema.window_switcher.active || polkit_modal.is_some() {
+    if !tema.window_switcher.active || polkit_modal.is_some() || pinentry_modal.is_some() {
         close_window_switcher(switcher_popup, client);
         return Ok(());
     }
@@ -4783,6 +5165,7 @@ fn sync_window_switcher(
         key_repeat,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         tray_menu_popup,
         client,
@@ -4798,6 +5181,7 @@ fn sync_window_switcher(
         control_center,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         tray_menu_popup,
         launcher_popup,
         client,
@@ -4807,6 +5191,7 @@ fn sync_window_switcher(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -5095,6 +5480,7 @@ fn handle_bar_monitor_hover(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     dbus: &DbusRuntime,
     next_sample_at: &mut Instant,
@@ -5102,7 +5488,7 @@ fn handle_bar_monitor_hover(
     bars_dirty: &mut bool,
 ) -> Result<(), String> {
     let over_stats = hit.is_some_and(|id| bars[bar_idx].view.is_stats_hit(id));
-    if over_stats && polkit_modal.is_none() {
+    if over_stats && polkit_modal.is_none() && pinentry_modal.is_none() {
         let was_hovered_pill = monitor_hover.hovered_pill;
         monitor_hover.on_enter_pill();
         if !was_hovered_pill {
@@ -5121,6 +5507,7 @@ fn handle_bar_monitor_hover(
                 launcher_popup,
                 backdrop,
                 polkit_modal,
+                pinentry_modal,
                 collector,
                 client,
                 gpu,
@@ -5210,6 +5597,7 @@ fn open_monitor_popup(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -5222,7 +5610,7 @@ fn open_monitor_popup(
     pinned: bool,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() {
+    if polkit_modal.is_some() || pinentry_modal.is_some() {
         return Ok(());
     }
 
@@ -5243,6 +5631,7 @@ fn open_monitor_popup(
         control_center,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         tray_menu_popup,
         launcher_popup,
         client,
@@ -5252,6 +5641,7 @@ fn open_monitor_popup(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -5404,6 +5794,7 @@ fn toggle_monitor_popup(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -5459,6 +5850,7 @@ fn toggle_monitor_popup(
         launcher_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         collector,
         client,
         gpu,
@@ -5493,6 +5885,7 @@ fn handle_bar_media_hover(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     dbus: &DbusRuntime,
     media_state: &MediaState,
@@ -5500,7 +5893,7 @@ fn handle_bar_media_hover(
     bars: &[BarSurface],
 ) -> Result<(), String> {
     let over_media = hit.is_some_and(|id| bars[bar_idx].view.is_media_hit(id));
-    if over_media && polkit_modal.is_none() {
+    if over_media && polkit_modal.is_none() && pinentry_modal.is_none() {
         let was_hovered_pill = media_hover.hovered_pill;
         media_hover.on_enter_pill();
         if !was_hovered_pill {
@@ -5519,6 +5912,7 @@ fn handle_bar_media_hover(
                 launcher_popup,
                 backdrop,
                 polkit_modal,
+                pinentry_modal,
                 collector,
                 client,
                 gpu,
@@ -5552,6 +5946,7 @@ fn open_media_popup(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -5565,6 +5960,7 @@ fn open_media_popup(
     now: Instant,
 ) -> Result<(), String> {
     if polkit_modal.is_some()
+        || pinentry_modal.is_some()
         || media_state.player_name.is_none()
         || media_state.status == PlaybackStatus::Stopped
     {
@@ -5588,6 +5984,7 @@ fn open_media_popup(
         control_center,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         tray_menu_popup,
         launcher_popup,
         client,
@@ -5597,6 +5994,7 @@ fn open_media_popup(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -5742,6 +6140,7 @@ fn toggle_media_popup(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -5800,6 +6199,7 @@ fn toggle_media_popup(
         launcher_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         collector,
         client,
         gpu,
@@ -5828,6 +6228,7 @@ fn toggle_control_center(
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -5841,11 +6242,15 @@ fn toggle_control_center(
     screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
+    if polkit_modal.is_some() || pinentry_modal.is_some() {
+        return Ok(());
+    }
     if control_center.as_ref().is_some_and(|cc| !cc.closing) {
         return request_close_control_center(
             control_center,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             tray_menu_popup,
             launcher_popup,
             client,
@@ -5870,6 +6275,7 @@ fn toggle_control_center(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -5938,6 +6344,7 @@ fn toggle_control_center(
             close_backdrop_if_unused(
                 backdrop,
                 polkit_modal,
+                pinentry_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6110,6 +6517,7 @@ fn apply_tray_menu_margins(menu: &TrayMenuSurface, client: &mut WaylandClient) {
 fn sync_open_tray_menu(
     open_menu: Option<OpenTrayMenu>,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -6129,7 +6537,7 @@ fn sync_open_tray_menu(
     dbus: &DbusRuntime,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() {
+    if polkit_modal.is_some() || pinentry_modal.is_some() {
         return Ok(());
     }
     let Some(open_menu) = open_menu else {
@@ -6137,6 +6545,7 @@ fn sync_open_tray_menu(
             tray_menu_popup,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             launcher_popup,
             client,
@@ -6183,6 +6592,7 @@ fn sync_open_tray_menu(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -6195,6 +6605,7 @@ fn sync_open_tray_menu(
         control_center,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         tray_menu_popup,
         launcher_popup,
         client,
@@ -6258,6 +6669,7 @@ fn sync_open_tray_menu(
             close_backdrop_if_unused(
                 backdrop,
                 polkit_modal,
+                pinentry_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6327,6 +6739,7 @@ fn reload_config(
     desktop_entries: &[DesktopEntry],
     frecency: &FrecencyStore,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -6428,6 +6841,7 @@ fn reload_config(
                         tray_menu_popup,
                         backdrop,
                         polkit_modal,
+                        pinentry_modal,
                         control_center,
                         launcher_popup,
                         client,
@@ -6507,6 +6921,7 @@ fn reload_config(
                         control_center,
                         backdrop,
                         polkit_modal,
+                        pinentry_modal,
                         tray_menu_popup,
                         launcher_popup,
                         client,
@@ -6648,6 +7063,7 @@ fn open_launcher(
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     config: &ShellConfig,
@@ -6659,7 +7075,7 @@ fn open_launcher(
     mode: LauncherMode,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() {
+    if polkit_modal.is_some() || pinentry_modal.is_some() {
         return Ok(());
     }
 
@@ -6669,6 +7085,7 @@ fn open_launcher(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -6691,6 +7108,7 @@ fn open_launcher(
         control_center,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         tray_menu_popup,
         launcher_popup,
         client,
@@ -6700,6 +7118,7 @@ fn open_launcher(
         tray_menu_popup,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         launcher_popup,
         client,
@@ -6743,6 +7162,7 @@ fn open_launcher(
             close_backdrop_if_unused(
                 backdrop,
                 polkit_modal,
+                pinentry_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6814,6 +7234,7 @@ fn apply_reload_config(
     desktop_entries: &[DesktopEntry],
     frecency: &FrecencyStore,
     polkit_modal: &mut Option<PolkitModalSurface>,
+    pinentry_modal: &mut Option<PinentryModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -6846,6 +7267,7 @@ fn apply_reload_config(
         desktop_entries,
         frecency,
         polkit_modal,
+        pinentry_modal,
         backdrop,
         dbus,
         pending_tray_menu_anchor,
@@ -6879,13 +7301,27 @@ fn apply_reload_config(
             if let Some((w, h)) = modal.configured {
                 present_polkit_modal(
                     client,
-                    gpu,
+                    gpu.as_deref_mut(),
                     modal,
                     config,
                     None,
                     w,
                     h,
                     modal.password.is_animating(),
+                )?;
+            }
+        }
+        if let Some(modal) = pinentry_modal.as_mut() {
+            if let Some((w, h)) = modal.configured {
+                present_pinentry_modal(
+                    client,
+                    gpu,
+                    modal,
+                    config,
+                    None,
+                    w,
+                    h,
+                    modal.state.is_animating(),
                 )?;
             }
         }
@@ -6902,6 +7338,7 @@ fn execute_launcher_activation(
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &mut Option<PolkitModalSurface>,
+    pinentry_modal: &mut Option<PinentryModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -6949,6 +7386,7 @@ fn execute_launcher_activation(
         key_repeat,
         backdrop,
         polkit_modal,
+        pinentry_modal,
         control_center,
         tray_menu_popup,
         client,
@@ -7081,6 +7519,7 @@ fn execute_launcher_activation(
                     launcher_popup,
                     backdrop,
                     polkit_modal,
+                    pinentry_modal,
                     collector,
                     client,
                     gpu,
@@ -7109,6 +7548,7 @@ fn execute_launcher_activation(
                     launcher_popup,
                     backdrop,
                     polkit_modal,
+                    pinentry_modal,
                     collector,
                     client,
                     gpu,
@@ -7141,6 +7581,7 @@ fn execute_launcher_activation(
                     desktop_entries,
                     frecency,
                     polkit_modal,
+                    pinentry_modal,
                     backdrop,
                     dbus,
                     pending_tray_menu_anchor,
@@ -7171,6 +7612,7 @@ fn handle_launcher_key_dispatch(
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &mut Option<PolkitModalSurface>,
+    pinentry_modal: &mut Option<PinentryModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -7247,6 +7689,7 @@ fn handle_launcher_key_dispatch(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             client,
@@ -7262,6 +7705,7 @@ fn handle_launcher_key_dispatch(
             key_repeat,
             backdrop,
             polkit_modal,
+            pinentry_modal,
             control_center,
             tray_menu_popup,
             pending_tray_menu_anchor,
@@ -7333,6 +7777,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
     let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
         .map_err(|e| format!("ctl socket bind: {e}"))?;
+    let pinentry_socket_path = pinentry::default_pinentry_socket_path();
+    let pinentry_server = match PinentryServer::bind(pinentry_socket_path.clone()) {
+        Ok(server) => Some(server),
+        Err(err) => {
+            log::warn!(
+                "failed to bind pinentry socket {}: {err}; GPG pinentry disabled",
+                pinentry_socket_path.display()
+            );
+            None
+        }
+    };
+    let mut pinentry_modal: Option<PinentryModalSurface> = None;
     let audio = AudioBackend::start();
     let dbus = DbusRuntime::start();
     let mut media_art = MediaArtLoader::start();
@@ -7465,7 +7921,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let desktop_watcher_fd = desktop_watcher
             .as_ref()
             .map(|dw| unsafe { BorrowedFd::borrow_raw(dw.as_raw_fd()) });
-        let mut pollfds = Vec::with_capacity(8);
+        let pinentry_server_fd = pinentry_server
+            .as_ref()
+            .map(|s| unsafe { BorrowedFd::borrow_raw(s.as_raw_fd()) });
+        let pinentry_client_fd = pinentry_modal
+            .as_ref()
+            .map(|m| unsafe { BorrowedFd::borrow_raw(m.client.as_raw_fd()) });
+        let mut pollfds = Vec::with_capacity(10);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -7486,6 +7948,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let desktop_poll_idx = desktop_watcher_fd.map(|fd| {
             let idx = pollfds.len();
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+        let pinentry_server_poll_idx = pinentry_server_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+        let pinentry_client_poll_idx = pinentry_client_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN | PollFlags::POLLHUP));
             idx
         });
 
@@ -7571,6 +8043,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        let pinentry_server_ready = pinentry_server_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        let pinentry_client_hup = pinentry_client_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| {
+                flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            });
         let desktop_ready = desktop_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
@@ -7612,6 +8092,54 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .is_some_and(|flags| {
                 flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
             });
+        drop(pollfds);
+
+        if pinentry_client_hup
+            || pinentry_modal
+                .as_ref()
+                .is_some_and(|modal| modal.client.is_disconnected())
+        {
+            log::info!("pinentry client disconnected; closing pinentry modal");
+            finish_pinentry_modal(
+                &mut pinentry_modal,
+                None,
+                &mut backdrop,
+                &polkit_modal,
+                &control_center,
+                &tray_menu_popup,
+                &launcher_popup,
+                &mut client,
+            );
+        }
+        if pinentry_server_ready {
+            if let Some(server) = pinentry_server.as_ref() {
+                while let Ok(Some((req, pending_client))) = server.accept_request() {
+                    open_pinentry_modal(
+                        &mut pinentry_modal,
+                        &polkit_modal,
+                        req,
+                        pending_client,
+                        &mut monitor_popup,
+                        &mut monitor_hover,
+                        &mut media_popup,
+                        &mut media_hover,
+                        &mut control_center,
+                        &mut preview_popup,
+                        &mut preview_texture_cache,
+                        &mut switcher_popup,
+                        &mut tray_menu_popup,
+                        &mut pending_tray_menu_anchor,
+                        &mut launcher_popup,
+                        &mut key_repeat,
+                        &mut screenshot_overlay,
+                        &mut backdrop,
+                        &mut collector,
+                        &mut client,
+                        &dbus,
+                    )?;
+                }
+            }
+        }
 
         let mut bars_dirty = false;
         let mut ipc_changed = false;
@@ -7630,6 +8158,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 tema_ipc.state(),
                 &desktop_entries,
                 &polkit_modal,
+                &pinentry_modal,
                 &mut launcher_popup,
                 &mut key_repeat,
                 &mut control_center,
@@ -7758,6 +8287,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut key_repeat,
                     &mut backdrop,
                     &mut polkit_modal,
+                    &mut pinentry_modal,
                     &mut control_center,
                     &mut tray_menu_popup,
                     &mut pending_tray_menu_anchor,
@@ -7975,6 +8505,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut control_center,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &tray_menu_popup,
                             &launcher_popup,
                             &mut client,
@@ -8005,6 +8536,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut tray_menu_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &launcher_popup,
                             &mut client,
@@ -8022,6 +8554,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &tray_menu_popup,
                             &mut client,
@@ -8186,6 +8719,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut control_center,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &mut client,
@@ -8220,6 +8754,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut tray_menu_popup,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &control_center,
                                 &launcher_popup,
                                 &mut client,
@@ -8350,6 +8885,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             h,
                             modal.password.is_animating(),
                         )?;
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { PINENTRY_LOGICAL_W } else { width };
+                        let h = if height == 0 { modal.logical_h } else { height };
+                        modal.configured = Some((w, h));
+                        present_pinentry_modal(
+                            &mut client,
+                            gpu.as_mut(),
+                            modal,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            modal.state.is_animating(),
+                        )?;
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -8364,6 +8916,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &mut client,
@@ -8489,6 +9042,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             close_polkit_modal(
                                 &mut polkit_modal,
                                 &mut backdrop,
+                                &pinentry_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -8496,6 +9050,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             );
                             continue;
                         }
+                    }
+                    if pinentry_modal.as_ref().is_some_and(|m| {
+                        backdrop.surface_id() == Some(surface_id) || m.ids.surface_id == surface_id
+                    }) {
+                        finish_pinentry_modal(
+                            &mut pinentry_modal,
+                            Some(PinentryReply::Cancelled),
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &mut client,
+                        );
+                        continue;
                     }
                     if backdrop.surface_id() == Some(surface_id) {
                         close_backdrop_popups(
@@ -8505,6 +9074,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -8538,6 +9108,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut control_center,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &tray_menu_popup,
                             &launcher_popup,
                             &mut client,
@@ -8553,6 +9124,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut tray_menu_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &launcher_popup,
                             &mut client,
@@ -8571,6 +9143,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &tray_menu_popup,
                             &mut client,
@@ -8836,6 +9409,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 modal.password.is_animating(),
                             )?;
                         }
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.scale_120 = scale_120;
+                        if let Some((w, h)) = modal.configured {
+                            present_pinentry_modal(
+                                &mut client,
+                                gpu.as_mut(),
+                                modal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                modal.state.is_animating(),
+                            )?;
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -8960,6 +9550,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_switcher = false;
                     let mut released_notif = false;
                     let mut released_polkit = false;
+                    let mut released_pinentry = false;
                     let mut released_launcher = false;
                     let mut released_screenshot_overlay = false;
                     let mut released_screenshot_countdown = false;
@@ -9042,6 +9633,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if modal.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_polkit = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(modal) = pinentry_modal.as_mut() {
+                                if modal.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_pinentry = true;
                                 }
                             }
                         }
@@ -9228,6 +9827,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     if !handled {
+                        if let Some(modal) = pinentry_modal.as_mut() {
+                            if let Some(pos) = modal
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                modal.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_pinentry = true;
+                            }
+                        }
+                    }
+                    if !handled {
                         if let Some(launcher) = launcher_popup.as_mut() {
                             if let Some(pos) = launcher
                                 .shm_buffers
@@ -9359,6 +9972,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut control_center,
                                         &mut backdrop,
                                         &polkit_modal,
+                                        &pinentry_modal,
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &mut client,
@@ -9399,6 +10013,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut tray_menu_popup,
                                         &mut backdrop,
                                         &polkit_modal,
+                                        &pinentry_modal,
                                         &control_center,
                                         &launcher_popup,
                                         &mut client,
@@ -9549,6 +10164,34 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_pinentry {
+                        if let Some(modal) = pinentry_modal.as_mut() {
+                            if modal.state.is_animating() && !modal.frame_pending {
+                                let release_now = Instant::now();
+                                let dt = release_now
+                                    .saturating_duration_since(modal.last_frame_at)
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.05);
+                                modal.last_frame_at = release_now;
+                                let changed = modal.state.step_animations(dt);
+                                let active = modal.state.is_animating();
+                                if changed || active {
+                                    if let Some((w, h)) = modal.configured {
+                                        present_pinentry_modal(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            modal,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            active,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if released_launcher {
                         if let Some(launcher) = launcher_popup.as_mut() {
                             if !launcher.frame_pending {
@@ -9560,6 +10203,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut key_repeat,
                                         &mut backdrop,
                                         &polkit_modal,
+                                        &pinentry_modal,
                                         &control_center,
                                         &tray_menu_popup,
                                         &mut client,
@@ -9733,6 +10377,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut collector,
                             &dbus,
                             &mut next_sample_at,
@@ -9758,6 +10403,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut collector,
                             &dbus,
                             &dbus_snap.media,
@@ -9984,6 +10630,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             (x as f32) * scale,
                             (y as f32) * scale,
                         ) {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        modal.last_cursor_shape = Some(shape);
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = Some(serial);
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        let shape = if modal
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale)
+                            .is_some()
+                        {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
                         } else {
                             wp_cursor_shape_device_v1::SHAPE_DEFAULT
@@ -10247,6 +10911,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.pointer_enter_serial = None;
                         modal.last_cursor_shape = None;
                         modal.pointer_pos = None;
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = None;
+                        modal.last_cursor_shape = None;
+                        modal.pointer_pos = None;
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -10395,6 +11066,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut collector,
                             &dbus,
                             &mut next_sample_at,
@@ -10420,6 +11092,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut collector,
                             &dbus,
                             &dbus_snap.media,
@@ -10661,6 +11334,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 (x as f32) * scale,
                                 (y as f32) * scale,
                             ) {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if modal.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                modal.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        if let Some(serial) = modal.pointer_enter_serial {
+                            let shape = if modal
+                                .view
+                                .hit_test((x as f32) * scale, (y as f32) * scale)
+                                .is_some()
+                            {
                                 wp_cursor_shape_device_v1::SHAPE_POINTER
                             } else {
                                 wp_cursor_shape_device_v1::SHAPE_DEFAULT
@@ -11030,6 +11724,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             close_polkit_modal(
                                 &mut polkit_modal,
                                 &mut backdrop,
+                                &pinentry_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &mut client,
+                            );
+                        } else if pinentry_modal.is_some() {
+                            finish_pinentry_modal(
+                                &mut pinentry_modal,
+                                Some(PinentryReply::Cancelled),
+                                &mut backdrop,
+                                &polkit_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -11044,6 +11750,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -11077,6 +11784,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             close_polkit_modal(
                                                 &mut polkit_modal,
                                                 &mut backdrop,
+                                                &pinentry_modal,
                                                 &control_center,
                                                 &tray_menu_popup,
                                                 &launcher_popup,
@@ -11110,6 +11818,108 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         }
                                         None => {}
                                     }
+                                }
+                            }
+                        } else if pinentry_modal
+                            .as_ref()
+                            .is_some_and(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                let action = pinentry_modal.as_ref().and_then(|modal| {
+                                    let (x, y) = modal.pointer_pos?;
+                                    let scale = effective_scale(&modal.ids, modal.scale_120);
+                                    modal.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                });
+                                match action {
+                                    Some(PinentryModalAction::Cancel) => {
+                                        finish_pinentry_modal(
+                                            &mut pinentry_modal,
+                                            Some(PinentryReply::Cancelled),
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &control_center,
+                                            &tray_menu_popup,
+                                            &launcher_popup,
+                                            &mut client,
+                                        );
+                                    }
+                                    Some(PinentryModalAction::NotOk) => {
+                                        finish_pinentry_modal(
+                                            &mut pinentry_modal,
+                                            Some(PinentryReply::NotConfirmed),
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &control_center,
+                                            &tray_menu_popup,
+                                            &launcher_popup,
+                                            &mut client,
+                                        );
+                                    }
+                                    Some(PinentryModalAction::ToggleReveal) => {
+                                        if let Some(modal) = pinentry_modal.as_mut() {
+                                            modal.state.reveal_pin = !modal.state.reveal_pin;
+                                            if let Some((w, h)) = modal.configured {
+                                                present_pinentry_modal(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    modal,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    modal.state.is_animating(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    Some(PinentryModalAction::FocusPrimary) => {
+                                        if let Some(modal) = pinentry_modal.as_mut() {
+                                            modal.state.focus_repeat = false;
+                                            if let Some((w, h)) = modal.configured {
+                                                present_pinentry_modal(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    modal,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    modal.state.is_animating(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    Some(PinentryModalAction::FocusRepeat) => {
+                                        if let Some(modal) = pinentry_modal.as_mut() {
+                                            modal.state.focus_repeat = true;
+                                            if let Some((w, h)) = modal.configured {
+                                                present_pinentry_modal(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    modal,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    modal.state.is_animating(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    Some(PinentryModalAction::Submit) => {
+                                        handle_pinentry_submit(
+                                            &mut pinentry_modal,
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &control_center,
+                                            &tray_menu_popup,
+                                            &launcher_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                        )?;
+                                    }
+                                    None => {}
                                 }
                             }
                         } else if let Some(launcher) = launcher_popup
@@ -11171,6 +11981,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut key_repeat,
                                                 &mut backdrop,
                                                 &mut polkit_modal,
+                                                &mut pinentry_modal,
                                                 &mut control_center,
                                                 &mut tray_menu_popup,
                                                 &mut pending_tray_menu_anchor,
@@ -11639,6 +12450,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut control_center,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &mut client,
@@ -11678,6 +12490,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut control_center,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &mut client,
@@ -11690,6 +12503,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut control_center,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &mut client,
@@ -11720,6 +12534,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut tray_menu_popup,
                                             &mut backdrop,
                                             &polkit_modal,
+                                            &pinentry_modal,
                                             &control_center,
                                             &launcher_popup,
                                             &mut client,
@@ -11867,7 +12682,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if is_media {
                                     match button {
                                         0x110 => {
-                                            if polkit_modal.is_some() {
+                                            if polkit_modal.is_some() || pinentry_modal.is_some() {
                                                 continue;
                                             }
                                             toggle_media_popup(
@@ -11883,6 +12698,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &launcher_popup,
                                                 &mut backdrop,
                                                 &polkit_modal,
+                                                &pinentry_modal,
                                                 &mut collector,
                                                 &mut client,
                                                 gpu.as_mut(),
@@ -11912,7 +12728,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             });
                                         }
                                         0x111 => {
-                                            if polkit_modal.is_some() {
+                                            if polkit_modal.is_some() || pinentry_modal.is_some() {
                                                 continue;
                                             }
                                             if let Some(menu_path) = item.menu_path {
@@ -11925,6 +12741,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut control_center,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &mut client,
@@ -11949,6 +12766,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut tray_menu_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &control_center,
                                                     &launcher_popup,
                                                     &mut client,
@@ -11987,7 +12805,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 }
                                             }
                                             BarAction::ToggleStats => {
-                                                if polkit_modal.is_some() {
+                                                if polkit_modal.is_some()
+                                                    || pinentry_modal.is_some()
+                                                {
                                                     continue;
                                                 }
                                                 toggle_monitor_popup(
@@ -12003,6 +12823,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &mut collector,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -12016,7 +12837,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 )?;
                                             }
                                             BarAction::ToggleControlCenter => {
-                                                if polkit_modal.is_some() {
+                                                if polkit_modal.is_some()
+                                                    || pinentry_modal.is_some()
+                                                {
                                                     continue;
                                                 }
                                                 let audio_state = audio.state();
@@ -12033,6 +12856,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
+                                                    &pinentry_modal,
                                                     &mut collector,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -12149,6 +12973,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             close_polkit_modal(
                                 &mut polkit_modal,
                                 &mut backdrop,
+                                &pinentry_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -12192,6 +13017,69 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                         continue;
                     }
+                    if let Some(outcome) = pinentry_modal.as_mut().map(|modal| {
+                        modal
+                            .state
+                            .handle_key(&modal.request, keysym, &utf8, pressed)
+                    }) {
+                        match outcome {
+                            PinentryKeyOutcome::Cancel => {
+                                finish_pinentry_modal(
+                                    &mut pinentry_modal,
+                                    Some(PinentryReply::Cancelled),
+                                    &mut backdrop,
+                                    &polkit_modal,
+                                    &control_center,
+                                    &tray_menu_popup,
+                                    &launcher_popup,
+                                    &mut client,
+                                );
+                            }
+                            PinentryKeyOutcome::Submit => {
+                                handle_pinentry_submit(
+                                    &mut pinentry_modal,
+                                    &mut backdrop,
+                                    &polkit_modal,
+                                    &control_center,
+                                    &tray_menu_popup,
+                                    &launcher_popup,
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    &config,
+                                )?;
+                            }
+                            PinentryKeyOutcome::Redraw => {
+                                if let Some(modal) = pinentry_modal.as_mut() {
+                                    let new_h =
+                                        modal.view.preferred_height(&modal.request, &modal.state);
+                                    if new_h != modal.logical_h {
+                                        modal.logical_h = new_h;
+                                        client.set_layer_size(
+                                            modal.ids.layer_surface_id,
+                                            PINENTRY_LOGICAL_W,
+                                            new_h,
+                                        );
+                                        modal.configured =
+                                            modal.configured.map(|(w, _)| (w, new_h));
+                                    }
+                                    if let Some((w, h)) = modal.configured {
+                                        present_pinentry_modal(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            modal,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            modal.state.is_animating(),
+                                        )?;
+                                    }
+                                }
+                            }
+                            PinentryKeyOutcome::None => {}
+                        }
+                        continue;
+                    }
                     if !pressed {
                         key_repeat.on_release(keysym);
                         if launcher_popup
@@ -12214,6 +13102,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &mut polkit_modal,
+                            &mut pinentry_modal,
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
@@ -12267,6 +13156,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -12408,6 +13298,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut control_center,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &mut client,
@@ -12446,6 +13337,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut tray_menu_popup,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &control_center,
                                 &launcher_popup,
                                 &mut client,
@@ -12588,6 +13480,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(modal) = pinentry_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let dt = frame_now
+                            .saturating_duration_since(modal.last_frame_at)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.05);
+                        modal.last_frame_at = frame_now;
+                        let changed = modal.state.step_animations(dt);
+                        let active = modal.state.is_animating();
+                        if changed || active {
+                            if let Some((w, h)) = modal.configured {
+                                present_pinentry_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -12601,6 +13520,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &mut client,
@@ -13517,6 +14437,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             )?;
             sync_polkit_modal(
                 &mut polkit_modal,
+                &mut pinentry_modal,
                 &mut cancelled_polkit_cookie,
                 &dbus_snap.polkit,
                 &mut monitor_popup,
@@ -13541,6 +14462,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             sync_open_tray_menu(
                 open_menu,
                 &polkit_modal,
+                &pinentry_modal,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut monitor_popup,
@@ -13684,6 +14606,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &desktop_entries,
                 &frecency,
                 &mut polkit_modal,
+                &mut pinentry_modal,
                 &mut backdrop,
                 &dbus,
                 &mut pending_tray_menu_anchor,
@@ -13704,6 +14627,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     tema_ipc.state(),
                     &desktop_entries,
                     &polkit_modal,
+                    &pinentry_modal,
                     &mut launcher_popup,
                     &mut key_repeat,
                     &mut control_center,
@@ -13749,6 +14673,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &desktop_entries,
                         &frecency,
                         &mut polkit_modal,
+                        &mut pinentry_modal,
                         &mut backdrop,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -13769,6 +14694,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             tema_ipc.state(),
                             &desktop_entries,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut launcher_popup,
                             &mut key_repeat,
                             &mut control_center,
@@ -13791,8 +14717,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 CtlRequest::ToggleStats => {
-                    if polkit_modal.is_some() {
-                        log::debug!("ignoring ctl toggle-stats while polkit modal is open");
+                    if polkit_modal.is_some() || pinentry_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-stats while auth modal is open");
                         continue;
                     }
                     if launcher_popup.is_some() {
@@ -13801,6 +14727,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &tray_menu_popup,
                             &mut client,
@@ -13828,6 +14755,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &launcher_popup,
                         &mut backdrop,
                         &polkit_modal,
+                        &pinentry_modal,
                         &mut collector,
                         &mut client,
                         gpu.as_mut(),
@@ -13845,8 +14773,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     dbus.send_notification(NotificationCommand::ToggleDnd);
                 }
                 CtlRequest::ToggleLauncher { mode } => {
-                    if polkit_modal.is_some() {
-                        log::debug!("ignoring ctl toggle-launcher while polkit modal is open");
+                    if polkit_modal.is_some() || pinentry_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-launcher while auth modal is open");
                         continue;
                     }
                     let ctl_now = Instant::now();
@@ -13861,6 +14789,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &mut client,
@@ -13914,6 +14843,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut screenshot_overlay,
                                 &mut backdrop,
                                 &polkit_modal,
+                                &pinentry_modal,
                                 &mut collector,
                                 &mut client,
                                 &config,
@@ -13929,10 +14859,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 CtlRequest::ToggleControlCenter => {
-                    if polkit_modal.is_some() {
-                        log::debug!(
-                            "ignoring ctl toggle-control-center while polkit modal is open"
-                        );
+                    if polkit_modal.is_some() || pinentry_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-control-center while auth modal is open");
                         continue;
                     }
                     if launcher_popup.is_some() {
@@ -13941,6 +14869,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &control_center,
                             &tray_menu_popup,
                             &mut client,
@@ -13969,6 +14898,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &launcher_popup,
                         &mut backdrop,
                         &polkit_modal,
+                        &pinentry_modal,
                         &mut collector,
                         &mut client,
                         gpu.as_mut(),
@@ -13984,8 +14914,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
                 CtlRequest::Screenshot { mode, delay_secs } => {
-                    if polkit_modal.is_some() {
-                        log::debug!("ignoring ctl screenshot while polkit modal is open");
+                    if polkit_modal.is_some() || pinentry_modal.is_some() {
+                        log::debug!("ignoring ctl screenshot while auth modal is open");
                         continue;
                     }
                     let ctl_now = Instant::now();
@@ -14008,6 +14938,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
+                            &pinentry_modal,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -14151,6 +15082,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     close_polkit_modal(
         &mut polkit_modal,
         &mut backdrop,
+        &pinentry_modal,
+        &control_center,
+        &tray_menu_popup,
+        &launcher_popup,
+        &mut client,
+    );
+    finish_pinentry_modal(
+        &mut pinentry_modal,
+        Some(PinentryReply::Cancelled),
+        &mut backdrop,
+        &polkit_modal,
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
@@ -14161,6 +15103,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut key_repeat,
         &mut backdrop,
         &polkit_modal,
+        &pinentry_modal,
         &control_center,
         &tray_menu_popup,
         &mut client,
@@ -14171,6 +15114,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut control_center,
         &mut backdrop,
         &polkit_modal,
+        &pinentry_modal,
         &tray_menu_popup,
         &launcher_popup,
         &mut client,
@@ -14182,6 +15126,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut tray_menu_popup,
         &mut backdrop,
         &polkit_modal,
+        &pinentry_modal,
         &control_center,
         &launcher_popup,
         &mut client,
@@ -14218,6 +15163,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(config_error_banner);
     drop(tray_menu_popup);
     drop(polkit_modal);
+    drop(pinentry_modal);
     drop(preview_popup);
     drop(switcher_popup);
     drop(control_center);
@@ -14227,6 +15173,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(bars);
     drop(wallpapers);
     drop(ctl_server);
+    drop(pinentry_server);
     drop(gpu);
     media_art.shutdown();
     drop(audio);
