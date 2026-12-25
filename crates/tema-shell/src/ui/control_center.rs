@@ -2647,6 +2647,7 @@ mod tests {
                     },
                 ],
                 last_error: None,
+                ..Default::default()
             },
             ..Default::default()
         }

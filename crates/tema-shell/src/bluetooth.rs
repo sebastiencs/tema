@@ -13,6 +13,39 @@ pub const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
 /// BlueZ Battery1 D-Bus interface name.
 pub const BLUEZ_BATTERY_IFACE: &str = "org.bluez.Battery1";
 
+/// BlueZ AgentManager1 D-Bus object path.
+pub const BLUEZ_AGENT_MANAGER_PATH: &str = "/org/bluez";
+
+/// BlueZ AgentManager1 D-Bus interface name.
+pub const BLUEZ_AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
+
+/// Object path where `tema-settings` exports `org.bluez.Agent1`.
+pub const BLUEZ_AGENT_PATH: &str = "/org/tema/BluezAgent";
+
+/// Kind of interactive pairing prompt requested by BlueZ `Agent1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BluetoothPairingKind {
+    ConfirmPasskey(u32),
+    DisplayPasskey(u32),
+    RequestPinCode,
+    RequestPasskey,
+    Authorize,
+}
+
+/// Active BlueZ `Agent1` pairing prompt awaiting user confirmation or input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BluetoothPairingPrompt {
+    pub request_id: u64,
+    pub device_path: String,
+    pub device_name: String,
+    pub kind: BluetoothPairingKind,
+}
+
+/// Format a numeric BlueZ passkey as a zero-padded 6-digit string.
+pub fn format_passkey(passkey: u32) -> String {
+    format!("{:06}", passkey % 1_000_000)
+}
+
 /// Snapshot of a BlueZ Bluetooth device from `org.bluez.Device1`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BluetoothDevice {
@@ -35,6 +68,7 @@ pub struct BluetoothState {
     pub adapter_path: Option<String>,
     pub devices: Vec<BluetoothDevice>,
     pub last_error: Option<String>,
+    pub pending_pairing: Option<BluetoothPairingPrompt>,
 }
 
 /// Bluetooth command dispatched to the background D-Bus runtime.
@@ -48,6 +82,7 @@ pub enum BluetoothCommand {
     Pair(String),
     SetTrusted { path: String, trusted: bool },
     Remove(String),
+    RespondPairing { request_id: u64, accepted: bool, pin: Option<String> },
 }
 
 /// Sort Bluetooth devices with `connected` first, then `paired`, then lexicographically by `name`.
@@ -127,5 +162,21 @@ mod tests {
             names,
             vec!["Earbuds", "Headphones", "Beta Paired", "Zebra Paired", "Alpha Discovered",]
         );
+    }
+
+    #[test]
+    fn bluetooth_pairing_prompt_formats_passkey_six_digits() {
+        assert_eq!(format_passkey(0), "000000");
+        assert_eq!(format_passkey(42), "000042");
+        assert_eq!(format_passkey(123_456), "123456");
+        assert_eq!(format_passkey(1_234_567), "234567");
+
+        let prompt = BluetoothPairingPrompt {
+            request_id: 7,
+            device_path: "/org/bluez/hci0/dev_11_22".to_string(),
+            device_name: "Keychron K2".to_string(),
+            kind: BluetoothPairingKind::ConfirmPasskey(42),
+        };
+        assert_eq!(prompt.kind, BluetoothPairingKind::ConfirmPasskey(42));
     }
 }

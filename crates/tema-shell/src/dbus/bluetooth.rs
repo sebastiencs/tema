@@ -1,6 +1,10 @@
 use std::{
+    collections::HashMap,
     os::fd::OwnedFd,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use zbus::{
@@ -12,10 +16,360 @@ use zbus::{
 use {
     super::{extract_str, update_snapshot, DbusSnapshot},
     crate::bluetooth::{
-        sort_bt_devices, BluetoothCommand, BluetoothDevice, BluetoothState, BLUEZ_ADAPTER_IFACE,
-        BLUEZ_BATTERY_IFACE, BLUEZ_DEST, BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
+        sort_bt_devices, BluetoothCommand, BluetoothDevice, BluetoothPairingKind,
+        BluetoothPairingPrompt, BluetoothState, BLUEZ_ADAPTER_IFACE, BLUEZ_AGENT_MANAGER_IFACE,
+        BLUEZ_AGENT_MANAGER_PATH, BLUEZ_AGENT_PATH, BLUEZ_BATTERY_IFACE, BLUEZ_DEST,
+        BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
     },
 };
+
+/// D-Bus error returned by `org.bluez.Agent1` callbacks.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error", impl_display = true)]
+pub enum BluezAgentError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Rejected(String),
+    Canceled(String),
+}
+
+pub(super) enum PairingReply {
+    Accepted(Option<String>),
+    Rejected,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingPairingReplies {
+    pending: Arc<Mutex<HashMap<u64, async_channel::Sender<PairingReply>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl PendingPairingReplies {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub(super) fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn insert(
+        &self,
+    ) -> (u64, async_channel::Sender<PairingReply>, async_channel::Receiver<PairingReply>) {
+        let request_id = self.next_id();
+        let (tx, rx) = async_channel::bounded(1);
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(request_id, tx.clone());
+        (request_id, tx, rx)
+    }
+
+    pub(super) fn remove_if_same(&self, request_id: u64, tx: &async_channel::Sender<PairingReply>) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&request_id)
+            .is_some_and(|existing| existing.same_channel(tx))
+        {
+            guard.remove(&request_id);
+        }
+    }
+
+    pub(super) fn respond(
+        &self,
+        request_id: u64,
+        accepted: bool,
+        pin: Option<String>,
+        snapshot: &Arc<Mutex<DbusSnapshot>>,
+        wakeup_write_fd: Option<&OwnedFd>,
+    ) {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&request_id);
+        if let Some(tx) = tx {
+            let reply = if accepted { PairingReply::Accepted(pin) } else { PairingReply::Rejected };
+            let _ = tx.try_send(reply);
+        }
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            if snap
+                .bluetooth
+                .pending_pairing
+                .as_ref()
+                .is_some_and(|p| p.request_id == request_id)
+            {
+                snap.bluetooth.pending_pairing = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(super) fn cancel_all(
+        &self,
+        snapshot: &Arc<Mutex<DbusSnapshot>>,
+        wakeup_write_fd: Option<&OwnedFd>,
+    ) {
+        let txs: Vec<_> = {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in txs {
+            let _ = tx.try_send(PairingReply::Rejected);
+        }
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            if snap.bluetooth.pending_pairing.is_some() {
+                snap.bluetooth.pending_pairing = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+fn resolve_device_name(snapshot: &Arc<Mutex<DbusSnapshot>>, device_path: &str) -> String {
+    let from_snapshot = snapshot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .bluetooth
+        .devices
+        .iter()
+        .find(|d| d.object_path == device_path && !d.name.is_empty())
+        .map(|d| d.name.clone());
+    from_snapshot.unwrap_or_else(|| {
+        device_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(device_path)
+            .to_string()
+    })
+}
+
+struct BluezAgent {
+    snapshot: Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    replies: PendingPairingReplies,
+}
+
+impl BluezAgent {
+    async fn prompt_user(
+        &self,
+        device: ObjectPath<'_>,
+        kind: BluetoothPairingKind,
+    ) -> Result<Option<String>, BluezAgentError> {
+        self.replies
+            .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
+
+        let device_path = device.as_str().to_string();
+        let device_name = resolve_device_name(&self.snapshot, &device_path);
+        let (request_id, tx, rx) = self.replies.insert();
+        let prompt = BluetoothPairingPrompt { request_id, device_path, device_name, kind };
+
+        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+            snap.bluetooth.pending_pairing = Some(prompt);
+            true
+        });
+
+        let reply = rx.recv().await;
+        self.replies.remove_if_same(request_id, &tx);
+
+        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+            if snap
+                .bluetooth
+                .pending_pairing
+                .as_ref()
+                .is_some_and(|p| p.request_id == request_id)
+            {
+                snap.bluetooth.pending_pairing = None;
+                true
+            } else {
+                false
+            }
+        });
+
+        match reply {
+            Ok(PairingReply::Accepted(pin)) => Ok(pin),
+            Ok(PairingReply::Rejected) => {
+                Err(BluezAgentError::Rejected("Pairing rejected".to_string()))
+            }
+            Err(_) => Err(BluezAgentError::Canceled("Pairing canceled".to_string())),
+        }
+    }
+}
+
+#[zbus::interface(name = "org.bluez.Agent1")]
+impl BluezAgent {
+    fn release(&self) {
+        self.replies
+            .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
+    }
+
+    fn cancel(&self) {
+        self.replies
+            .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
+    }
+
+    async fn request_confirmation(
+        &self,
+        device: ObjectPath<'_>,
+        passkey: u32,
+    ) -> Result<(), BluezAgentError> {
+        self.prompt_user(device, BluetoothPairingKind::ConfirmPasskey(passkey))
+            .await
+            .map(|_| ())
+    }
+
+    async fn request_pin_code(&self, device: ObjectPath<'_>) -> Result<String, BluezAgentError> {
+        let pin = self
+            .prompt_user(device, BluetoothPairingKind::RequestPinCode)
+            .await?;
+        let trimmed = pin.as_deref().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return Err(BluezAgentError::Rejected("PIN cannot be empty".to_string()));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    async fn request_passkey(&self, device: ObjectPath<'_>) -> Result<u32, BluezAgentError> {
+        let pin = self
+            .prompt_user(device, BluetoothPairingKind::RequestPasskey)
+            .await?;
+        let trimmed = pin.as_deref().map(str::trim).unwrap_or("");
+        match trimmed.parse::<u32>() {
+            Ok(passkey) if passkey <= 999_999 => Ok(passkey),
+            _ => Err(BluezAgentError::Rejected("Passkey must be a 6-digit number".to_string())),
+        }
+    }
+
+    fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, _entered: u16) {
+        self.replies
+            .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
+        let request_id = self.replies.next_id();
+        let device_path = device.as_str().to_string();
+        let device_name = resolve_device_name(&self.snapshot, &device_path);
+        let prompt = BluetoothPairingPrompt {
+            request_id,
+            device_path,
+            device_name,
+            kind: BluetoothPairingKind::DisplayPasskey(passkey),
+        };
+        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+            snap.bluetooth.pending_pairing = Some(prompt);
+            true
+        });
+    }
+
+    async fn request_authorization(&self, device: ObjectPath<'_>) -> Result<(), BluezAgentError> {
+        self.prompt_user(device, BluetoothPairingKind::Authorize)
+            .await
+            .map(|_| ())
+    }
+
+    async fn authorize_service(
+        &self,
+        device: ObjectPath<'_>,
+        _uuid: &str,
+    ) -> Result<(), BluezAgentError> {
+        self.prompt_user(device, BluetoothPairingKind::Authorize)
+            .await
+            .map(|_| ())
+    }
+}
+
+pub(super) async fn register_bluez_agent(
+    conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    replies: PendingPairingReplies,
+) -> bool {
+    let Some(conn) = conn else {
+        return false;
+    };
+
+    let agent = BluezAgent { snapshot: Arc::clone(snapshot), wakeup_write_fd, replies };
+
+    if let Err(err) = conn.object_server().at(BLUEZ_AGENT_PATH, agent).await {
+        log::warn!("failed to export BlueZ Agent1 at {BLUEZ_AGENT_PATH}: {err}");
+        return false;
+    }
+
+    let agent_path = ObjectPath::from_static_str_unchecked(BLUEZ_AGENT_PATH);
+    if let Err(err) = conn
+        .call_method(
+            Some(BLUEZ_DEST),
+            BLUEZ_AGENT_MANAGER_PATH,
+            Some(BLUEZ_AGENT_MANAGER_IFACE),
+            "RegisterAgent",
+            &(&agent_path, "KeyboardDisplay"),
+        )
+        .await
+    {
+        log::warn!("bluez AgentManager1.RegisterAgent failed: {err}");
+        let _ = conn
+            .object_server()
+            .remove::<BluezAgent, _>(BLUEZ_AGENT_PATH)
+            .await;
+        return false;
+    }
+
+    if let Err(err) = conn
+        .call_method(
+            Some(BLUEZ_DEST),
+            BLUEZ_AGENT_MANAGER_PATH,
+            Some(BLUEZ_AGENT_MANAGER_IFACE),
+            "RequestDefaultAgent",
+            &(&agent_path,),
+        )
+        .await
+    {
+        log::warn!("bluez AgentManager1.RequestDefaultAgent failed: {err}");
+    }
+
+    true
+}
+
+pub(super) async fn unregister_bluez_agent(
+    conn: Option<&Connection>,
+    replies: &PendingPairingReplies,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    replies.cancel_all(snapshot, wakeup_write_fd);
+    let Some(conn) = conn else {
+        return;
+    };
+
+    let agent_path = ObjectPath::from_static_str_unchecked(BLUEZ_AGENT_PATH);
+    if let Err(err) = conn
+        .call_method(
+            Some(BLUEZ_DEST),
+            BLUEZ_AGENT_MANAGER_PATH,
+            Some(BLUEZ_AGENT_MANAGER_IFACE),
+            "UnregisterAgent",
+            &(&agent_path,),
+        )
+        .await
+    {
+        log::debug!("bluez AgentManager1.UnregisterAgent failed: {err}");
+    }
+    let _ = conn
+        .object_server()
+        .remove::<BluezAgent, _>(BLUEZ_AGENT_PATH)
+        .await;
+}
 
 const BLUEZ_ADAPTER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(BLUEZ_ADAPTER_IFACE);
@@ -134,6 +488,7 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
         adapter_path: Some(adapter_path),
         devices,
         last_error: None,
+        pending_pairing: None,
     }
 }
 
@@ -164,6 +519,7 @@ pub(super) async fn refresh_bluetooth(
     };
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         next.last_error = if !next.powered { None } else { snap.bluetooth.last_error.clone() };
+        next.pending_pairing = snap.bluetooth.pending_pairing.clone();
         if snap.bluetooth != next {
             snap.bluetooth = next;
             true
@@ -177,11 +533,16 @@ pub(super) async fn handle_bluetooth_command(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    replies: &PendingPairingReplies,
     cmd: BluetoothCommand,
 ) {
     let mut cmd_error: Option<String> = None;
 
     match cmd {
+        BluetoothCommand::RespondPairing { request_id, accepted, pin } => {
+            replies.respond(request_id, accepted, pin, snapshot, wakeup_write_fd);
+            return;
+        }
         BluetoothCommand::Refresh => {}
         BluetoothCommand::SetPowered(powered) => {
             let adapter_path = snapshot
@@ -325,6 +686,7 @@ pub(super) async fn handle_bluetooth_command(
     };
     next.last_error = cmd_error;
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        next.pending_pairing = snap.bluetooth.pending_pairing.clone();
         if snap.bluetooth != next {
             snap.bluetooth = next;
             true

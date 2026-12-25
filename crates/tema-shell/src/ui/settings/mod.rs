@@ -1969,6 +1969,7 @@ mod tests {
                 },
             ],
             last_error: Some("Pairing warning".to_string()),
+            ..Default::default()
         };
         let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
         let status = SettingsStatus::default();
