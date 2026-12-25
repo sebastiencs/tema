@@ -92,6 +92,12 @@ pub enum Request {
     RemoveVirtualOutput {
         name: String,
     },
+    /// Mirror `output` from `source`, or stop mirroring when `source` is absent/null.
+    SetOutputMirror {
+        output: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
 }
 
 fn default_icon_size() -> u32 {
@@ -382,6 +388,9 @@ pub struct Output {
     /// Advertised DRM modes for this output. Absent from older compositors, read as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<OutputModeInfo>,
+    /// Source output name when this output logically mirrors another output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -632,6 +641,7 @@ mod tests {
             active_workspace: Some("ws-1-2".to_string()),
             powered: true,
             modes: Vec::new(),
+            mirror_of: None,
         }
     }
 
@@ -755,6 +765,35 @@ mod tests {
             &Reply::Ok(Response::VirtualOutputCreated { name: "HEADLESS-1".into() }),
             r#"{"ok":{"virtual_output_created":{"name":"HEADLESS-1"}}}"#,
         );
+        assert_json(
+            &Request::SetOutputMirror { output: "HDMI-A-1".into(), source: Some("DP-1".into()) },
+            r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":"DP-1"}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1"}"#
+            )
+            .unwrap(),
+            Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":null}"#
+            )
+            .unwrap(),
+            Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
+        );
+
+        let mut mirror_out = output();
+        mirror_out.mirror_of = Some("eDP-1".into());
+        let encoded = serde_json::to_string(&mirror_out).unwrap();
+        assert!(encoded.contains(r#""mirror_of":"eDP-1""#));
+        assert_eq!(serde_json::from_str::<Output>(&encoded).unwrap(), mirror_out);
+        let legacy: Output = serde_json::from_str(
+            r#"{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mirror_of, None);
     }
 
     #[test]

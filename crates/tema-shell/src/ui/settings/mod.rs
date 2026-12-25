@@ -1848,6 +1848,7 @@ mod tests {
                             preferred: false,
                         },
                     ],
+                    mirror_of: None,
                 },
                 tema_ipc::Output {
                     name: "HDMI-A-1".to_string(),
@@ -1869,6 +1870,7 @@ mod tests {
                         refresh_mhz: 60_000,
                         preferred: true,
                     }],
+                    mirror_of: None,
                 },
             ],
             ..Default::default()
@@ -4007,6 +4009,7 @@ mod tests {
                     mode(1024, 768, 60_000),
                     mode(800, 600, 60_000),
                 ],
+                mirror_of: None,
             }],
             ..Default::default()
         };

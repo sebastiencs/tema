@@ -9041,6 +9041,184 @@ fn render_output_failure_decision(error: &crate::render::RendererError) -> Rende
     }
 }
 
+/// Aspect-preserving letterbox/pillarbox destination rectangle `(x, y, w, h)`
+/// and uniform scale factor for fitting `(src_w, src_h)` into `(dst_w, dst_h)`.
+pub(crate) fn compute_mirror_letterbox(
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> (RectI, f64) {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return (
+            RectI::new(0, 0, dst_w.max(0), dst_h.max(0)).expect("non-negative dimensions"),
+            1.0,
+        );
+    }
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    let fit_w = (src_w as f64 * scale).round().clamp(1.0, dst_w as f64) as i32;
+    let fit_h = (src_h as f64 * scale).round().clamp(1.0, dst_h as f64) as i32;
+    let x = (dst_w - fit_w) / 2;
+    let y = (dst_h - fit_h) / 2;
+    (RectI::new(x, y, fit_w, fit_h).expect("letterbox rect must be non-negative"), scale)
+}
+
+fn mirror_texture_element(
+    texture: Rc<dyn Texture>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    damage: DamageRegion,
+    blend: bool,
+) -> FrameElement {
+    FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x,
+            y,
+            width,
+            height,
+            tex_transform: transform::Mat3::identity(),
+            damage,
+            blend,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask: TextureMask::None,
+            explicit_sync: false,
+        },
+    }
+}
+
+fn build_mirror_frame_recipe(
+    renderer: &mut dyn Renderer,
+    source: Option<(Rc<dyn Texture>, (i32, i32))>,
+    dst_width: i32,
+    dst_height: i32,
+    cursor_overlay: Option<&crate::capture::CaptureCursorImage>,
+) -> OutputFrameRecipe {
+    let Some((src_tex, (src_w, src_h))) = source else {
+        return OutputFrameRecipe::default();
+    };
+    if src_w <= 0 || src_h <= 0 || dst_width <= 0 || dst_height <= 0 {
+        return OutputFrameRecipe::default();
+    }
+    let (letterbox_rect, scale) = compute_mirror_letterbox(src_w, src_h, dst_width, dst_height);
+    let full_damage = RectI::new(0, 0, dst_width, dst_height)
+        .map(DamageRegion::from_rect)
+        .unwrap_or_default();
+    let mut elements = vec![mirror_texture_element(
+        src_tex,
+        letterbox_rect.x,
+        letterbox_rect.y,
+        letterbox_rect.width,
+        letterbox_rect.height,
+        full_damage.clone(),
+        false,
+    )];
+    if let Some(cursor) = cursor_overlay {
+        if let Some(pixels) = crate::capture::oriented_cursor_pixels(cursor) {
+            match renderer.import_shm(ShmImage {
+                bytes: &pixels.argb,
+                width: pixels.width,
+                height: pixels.height,
+                stride: pixels.stride,
+                fourcc: DrmFourcc::Argb8888,
+            }) {
+                Ok(cursor_tex) => {
+                    let place = pixels.place;
+                    let cx = letterbox_rect.x + (place.x as f64 * scale).round() as i32;
+                    let cy = letterbox_rect.y + (place.y as f64 * scale).round() as i32;
+                    let cw = (place.width as f64 * scale).round().max(1.0) as i32;
+                    let ch = (place.height as f64 * scale).round().max(1.0) as i32;
+                    elements.push(mirror_texture_element(
+                        cursor_tex,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        full_damage,
+                        true,
+                    ));
+                }
+                Err(error) => {
+                    log::warn!("mirror cursor upload failed: {error}");
+                }
+            }
+        }
+    }
+    OutputFrameRecipe { elements }
+}
+
+fn service_drm_output_capture(
+    capture: &mut crate::capture::CaptureRegistry,
+    objects: &crate::indexmap::IndexMap<ObjectId, Box<dyn Object>>,
+    outputs: &crate::indexmap::IndexMap<OutputId, crate::state::Output>,
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    damage: &DamageRegion,
+    render_fence: Option<&OwnedFd>,
+    capture_cursor: Option<&crate::capture::CaptureCursorImage>,
+) {
+    if !crate::capture::output_sample_pending(capture, output_id) {
+        return;
+    }
+    let (mode_width, mode_height, scale, transform) = outputs
+        .try_get(output_id)
+        .map(|output| {
+            (output.current_mode.width, output.current_mode.height, output.scale, output.transform)
+        })
+        .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
+    let frame_damage: Vec<_> = damage
+        .rects()
+        .iter()
+        .map(|rect| crate::capture::CapturePixelRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        })
+        .collect();
+    let specs = crate::capture::output_copy_specs(capture, objects, output_id);
+    let copies = read_output_capture_copies(drm, drm_crtc_id, specs, capture_cursor);
+    crate::capture::apply_rendered_output(
+        capture,
+        objects,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        copies,
+        crate::capture::capture_timestamp_now(),
+    );
+    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(capture, objects, output_id);
+    let results = if dmabuf_jobs.is_empty() {
+        Vec::new()
+    } else {
+        copy_output_capture_dmabufs(drm, drm_crtc_id, render_fence, dmabuf_jobs, capture_cursor)
+    };
+    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
+    crate::capture::apply_dmabuf_output_copies(
+        capture,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        results,
+        crate::capture::capture_timestamp_now(),
+    );
+}
+
 impl DrmOutputModel {
     fn model_id(&self) -> OutputId {
         self.output_id
@@ -9080,6 +9258,277 @@ impl DrmOutputModel {
         if !already_lost {
             dispatcher.dispatch(crate::udev::UdevAction::DrmDeviceLost { drm_id: self.drm_id });
         }
+        state.drain_pending_buffer_releases(dispatcher);
+    }
+
+    fn render_mirror_frame(
+        &mut self,
+        state: &mut crate::state::State,
+        dispatcher: &mut Dispatcher,
+        _decision: ClockDecision,
+        drm_crtc_id: u32,
+    ) {
+        let planner_started_at = Instant::now();
+        let protected = state.session_lock.blank().is_some();
+        let source_id = state.output_mirror_source(self.output_id);
+        let cursor_overlay = if !protected {
+            source_id.and_then(|src_id| capture_cursor_overlay(state, src_id))
+        } else {
+            None
+        };
+        let source_drm_ref = source_id.and_then(|src_id| state.outputs.try_get(src_id)?.drm_ref());
+        let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
+            let tf = output.color_description.transfer_function();
+            (tf == crate::color::TransferFunction::St2084Pq).then_some(tf)
+        });
+        let scene_build_duration = Instant::now().saturating_duration_since(planner_started_at);
+
+        let (full_damage, render_started_at, render_result) = match source_drm_ref {
+            Some((src_drm_id, src_crtc_id)) if src_drm_id != self.drm_id => {
+                if let Some([src_drm, mirror_drm]) =
+                    state.drm.get_disjoint_mut([src_drm_id, self.drm_id])
+                {
+                    mirror_drm.bind_context();
+                    let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                    let full_damage = DamageRegion::from_rect(dst_bounds);
+                    let source_tex = src_drm.output(src_crtc_id).and_then(|src_output| {
+                        if src_output.pipeline.last_presented_protected() != Some(protected) {
+                            return None;
+                        }
+                        let buf = src_output.pipeline.displayed_buffer();
+                        let size = (buf.width, buf.height);
+                        let dmabuf = buf.bo.dmabuf()?;
+                        match mirror_drm.renderer.import_dmabuf(dmabuf) {
+                            Ok(tex) => Some((tex, size)),
+                            Err(error) => {
+                                log::warn!("cross-GPU mirror dmabuf import failed: {error}");
+                                None
+                            }
+                        }
+                    });
+                    let recipe = build_mirror_frame_recipe(
+                        &mut *mirror_drm.renderer,
+                        source_tex,
+                        dst_bounds.width,
+                        dst_bounds.height,
+                        cursor_overlay.as_ref(),
+                    );
+                    let render_started_at = Instant::now();
+                    let res = mirror_drm.render_output(
+                        drm_crtc_id,
+                        &recipe,
+                        &full_damage,
+                        false,
+                        Some([0.0, 0.0, 0.0, 1.0]),
+                        linear_blend,
+                    );
+                    (full_damage, render_started_at, res)
+                } else {
+                    let mirror_drm = state.drm.get_mut(self.drm_id);
+                    mirror_drm.bind_context();
+                    let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                    let full_damage = DamageRegion::from_rect(dst_bounds);
+                    let recipe = OutputFrameRecipe::default();
+                    let render_started_at = Instant::now();
+                    let res = mirror_drm.render_output(
+                        drm_crtc_id,
+                        &recipe,
+                        &full_damage,
+                        false,
+                        Some([0.0, 0.0, 0.0, 1.0]),
+                        linear_blend,
+                    );
+                    (full_damage, render_started_at, res)
+                }
+            }
+            _ => {
+                let mirror_drm = state.drm.get_mut(self.drm_id);
+                mirror_drm.bind_context();
+                let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                let full_damage = DamageRegion::from_rect(dst_bounds);
+                let source_tex = source_drm_ref.and_then(|(_, src_crtc_id)| {
+                    let Drm { renderer, outputs, .. } = mirror_drm;
+                    outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                        if src_output.pipeline.last_presented_protected() != Some(protected) {
+                            return None;
+                        }
+                        let buf = src_output.pipeline.displayed_buffer_mut();
+                        let size = (buf.width, buf.height);
+                        match render_buffer_capture_source(&mut **renderer, buf) {
+                            Ok(tex) => Some((tex, size)),
+                            Err(error) => {
+                                log::warn!("mirror source buffer cannot be sampled: {error}");
+                                None
+                            }
+                        }
+                    })
+                });
+                let recipe = build_mirror_frame_recipe(
+                    &mut *mirror_drm.renderer,
+                    source_tex,
+                    dst_bounds.width,
+                    dst_bounds.height,
+                    cursor_overlay.as_ref(),
+                );
+                let render_started_at = Instant::now();
+                let res = mirror_drm.render_output(
+                    drm_crtc_id,
+                    &recipe,
+                    &full_damage,
+                    false,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    linear_blend,
+                );
+                (full_damage, render_started_at, res)
+            }
+        };
+
+        let drm = state.drm.get_mut(self.drm_id);
+        let render_completion = match render_result {
+            Ok(completion) => completion,
+            Err(error) => {
+                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                match render_output_failure_decision(&error) {
+                    RenderFailureAction::DeviceLostRemoveBackend => {
+                        self.handle_device_lost(state, dispatcher);
+                        return;
+                    }
+                    RenderFailureAction::DiscardAndRetry => {
+                        discard_frame_for_timeline(
+                            dispatcher,
+                            &[],
+                            None,
+                            |_| {},
+                            |dispatcher, completion| {
+                                dispatcher.dispatch_to(
+                                    output_scheduler_id(self.output_id),
+                                    OutputSchedulerAction::FrameCompleted(completion),
+                                );
+                            },
+                        );
+                        state.drain_pending_buffer_releases(dispatcher);
+                        return;
+                    }
+                }
+            }
+        };
+
+        service_drm_output_capture(
+            &mut state.capture,
+            &state.objects,
+            &state.outputs,
+            drm,
+            drm_crtc_id,
+            self.output_id,
+            &full_damage,
+            render_completion.in_fence_fd.as_ref(),
+            None,
+        );
+
+        let submit_result = kms_submit::submit_render_buffer(
+            drm,
+            drm_crtc_id,
+            &render_completion,
+            &full_damage,
+            &full_damage,
+            Some(self.output_id),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            scene_build_duration,
+            render_started_at,
+            protected,
+            false,
+            Vec::new(),
+        );
+
+        let (rolled_back, hdr_rejected) = match submit_result {
+            Ok(registration) => {
+                state.presentation.register_submission(
+                    self.output_id,
+                    crate::scheduler::presentation::SubmissionRecord {
+                        submission_id: registration.submission_id,
+                        output_id: registration.output_id,
+                        feedbacks: registration.presentation_feedbacks,
+                        zero_copy: registration.zero_copy,
+                        async_flip: registration.async_flip,
+                    },
+                );
+                let watchdog_deadline = flip_watchdog_deadline_for_output(
+                    &state.outputs,
+                    self.output_id,
+                    registration.is_modeset,
+                );
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
+                );
+                (false, registration.hdr_rejected)
+            }
+            Err(error) => {
+                dispatch_gamma_control_failed_if_pending(
+                    drm,
+                    drm_crtc_id,
+                    Some(self.output_id),
+                    dispatcher,
+                );
+                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                if !render_completion.used_blocking_fallback {
+                    if let Some(in_fence_fd) = render_completion.in_fence_fd {
+                        if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
+                            log::warn!(
+                                "failed to wait on compositor render fence after mirror submit failure: {:?}",
+                                wait_error
+                            );
+                            if matches!(wait_error, crate::render::RendererError::DeviceLost) {
+                                self.handle_device_lost(state, dispatcher);
+                                return;
+                            }
+                        }
+                    }
+                }
+                let rolled_back = !is_transient_modeset_commit_error(&error)
+                    && drm.rollback_failed_modeset(drm_crtc_id);
+                discard_frame_for_timeline(
+                    dispatcher,
+                    &[],
+                    None,
+                    |_| {},
+                    |dispatcher, completion| {
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::FrameCompleted(completion),
+                        );
+                    },
+                );
+                log::error!("Could not submit mirror DRM frame: {:?}", error);
+                (rolled_back, false)
+            }
+        };
+
+        if rolled_back {
+            log::warn!("rolled back failed modeset on mirror output {:?}", self.output_id);
+            let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
+            for output_id in &changed_outputs {
+                crate::capture::output_removed(state, dispatcher, *output_id);
+            }
+            crate::output_management::publish_output_changes(state, dispatcher, &changed_outputs);
+        }
+        if rolled_back || hdr_rejected {
+            state.refresh_output_color(self.output_id);
+            request_output_color_redraws(state, dispatcher);
+        }
+        crate::capture::start_capture_fence_waiters(state, dispatcher);
+        crate::capture::publish_screencopy(state, dispatcher);
+        crate::capture::publish_ext_frames(state, dispatcher);
+        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+            state.drm.get_mut(self.drm_id).prune_capture_targets();
+        }
+        state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
         state.drain_pending_buffer_releases(dispatcher);
     }
 
@@ -9161,6 +9610,14 @@ impl DrmOutputModel {
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
             );
+            if state
+                .outputs
+                .try_get(self.output_id)
+                .is_some_and(|o| o.mirror_of.is_some())
+            {
+                self.render_mirror_frame(state, dispatcher, decision, drm_crtc_id);
+                return;
+            }
             let planner_started_at = Instant::now();
             if crate::capture::output_capture_pending(state, self.output_id) {
                 let drm = state.drm.get_mut(self.drm_id);
@@ -9237,7 +9694,8 @@ impl DrmOutputModel {
                 );
             }
             let capture_pending = crate::capture::output_capture_pending(state, self.output_id);
-            if capture_pending {
+            let has_active_mirrors = state.output_has_active_mirrors(self.output_id);
+            if capture_pending || has_active_mirrors {
                 direct_scanout = None;
                 scanout_candidate = None;
             }
@@ -9527,8 +9985,11 @@ impl DrmOutputModel {
                     output.in_use.overlay_planes().next().is_some(),
                 )
             };
-            let inhibit_overlays =
-                capture_pending || pending_modeset || protected || live_workspace_transition;
+            let inhibit_overlays = capture_pending
+                || has_active_mirrors
+                || pending_modeset
+                || protected
+                || live_workspace_transition;
             let overlays = if !inhibit_overlays && has_overlay_planes {
                 let primary_geometry = drm.requested_render_geometry(drm_crtc_id);
                 overlay_alloc::allocate_overlay_planes(
@@ -9668,81 +10129,17 @@ impl DrmOutputModel {
                         }
                     }
                 };
-                if crate::capture::output_sample_pending(&state.capture, self.output_id) {
-                    let (mode_width, mode_height, scale, transform) = state
-                        .outputs
-                        .try_get(self.output_id)
-                        .map(|output| {
-                            (
-                                output.current_mode.width,
-                                output.current_mode.height,
-                                output.scale,
-                                output.transform,
-                            )
-                        })
-                        .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
-                    let frame_damage: Vec<_> = damage
-                        .rects()
-                        .iter()
-                        .map(|rect| crate::capture::CapturePixelRect {
-                            x: rect.x,
-                            y: rect.y,
-                            width: rect.width,
-                            height: rect.height,
-                        })
-                        .collect();
-                    let specs = crate::capture::output_copy_specs(
-                        &state.capture,
-                        &state.objects,
-                        self.output_id,
-                    );
-                    let copies = read_output_capture_copies(
-                        drm,
-                        drm_crtc_id,
-                        specs,
-                        capture_cursor.as_ref(),
-                    );
-                    crate::capture::apply_rendered_output(
-                        &mut state.capture,
-                        &state.objects,
-                        self.output_id,
-                        mode_width,
-                        mode_height,
-                        scale,
-                        transform,
-                        &frame_damage,
-                        copies,
-                        crate::capture::capture_timestamp_now(),
-                    );
-                    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(
-                        &state.capture,
-                        &state.objects,
-                        self.output_id,
-                    );
-                    let results = if dmabuf_jobs.is_empty() {
-                        Vec::new()
-                    } else {
-                        copy_output_capture_dmabufs(
-                            drm,
-                            drm_crtc_id,
-                            render_completion.in_fence_fd.as_ref(),
-                            dmabuf_jobs,
-                            capture_cursor.as_ref(),
-                        )
-                    };
-                    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
-                    crate::capture::apply_dmabuf_output_copies(
-                        &mut state.capture,
-                        self.output_id,
-                        mode_width,
-                        mode_height,
-                        scale,
-                        transform,
-                        &frame_damage,
-                        results,
-                        crate::capture::capture_timestamp_now(),
-                    );
-                }
+                service_drm_output_capture(
+                    &mut state.capture,
+                    &state.objects,
+                    &state.outputs,
+                    drm,
+                    drm_crtc_id,
+                    self.output_id,
+                    &damage,
+                    render_completion.in_fence_fd.as_ref(),
+                    capture_cursor.as_ref(),
+                );
                 let submit_had_cursor_plane = cursor_plane.is_some();
                 if submit_had_cursor_plane && crate::logger::ENABLE_NOISY_LOG {
                     log::debug!("Submitting DRM frame with cursor plane enabled");
@@ -10355,6 +10752,9 @@ impl DrmOutputModel {
                 self.output_id,
                 dispatcher,
             );
+        }
+        for mirror_id in state.output_mirrors_of(self.output_id) {
+            request_output(state, mirror_id, dispatcher);
         }
         sync_output_nodes_for_backend(state, self.drm_id);
         request_output_color_redraws(state, dispatcher);
@@ -11307,7 +11707,7 @@ pub(crate) fn render_virtual_output_capture(
     frame_time_msec: u32,
     dispatcher: &mut Dispatcher,
 ) {
-    let Some((mode_width, mode_height, scale, transform, linear_blend)) =
+    let Some((mode_width, mode_height, scale, transform, linear_blend, is_mirror)) =
         state.outputs.try_get(output_id).map(|output| {
             let tf = output.color_description.transfer_function();
             let linear_blend = (tf == crate::color::TransferFunction::St2084Pq).then_some(tf);
@@ -11317,6 +11717,7 @@ pub(crate) fn render_virtual_output_capture(
                 output.scale,
                 output.transform,
                 linear_blend,
+                output.mirror_of.is_some(),
             )
         })
     else {
@@ -11328,7 +11729,14 @@ pub(crate) fn render_virtual_output_capture(
             .try_get(output_id)
             .and_then(|output| output.logical_bounds())
     });
-    let drm_id = state.drm.iter().next().map(|(drm_id, _)| drm_id);
+    let mirror_source_id = is_mirror
+        .then(|| state.output_mirror_source(output_id))
+        .flatten();
+    let mirror_source_drm_ref =
+        mirror_source_id.and_then(|src_id| state.outputs.try_get(src_id)?.drm_ref());
+    let drm_id = mirror_source_drm_ref
+        .map(|(src_drm_id, _)| src_drm_id)
+        .or_else(|| state.drm.iter().next().map(|(drm_id, _)| drm_id));
     let specs = crate::capture::output_copy_specs(&state.capture, &state.objects, output_id);
     let (Some(drm_id), Some(global_bounds), Some(capture_rect)) =
         (drm_id, global_bounds, RectI::new(0, 0, mode_width, mode_height))
@@ -11371,43 +11779,81 @@ pub(crate) fn render_virtual_output_capture(
 
     let virtual_crtc_id = u32::MAX;
     let protected = state.session_lock.blank().is_some();
-    let (mut items, software_cursor_items, mut frame_elements) = if protected {
-        let (items, frame_elements) =
-            collect_protected_scene(state, drm_id, virtual_crtc_id, output_id, global_bounds);
-        (items, Vec::new(), frame_elements)
-    } else {
-        let scene = state.build_scene_model();
-        let view = state.compose_output_view(&scene, output_id, None);
-        let (items, software_cursor_items, frame_elements, _, _) =
-            collect_render_items_for_output_view(
-                state,
-                drm_id,
-                virtual_crtc_id,
-                output_id,
-                global_bounds,
-                frame_time_msec,
-                &view,
-            );
-        (items, software_cursor_items, frame_elements)
-    };
-    let (_, _, feedbacks, _) = collect_submission_metadata(&items, &software_cursor_items);
-    if !feedbacks.is_empty() {
-        PresentationSubsystem::dispatch_discarded(
-            dispatcher,
-            &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
+    let (recipe, capture_cursor, clear_color, blur_reference) = if is_mirror {
+        let cursor_overlay = if !protected {
+            mirror_source_id.and_then(|src_id| capture_cursor_overlay(state, src_id))
+        } else {
+            None
+        };
+        let drm = state.drm.get_mut(drm_id);
+        drm.bind_context();
+        let source_tex = mirror_source_drm_ref.and_then(|(_, src_crtc_id)| {
+            let Drm { renderer, outputs, .. } = drm;
+            outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                if src_output.pipeline.last_presented_protected() != Some(protected) {
+                    return None;
+                }
+                let buf = src_output.pipeline.displayed_buffer_mut();
+                let size = (buf.width, buf.height);
+                match render_buffer_capture_source(&mut **renderer, buf) {
+                    Ok(tex) => Some((tex, size)),
+                    Err(error) => {
+                        log::warn!("virtual mirror source buffer cannot be sampled: {error}");
+                        None
+                    }
+                }
+            })
+        });
+        let recipe = build_mirror_frame_recipe(
+            &mut *drm.renderer,
+            source_tex,
+            mode_width,
+            mode_height,
+            cursor_overlay.as_ref(),
         );
-    }
-    translate_scene_items(&mut items, -global_bounds.x, -global_bounds.y);
-    translate_recorded_frame_elements(&mut frame_elements, -global_bounds.x, -global_bounds.y);
-    scale_scene_items(&mut items, scale);
-    scale_recorded_frame_elements(&mut frame_elements, scale);
+        (recipe, None, [0.0, 0.0, 0.0, 1.0], None)
+    } else {
+        let (mut items, software_cursor_items, mut frame_elements) = if protected {
+            let (items, frame_elements) =
+                collect_protected_scene(state, drm_id, virtual_crtc_id, output_id, global_bounds);
+            (items, Vec::new(), frame_elements)
+        } else {
+            let scene = state.build_scene_model();
+            let view = state.compose_output_view(&scene, output_id, None);
+            let (items, software_cursor_items, frame_elements, _, _) =
+                collect_render_items_for_output_view(
+                    state,
+                    drm_id,
+                    virtual_crtc_id,
+                    output_id,
+                    global_bounds,
+                    frame_time_msec,
+                    &view,
+                );
+            (items, software_cursor_items, frame_elements)
+        };
+        let (_, _, feedbacks, _) = collect_submission_metadata(&items, &software_cursor_items);
+        if !feedbacks.is_empty() {
+            PresentationSubsystem::dispatch_discarded(
+                dispatcher,
+                &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
+            );
+        }
+        translate_scene_items(&mut items, -global_bounds.x, -global_bounds.y);
+        translate_recorded_frame_elements(&mut frame_elements, -global_bounds.x, -global_bounds.y);
+        scale_scene_items(&mut items, scale);
+        scale_recorded_frame_elements(&mut frame_elements, scale);
 
-    let capture_cursor = if protected { None } else { capture_cursor_overlay(state, output_id) };
-    let effect_color = effect_color_transform(state, output_id);
-    let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
+        let capture_cursor =
+            if protected { None } else { capture_cursor_overlay(state, output_id) };
+        let effect_color = effect_color_transform(state, output_id);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
+        let drm = state.drm.get_mut(drm_id);
+        drm.bind_context();
+        wait_scene_acquires(drm, &items, &[]);
+        (recipe, capture_cursor, output_clear_color(effect_color), Some((mode_width, mode_height)))
+    };
     let drm = state.drm.get_mut(drm_id);
-    drm.bind_context();
-    wait_scene_acquires(drm, &items, &[]);
 
     let offscreen_target = drm
         .renderer
@@ -11424,8 +11870,8 @@ pub(crate) fn render_virtual_output_capture(
                         preserve_contents: false,
                         presentation_transform: OutputPresentationTransform::FlipY,
                         sync_mode: crate::render::RenderSyncMode::BlockingFinishFallback,
-                        blur_reference: Some((mode_width, mode_height)),
-                        clear_color: Some(output_clear_color(effect_color)),
+                        blur_reference,
+                        clear_color: Some(clear_color),
                         linear_blend,
                     },
                 )
@@ -24004,5 +24450,28 @@ mod phase_tests {
             )),
             Some(Phase::Present)
         );
+    }
+
+    #[test]
+    fn compute_mirror_letterbox_preserves_aspect_ratio_for_same_wider_and_taller_targets() {
+        // 16:9 -> 16:9 exact fit
+        let (rect, scale) = super::compute_mirror_letterbox(1920, 1080, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(0, 0, 1920, 1080).unwrap());
+        assert!((scale - 1.0).abs() < 1e-9);
+
+        // 16:9 -> 4:3 letterbox (bars top & bottom)
+        let (rect, scale) = super::compute_mirror_letterbox(1920, 1080, 1600, 1200);
+        assert_eq!(rect, crate::region::RectI::new(0, 150, 1600, 900).unwrap());
+        assert!((scale - (1600.0 / 1920.0)).abs() < 1e-9);
+
+        // 4:3 -> 16:9 pillarbox (bars left & right)
+        let (rect, scale) = super::compute_mirror_letterbox(1600, 1200, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(240, 0, 1440, 1080).unwrap());
+        assert!((scale - 0.9).abs() < 1e-9);
+
+        // 4K -> 1080p downscale
+        let (rect, scale) = super::compute_mirror_letterbox(3840, 2160, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(0, 0, 1920, 1080).unwrap());
+        assert!((scale - 0.5).abs() < 1e-9);
     }
 }

@@ -324,6 +324,7 @@ fn outputs(state: &State) -> Vec<proto::Output> {
                     preferred: output.preferred_mode.as_ref() == Some(m),
                 })
                 .collect(),
+            mirror_of: output.mirror_of.clone(),
         })
         .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));

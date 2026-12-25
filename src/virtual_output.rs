@@ -232,6 +232,9 @@ impl Model for VirtualOutputModel {
                         sample,
                     )),
                 );
+                for mirror_id in state.output_mirrors_of(self.output_id) {
+                    crate::drm::request_output(state, mirror_id, dispatcher);
+                }
             }
             VirtualOutputAction::FlipWatchdog => {
                 if self.vblank_armed {

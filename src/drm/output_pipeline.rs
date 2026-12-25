@@ -57,6 +57,7 @@ pub(super) struct OutputPipelineCore {
     open_damage_generation: u64,
     planned_damage_through: Option<u64>,
     submitted_damage_through: Option<u64>,
+    last_presented_protected: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +110,18 @@ impl OutputPipeline {
 
     pub(super) fn render_buffer_mut(&mut self) -> &mut RenderBuffer {
         &mut self.buffers[self.core.render_buffer_index]
+    }
+
+    pub(super) fn displayed_buffer(&self) -> &RenderBuffer {
+        &self.buffers[self.core.displayed_buffer_index]
+    }
+
+    pub(super) fn displayed_buffer_mut(&mut self) -> &mut RenderBuffer {
+        &mut self.buffers[self.core.displayed_buffer_index]
+    }
+
+    pub(super) fn last_presented_protected(&self) -> Option<bool> {
+        self.core.last_presented_protected
     }
 
     pub(super) fn displayed_buffer_index(&self) -> usize {
@@ -254,8 +267,7 @@ impl OutputPipeline {
 
     /// Stop new commits, drop in-flight bookkeeping, and keep the next frame full.
     pub(super) fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
-        self.core.commits_stopped = true;
-        self.reset_after_session_resume()
+        self.core.quiesce()
     }
 
     pub(super) fn resume_commits(&mut self) {
@@ -293,6 +305,7 @@ impl OutputPipelineCore {
             open_damage_generation: 0,
             planned_damage_through: None,
             submitted_damage_through: None,
+            last_presented_protected: None,
         }
     }
 
@@ -323,6 +336,7 @@ impl OutputPipelineCore {
         self.set_force_full_redraw(true);
         self.planned_full_redraw_generation = None;
         self.submitted_full_redraw_generation = None;
+        self.last_presented_protected = None;
     }
 
     pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
@@ -498,6 +512,15 @@ impl OutputPipelineCore {
         self.retiring_external_fb = None;
         self.displayed_overlay_fbs.clear();
         self.retiring_overlay_fbs.clear();
+        self.last_presented_protected = None;
+    }
+
+    fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+        self.commits_stopped = true;
+        self.last_presented_protected = None;
+        let (feedbacks, damage_blob) = self.take_in_flight_presentation_feedbacks_for_discard();
+        self.mark_render_failed();
+        (feedbacks, damage_blob)
     }
 
     pub(super) fn is_waiting_for_flip(&self) -> bool {
@@ -584,6 +607,7 @@ impl OutputPipelineCore {
                     }
                 }
                 self.retire_submitted_pending_damage();
+                self.last_presented_protected = Some(submission.protected);
                 Some(CompletedSubmission { submission, damage_blob })
             }
             Some(SubmittedFrame::DirectScanout {
@@ -596,6 +620,7 @@ impl OutputPipelineCore {
                 self.planned_full_redraw_generation = None;
                 self.set_force_full_redraw(true);
                 self.retire_submitted_pending_damage();
+                self.last_presented_protected = None;
                 self.last_scene = submission.scene.clone();
                 self.last_surface_revisions =
                     submission.surface_revisions.iter().copied().collect();
@@ -1328,5 +1353,108 @@ mod tests {
             action,
             crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == ov_buf2
         )));
+    }
+
+    #[test]
+    fn output_pipeline_tracks_last_presented_protected_across_flips_and_quiesce() {
+        let mut core = OutputPipelineCore::new();
+        assert_eq!(core.last_presented_protected, None);
+
+        // Composited unprotected flip -> Some(false).
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert_eq!(core.last_presented_protected, Some(false));
+
+        // Composited protected flip -> Some(true).
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        let mut protected_sub = test_submission(id2);
+        protected_sub.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: protected_sub,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert_eq!(core.last_presented_protected, Some(true));
+
+        // Direct scanout flip -> None (composited displayed_buffer is stale).
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(id3),
+            scanout: ExternalScanoutFb::test_dummy(None),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id3).is_some());
+        assert_eq!(core.last_presented_protected, None);
+
+        // Composited flip followed by clear_external_scanout_fbs -> None.
+        assert!(core.begin_render());
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id4),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id4).is_some());
+        assert_eq!(core.last_presented_protected, Some(false));
+        core.clear_external_scanout_fbs();
+        assert_eq!(core.last_presented_protected, None);
+
+        // Composited flip followed by restore_buffers_state -> None.
+        assert!(core.begin_render());
+        let id5 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id5),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id5).is_some());
+        assert_eq!(core.last_presented_protected, Some(false));
+        core.restore_buffers_state(0);
+        assert_eq!(core.last_presented_protected, None);
+
+        // Composited flip followed by quiesce -> None.
+        assert!(core.begin_render());
+        let id6 = core.allocate_submission_id();
+        let mut protected_sub2 = test_submission(id6);
+        protected_sub2.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: protected_sub2,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id6).is_some());
+        assert_eq!(core.last_presented_protected, Some(true));
+        let _ = core.quiesce();
+        assert_eq!(core.last_presented_protected, None);
     }
 }

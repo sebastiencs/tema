@@ -375,6 +375,8 @@ pub struct Output {
     pub color_description: Rc<ImageDescription>,
     /// Output-management data (`zwlr_output_manager_v1`).
     pub management: OutputManagementState,
+    /// Source output name when this output logically mirrors another output.
+    pub mirror_of: Option<String>,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -481,6 +483,7 @@ impl Output {
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
             management: OutputManagementState::default(),
+            mirror_of: None,
         };
         output.refresh_from_backend(drm);
         output
@@ -533,6 +536,7 @@ impl Output {
                 disabled: false,
                 adaptive_sync: None,
             },
+            mirror_of: None,
         }
     }
 
@@ -936,7 +940,7 @@ impl OutputLayout {
         let entries = outputs
             .iter()
             .filter_map(|(output_id, output)| {
-                if !output.enabled {
+                if !output.enabled || output.mirror_of.is_some() {
                     return None;
                 }
                 let bounds = output.logical_bounds()?;
@@ -5889,10 +5893,16 @@ impl State {
     pub fn insert_output(&mut self, output: Output) -> OutputId {
         let mut output = output;
         output.scale = output.effective_scale(&self.config);
+        if output.mirror_of.is_none() {
+            output.mirror_of = self.config.output_mirror(&output.name).map(str::to_string);
+        }
+        let is_mirror = output.mirror_of.is_some();
         let apply_night_light = output.enabled && output.ctm_supported;
         let output_id = self.outputs.insert(output);
-        self.active_output.get_or_insert(output_id);
-        self.create_workspace_group_for_output(output_id);
+        if !is_mirror {
+            self.active_output.get_or_insert(output_id);
+            self.create_workspace_group_for_output(output_id);
+        }
         if apply_night_light && self.effective_night_light_ctm().is_some() {
             let _ = self.apply_effective_output_ctm(output_id);
         }
@@ -5982,7 +5992,9 @@ impl State {
             self.active_output = self
                 .outputs
                 .iter()
-                .find(|(other_id, other)| *other_id != output_id && other.enabled)
+                .find(|(other_id, other)| {
+                    *other_id != output_id && other.enabled && other.mirror_of.is_none()
+                })
                 .map(|(other_id, _)| other_id);
         }
         self.prune_off_output_closing_snapshots(Some(output_id));
@@ -5997,7 +6009,17 @@ impl State {
             .output_bounds(output_id)
             .map(|bounds| (bounds.x, bounds.y));
         let removed = self.outputs.remove(output_id)?;
+        let mirrors: Vec<OutputId> = self
+            .outputs
+            .iter()
+            .filter_map(|(mirror_id, output)| {
+                (output.mirror_of.as_deref() == Some(removed.name.as_str())).then_some(mirror_id)
+            })
+            .collect();
         self.detach_output(output_id, Some(removed.name.clone()), origin, dispatcher);
+        for mirror_id in mirrors {
+            crate::drm::request_output(self, mirror_id, dispatcher);
+        }
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             self, dispatcher,
         );
@@ -6005,6 +6027,135 @@ impl State {
             self, dispatcher,
         );
         Some(removed)
+    }
+
+    /// Resolves `mirror_id`'s `mirror_of` name to an active, non-mirror source output.
+    pub fn output_mirror_source(&self, mirror_id: OutputId) -> Option<OutputId> {
+        let source_name = self.outputs.try_get(mirror_id)?.mirror_of.as_deref()?;
+        self.outputs.iter().find_map(|(id, output)| {
+            (id != mirror_id
+                && output.name == source_name
+                && output.enabled
+                && output.powered
+                && output.mirror_of.is_none())
+            .then_some(id)
+        })
+    }
+
+    /// Returns all active (enabled and powered) outputs currently mirroring `source_id`.
+    pub fn output_mirrors_of(&self, source_id: OutputId) -> Vec<OutputId> {
+        let Some(source) = self.outputs.try_get(source_id) else {
+            return Vec::new();
+        };
+        if source.mirror_of.is_some() {
+            return Vec::new();
+        }
+        self.outputs
+            .iter()
+            .filter_map(|(id, output)| {
+                (id != source_id
+                    && output.enabled
+                    && output.powered
+                    && output.mirror_of.as_deref() == Some(source.name.as_str()))
+                .then_some(id)
+            })
+            .collect()
+    }
+
+    /// Whether `source_id` currently has any enabled, powered mirror outputs.
+    pub fn output_has_active_mirrors(&self, source_id: OutputId) -> bool {
+        let Some(source) = self.outputs.try_get(source_id) else {
+            return false;
+        };
+        if source.mirror_of.is_some() {
+            return false;
+        }
+        self.outputs.iter().any(|(id, output)| {
+            id != source_id
+                && output.enabled
+                && output.powered
+                && output.mirror_of.as_deref() == Some(source.name.as_str())
+        })
+    }
+
+    /// Configures or clears logical mirroring on `output_name` at runtime.
+    pub fn set_output_mirror(
+        &mut self,
+        output_name: &str,
+        source_name: Option<&str>,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) -> Result<(), String> {
+        let output_id = self
+            .outputs
+            .iter()
+            .find_map(|(id, output)| (output.name == output_name).then_some(id))
+            .ok_or_else(|| format!("output '{output_name}' not found"))?;
+
+        match source_name {
+            Some(src) => {
+                if src.trim().is_empty() {
+                    return Err(format!(
+                        "mirror source for output `{output_name}` must not be empty"
+                    ));
+                }
+                if src == output_name {
+                    return Err(format!("output `{output_name}` cannot mirror itself"));
+                }
+                if self.outputs.iter().any(|(id, output)| {
+                    id != output_id && output.mirror_of.as_deref() == Some(output_name)
+                }) {
+                    return Err(format!(
+                        "output `{output_name}` is already mirrored by another output"
+                    ));
+                }
+                if self
+                    .outputs
+                    .iter()
+                    .any(|(_, output)| output.name == src && output.mirror_of.is_some())
+                {
+                    return Err(format!(
+                        "cannot mirror `{src}` because it is already a mirror output"
+                    ));
+                }
+
+                let was_mirror = self.outputs[output_id].mirror_of.is_some();
+                if !was_mirror {
+                    self.detach_output_from_layout(output_id, dispatcher);
+                }
+                self.outputs[output_id].mirror_of = Some(src.to_string());
+                if !was_mirror {
+                    crate::output_management::publish_layout_after_disable(self, dispatcher);
+                }
+                if let Some(source_id) = self.output_mirror_source(output_id) {
+                    self.force_output_redraw(source_id);
+                    crate::drm::request_output(self, source_id, dispatcher);
+                }
+                crate::drm::request_output(self, output_id, dispatcher);
+                Ok(())
+            }
+            None => {
+                let Some(old_src) = self.outputs[output_id].mirror_of.take() else {
+                    return Ok(());
+                };
+                if self.outputs[output_id].enabled {
+                    self.create_workspace_group_for_output(output_id);
+                    self.active_output.get_or_insert(output_id);
+                    self.mark_all_workspaces_dirty();
+                    let all: Vec<OutputId> = self.outputs.iter().map(|(id, _)| id).collect();
+                    self.schedule_workspace_publish(dispatcher, all);
+                    self.force_output_redraw(output_id);
+                    crate::drm::request_output(self, output_id, dispatcher);
+                }
+                if let Some(old_src_id) = self
+                    .outputs
+                    .iter()
+                    .find_map(|(id, output)| (output.name == old_src).then_some(id))
+                {
+                    crate::drm::request_output(self, old_src_id, dispatcher);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The output under `seat`'s pointer, else under its keyboard focus, else the stored fallback.
@@ -6415,7 +6566,7 @@ impl State {
             .filter(|output_id| {
                 self.outputs
                     .try_get(*output_id)
-                    .is_some_and(|output| output.enabled)
+                    .is_some_and(|output| output.enabled && output.mirror_of.is_none())
             })
             .or_else(|| {
                 self.output_layout()
@@ -6433,7 +6584,7 @@ impl State {
         let preferred_output_id = surface.active_output_id().filter(|output_id| {
             self.outputs
                 .try_get(*output_id)
-                .is_some_and(|output| output.enabled)
+                .is_some_and(|output| output.enabled && output.mirror_of.is_none())
         });
         let root_surface = (self.root_surfaces.contains(&resolved_surface) || surface.is_root())
             .then_some(resolved_surface)
@@ -8170,6 +8321,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8199,6 +8351,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -8238,6 +8391,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let second_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8267,6 +8421,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -8306,6 +8461,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8335,6 +8491,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -8388,6 +8545,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let real_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
@@ -8417,6 +8575,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);
@@ -10331,5 +10490,125 @@ mod tests {
             .layout
             .maximized
             .is_none());
+    }
+
+    #[test]
+    fn mirror_output_excluded_from_layout_workspaces_and_pointer_clamping() {
+        let mut state = state_for_tests();
+        let xkb = crate::xkb::Xkb::new();
+        state.config = crate::config::RuntimeConfig::parse_for_test(
+            "output \"HDMI-A-1\" {\n    mirror \"DP-1\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        // Insert the mirror output first to verify it neither claims active_output nor creates workspaces.
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 1280, 720, "HDMI-A-1"));
+        assert_eq!(state.outputs[hdmi].mirror_of.as_deref(), Some("DP-1"));
+        assert_eq!(state.active_output, None);
+        assert_eq!(state.workspace_group_for_output(hdmi), None);
+        assert!(state.output_layout().is_empty());
+
+        let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert_eq!(state.active_output, Some(dp1));
+        assert!(state.workspace_group_for_output(dp1).is_some());
+        assert_eq!(state.workspace_group_for_output(hdmi), None);
+
+        let layout = state.output_layout();
+        assert_eq!(layout.entries().len(), 1);
+        assert_eq!(layout.entries()[0].output_id, dp1);
+        assert_eq!(state.output_bounds(hdmi), None);
+        assert_eq!(state.output_at_point(2000, 100), None);
+        assert_eq!(state.clamp_point_to_outputs(2000, 100), Some((1919, 100)));
+
+        assert_eq!(state.output_mirror_source(hdmi), Some(dp1));
+        assert_eq!(state.output_mirrors_of(dp1), vec![hdmi]);
+        assert!(state.output_has_active_mirrors(dp1));
+
+        // Disconnecting the source clears the resolved source and requests a frame on the mirror.
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        assert!(state.remove_output(dp1, &mut dispatcher).is_some());
+        assert_eq!(state.output_mirror_source(hdmi), None);
+        assert!(dispatcher.test_has_queued_action_for(
+            crate::scheduler::output_scheduler_id(hdmi),
+            |action: &crate::scheduler::OutputSchedulerAction| {
+                matches!(action, crate::scheduler::OutputSchedulerAction::RequestFrame { .. })
+            }
+        ));
+
+        // Reconnecting the source restores the name-based mirror link automatically.
+        let dp1_reconnected =
+            state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert_eq!(state.output_mirror_source(hdmi), Some(dp1_reconnected));
+        assert_eq!(state.output_mirrors_of(dp1_reconnected), vec![hdmi]);
+        assert!(state.output_has_active_mirrors(dp1_reconnected));
+    }
+
+    #[test]
+    fn set_output_mirror_evacuates_and_restores_workspaces_and_rejects_cycles_and_chains() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 1280, 720, "HDMI-A-1"));
+        let dp2 = state.insert_output(test_output(backend, 3, 3200, 0, 1920, 1080, "DP-2"));
+        let hdmi_workspaces = group_workspaces(&state, hdmi);
+        state.active_output = Some(hdmi);
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Unknown target, empty source, and self-mirror are rejected.
+        assert!(state
+            .set_output_mirror("NOPE", Some("DP-1"), &mut dispatcher)
+            .is_err());
+        assert!(state
+            .set_output_mirror("HDMI-A-1", Some("  "), &mut dispatcher)
+            .is_err());
+        assert!(state
+            .set_output_mirror("HDMI-A-1", Some("HDMI-A-1"), &mut dispatcher)
+            .is_err());
+
+        // Enabling mirroring evacuates HDMI-A-1's workspaces and drops it from layout/active_output.
+        state
+            .set_output_mirror("HDMI-A-1", Some("DP-1"), &mut dispatcher)
+            .expect("mirror HDMI-A-1 -> DP-1");
+        assert_eq!(state.outputs[hdmi].mirror_of.as_deref(), Some("DP-1"));
+        assert_eq!(state.workspace_group_for_output(hdmi), None);
+        assert_ne!(state.active_output, Some(hdmi));
+        assert_eq!(state.output_bounds(hdmi), None);
+        assert_eq!(state.output_mirrors_of(dp1), vec![hdmi]);
+        assert!(hdmi_workspaces
+            .iter()
+            .all(|ws| state.workspaces[*ws].home_output.as_deref() == Some("HDMI-A-1")));
+
+        // Cycles and chains are rejected.
+        assert!(state
+            .set_output_mirror("DP-1", Some("HDMI-A-1"), &mut dispatcher)
+            .is_err());
+        assert!(state
+            .set_output_mirror("DP-1", Some("DP-2"), &mut dispatcher)
+            .is_err());
+        assert!(state
+            .set_output_mirror("DP-2", Some("HDMI-A-1"), &mut dispatcher)
+            .is_err());
+
+        // Retargeting an active mirror to another non-mirror source succeeds.
+        state
+            .set_output_mirror("HDMI-A-1", Some("DP-2"), &mut dispatcher)
+            .expect("retarget HDMI-A-1 -> DP-2");
+        assert!(state.output_mirrors_of(dp1).is_empty());
+        assert_eq!(state.output_mirrors_of(dp2), vec![hdmi]);
+
+        // Disabling mirroring restores the evacuated workspaces and layout membership.
+        state
+            .set_output_mirror("HDMI-A-1", None, &mut dispatcher)
+            .expect("unmirror HDMI-A-1");
+        assert_eq!(state.outputs[hdmi].mirror_of, None);
+        assert!(state.output_mirrors_of(dp2).is_empty());
+        assert!(state.output_bounds(hdmi).is_some());
+        assert_eq!(group_workspaces(&state, hdmi), hdmi_workspaces);
+        assert!(hdmi_workspaces
+            .iter()
+            .all(|ws| state.workspaces[*ws].home_output.is_none()));
     }
 }

@@ -463,6 +463,7 @@ mod tests {
             active_workspace: Some("ws-1".to_string()),
             powered: true,
             modes: Vec::new(),
+            mirror_of: None,
         }
     }
 

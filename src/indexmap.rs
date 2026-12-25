@@ -175,7 +175,7 @@ where
     ///
     /// Returns `None` if any key is out of bounds, stale (generation mismatch),
     /// empty, or duplicates another key's slot index.
-    fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
+    pub(crate) fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
         let mut indices = [0usize; N];
         for (i, &key) in keys.iter().enumerate() {
             let idx = key.index() as usize;

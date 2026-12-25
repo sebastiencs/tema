@@ -313,6 +313,18 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::SetOutputMirror { output, source }) =
+            serde_json::from_str::<Request>(line)
+        {
+            let reply = match state.set_output_mirror(&output, source.as_deref(), dispatcher) {
+                Ok(()) => {
+                    dispatcher.dispatch(IpcServerAction::Refresh);
+                    Reply::Ok(Response::Done)
+                }
+                Err(msg) => Reply::Error(msg),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -465,6 +477,9 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::RemoveVirtualOutput { .. }) => {
             Reply::Error("remove_virtual_output needs a connection".to_string())
         }
+        Ok(Request::SetOutputMirror { .. }) => {
+            Reply::Error("set_output_mirror needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -516,7 +531,8 @@ fn request_error(line: &str) -> String {
         | "kill_window"
         | "config_errors"
         | "create_virtual_output"
-        | "remove_virtual_output" => "malformed request".to_string(),
+        | "remove_virtual_output"
+        | "set_output_mirror" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1264,5 +1280,90 @@ mod tests {
             .iter()
             .all(|(_, output)| output.name != "HEADLESS-1"));
         assert!(state.outputs.try_get(drm_output_id).is_some());
+    }
+
+    #[test]
+    fn set_output_mirror_ipc_request_enables_disables_and_reports_errors() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":"DP-1"}"#,
+            )),
+            "{\"error\":\"set_output_mirror needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"set_output_mirror"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let dp1 = state
+            .insert_output(crate::test_support::test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(crate::test_support::test_output(
+            backend, 2, 1920, 0, 1280, 720, "HDMI-A-1",
+        ));
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+
+        // Unknown output returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"NOPE\",\"source\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Self-mirror returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\",\"source\":\"HDMI-A-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Valid mirror request enables mirroring and dispatches Refresh.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\",\"source\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert_eq!(state.outputs[hdmi].mirror_of.as_deref(), Some("DP-1"));
+        assert_eq!(state.output_mirror_source(hdmi), Some(dp1));
+
+        // Outputs query includes `mirror_of`.
+        assert!(connection.ingest(&mut state, b"{\"request\":\"outputs\"}\n", &mut dispatcher));
+        let queued = connection.take_queued();
+        let outputs_reply = text(&queued);
+        assert!(outputs_reply.contains("\"mirror_of\":\"DP-1\""), "{outputs_reply}");
+
+        // Unmirroring clears `mirror_of` and dispatches Refresh.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert_eq!(state.outputs[hdmi].mirror_of, None);
     }
 }

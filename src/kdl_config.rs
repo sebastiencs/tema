@@ -436,6 +436,7 @@ fn apply_doc_permissive(
                     mode: None,
                     scale: None,
                     position: None,
+                    mirror: None,
                 };
                 let mut seen_keys = BTreeSet::new();
                 for child in children.nodes() {
@@ -742,6 +743,7 @@ fn apply_doc(
                     mode: None,
                     scale: None,
                     position: None,
+                    mirror: None,
                 };
                 parse_virtual_output(children, &vo_name, &mut entry)?;
                 if let Some(existing) = config
@@ -1595,6 +1597,10 @@ fn parse_output(
                 out.workspaces
                     .insert(connector.to_string(), single_u32(node, &ctx)? as usize);
             }
+            "mirror" => {
+                out.mirrors
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
             "color" => {
                 let children = require_block(node, &ctx)?;
                 let color = out.color.entry(connector.to_string()).or_default();
@@ -1638,6 +1644,9 @@ fn parse_virtual_output(
             }
             "position" => {
                 out.position = Some(parse_output_position(node, &ctx)?);
+            }
+            "mirror" => {
+                out.mirror = Some(single_string(node, &ctx)?);
             }
             other => bail!("unknown node `{other}` in `{parent_ctx}`"),
         }
@@ -4268,6 +4277,7 @@ mod tests {
                     refresh_millihz: 60_000,
                     scale: Some(1.5),
                     position: Some((1920, 0)),
+                    mirror: None,
                 },
                 crate::config::VirtualOutputConfig {
                     name: "V1".to_string(),
@@ -4276,6 +4286,7 @@ mod tests {
                     refresh_millihz: 60_000,
                     scale: None,
                     position: None,
+                    mirror: None,
                 },
                 crate::config::VirtualOutputConfig {
                     name: "V2".to_string(),
@@ -4284,6 +4295,7 @@ mod tests {
                     refresh_millihz: 60_000,
                     scale: Some(2.0),
                     position: Some((-100, 200)),
+                    mirror: None,
                 },
             ]
         );
@@ -4325,5 +4337,66 @@ mod tests {
         assert_eq!(permissive_parsed.virtual_outputs[0].name, "HEADLESS-1");
         assert_eq!(permissive_parsed.virtual_outputs[0].mode, None);
         assert_eq!(permissive_parsed.virtual_outputs[0].position, Some((100, 200)));
+    }
+
+    #[test]
+    fn parses_output_mirror_and_rejects_self_cycle_and_chain() {
+        let valid_kdl = r#"
+            output "HDMI-A-1" {
+                mirror "eDP-1"
+            }
+            virtual-output "HEADLESS-1" {
+                mode "1920x1080@60"
+                mirror "eDP-1"
+            }
+        "#;
+        let parsed = parse_config_file(valid_kdl).expect("valid mirror config should parse");
+        assert_eq!(parsed.output.mirrors.get("HDMI-A-1").map(String::as_str), Some("eDP-1"));
+        assert_eq!(parsed.virtual_outputs[0].mirror.as_deref(), Some("eDP-1"));
+
+        let xkb = crate::xkb::Xkb::new();
+        let compiled =
+            crate::config::RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb)
+                .expect("valid mirror config should compile");
+        assert_eq!(compiled.output_mirror("HDMI-A-1"), Some("eDP-1"));
+        assert_eq!(compiled.output_mirror("HEADLESS-1"), Some("eDP-1"));
+        assert_eq!(compiled.output_mirror("eDP-1"), None);
+
+        let invalid_cases = [
+            // Empty source
+            r#"output "HDMI-A-1" { mirror ""; }"#,
+            r#"virtual-output "HEADLESS-1" { mirror "   "; }"#,
+            // Self-mirror
+            r#"output "DP-1" { mirror "DP-1"; }"#,
+            r#"virtual-output "HEADLESS-1" { mirror "HEADLESS-1"; }"#,
+            // Cycle: A -> B -> A
+            r#"
+                output "DP-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "DP-1"; }
+            "#,
+            // Chain: A -> B -> C
+            r#"
+                output "DP-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "eDP-1"; }
+            "#,
+            // Cross-kind chain: virtual-output -> output -> output
+            r#"
+                virtual-output "HEADLESS-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "eDP-1"; }
+            "#,
+            // Conflicting mirror on same name
+            r#"
+                output "HEADLESS-1" { mirror "DP-1"; }
+                virtual-output "HEADLESS-1" { mirror "eDP-1"; }
+            "#,
+        ];
+        for bad_kdl in invalid_cases {
+            let parsed = parse_config_file(bad_kdl).expect("syntax should parse");
+            assert!(
+                crate::config::RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb)
+                    .is_err(),
+                "expected compile error for `{bad_kdl}`"
+            );
+        }
     }
 }
