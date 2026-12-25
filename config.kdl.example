@@ -172,9 +172,9 @@ animations {
     fade-in enabled=#true speed=1.73 bezier="almostLinear"
     fade-out enabled=#true speed=1.46 bezier="almostLinear"
     // fade crossfades in place without sliding; slide slides horizontally without fading; slidefade slides and fades.
-    workspaces enabled=#true speed=1.94 bezier="almostLinear" style="fade"
-    workspaces-in enabled=#true speed=1.21 bezier="almostLinear" style="fade"
-    workspaces-out enabled=#true speed=1.94 bezier="almostLinear" style="fade"
+    workspaces enabled=#true speed=1.94 bezier="almostLinear" style="slide"
+    workspaces-in enabled=#true speed=1.21 bezier="almostLinear" style="slide"
+    workspaces-out enabled=#true speed=1.94 bezier="almostLinear" style="slide"
 }
 
 binds {
@@ -222,6 +222,17 @@ gestures {
     // fingers; every other binding runs when the fingers lift.
     "swipe:3:left" { workspace-next; }
     "swipe:3:right" { workspace-previous; }
+}
+
+// Optional per-window initial-map rules (repeatable).
+// Match properties (`app-id` and/or `title`) can be inline on `window-rule` or in a child `match` node.
+// Supports exact strings or glob wildcards (`*` for 0+ chars, `?` for 1 char); when both are specified, both must match.
+// Matching rules merge in file order; later rules override earlier fields.
+// Actions: `floating #true/#false`, `center #true/#false`, `size <w> <h>`, `workspace <index>`.
+window-rule app-id="tema-settings" {
+    floating #true
+    // center #true
+    // size 900 640
 }
 
 // Optional per-output overrides. Connector names match wl_output.name and are case-sensitive.
@@ -337,16 +348,4 @@ gestures {
 //     device name="Logitech USB Receiver"
 //     device sysname="event7"
 //     device id-path="pci-0000:00:14.0-usb-0:3:1.0"
-// }
-
-// Optional per-window initial-map rules (repeatable).
-// `match` supports exact strings or glob wildcards (`*` for 0+ chars, `?` for 1 char)
-// on `app-id` and/or `title`; when both are specified, both must match.
-// Matching rules merge in file order; later rules override earlier fields.
-// Actions: `floating #true/#false`, `center #true/#false`, `size <w> <h>`, `workspace <index>`.
-// window-rule {
-//     match app-id="tema-settings"
-//     floating #true
-//     center #true
-//     size 900 640
 // }
