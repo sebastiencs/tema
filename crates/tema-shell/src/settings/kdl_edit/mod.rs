@@ -10,9 +10,10 @@ pub use {
     ast::write_atomic_preserving_symlink,
     compositor::{
         apply_compositor_patch_to_str, default_tema_config_path, edit_compositor_config_file,
-        read_compositor_settings, CompositorSettings, CompositorSettingsPatch, OutputScaleSetting,
-        VrrMode, DEFAULT_NIGHT_TEMPERATURE_KELVIN, MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS,
-        MAX_NIGHT_TEMPERATURE_KELVIN, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+        read_compositor_settings, AccelProfile, CompositorSettings, CompositorSettingsPatch,
+        OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_NIGHT_TEMPERATURE_KELVIN,
+        MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS, MAX_NIGHT_TEMPERATURE_KELVIN,
+        MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
     },
     shell::{
         apply_shell_patch_to_str, apply_unified_shell_patch_to_str, edit_shell_config_file,
@@ -654,5 +655,131 @@ shell {
             crate::config::parse_unified_kdl(&unified_out).expect("parse unified");
         assert!(saw_shell);
         assert_eq!(unified_cfg.switcher.animation, SwitcherAnimation::Both);
+    }
+
+    #[test]
+    fn compositor_patch_roundtrips_touchpad_and_mouse_input_settings() {
+        // Patching only mouse must not create an empty `touchpad {}` block.
+        let mouse_only = apply_compositor_patch_to_str(
+            "",
+            &CompositorSettingsPatch { mouse_natural_scroll: Some(true), ..Default::default() },
+        )
+        .expect("mouse-only patch");
+        assert!(mouse_only.contains("mouse {"));
+        assert!(!mouse_only.contains("touchpad"));
+
+        // Patching only touchpad must not create an empty `mouse {}` block.
+        let touchpad_only = apply_compositor_patch_to_str(
+            "",
+            &CompositorSettingsPatch { touchpad_tap: Some(false), ..Default::default() },
+        )
+        .expect("touchpad-only patch");
+        assert!(touchpad_only.contains("touchpad {"));
+        assert!(!touchpad_only.contains("mouse"));
+
+        // Full round-trip of all touchpad and mouse settings, preserving unknown siblings.
+        let source = r#"input {
+    touchpad {
+        middle-emulation #true
+    }
+    device name="Trackball" {
+        natural-scroll #false
+    }
+}
+"#;
+        let patch = CompositorSettingsPatch {
+            touchpad_tap: Some(false),
+            touchpad_natural_scroll: Some(true),
+            touchpad_dwt: Some(false),
+            touchpad_left_handed: Some(true),
+            touchpad_scroll_method: Some(ScrollMethod::Edge),
+            touchpad_accel_profile: Some(AccelProfile::Flat),
+            touchpad_accel_speed: Some(0.35),
+            mouse_natural_scroll: Some(true),
+            mouse_left_handed: Some(true),
+            mouse_accel_profile: Some(AccelProfile::Flat),
+            mouse_accel_speed: Some(-0.25),
+            ..Default::default()
+        };
+
+        let updated =
+            apply_compositor_patch_to_str(source, &patch).expect("apply full input patch");
+        assert!(updated.contains("middle-emulation #true"));
+        assert!(updated.contains(r#"device name="Trackball""#));
+        assert!(updated.contains("tap #false"));
+        assert!(updated.contains("dwt #false"));
+        assert!(
+            updated.contains(r#"scroll-method "edge""#) || updated.contains("scroll-method edge"),
+            "unexpected scroll-method in:\n{updated}"
+        );
+        assert!(
+            updated.contains(r#"accel-profile "flat""#) || updated.contains("accel-profile flat"),
+            "unexpected accel-profile in:\n{updated}"
+        );
+        assert!(updated.contains("accel-speed 0.35"));
+        assert!(updated.contains("accel-speed -0.25"));
+
+        let dir = TempDir::new("input-roundtrip");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback full input settings");
+        assert!(!readback.touchpad_tap);
+        assert!(readback.touchpad_natural_scroll);
+        assert!(!readback.touchpad_dwt);
+        assert!(readback.touchpad_left_handed);
+        assert_eq!(readback.touchpad_scroll_method, ScrollMethod::Edge);
+        assert_eq!(readback.touchpad_accel_profile, AccelProfile::Flat);
+        assert_eq!(readback.touchpad_accel_speed, 0.35);
+        assert!(readback.mouse_natural_scroll);
+        assert!(readback.mouse_left_handed);
+        assert_eq!(readback.mouse_accel_profile, AccelProfile::Flat);
+        assert_eq!(readback.mouse_accel_speed, -0.25);
+
+        // Verify -0.001 normalizes to +0.0 (not "-0.0") and integer accel-speed reads back cleanly.
+        let neg_zero = apply_compositor_patch_to_str(
+            "",
+            &CompositorSettingsPatch { touchpad_accel_speed: Some(-0.001), ..Default::default() },
+        )
+        .expect("normalize -0.0");
+        assert!(!neg_zero.contains("-0.0"));
+
+        let int_cfg = dir.path().join("int.kdl");
+        fs::write(
+            &int_cfg,
+            "input {\n    touchpad {\n        accel-speed 1\n        scroll-method \"on-button-down\"\n    }\n    mouse {\n        accel-speed -1\n        accel-profile \"adaptive\"\n    }\n}\n",
+        )
+        .unwrap();
+        let int_read = read_compositor_settings(&int_cfg).expect("read integer accel-speed");
+        assert_eq!(int_read.touchpad_accel_speed, 1.0);
+        assert_eq!(int_read.touchpad_scroll_method, ScrollMethod::OnButtonDown);
+        assert_eq!(int_read.mouse_accel_speed, -1.0);
+        assert_eq!(int_read.mouse_accel_profile, AccelProfile::Adaptive);
+
+        // Out-of-range accel_speed and unknown enum strings must return InvalidValue.
+        for bad_patch in [
+            CompositorSettingsPatch { touchpad_accel_speed: Some(1.5), ..Default::default() },
+            CompositorSettingsPatch { mouse_accel_speed: Some(-1.5), ..Default::default() },
+            CompositorSettingsPatch { mouse_accel_speed: Some(f32::NAN), ..Default::default() },
+        ] {
+            let err = apply_compositor_patch_to_str("", &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+
+        let bad_kdl = dir.path().join("bad.kdl");
+        for bad_src in [
+            "input { touchpad { scroll-method \"diagonal\" } }\n",
+            "input { mouse { accel-profile \"fast\" } }\n",
+            "input { mouse { accel-speed 1.5 } }\n",
+        ] {
+            fs::write(&bad_kdl, bad_src).unwrap();
+            let err = read_compositor_settings(&bad_kdl).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue for `{bad_src}`, got {err:?}"
+            );
+        }
     }
 }

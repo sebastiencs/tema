@@ -30,6 +30,22 @@ pub enum VrrMode {
     Auto,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AccelProfile {
+    #[default]
+    Adaptive,
+    Flat,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScrollMethod {
+    NoScroll,
+    #[default]
+    TwoFinger,
+    Edge,
+    OnButtonDown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OutputScaleSetting {
     Auto,
@@ -44,7 +60,17 @@ pub struct CompositorSettings {
     pub night_light_enabled: bool,
     pub night_light_temperature: u32,
     pub night_light_brightness: f32,
+    pub touchpad_tap: bool,
     pub touchpad_natural_scroll: bool,
+    pub touchpad_dwt: bool,
+    pub touchpad_left_handed: bool,
+    pub touchpad_scroll_method: ScrollMethod,
+    pub touchpad_accel_profile: AccelProfile,
+    pub touchpad_accel_speed: f32,
+    pub mouse_natural_scroll: bool,
+    pub mouse_left_handed: bool,
+    pub mouse_accel_profile: AccelProfile,
+    pub mouse_accel_speed: f32,
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
 }
 
@@ -57,7 +83,17 @@ impl Default for CompositorSettings {
             night_light_enabled: false,
             night_light_temperature: DEFAULT_NIGHT_TEMPERATURE_KELVIN,
             night_light_brightness: 1.0,
+            touchpad_tap: true,
             touchpad_natural_scroll: false,
+            touchpad_dwt: true,
+            touchpad_left_handed: false,
+            touchpad_scroll_method: ScrollMethod::TwoFinger,
+            touchpad_accel_profile: AccelProfile::Adaptive,
+            touchpad_accel_speed: 0.0,
+            mouse_natural_scroll: false,
+            mouse_left_handed: false,
+            mouse_accel_profile: AccelProfile::Adaptive,
+            mouse_accel_speed: 0.0,
             output_scales: BTreeMap::new(),
         }
     }
@@ -71,7 +107,17 @@ pub struct CompositorSettingsPatch {
     pub night_light_enabled: Option<bool>,
     pub night_light_temperature: Option<u32>,
     pub night_light_brightness: Option<f32>,
+    pub touchpad_tap: Option<bool>,
     pub touchpad_natural_scroll: Option<bool>,
+    pub touchpad_dwt: Option<bool>,
+    pub touchpad_left_handed: Option<bool>,
+    pub touchpad_scroll_method: Option<ScrollMethod>,
+    pub touchpad_accel_profile: Option<AccelProfile>,
+    pub touchpad_accel_speed: Option<f32>,
+    pub mouse_natural_scroll: Option<bool>,
+    pub mouse_left_handed: Option<bool>,
+    pub mouse_accel_profile: Option<AccelProfile>,
+    pub mouse_accel_speed: Option<f32>,
     /// Key = connector name (e.g. `"eDP-1"`), Value = `"auto"` or numeric scale.
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
 }
@@ -95,6 +141,102 @@ fn vrr_mode_str(mode: VrrMode) -> &'static str {
         VrrMode::On => "on",
         VrrMode::Auto => "auto",
     }
+}
+
+fn accel_profile_str(profile: AccelProfile) -> &'static str {
+    match profile {
+        AccelProfile::Adaptive => "adaptive",
+        AccelProfile::Flat => "flat",
+    }
+}
+
+fn parse_accel_profile(s: &str, field: &str) -> Result<AccelProfile, SettingsEditError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "adaptive" => Ok(AccelProfile::Adaptive),
+        "flat" => Ok(AccelProfile::Flat),
+        _ => Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("expected \"adaptive\" or \"flat\", got `{s}`"),
+        }),
+    }
+}
+
+fn scroll_method_str(method: ScrollMethod) -> &'static str {
+    match method {
+        ScrollMethod::NoScroll => "no-scroll",
+        ScrollMethod::TwoFinger => "two-finger",
+        ScrollMethod::Edge => "edge",
+        ScrollMethod::OnButtonDown => "on-button-down",
+    }
+}
+
+fn parse_scroll_method(s: &str, field: &str) -> Result<ScrollMethod, SettingsEditError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "no-scroll" => Ok(ScrollMethod::NoScroll),
+        "two-finger" => Ok(ScrollMethod::TwoFinger),
+        "edge" => Ok(ScrollMethod::Edge),
+        "on-button-down" => Ok(ScrollMethod::OnButtonDown),
+        _ => Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!(
+                "expected \"no-scroll\", \"two-finger\", \"edge\", or \"on-button-down\", got `{s}`"
+            ),
+        }),
+    }
+}
+
+fn parse_accel_speed(node: &KdlNode, field: &str) -> Result<f32, SettingsEditError> {
+    let val = single_value(node, field)?;
+    let num_f64 = match val {
+        KdlValue::Float(f) => *f,
+        KdlValue::Integer(i) => *i as f64,
+        _ => {
+            return Err(SettingsEditError::InvalidValue {
+                field: field.into(),
+                message: "expected number".into(),
+            });
+        }
+    };
+    let cast = num_f64 as f32;
+    if !cast.is_finite() || !(-1.0_f32..=1.0_f32).contains(&cast) {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("expected finite number in -1.0..=1.0, got {num_f64}"),
+        });
+    }
+    Ok(cast)
+}
+
+struct PointerSettingsTarget<'a> {
+    natural_scroll: &'a mut bool,
+    left_handed: &'a mut bool,
+    accel_profile: &'a mut AccelProfile,
+    accel_speed: &'a mut f32,
+}
+
+fn apply_common_pointer_node(
+    node: &KdlNode,
+    parent_ctx: &str,
+    target: PointerSettingsTarget<'_>,
+) -> Result<(), SettingsEditError> {
+    match node.name().value() {
+        "natural-scroll" => {
+            *target.natural_scroll = single_bool(node, &format!("{parent_ctx}.natural-scroll"))?;
+        }
+        "left-handed" => {
+            *target.left_handed = single_bool(node, &format!("{parent_ctx}.left-handed"))?;
+        }
+        "accel-profile" => {
+            let field = format!("{parent_ctx}.accel-profile");
+            let s = single_string(node, &field)?;
+            *target.accel_profile = parse_accel_profile(&s, &field)?;
+        }
+        "accel-speed" => {
+            *target.accel_speed = parse_accel_speed(node, &format!("{parent_ctx}.accel-speed"))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 enum IncludeMode<'a> {
@@ -415,14 +557,59 @@ fn read_compositor_doc(
             "input" => {
                 let children = require_block(node, "input")?;
                 for child in children.nodes() {
-                    if child.name().value() == "touchpad" {
-                        let tp_children = require_block(child, "input.touchpad")?;
-                        for tp_node in tp_children.nodes() {
-                            if tp_node.name().value() == "natural-scroll" {
-                                settings.touchpad_natural_scroll =
-                                    single_bool(tp_node, "input.touchpad.natural-scroll")?;
+                    match child.name().value() {
+                        "touchpad" => {
+                            let tp_children = require_block(child, "input.touchpad")?;
+                            for tp_node in tp_children.nodes() {
+                                match tp_node.name().value() {
+                                    "tap" => {
+                                        settings.touchpad_tap =
+                                            single_bool(tp_node, "input.touchpad.tap")?;
+                                    }
+                                    "dwt" => {
+                                        settings.touchpad_dwt =
+                                            single_bool(tp_node, "input.touchpad.dwt")?;
+                                    }
+                                    "scroll-method" => {
+                                        let s =
+                                            single_string(tp_node, "input.touchpad.scroll-method")?;
+                                        settings.touchpad_scroll_method = parse_scroll_method(
+                                            &s,
+                                            "input.touchpad.scroll-method",
+                                        )?;
+                                    }
+                                    _ => {
+                                        apply_common_pointer_node(
+                                            tp_node,
+                                            "input.touchpad",
+                                            PointerSettingsTarget {
+                                                natural_scroll: &mut settings
+                                                    .touchpad_natural_scroll,
+                                                left_handed: &mut settings.touchpad_left_handed,
+                                                accel_profile: &mut settings.touchpad_accel_profile,
+                                                accel_speed: &mut settings.touchpad_accel_speed,
+                                            },
+                                        )?;
+                                    }
+                                }
                             }
                         }
+                        "mouse" => {
+                            let mouse_children = require_block(child, "input.mouse")?;
+                            for mouse_node in mouse_children.nodes() {
+                                apply_common_pointer_node(
+                                    mouse_node,
+                                    "input.mouse",
+                                    PointerSettingsTarget {
+                                        natural_scroll: &mut settings.mouse_natural_scroll,
+                                        left_handed: &mut settings.mouse_left_handed,
+                                        accel_profile: &mut settings.mouse_accel_profile,
+                                        accel_speed: &mut settings.mouse_accel_speed,
+                                    },
+                                )?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -573,6 +760,43 @@ fn round_night_brightness_per_mille(v: f32) -> f64 {
     (f64::from(v) * 1000.0).round() / 1000.0
 }
 
+fn round_accel_speed_hundredths(v: f32) -> f64 {
+    let rounded = (f64::from(v) * 100.0).round() / 100.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+fn check_readback<T: PartialEq + std::fmt::Display>(
+    field: &str,
+    expected: T,
+    actual: T,
+) -> Result<(), SettingsEditError> {
+    if actual != expected {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("readback mismatch: expected {expected}, got {actual}"),
+        });
+    }
+    Ok(())
+}
+
+fn check_readback_debug<T: PartialEq + std::fmt::Debug>(
+    field: &str,
+    expected: T,
+    actual: T,
+) -> Result<(), SettingsEditError> {
+    if actual != expected {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("readback mismatch: expected {expected:?}, got {actual:?}"),
+        });
+    }
+    Ok(())
+}
+
 fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), SettingsEditError> {
     if let Some(outer_gap) = patch.outer_gap {
         if !(0..=128).contains(&outer_gap) {
@@ -610,6 +834,19 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
                     "expected finite number in {MIN_NIGHT_BRIGHTNESS}..={MAX_NIGHT_BRIGHTNESS}, got {brightness}"
                 ),
             });
+        }
+    }
+    for (field, speed) in [
+        ("input.touchpad.accel-speed", patch.touchpad_accel_speed),
+        ("input.mouse.accel-speed", patch.mouse_accel_speed),
+    ] {
+        if let Some(speed) = speed {
+            if !speed.is_finite() || !(-1.0_f32..=1.0_f32).contains(&speed) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: field.into(),
+                    message: format!("expected finite number in -1.0..=1.0, got {speed}"),
+                });
+            }
         }
     }
     for (connector, scale) in &patch.output_scales {
@@ -683,10 +920,99 @@ pub fn apply_compositor_patch_to_str(
         }
     }
 
-    if let Some(natural_scroll) = patch.touchpad_natural_scroll {
+    let has_touchpad_patch = patch.touchpad_tap.is_some()
+        || patch.touchpad_natural_scroll.is_some()
+        || patch.touchpad_dwt.is_some()
+        || patch.touchpad_left_handed.is_some()
+        || patch.touchpad_scroll_method.is_some()
+        || patch.touchpad_accel_profile.is_some()
+        || patch.touchpad_accel_speed.is_some();
+    let has_mouse_patch = patch.mouse_natural_scroll.is_some()
+        || patch.mouse_left_handed.is_some()
+        || patch.mouse_accel_profile.is_some()
+        || patch.mouse_accel_speed.is_some();
+
+    if has_touchpad_patch || has_mouse_patch {
         let input = ensure_block_node(&mut doc, "input");
-        let touchpad = ensure_nested_block(input, "touchpad", "    ");
-        upsert_child_scalar(touchpad, "natural-scroll", KdlValue::Bool(natural_scroll), "        ");
+        if has_touchpad_patch {
+            let touchpad = ensure_nested_block(input, "touchpad", "    ");
+            if let Some(tap) = patch.touchpad_tap {
+                upsert_child_scalar(touchpad, "tap", KdlValue::Bool(tap), "        ");
+            }
+            if let Some(natural_scroll) = patch.touchpad_natural_scroll {
+                upsert_child_scalar(
+                    touchpad,
+                    "natural-scroll",
+                    KdlValue::Bool(natural_scroll),
+                    "        ",
+                );
+            }
+            if let Some(dwt) = patch.touchpad_dwt {
+                upsert_child_scalar(touchpad, "dwt", KdlValue::Bool(dwt), "        ");
+            }
+            if let Some(left_handed) = patch.touchpad_left_handed {
+                upsert_child_scalar(
+                    touchpad,
+                    "left-handed",
+                    KdlValue::Bool(left_handed),
+                    "        ",
+                );
+            }
+            if let Some(scroll_method) = patch.touchpad_scroll_method {
+                upsert_child_scalar(
+                    touchpad,
+                    "scroll-method",
+                    KdlValue::String(scroll_method_str(scroll_method).into()),
+                    "        ",
+                );
+            }
+            if let Some(accel_profile) = patch.touchpad_accel_profile {
+                upsert_child_scalar(
+                    touchpad,
+                    "accel-profile",
+                    KdlValue::String(accel_profile_str(accel_profile).into()),
+                    "        ",
+                );
+            }
+            if let Some(accel_speed) = patch.touchpad_accel_speed {
+                upsert_child_scalar(
+                    touchpad,
+                    "accel-speed",
+                    KdlValue::Float(round_accel_speed_hundredths(accel_speed)),
+                    "        ",
+                );
+            }
+        }
+        if has_mouse_patch {
+            let mouse = ensure_nested_block(input, "mouse", "    ");
+            if let Some(natural_scroll) = patch.mouse_natural_scroll {
+                upsert_child_scalar(
+                    mouse,
+                    "natural-scroll",
+                    KdlValue::Bool(natural_scroll),
+                    "        ",
+                );
+            }
+            if let Some(left_handed) = patch.mouse_left_handed {
+                upsert_child_scalar(mouse, "left-handed", KdlValue::Bool(left_handed), "        ");
+            }
+            if let Some(accel_profile) = patch.mouse_accel_profile {
+                upsert_child_scalar(
+                    mouse,
+                    "accel-profile",
+                    KdlValue::String(accel_profile_str(accel_profile).into()),
+                    "        ",
+                );
+            }
+            if let Some(accel_speed) = patch.mouse_accel_speed {
+                upsert_child_scalar(
+                    mouse,
+                    "accel-speed",
+                    KdlValue::Float(round_accel_speed_hundredths(accel_speed)),
+                    "        ",
+                );
+            }
+        }
     }
 
     for (connector, scale) in &patch.output_scales {
@@ -770,16 +1096,52 @@ pub fn apply_compositor_patch_to_str(
             });
         }
     }
+    if let Some(expected) = patch.touchpad_tap {
+        check_readback("input.touchpad.tap", expected, readback.touchpad_tap)?;
+    }
     if let Some(expected) = patch.touchpad_natural_scroll {
-        if readback.touchpad_natural_scroll != expected {
-            return Err(SettingsEditError::InvalidValue {
-                field: "input.touchpad.natural-scroll".into(),
-                message: format!(
-                    "readback mismatch: expected {expected}, got {}",
-                    readback.touchpad_natural_scroll
-                ),
-            });
-        }
+        check_readback(
+            "input.touchpad.natural-scroll",
+            expected,
+            readback.touchpad_natural_scroll,
+        )?;
+    }
+    if let Some(expected) = patch.touchpad_dwt {
+        check_readback("input.touchpad.dwt", expected, readback.touchpad_dwt)?;
+    }
+    if let Some(expected) = patch.touchpad_left_handed {
+        check_readback("input.touchpad.left-handed", expected, readback.touchpad_left_handed)?;
+    }
+    if let Some(expected) = patch.touchpad_scroll_method {
+        check_readback_debug(
+            "input.touchpad.scroll-method",
+            expected,
+            readback.touchpad_scroll_method,
+        )?;
+    }
+    if let Some(expected) = patch.touchpad_accel_profile {
+        check_readback_debug(
+            "input.touchpad.accel-profile",
+            expected,
+            readback.touchpad_accel_profile,
+        )?;
+    }
+    if let Some(raw_expected) = patch.touchpad_accel_speed {
+        let expected = round_accel_speed_hundredths(raw_expected) as f32;
+        check_readback("input.touchpad.accel-speed", expected, readback.touchpad_accel_speed)?;
+    }
+    if let Some(expected) = patch.mouse_natural_scroll {
+        check_readback("input.mouse.natural-scroll", expected, readback.mouse_natural_scroll)?;
+    }
+    if let Some(expected) = patch.mouse_left_handed {
+        check_readback("input.mouse.left-handed", expected, readback.mouse_left_handed)?;
+    }
+    if let Some(expected) = patch.mouse_accel_profile {
+        check_readback_debug("input.mouse.accel-profile", expected, readback.mouse_accel_profile)?;
+    }
+    if let Some(raw_expected) = patch.mouse_accel_speed {
+        let expected = round_accel_speed_hundredths(raw_expected) as f32;
+        check_readback("input.mouse.accel-speed", expected, readback.mouse_accel_speed)?;
     }
     for (connector, expected) in &patch.output_scales {
         if readback.output_scales.get(connector) != Some(expected) {
