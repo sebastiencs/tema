@@ -9077,7 +9077,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                 }
-                ShellEvent::Key { keysym, utf8, pressed } => {
+                ShellEvent::Key { keysym, utf8, pressed, .. } => {
                     if let Some(modal) = polkit_modal.as_mut() {
                         if pressed && keysym == 0xff1b {
                             let cookie = modal.request.cookie.clone();
@@ -9899,7 +9899,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
                 | ShellEvent::LockSurfaceConfigured { .. }
-                | ShellEvent::ToplevelUpdated(_) => {}
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::KeyboardLeave
+                | ShellEvent::KeyboardRepeatInfo { .. } => {}
             }
         }
 

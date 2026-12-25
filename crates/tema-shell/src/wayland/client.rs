@@ -30,6 +30,8 @@ use {
     crate::config::Rgba,
 };
 
+pub use super::xkb::KeyModifiers;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputInfo {
     pub global_name: u32,
@@ -232,7 +234,9 @@ pub enum ShellEvent {
     PointerMotion { surface_id: u32, x: f64, y: f64 },
     PointerButton { surface_id: u32, button: u32, pressed: bool },
     PointerAxis { surface_id: u32, axis: u32, value: f64 },
-    Key { keysym: u32, utf8: String, pressed: bool },
+    Key { keysym: u32, utf8: String, pressed: bool, modifiers: KeyModifiers },
+    KeyboardLeave,
+    KeyboardRepeatInfo { rate: i32, delay: i32 },
     BufferReleased { buffer_id: u32 },
     FrameDone { surface_id: u32 },
     SessionLocked,
@@ -1278,7 +1282,8 @@ impl WaylandClient {
                             wl_keyboard::Event::Key { key, state, .. } => {
                                 let pressed = state != wl_keyboard::KEY_RELEASED;
                                 let (keysym, utf8) = self.xkb.decode_key(key);
-                                events.push(ShellEvent::Key { keysym, utf8, pressed });
+                                let modifiers = self.xkb.modifiers();
+                                events.push(ShellEvent::Key { keysym, utf8, pressed, modifiers });
                             }
                             wl_keyboard::Event::Modifiers {
                                 mods_depressed,
@@ -1294,9 +1299,13 @@ impl WaylandClient {
                                     group,
                                 );
                             }
-                            wl_keyboard::Event::Enter { .. }
-                            | wl_keyboard::Event::Leave { .. }
-                            | wl_keyboard::Event::RepeatInfo { .. } => {}
+                            wl_keyboard::Event::Leave { .. } => {
+                                events.push(ShellEvent::KeyboardLeave);
+                            }
+                            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                                events.push(ShellEvent::KeyboardRepeatInfo { rate, delay });
+                            }
+                            wl_keyboard::Event::Enter { .. } => {}
                         }
                     }
                 }
