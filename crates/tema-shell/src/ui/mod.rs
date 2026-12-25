@@ -9,6 +9,7 @@ pub mod media;
 pub mod monitor;
 pub mod notifications;
 pub mod password;
+pub mod pinentry_modal;
 pub mod polkit_modal;
 pub mod preview;
 pub mod screenshot_feedback;
@@ -43,6 +44,10 @@ pub use {
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
+    pinentry_modal::{
+        PinentryKeyOutcome, PinentryModalAction, PinentryModalState, PinentryModalView,
+        PinentrySubmitOutcome, PINENTRY_LOGICAL_W,
+    },
     polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
     screenshot_feedback::{
