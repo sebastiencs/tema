@@ -238,6 +238,26 @@ impl Default for LauncherConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SwitcherStyle {
+    #[default]
+    Strip,
+    Dock,
+    Carousel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwitcherConfig {
+    pub style: SwitcherStyle,
+    pub card_width: u32,
+}
+
+impl Default for SwitcherConfig {
+    fn default() -> Self {
+        Self { style: SwitcherStyle::Strip, card_width: 200 }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -246,6 +266,7 @@ pub struct ShellConfig {
     pub outputs: Vec<OutputOverride>,
     pub animations: AnimationsConfig,
     pub launcher: LauncherConfig,
+    pub switcher: SwitcherConfig,
 }
 
 impl ShellConfig {
@@ -355,6 +376,7 @@ pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
             "output" => config.outputs.push(parse_output_node(node)?),
             "animations" => parse_animations_node(node, &mut config.animations)?,
             "launcher" => parse_launcher_node(node, &mut config.launcher)?,
+            "switcher" => parse_switcher_node(node, &mut config.switcher)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1153,6 +1175,48 @@ fn parse_launcher_node(node: &KdlNode, launcher: &mut LauncherConfig) -> Result<
     Ok(())
 }
 
+fn parse_switcher_node(node: &KdlNode, switcher: &mut SwitcherConfig) -> Result<(), ConfigError> {
+    ensure_no_children(node, "switcher")?;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("switcher", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "style" => {
+                let s = expect_string("switcher.style", entry.value())?;
+                switcher.style = match s.trim().to_ascii_lowercase().as_str() {
+                    "strip" => SwitcherStyle::Strip,
+                    "dock" => SwitcherStyle::Dock,
+                    "carousel" => SwitcherStyle::Carousel,
+                    _ => {
+                        return Err(invalid(
+                            "switcher.style",
+                            format!("expected \"strip\", \"dock\", or \"carousel\", got `{s}`"),
+                        ));
+                    }
+                };
+            }
+            "card_width" => {
+                let v = expect_u32("switcher.card_width", entry.value())?;
+                if !(140..=360).contains(&v) {
+                    return Err(invalid(
+                        "switcher.card_width",
+                        format!("expected integer in 140..=360, got {v}"),
+                    ));
+                }
+                switcher.card_width = v;
+            }
+            other => {
+                return Err(invalid(
+                    format!("switcher.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -1521,6 +1585,66 @@ mod tests {
         assert!(matches!(
             parse_kdl(r#"launcher unknown-prop=#true"#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.unknown_prop"
+        ));
+    }
+
+    #[test]
+    fn switcher_defaults_to_strip_and_200px() {
+        let cfg = ShellConfig::default();
+        assert_eq!(cfg.switcher, SwitcherConfig { style: SwitcherStyle::Strip, card_width: 200 });
+
+        let parsed = parse_kdl("").expect("empty KDL");
+        assert_eq!(parsed.switcher, SwitcherConfig::default());
+    }
+
+    #[test]
+    fn parses_switcher_style_and_card_width() {
+        for (raw, expected) in [
+            ("strip", SwitcherStyle::Strip),
+            ("Dock", SwitcherStyle::Dock),
+            (" carousel ", SwitcherStyle::Carousel),
+        ] {
+            let kdl = format!("switcher style=\"{raw}\"");
+            let cfg = parse_kdl(&kdl).expect("valid switcher style");
+            assert_eq!(cfg.switcher.style, expected);
+        }
+
+        let cfg = parse_kdl(r#"switcher style="dock" card-width=240"#).expect("valid switcher");
+        assert_eq!(cfg.switcher.style, SwitcherStyle::Dock);
+        assert_eq!(cfg.switcher.card_width, 240);
+
+        let min_cfg = parse_kdl("switcher card_width=140").expect("min card_width");
+        assert_eq!(min_cfg.switcher.card_width, 140);
+
+        let max_cfg = parse_kdl("switcher card-width=360").expect("max card_width");
+        assert_eq!(max_cfg.switcher.card_width, 360);
+    }
+
+    #[test]
+    fn rejects_invalid_switcher_style_and_card_width_bounds() {
+        assert!(matches!(
+            parse_kdl(r#"switcher style="grid""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.style"
+        ));
+        assert!(matches!(
+            parse_kdl("switcher card-width=100"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.card_width"
+        ));
+        assert!(matches!(
+            parse_kdl("switcher card-width=400"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.card_width"
+        ));
+        assert!(matches!(
+            parse_kdl("switcher {\n foo\n}"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"switcher "positional""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"switcher unknown-prop=#true"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.unknown_prop"
         ));
     }
 }

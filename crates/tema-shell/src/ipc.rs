@@ -10,7 +10,7 @@ use std::{
 
 use tema_ipc::{
     encode_line, socket_path, Event, LineBuffer, LineError, NightLightInfo, Output, Reply, Request,
-    Response, Topic, Window, Workspace, MAX_LINE,
+    Response, Topic, Window, WindowSwitcherState, Workspace, MAX_LINE,
 };
 
 const INITIAL_BACKOFF_MS: u64 = 250;
@@ -18,8 +18,14 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-const SUBSCRIBED_TOPICS: [Topic; 5] =
-    [Topic::Workspaces, Topic::FocusedWindow, Topic::Windows, Topic::Outputs, Topic::NightLight];
+const SUBSCRIBED_TOPICS: [Topic; 6] = [
+    Topic::Workspaces,
+    Topic::FocusedWindow,
+    Topic::Windows,
+    Topic::Outputs,
+    Topic::NightLight,
+    Topic::WindowSwitcher,
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TemaState {
@@ -28,6 +34,7 @@ pub struct TemaState {
     pub focused_window: Option<Window>,
     pub outputs: Vec<Output>,
     pub night_light: NightLightInfo,
+    pub window_switcher: WindowSwitcherState,
 }
 
 pub struct TemaIpcClient {
@@ -123,7 +130,7 @@ impl TemaIpcClient {
             match read_res {
                 Ok(0) => {
                     log::debug!("tema IPC event stream closed (EOF)");
-                    self.disconnect_for_reconnect(now);
+                    changed |= self.disconnect_for_reconnect(now);
                     break;
                 }
                 Ok(n) => {
@@ -134,7 +141,7 @@ impl TemaIpcClient {
                         }
                         Err(err) => {
                             log::warn!("tema IPC event stream line error: {err}");
-                            self.disconnect_for_reconnect(now);
+                            changed |= self.disconnect_for_reconnect(now);
                             break;
                         }
                     }
@@ -143,7 +150,7 @@ impl TemaIpcClient {
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) => {
                     log::warn!("tema IPC event stream read error: {err}");
-                    self.disconnect_for_reconnect(now);
+                    changed |= self.disconnect_for_reconnect(now);
                     break;
                 }
             }
@@ -307,11 +314,14 @@ impl TemaIpcClient {
         Ok(changed)
     }
 
-    fn disconnect_for_reconnect(&mut self, now: Instant) {
+    fn disconnect_for_reconnect(&mut self, now: Instant) -> bool {
         self.event_stream = None;
         self.read_buf = LineBuffer::default();
         self.backoff_ms = INITIAL_BACKOFF_MS;
         self.next_reconnect = Some(now + Duration::from_millis(INITIAL_BACKOFF_MS));
+        let cleared = self.state.window_switcher != WindowSwitcherState::default();
+        self.state.window_switcher = WindowSwitcherState::default();
+        cleared
     }
 }
 
@@ -376,7 +386,15 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
                 false
             }
         }
-        Event::Bell { .. } | Event::WindowSwitcher(_) => false,
+        Event::WindowSwitcher(ws) => {
+            if state.window_switcher != ws {
+                state.window_switcher = ws;
+                true
+            } else {
+                false
+            }
+        }
+        Event::Bell { .. } => false,
     }
 }
 
@@ -729,6 +747,82 @@ mod tests {
         // At 250ms -> reconnects.
         assert!(client.try_connect(t_eof + Duration::from_millis(250)));
         assert!(client.is_connected());
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_event_updates_window_switcher_and_disconnect_resets_it() {
+        let mut state = TemaState::default();
+        let active = WindowSwitcherState {
+            active: true,
+            selected_id: Some(42),
+            window_ids: vec![42, 7],
+            output: Some("DP-1".to_string()),
+        };
+        assert!(apply_event(&mut state, Event::WindowSwitcher(active.clone())));
+        assert_eq!(state.window_switcher, active);
+        assert!(!apply_event(&mut state, Event::WindowSwitcher(active.clone())));
+
+        let dir = unique_temp_dir("ipc-window-switcher");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+
+        let (eof_tx, eof_rx) = mpsc::channel::<()>();
+        let server_active = active.clone();
+        let server = std::thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept subscribe");
+            let sub_req = read_json_line(&mut event_stream);
+            assert_eq!(sub_req, Request::Subscribe { events: SUBSCRIBED_TOPICS.to_vec() });
+
+            event_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .expect("write subscribed");
+            event_stream.flush().expect("flush subscribed");
+
+            for _ in 0..5 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = match req {
+                    Request::Workspaces => Reply::Ok(Response::Workspaces(vec![])),
+                    Request::Windows => Reply::Ok(Response::Windows(vec![])),
+                    Request::FocusedWindow { .. } => Reply::Ok(Response::FocusedWindow(None)),
+                    Request::Outputs => Reply::Ok(Response::Outputs(vec![])),
+                    Request::GetNightLight => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write reply");
+                cmd_stream.flush().expect("flush reply");
+            }
+
+            event_stream
+                .write_all(&encode_line(&Event::WindowSwitcher(server_active)))
+                .expect("write window switcher event");
+            event_stream.flush().expect("flush window switcher event");
+
+            eof_rx.recv().expect("wait for eof signal");
+            drop(event_stream);
+        });
+
+        let mut client = TemaIpcClient::new(sock_path.clone());
+        let now = Instant::now();
+        assert!(client.try_connect(now));
+
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert_eq!(client.state().window_switcher, active);
+
+        // Closing the stream while window_switcher is active must reset it and return true.
+        eof_tx.send(()).expect("trigger eof");
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert!(!client.is_connected());
+        assert_eq!(client.state().window_switcher, WindowSwitcherState::default());
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
