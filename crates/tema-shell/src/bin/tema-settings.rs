@@ -17,6 +17,7 @@ use nix::{
 };
 
 use tema_shell::{
+    bluetooth::{BluetoothCommand, BluetoothState},
     config::{self, ConfigWatcher, ShellConfig},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
@@ -423,7 +424,14 @@ fn apply_shell_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
-        | SettingsAction::ToggleShowPassword => return false,
+        | SettingsAction::ToggleShowPassword
+        | SettingsAction::ToggleBluetooth(_)
+        | SettingsAction::ToggleBluetoothScan
+        | SettingsAction::ConnectBluetooth(_)
+        | SettingsAction::DisconnectBluetooth(_)
+        | SettingsAction::PairBluetooth(_)
+        | SettingsAction::SetBluetoothTrusted { .. }
+        | SettingsAction::RemoveBluetooth(_) => return false,
     };
 
     let edit_res = if unified {
@@ -554,7 +562,14 @@ fn apply_compositor_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
-        | SettingsAction::ToggleShowPassword => return false,
+        | SettingsAction::ToggleShowPassword
+        | SettingsAction::ToggleBluetooth(_)
+        | SettingsAction::ToggleBluetoothScan
+        | SettingsAction::ConnectBluetooth(_)
+        | SettingsAction::DisconnectBluetooth(_)
+        | SettingsAction::PairBluetooth(_)
+        | SettingsAction::SetBluetoothTrusted { .. }
+        | SettingsAction::RemoveBluetooth(_) => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -681,6 +696,33 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
     }
 }
 
+fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime) {
+    match action {
+        SettingsAction::ToggleBluetooth(powered) => {
+            dbus.send_bluetooth(BluetoothCommand::SetPowered(powered));
+        }
+        SettingsAction::ToggleBluetoothScan => {
+            dbus.send_bluetooth(BluetoothCommand::ToggleDiscovery);
+        }
+        SettingsAction::ConnectBluetooth(path) => {
+            dbus.send_bluetooth(BluetoothCommand::Connect(path));
+        }
+        SettingsAction::DisconnectBluetooth(path) => {
+            dbus.send_bluetooth(BluetoothCommand::Disconnect(path));
+        }
+        SettingsAction::PairBluetooth(path) => {
+            dbus.send_bluetooth(BluetoothCommand::Pair(path));
+        }
+        SettingsAction::SetBluetoothTrusted { path, trusted } => {
+            dbus.send_bluetooth(BluetoothCommand::SetTrusted { path, trusted });
+        }
+        SettingsAction::RemoveBluetooth(path) => {
+            dbus.send_bluetooth(BluetoothCommand::Remove(path));
+        }
+        _ => {}
+    }
+}
+
 fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
     let connected = tema_ipc.is_connected();
     compositor.ipc_connected = connected;
@@ -695,6 +737,7 @@ fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIp
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn present_window(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -703,6 +746,7 @@ fn present_window(
     config: &ShellConfig,
     compositor: &CompositorUiData,
     wifi: &WifiState,
+    bt: &BluetoothState,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -737,6 +781,7 @@ fn present_window(
             config,
             compositor,
             wifi,
+            bt,
             &window.status,
             phys_w,
             phys_h,
@@ -1084,6 +1129,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     window.view.set_active_page(page);
                                     if page == SettingsPage::Wifi {
                                         dbus.send_network(NetworkCommand::Refresh);
+                                    } else if page == SettingsPage::Bluetooth {
+                                        dbus.send_bluetooth(BluetoothCommand::Refresh);
                                     }
                                     window.dirty = true;
                                 }
@@ -1102,6 +1149,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {
                                     handle_wifi_action(act, &dbus, &mut window);
+                                    window.dirty = true;
+                                }
+                                act @ (SettingsAction::ToggleBluetooth(_)
+                                | SettingsAction::ToggleBluetoothScan
+                                | SettingsAction::ConnectBluetooth(_)
+                                | SettingsAction::DisconnectBluetooth(_)
+                                | SettingsAction::PairBluetooth(_)
+                                | SettingsAction::SetBluetoothTrusted { .. }
+                                | SettingsAction::RemoveBluetooth(_)) => {
+                                    handle_bluetooth_action(act, &dbus);
                                     window.dirty = true;
                                 }
                                 other => {
@@ -1161,6 +1218,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &config,
                 &compositor_ui,
                 &dbus_snap.wifi,
+                &dbus_snap.bluetooth,
             ) {
                 break 'main_loop Err(err);
             }

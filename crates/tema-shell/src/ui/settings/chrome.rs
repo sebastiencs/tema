@@ -112,6 +112,16 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
+            nav_pill(
+                "Bluetooth",
+                SettingsPage::Bluetooth,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
             nav_section_label("HARDWARE", theme, 12.0 * s, s),
             nav_pill(
                 "Displays & Gaps",

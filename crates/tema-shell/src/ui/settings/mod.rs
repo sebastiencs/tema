@@ -5,6 +5,7 @@ use taffy::{
 };
 
 use crate::{
+    bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
         SwitcherStyle, ThemePreset,
@@ -24,6 +25,7 @@ use crate::{
     wayland::xkb::KeyModifiers,
 };
 
+mod bluetooth;
 mod chrome;
 mod pages;
 mod widgets;
@@ -68,6 +70,7 @@ const TERMINAL_PRESETS: [&str; 4] = ["alacritty -e", "kitty", "foot", "wezterm s
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsPage {
     Wifi,
+    Bluetooth,
     #[default]
     Appearance,
     Bar,
@@ -81,6 +84,7 @@ impl SettingsPage {
     fn title(self) -> &'static str {
         match self {
             Self::Wifi => "Wi-Fi & Network",
+            Self::Bluetooth => "Bluetooth",
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
@@ -192,6 +196,13 @@ pub enum SettingsAction {
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
+    ToggleBluetooth(bool),
+    ToggleBluetoothScan,
+    ConnectBluetooth(String),
+    DisconnectBluetooth(String),
+    PairBluetooth(String),
+    SetBluetoothTrusted { path: String, trusted: bool },
+    RemoveBluetooth(String),
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -440,6 +451,7 @@ impl SettingsView {
         config: &ShellConfig,
         compositor: &CompositorUiData,
         wifi: &WifiState,
+        bt: &BluetoothState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -486,6 +498,7 @@ impl SettingsView {
             config,
             compositor,
             wifi,
+            bt,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -564,12 +577,13 @@ impl SettingsView {
         config: &ShellConfig,
         compositor: &CompositorUiData,
         wifi: &WifiState,
+        bt: &BluetoothState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, compositor, wifi, status, phys_w, phys_h, scale);
+        self.layout(text, config, compositor, wifi, bt, status, phys_w, phys_h, scale);
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -717,7 +731,7 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
 mod tests {
     use super::*;
 
-    use crate::network::WifiAccessPoint;
+    use crate::{bluetooth::BluetoothDevice, network::WifiAccessPoint};
 
     fn hit_center(view: &SettingsView, target: &SettingsAction) -> Option<(f32, f32)> {
         let hit_id = view
@@ -743,7 +757,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
@@ -770,7 +794,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         let height_rect = view
             .slider_rects
@@ -821,7 +855,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::SetLauncherLayout(LauncherLayout::Palette),
@@ -850,10 +894,30 @@ mod tests {
         let status = SettingsStatus::default();
 
         // Small height forces scrolling so sliders can scroll above header.
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            260,
+            1.0,
+        );
         assert!(view.max_scroll > 0.0);
         assert!(view.scroll_by(view.max_scroll));
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            260,
+            1.0,
+        );
 
         let height_rect = view
             .slider_rects
@@ -894,7 +958,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Auto),
@@ -949,7 +1023,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
@@ -1015,7 +1099,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Lift),
@@ -1100,7 +1194,17 @@ mod tests {
         let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
             match &node.content {
@@ -1138,9 +1242,11 @@ mod tests {
             labels.iter().any(|t| t == "Wi-Fi & Network"),
             "missing Wi-Fi & Network nav pill: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "Bluetooth"), "missing Bluetooth nav pill: {labels:?}");
 
         for page in [
             SettingsPage::Wifi,
+            SettingsPage::Bluetooth,
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
             SettingsPage::Appearance,
@@ -1195,7 +1301,17 @@ mod tests {
         };
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::ToggleWifi(false),
@@ -1229,7 +1345,17 @@ mod tests {
         let status = SettingsStatus::default();
 
         // Lay out at small height first so Bar page has active sliders and positive max_scroll.
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            260,
+            1.0,
+        );
         assert!(view.max_scroll > 0.0);
         let (sidebar_cx, sidebar_cy) =
             hit_center(&view, &SettingsAction::SelectPage(SettingsPage::Wifi))
@@ -1249,7 +1375,17 @@ mod tests {
         view.handle_key(0x1f680, "🚀", no_mods);
         view.handle_key(0xff51, "", no_mods); // Left arrow
         view.set_modal_error(Some("Incorrect passphrase".to_string()));
-        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         // Background sidebar hits, sliders, and scrolling are completely blocked.
         assert_eq!(view.slider_at(slider_cx, slider_cy), None);
@@ -1302,5 +1438,83 @@ mod tests {
 
         // Dimmed backdrop outside card emits CancelModal.
         assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+    }
+
+    #[test]
+    fn bluetooth_page_emits_toggle_scan_connect_pair_trust_and_remove_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bluetooth);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
+        let bt = BluetoothState {
+            available: true,
+            powered: true,
+            discovering: false,
+            adapter_path: Some("/org/bluez/hci0".to_string()),
+            devices: vec![
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+                    address: "11:22:33:44:55:66".to_string(),
+                    name: "WH-1000XM5".to_string(),
+                    icon: Some("audio-headphones".to_string()),
+                    paired: true,
+                    trusted: true,
+                    connected: true,
+                    battery_pct: Some(85),
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(),
+                    address: "AA:BB:CC:DD:EE:FF".to_string(),
+                    name: "Keychron K3".to_string(),
+                    icon: Some("input-keyboard".to_string()),
+                    paired: true,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_string(),
+                    address: "00:11:22:33:44:55".to_string(),
+                    name: "Nearby Speaker".to_string(),
+                    icon: None,
+                    paired: false,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+            ],
+            last_error: Some("Pairing warning".to_string()),
+        };
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &wifi, &bt, &status, 920, 640, 1.0);
+
+        for target in [
+            SettingsAction::ToggleBluetooth(false),
+            SettingsAction::ToggleBluetoothScan,
+            SettingsAction::DisconnectBluetooth(
+                "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+            ),
+            SettingsAction::SetBluetoothTrusted {
+                path: "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+                trusted: false,
+            },
+            SettingsAction::RemoveBluetooth("/org/bluez/hci0/dev_11_22_33_44_55_66".to_string()),
+            SettingsAction::ConnectBluetooth("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string()),
+            SettingsAction::SetBluetoothTrusted {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(),
+                trusted: true,
+            },
+            SettingsAction::RemoveBluetooth("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string()),
+            SettingsAction::PairBluetooth("/org/bluez/hci0/dev_00_11_22_33_44_55".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
     }
 }

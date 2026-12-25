@@ -6,6 +6,7 @@ use taffy::{
 };
 
 use crate::{
+    bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
         ThemePreset,
@@ -33,6 +34,7 @@ pub(super) fn build_page_content(
     config: &ShellConfig,
     compositor: &CompositorUiData,
     wifi: &WifiState,
+    bt: &BluetoothState,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -45,6 +47,15 @@ pub(super) fn build_page_content(
         SettingsPage::Wifi => {
             super::wifi::build_wifi_page(theme, wifi, hovered, s, border_w, &mut next_hit_id, hits)
         }
+        SettingsPage::Bluetooth => super::bluetooth::build_bluetooth_page(
+            theme,
+            bt,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::Appearance => {
             let presets = [
                 (ThemePreset::ClearNavy, "Clear Navy"),
