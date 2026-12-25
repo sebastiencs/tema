@@ -14,6 +14,7 @@ pub mod mpris;
 pub mod network;
 pub mod notifications;
 pub mod pam;
+pub mod pinentry;
 pub mod polkit;
 pub mod render;
 pub mod screenshot;
