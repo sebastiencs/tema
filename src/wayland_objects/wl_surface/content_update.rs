@@ -21,6 +21,8 @@ pub(crate) struct ContentUpdate {
     /// has no explicit sync. Only unsignaled ones are kept. The update waits
     /// until all of them signal.
     pub(super) implicit_fences: Vec<Rc<OwnedFd>>,
+    /// Async SHM upload state for this commit.
+    pub(super) shm_upload: AsyncShmUploadState,
     /// The role part of the commit, applied only while the role object of
     /// `role_epoch` is still the surface's role.
     pub(super) role: RoleUpdate,
@@ -39,6 +41,28 @@ pub(crate) struct ContentUpdate {
     /// Test-only: the readiness check holds this update until it is released.
     #[cfg(test)]
     pub(super) test_hold: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) enum AsyncShmUploadState {
+    /// Not yet evaluated / scheduled for async SHM upload.
+    #[default]
+    Pending,
+    /// No async SHM upload needed (non-SHM, cursor, empty damage, no async DRM, or fallback).
+    Done,
+    /// Waiting for an in-flight async SHM upload on `drm_id`.
+    InFlight {
+        drm_id: crate::state::DrmId,
+        transfer_id: crate::render::AsyncShmTransferId,
+        /// Retained buffer content for damage-only commits (`payload.buffer == None`)
+        /// so the SHM backing stays alive while the upload runs.
+        _retained_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
+        uploaded_damage: crate::render::AsyncShmDamage,
+    },
+    /// Async upload completed; promote `back` -> `front` on commit apply.
+    ReadyToCommit { drm_id: crate::state::DrmId, uploaded_damage: crate::render::AsyncShmDamage },
+    /// Client's unsealed SHM file was truncated; disconnect with `wl_shm.invalid_fd`.
+    Truncated,
 }
 
 /// A synchronized child's cached update, carried by its parent's update.
@@ -98,6 +122,7 @@ impl ContentUpdate {
             xwayland_serial: None,
             acquire_forced: false,
             implicit_fences: Vec::new(),
+            shm_upload: AsyncShmUploadState::Pending,
             role: RoleUpdate::None,
             tree: TreeUpdate::default(),
             children: Vec::new(),
@@ -187,6 +212,7 @@ impl ContentUpdate {
             }
         }
         self.acquire_forced |= next.acquire_forced;
+        self.shm_upload = AsyncShmUploadState::Pending;
         self.fifo_set_barrier |= next.fifo_set_barrier;
         self.fifo_wait_barrier |= next.fifo_wait_barrier;
         self.commit_target = self.commit_target.max(next.commit_target);
@@ -213,6 +239,22 @@ impl ContentUpdate {
     }
 }
 
+/// Cancel any in-flight async SHM uploads on `update` and its carried children.
+pub(super) fn cancel_async_shm_uploads(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    update: &mut ContentUpdate,
+) {
+    if let AsyncShmUploadState::InFlight { drm_id, transfer_id, .. } =
+        std::mem::replace(&mut update.shm_upload, AsyncShmUploadState::Done)
+    {
+        crate::async_shm::cancel_upload_on_state(state, dispatcher, drm_id, transfer_id);
+    }
+    for child in &mut update.children {
+        cancel_async_shm_uploads(state, dispatcher, &mut child.update);
+    }
+}
+
 /// Drops an update that will never be applied: marks its surface (`owner`)
 /// applied up to `last_seq`, releases its buffer, completes its release
 /// callbacks, discards its presentation feedback, completes its frame callbacks.
@@ -223,8 +265,9 @@ pub(super) fn discard_update(
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     owner_seq: &mut u64,
-    update: ContentUpdate,
+    mut update: ContentUpdate,
 ) {
+    cancel_async_shm_uploads(state, &mut *dispatcher, &mut update);
     *owner_seq = (*owner_seq).max(update.last_seq);
     if let Some(Some(buffer)) = update.payload.buffer {
         crate::sync::resolve_unused_candidate_immediately(

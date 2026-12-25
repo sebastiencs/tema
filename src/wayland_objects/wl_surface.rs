@@ -801,6 +801,11 @@ struct SurfaceChanges {
     mapping_changed: bool,
 }
 
+struct ProspectiveShmUpload {
+    request: crate::render::AsyncShmUploadRequest,
+    retained_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DamageRect {
     x: i32,
@@ -3142,6 +3147,147 @@ impl WlSurface {
         crate::buffer_content::queue_shm_invalidation(self.shm_texture_key);
     }
 
+    fn collect_shm_buffer_damage(
+        damage_buffer: &[DamageRect],
+        damage_surface: &[DamageRect],
+        full_rect: RectI,
+        logical_bounds: Option<RectI>,
+        buffer_transform: BufferTransform,
+        buffer_scale: i32,
+        viewport: SurfaceViewport,
+    ) -> DamageRegion {
+        let mut buf_damage = DamageRegion::new();
+        for r in damage_buffer {
+            if let Some(rect) = RectI::new(r.x, r.y, r.width, r.height)
+                .and_then(|rect| rect.intersection(full_rect))
+            {
+                buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
+            }
+        }
+        if let Some(logical_bounds) = logical_bounds {
+            let logical_size = SizeI { width: logical_bounds.width, height: logical_bounds.height };
+            let buffer_size = SizeI { width: full_rect.width, height: full_rect.height };
+            for r in damage_surface {
+                let Some(sr) = RectI::new(r.x, r.y, r.width, r.height)
+                    .and_then(|rect| rect.intersection(logical_bounds))
+                else {
+                    continue;
+                };
+                let rf = transform::RectF {
+                    x: sr.x as f32,
+                    y: sr.y as f32,
+                    width: sr.width as f32,
+                    height: sr.height as f32,
+                };
+                let mapped = transform::surface_rect_to_buffer_rect(
+                    rf,
+                    logical_size,
+                    buffer_size,
+                    buffer_transform,
+                    buffer_scale,
+                    viewport,
+                );
+                if let Some(rect) =
+                    RectI::from_f32_bounds(mapped).and_then(|rect| rect.intersection(full_rect))
+                {
+                    buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
+                }
+            }
+        }
+        buf_damage
+    }
+
+    /// Compute the prospective SHM upload request for `payload` before `apply_update` mutates
+    /// `on_screen`, or `None` if no async SHM upload is needed (cursor role, null/non-SHM buffer,
+    /// or empty damage).
+    fn prospective_shm_upload(
+        &self,
+        payload: &SurfaceCommitPayload,
+        drm_tag: u64,
+    ) -> Option<ProspectiveShmUpload> {
+        if self.has_cursor_role() {
+            return None;
+        }
+        let (buffer_content, buffer_attached, retained_buffer) = match payload.buffer.as_ref() {
+            Some(Some(attached)) => (&attached.content, true, None),
+            Some(None) => return None,
+            None => {
+                let attached = self.on_screen.buffer.as_ref()?;
+                (&attached.content, false, Some(Rc::clone(&attached.content)))
+            }
+        };
+        let desc = buffer_content.shm_read_backing()?;
+        let fourcc = buffer_content.format().drm;
+        let width = i32::try_from(desc.width).ok()?;
+        let height = i32::try_from(desc.height).ok()?;
+        let full_rect = RectI::new(0, 0, width, height).filter(|r| !r.is_empty())?;
+        let next_key = (width, height, fourcc);
+        let damage = if self.shm_state.format_key != Some(next_key) {
+            crate::render::AsyncShmDamage::Full
+        } else {
+            let logical_bounds = if payload.damage_surface.is_empty() {
+                None
+            } else {
+                let prospective_logical = transform::derive_logical_size(
+                    SizeI { width, height },
+                    payload.buffer_transform,
+                    payload.buffer_scale,
+                    payload.viewport,
+                );
+                let bounds =
+                    RectI::new(0, 0, prospective_logical.width, prospective_logical.height)
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| {
+                            self.on_screen
+                                .logical_size
+                                .and_then(|s| RectI::new(0, 0, s.width, s.height))
+                                .filter(|b| !b.is_empty())
+                        });
+                if bounds.is_none() {
+                    return Some(ProspectiveShmUpload {
+                        request: crate::render::AsyncShmUploadRequest {
+                            key: self.shm_texture_key,
+                            tag: drm_tag,
+                            desc,
+                            fourcc,
+                            damage: crate::render::AsyncShmDamage::Full,
+                        },
+                        retained_buffer,
+                    });
+                }
+                bounds
+            };
+            let buf_damage = Self::collect_shm_buffer_damage(
+                &payload.damage_buffer,
+                &payload.damage_surface,
+                full_rect,
+                logical_bounds,
+                payload.buffer_transform,
+                payload.buffer_scale,
+                payload.viewport,
+            );
+            if buf_damage.is_empty() && buffer_attached {
+                crate::render::AsyncShmDamage::Full
+            } else if buf_damage.is_empty() {
+                return None;
+            } else if buf_damage.covers_rect(full_rect) {
+                crate::render::AsyncShmDamage::Full
+            } else {
+                crate::render::AsyncShmDamage::Partial(buf_damage.rects().to_vec())
+            }
+        };
+        Some(ProspectiveShmUpload {
+            request: crate::render::AsyncShmUploadRequest {
+                key: self.shm_texture_key,
+                tag: drm_tag,
+                desc,
+                fourcc,
+                damage,
+            },
+            retained_buffer,
+        })
+    }
+
     fn record_shm_commit(&mut self, payload: &SurfaceCommitPayload, buffer_attached: bool) {
         let Some((width, height, fourcc)) = self
             .on_screen
@@ -3167,49 +3313,20 @@ impl WlSurface {
             self.shm_state.damage_history.clear();
             return;
         }
-        let mut buf_damage = DamageRegion::new();
-        for r in &payload.damage_buffer {
-            if let Some(rect) = RectI::new(r.x, r.y, r.width, r.height)
-                .and_then(|rect| rect.intersection(full_rect))
-            {
-                buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
-            }
-        }
-        if let Some(logical_bounds) = self
+        let logical_bounds = self
             .on_screen
             .logical_size
             .and_then(|s| RectI::new(0, 0, s.width, s.height))
-            .filter(|b| !b.is_empty())
-        {
-            let logical_size = SizeI { width: logical_bounds.width, height: logical_bounds.height };
-            let buffer_size = SizeI { width, height };
-            for r in &payload.damage_surface {
-                let Some(sr) = RectI::new(r.x, r.y, r.width, r.height)
-                    .and_then(|rect| rect.intersection(logical_bounds))
-                else {
-                    continue;
-                };
-                let rf = transform::RectF {
-                    x: sr.x as f32,
-                    y: sr.y as f32,
-                    width: sr.width as f32,
-                    height: sr.height as f32,
-                };
-                let mapped = transform::surface_rect_to_buffer_rect(
-                    rf,
-                    logical_size,
-                    buffer_size,
-                    self.on_screen.buffer_transform,
-                    self.on_screen.buffer_scale,
-                    self.on_screen.viewport,
-                );
-                if let Some(rect) =
-                    RectI::from_f32_bounds(mapped).and_then(|rect| rect.intersection(full_rect))
-                {
-                    buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
-                }
-            }
-        }
+            .filter(|b| !b.is_empty());
+        let mut buf_damage = Self::collect_shm_buffer_damage(
+            &payload.damage_buffer,
+            &payload.damage_surface,
+            full_rect,
+            logical_bounds,
+            self.on_screen.buffer_transform,
+            self.on_screen.buffer_scale,
+            self.on_screen.viewport,
+        );
         if buf_damage.is_empty() && buffer_attached {
             buf_damage.add_rect(full_rect);
         }
@@ -4177,7 +4294,26 @@ impl Resolved<WlSurfaceId> {
         }
         let last_seq = update.last_seq;
         let payload = update.payload;
+        let shm_upload = update.shm_upload;
+        let prev_shm_rev = self.rref(state).shm_state.revision;
         let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload, tail);
+        if let content_update::AsyncShmUploadState::ReadyToCommit { drm_id, uploaded_damage } =
+            shm_upload
+        {
+            let (key, revision) = {
+                let s = self.rref(state);
+                (s.shm_texture_key, s.shm_state.revision)
+            };
+            if revision > prev_shm_rev {
+                crate::async_shm::commit_front_on_state(
+                    state,
+                    drm_id,
+                    key,
+                    revision,
+                    &uploaded_damage,
+                );
+            }
+        }
         let mut cursor_changed = false;
         for (_, seat_state) in state.seats.iter_mut() {
             cursor_changed |=
@@ -5215,6 +5351,16 @@ impl WaylandObject for WlSurface {
         this.release_shortcuts_inhibitor(state);
         if let Some(waiter) = this.ref_mut(state).acquire_waiter.take() {
             dispatcher.stop_model(waiter);
+        }
+        let (mut queued, cached) = {
+            let s = this.ref_mut(state);
+            (std::mem::take(&mut s.queue), s.cached_update.take())
+        };
+        for mut update in queued.drain(..) {
+            content_update::cancel_async_shm_uploads(state, &mut *dispatcher, &mut update);
+        }
+        if let Some(mut update) = cached {
+            content_update::cancel_async_shm_uploads(state, &mut *dispatcher, &mut update);
         }
     }
 }
@@ -13048,6 +13194,234 @@ mod tests {
                 .map(|focus| focus.surface),
             Some(root_surface)
         );
+    }
+
+    #[test]
+    fn prospective_shm_upload_maps_buffer_and_surface_damage_and_skips_cursor() {
+        let mut state = state_for_tests();
+        let client_id = ClientId::from_raw(7);
+        let obj1 = insert_test_shm_buffer(&mut state, client_id, WlBufferId::from(10), 100, 80);
+        let buf1 = crate::buffer_content::AttachedBuffer::resolve(
+            &state,
+            Resolved::new(client_id, WlBufferId::from(10), obj1),
+        )
+        .unwrap();
+        let obj_sp = state.insert_object(WlBuffer::new_single_pixel(
+            WlBufferId::from(11),
+            0,
+            0,
+            0,
+            u32::MAX,
+        ));
+        let buf_sp = crate::buffer_content::AttachedBuffer::resolve(
+            &state,
+            Resolved::new(client_id, WlBufferId::from(11), obj_sp),
+        )
+        .unwrap();
+
+        let mut surface = WlSurface::new(WlSurfaceId::from(1), client_id, 6);
+        let mut payload = WlSurface::test_payload(Some(Some(buf1.clone())));
+        payload.damage_buffer = vec![DamageRect { x: 2, y: 4, width: 6, height: 8 }];
+
+        // First commit (format_key is None) promotes to Full damage.
+        let first = surface
+            .prospective_shm_upload(&payload, 42)
+            .expect("first SHM commit should upload");
+        assert_eq!(first.request.key, surface.shm_texture_key());
+        assert_eq!(first.request.tag, 42);
+        assert_eq!(first.request.desc.width, 100);
+        assert_eq!(first.request.desc.height, 80);
+        assert_eq!(first.request.damage, crate::render::AsyncShmDamage::Full);
+        assert!(first.retained_buffer.is_none());
+
+        // Subsequent commit with matching format_key maps both damage_buffer and damage_surface.
+        surface.shm_state.format_key = Some((100, 80, crate::drm::ARGB8888.drm));
+        let mut partial_payload = WlSurface::test_payload(Some(Some(buf1)));
+        partial_payload.buffer_scale = 2;
+        partial_payload.damage_buffer = vec![DamageRect { x: 2, y: 4, width: 6, height: 8 }];
+        partial_payload.damage_surface = vec![DamageRect { x: 20, y: 10, width: 10, height: 5 }];
+        let partial = surface
+            .prospective_shm_upload(&partial_payload, 99)
+            .expect("partial SHM commit should upload");
+        assert_eq!(partial.request.tag, 99);
+        assert_eq!(
+            partial.request.damage,
+            crate::render::AsyncShmDamage::Partial(vec![
+                RectI::new(2, 4, 6, 8).unwrap(),
+                RectI::new(40, 20, 20, 10).unwrap(),
+            ])
+        );
+        assert!(partial.retained_buffer.is_none());
+
+        // Null detach and non-SHM buffers return None.
+        assert!(surface
+            .prospective_shm_upload(&WlSurface::test_payload(Some(None)), 42)
+            .is_none());
+        assert!(surface
+            .prospective_shm_upload(&WlSurface::test_payload(Some(Some(buf_sp))), 42)
+            .is_none());
+
+        // Cursor-role surfaces stay synchronous (Decision D2).
+        surface.role = Role::Cursor;
+        assert!(surface
+            .prospective_shm_upload(&partial_payload, 42)
+            .is_none());
+    }
+
+    #[test]
+    fn prospective_shm_upload_handles_damage_only_commit_and_retains_buffer() {
+        let mut state = state_for_tests();
+        let client_id = ClientId::from_raw(7);
+        let obj = insert_test_shm_buffer(&mut state, client_id, WlBufferId::from(12), 100, 80);
+        let attached = crate::buffer_content::AttachedBuffer::resolve(
+            &state,
+            Resolved::new(client_id, WlBufferId::from(12), obj),
+        )
+        .unwrap();
+
+        let mut surface = WlSurface::new(WlSurfaceId::from(2), client_id, 6);
+        // No on-screen buffer yet -> damage-only commit is a no-op.
+        let mut damage_only = WlSurface::test_payload(None);
+        damage_only.damage_buffer = vec![DamageRect { x: 5, y: 6, width: 10, height: 12 }];
+        assert!(surface.prospective_shm_upload(&damage_only, 7).is_none());
+
+        surface.on_screen.buffer = Some(attached.clone());
+        surface.on_screen.logical_size = Some(SizeI { width: 100, height: 80 });
+        surface.shm_state.format_key = Some((100, 80, crate::drm::ARGB8888.drm));
+
+        // Empty damage-only commit -> None.
+        let empty = WlSurface::test_payload(None);
+        assert!(surface.prospective_shm_upload(&empty, 7).is_none());
+
+        // Non-empty damage-only commit -> Partial damage and retains on_screen BufferContent.
+        let upload = surface
+            .prospective_shm_upload(&damage_only, 7)
+            .expect("damage-only commit should schedule upload");
+        assert_eq!(
+            upload.request.damage,
+            crate::render::AsyncShmDamage::Partial(vec![RectI::new(5, 6, 10, 12).unwrap()])
+        );
+        let retained = upload
+            .retained_buffer
+            .expect("damage-only commit must retain BufferContent");
+        assert!(std::rc::Rc::ptr_eq(&retained, &attached.content));
+    }
+
+    #[test]
+    fn discard_update_cancels_in_flight_async_shm_on_parent_and_child() {
+        use {
+            crate::{
+                buffer_content::ShmReadDesc,
+                kms::DrmFourcc,
+                render::{
+                    mock::MockRenderer, AsyncShmDamage, AsyncShmPending, AsyncShmStep,
+                    AsyncShmUploadRequest, ShmTextureKey,
+                },
+                wayland_objects::wl_shm_pool::ShmReadBacking,
+            },
+            std::{fs::File, os::fd::OwnedFd, sync::Arc},
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let client_id = client.client_id();
+        let drm_id = DrmId::from_parts(0, 1);
+
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let sync1 = OwnedFd::from(File::open("/dev/null").expect("open /dev/null"));
+        let sync2 = OwnedFd::from(File::open("/dev/null").expect("open /dev/null"));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(sync1),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(sync2),
+            cpu_job: None,
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let dummy_fd = || Arc::new(OwnedFd::from(File::open("/dev/null").expect("open /dev/null")));
+        let make_req = |key| AsyncShmUploadRequest {
+            key,
+            tag: crate::async_shm::drm_cpu_tag(drm_id),
+            desc: ShmReadDesc {
+                backing: ShmReadBacking::Fd { fd: dummy_fd(), offset: 0, length: 4 },
+                width: 1,
+                height: 1,
+                stride: 4,
+                bpp: 4,
+            },
+            fourcc: DrmFourcc::Argb8888,
+            damage: AsyncShmDamage::Full,
+        };
+
+        let t_parent = crate::async_shm::begin_upload_on_state(
+            &mut state,
+            &mut dispatcher,
+            drm_id,
+            client_id,
+            make_req(ShmTextureKey::next()),
+        )
+        .unwrap()
+        .expect("parent upload in flight");
+        let t_child = crate::async_shm::begin_upload_on_state(
+            &mut state,
+            &mut dispatcher,
+            drm_id,
+            client_id,
+            make_req(ShmTextureKey::next()),
+        )
+        .unwrap()
+        .expect("child upload in flight");
+
+        let parent_surface = Resolved::new(
+            client_id,
+            WlSurfaceId::from(1),
+            state.insert_object(WlSurface::new(WlSurfaceId::from(1), client_id, 6)),
+        );
+        let child_surface = Resolved::new(
+            client_id,
+            WlSurfaceId::from(2),
+            state.insert_object(WlSurface::new(WlSurfaceId::from(2), client_id, 6)),
+        );
+
+        let mut child_update =
+            ContentUpdate::test_new(WlSurface::test_payload(None), Vec::new(), Vec::new());
+        child_update.shm_upload = super::content_update::AsyncShmUploadState::InFlight {
+            drm_id,
+            transfer_id: t_child,
+            _retained_buffer: None,
+            uploaded_damage: AsyncShmDamage::Full,
+        };
+        let mut parent_update =
+            ContentUpdate::test_new(WlSurface::test_payload(None), Vec::new(), Vec::new());
+        parent_update.shm_upload = super::content_update::AsyncShmUploadState::InFlight {
+            drm_id,
+            transfer_id: t_parent,
+            _retained_buffer: None,
+            uploaded_damage: AsyncShmDamage::Full,
+        };
+        parent_update
+            .children
+            .push(super::content_update::ChildUpdate {
+                surface: child_surface,
+                update: Box::new(child_update),
+            });
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let mut seq = parent_surface.rref(&state).applied_update_seq;
+        super::content_update::discard_update(
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            &mut seq,
+            parent_update,
+        );
+
+        let events = state.test_async_shm_renderers[&drm_id].async_shm_events();
+        assert!(events.contains(&(t_parent, "cancel".to_string())));
+        assert!(events.contains(&(t_child, "cancel".to_string())));
     }
 
     mod fifo_and_timing {
