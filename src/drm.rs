@@ -1636,6 +1636,8 @@ impl Plane {
             fb_damage_clips: self.fb_damage_clips,
             hotspot_x: self.hotspot_x,
             hotspot_y: self.hotspot_y,
+            color_encoding: self.yuv.color_encoding,
+            color_range: self.yuv.color_range,
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -2688,6 +2690,43 @@ impl std::fmt::Debug for Geometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct YuvPlaneProps {
+    pub(super) color_encoding: Option<PropId>,
+    pub(super) encoding_bt601: Option<u64>,
+    pub(super) encoding_bt709: Option<u64>,
+    pub(super) encoding_bt2020: Option<u64>,
+    pub(super) color_range: Option<PropId>,
+    pub(super) range_limited: Option<u64>,
+    pub(super) range_full: Option<u64>,
+}
+
+impl YuvPlaneProps {
+    /// Resolve `(COLOR_ENCODING, COLOR_RANGE)` raw enum values for `rep`.
+    /// Uses `CoefficientKind::Bt709` + `VideoRange::Limited` defaults when unset.
+    /// Returns `None` if `rep` requests `Identity` or if the plane does not expose
+    /// the required encoding/range enum values.
+    pub(super) fn resolve(&self, rep: crate::color::ColorRepresentation) -> Option<(u64, u64)> {
+        self.color_encoding?;
+        self.color_range?;
+        let coeffs = rep.coefficients.unwrap_or(crate::color::yuv::Coefficients {
+            kind: crate::color::yuv::CoefficientKind::Bt709,
+            range: crate::color::yuv::VideoRange::Limited,
+        });
+        let encoding = match coeffs.kind {
+            crate::color::yuv::CoefficientKind::Identity => return None,
+            crate::color::yuv::CoefficientKind::Bt601 => self.encoding_bt601?,
+            crate::color::yuv::CoefficientKind::Bt709 => self.encoding_bt709?,
+            crate::color::yuv::CoefficientKind::Bt2020 => self.encoding_bt2020?,
+        };
+        let range = match coeffs.range {
+            crate::color::yuv::VideoRange::Limited => self.range_limited?,
+            crate::color::yuv::VideoRange::Full => self.range_full?,
+        };
+        Some((encoding, range))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub handle: PlaneId,
@@ -2705,6 +2744,8 @@ pub struct Plane {
     pub hotspot_x: Option<PropId>,
     pub hotspot_y: Option<PropId>,
     pub size_hints: Vec<(u32, u32)>,
+    pub(super) yuv: YuvPlaneProps,
+    pub(super) zpos: Option<u64>,
 }
 
 impl Plane {
@@ -2875,6 +2916,7 @@ pub struct ConnectorInUse {
     planes: Vec<Plane>,
     primary_plane_index: usize,
     cursor_plane_index: Option<usize>,
+    overlay_plane_indices: Vec<usize>,
 }
 
 impl ConnectorInUse {
@@ -2897,6 +2939,12 @@ impl ConnectorInUse {
 
     pub fn cursor_plane(&self) -> Option<&Plane> {
         self.cursor_plane_index.map(|index| &self.planes[index])
+    }
+
+    pub(super) fn overlay_planes(&self) -> impl Iterator<Item = &Plane> {
+        self.overlay_plane_indices
+            .iter()
+            .map(|&index| &self.planes[index])
     }
 
     /// The connector was already lit on this CRTC with its preferred mode when it was probed,
@@ -6178,6 +6226,7 @@ impl Drm {
             if let Some(cursor) = output.in_use.cursor_plane() {
                 claimed_planes.insert(cursor.handle);
             }
+            claimed_planes.extend(output.in_use.overlay_planes().map(|plane| plane.handle));
         }
         let mut outputs = BTreeMap::new();
         let mut selected = Self::find_valid_connectors(
@@ -6812,15 +6861,50 @@ impl Drm {
             claimed.insert(*handle);
         }
 
+        // Claim above-primary overlay planes greedily per output before Pass 3 so
+        // Pass 3's stale-plane scan does not re-add them or let another CRTC claim them.
+        let mut overlay_assignments: Vec<Vec<PlaneId>> = Vec::with_capacity(with_primary.len());
+        for (_, crtc, primary_handle) in &with_primary {
+            let primary_zpos = planes.get(primary_handle).and_then(|plane| plane.zpos);
+            let mut candidates: Vec<PlaneId> = crtc
+                .possible_planes
+                .iter()
+                .copied()
+                .filter(|handle| {
+                    !claimed.contains(handle)
+                        && planes.get(handle).is_some_and(|plane| {
+                            plane.kind == PlaneType::Overlay
+                                && (plane.crtc_handle.is_none()
+                                    || plane.crtc_handle == Some(crtc.handle))
+                                && plane
+                                    .zpos
+                                    .zip(primary_zpos)
+                                    .is_none_or(|(overlay_z, primary_z)| overlay_z > primary_z)
+                        })
+                })
+                .collect();
+            candidates.sort_by_key(|handle| {
+                let plane = &planes[handle];
+                (plane.crtc_handle != Some(crtc.handle), plane_id(*handle))
+            });
+            for &handle in &candidates {
+                claimed.insert(handle);
+            }
+            overlay_assignments.push(candidates);
+        }
+
         // Pass 3: Assemble CRTC-scoped owned + stale attached planes sorted by handle ID.
         let mut outputs = Vec::with_capacity(with_primary.len());
-        for ((connector, crtc, primary_handle), cursor_handle) in
-            with_primary.into_iter().zip(cursor_assignments)
+        for (((connector, crtc, primary_handle), cursor_handle), overlay_handles) in with_primary
+            .into_iter()
+            .zip(cursor_assignments)
+            .zip(overlay_assignments)
         {
             let mut plane_handles = vec![primary_handle];
             if let Some(cursor) = cursor_handle {
                 plane_handles.push(cursor);
             }
+            plane_handles.extend(overlay_handles.iter().copied());
             plane_handles.extend(crtc.possible_planes.iter().copied().filter(|handle| {
                 !claimed.contains(handle)
                     && planes
@@ -6841,12 +6925,19 @@ impl Drm {
                     .iter()
                     .position(|plane| plane.handle == handle)
             });
+            let overlay_set: HashSet<PlaneId> = overlay_handles.into_iter().collect();
+            let overlay_plane_indices = output_planes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, plane)| overlay_set.contains(&plane.handle).then_some(index))
+                .collect();
             outputs.push(ConnectorInUse {
                 crtc: crtc.clone(),
                 connector: connector.clone(),
                 planes: output_planes,
                 primary_plane_index,
                 cursor_plane_index,
+                overlay_plane_indices,
             });
         }
 
@@ -7051,6 +7142,25 @@ impl Drm {
         let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.id);
         let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.id);
         let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.id);
+        let yuv = {
+            let color_encoding_prop = props.get("COLOR_ENCODING");
+            let color_range_prop = props.get("COLOR_RANGE");
+            YuvPlaneProps {
+                color_encoding: color_encoding_prop.map(|(_, info)| info.id),
+                encoding_bt601: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.601 YCbCr")),
+                encoding_bt709: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.709 YCbCr")),
+                encoding_bt2020: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.2020 YCbCr")),
+                color_range: color_range_prop.map(|(_, info)| info.id),
+                range_limited: color_range_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"YCbCr limited range")),
+                range_full: color_range_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"YCbCr full range")),
+            }
+        };
+        let zpos = props.get("zpos").map(|(value, _)| *value);
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -7085,6 +7195,8 @@ impl Drm {
             hotspot_x,
             hotspot_y,
             size_hints,
+            yuv,
+            zpos,
         };
 
         Some((handle, plane))
@@ -21322,6 +21434,8 @@ mod crtc_assignment_tests {
             hotspot_x: None,
             hotspot_y: None,
             size_hints: Vec::new(),
+            yuv: super::YuvPlaneProps::default(),
+            zpos: None,
         };
         (handle, plane)
     }
@@ -21558,6 +21672,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         assert_eq!(
@@ -21834,6 +21949,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb8888).map(|s| s.bits), Some(8));
@@ -21859,6 +21975,7 @@ mod crtc_assignment_tests {
             planes: vec![plane.clone()],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let without_optional = output_disable_request(&base_in_use);
         assert_eq!(req_prop_value(&without_optional, 40, 961), None);
@@ -21890,6 +22007,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         let req = output_disable_request(&in_use);
@@ -21918,6 +22036,7 @@ mod crtc_assignment_tests {
                 planes: vec![plane],
                 primary_plane_index: 0,
                 cursor_plane_index: None,
+                overlay_plane_indices: Vec::new(),
             }
         };
 
@@ -22155,6 +22274,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         assert!(in_use.inherits_live_crtc());
 
@@ -22246,6 +22366,7 @@ mod crtc_assignment_tests {
             planes: vec![primary, cursor, overlay],
             primary_plane_index: 0,
             cursor_plane_index: Some(1),
+            overlay_plane_indices: Vec::new(),
         };
 
         let overlays_only: Vec<_> = stale_non_primary_planes(&in_use, false)
@@ -22281,6 +22402,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         assert!(in_use.inherits_live_crtc());
 
@@ -22376,6 +22498,7 @@ mod crtc_assignment_tests {
             planes: vec![p40],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let in_use41 = ConnectorInUse {
             crtc: c41,
@@ -22383,6 +22506,7 @@ mod crtc_assignment_tests {
             planes: vec![p41],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let targets = [
             RestoreModesetTarget {
@@ -22505,6 +22629,138 @@ mod crtc_assignment_tests {
             ),
             BTreeSet::from([crtc_handle(40)])
         );
+    }
+
+    #[test]
+    fn yuv_plane_props_resolves_bt601_bt709_bt2020_and_rejects_missing_or_identity() {
+        use crate::color::{
+            yuv::{CoefficientKind, Coefficients, VideoRange},
+            ColorRepresentation,
+        };
+
+        let full_props = super::YuvPlaneProps {
+            color_encoding: Some(prop(10)),
+            encoding_bt601: Some(1),
+            encoding_bt709: Some(2),
+            encoding_bt2020: Some(3),
+            color_range: Some(prop(11)),
+            range_limited: Some(4),
+            range_full: Some(5),
+        };
+
+        // Unset representation defaults to BT.709 + limited range.
+        assert_eq!(full_props.resolve(ColorRepresentation::default()), Some((2, 4)));
+
+        // Explicit BT.601, BT.709, BT.2020 with limited and full ranges.
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt601,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            Some((1, 5))
+        );
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt709,
+                    range: VideoRange::Limited,
+                }),
+                ..Default::default()
+            }),
+            Some((2, 4))
+        );
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt2020,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            Some((3, 5))
+        );
+
+        // Identity rejects YUV offload resolution.
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Identity,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            None
+        );
+
+        // Missing required enum value or property returns None.
+        let missing_bt2020 = super::YuvPlaneProps { encoding_bt2020: None, ..full_props };
+        assert_eq!(
+            missing_bt2020.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt2020,
+                    range: VideoRange::Limited,
+                }),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(missing_bt2020.resolve(ColorRepresentation::default()), Some((2, 4)));
+
+        let missing_range_prop = super::YuvPlaneProps { color_range: None, ..full_props };
+        assert_eq!(missing_range_prop.resolve(ColorRepresentation::default()), None);
+    }
+
+    #[test]
+    fn overlay_planes_claimed_above_primary_only_and_excluded_from_other_crtcs() {
+        use ConnectorState::Connected;
+
+        let p0 = PlaneId::new(100).unwrap();
+        let o_underlay = PlaneId::new(300).unwrap();
+        let o_same_z = PlaneId::new(301).unwrap();
+        let o_above = PlaneId::new(302).unwrap();
+        let o_no_z = PlaneId::new(303).unwrap();
+        let o_other_crtc = PlaneId::new(304).unwrap();
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut underlay) =
+            test_typed_plane(300, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        underlay.zpos = Some(0);
+        let (_, mut same_z) = test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        same_z.zpos = Some(1);
+        let (_, mut above) = test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        above.zpos = Some(2);
+        let (_, no_z) = test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        let (_, mut other_crtc) =
+            test_typed_plane(304, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(41)));
+        other_crtc.zpos = Some(3);
+
+        let planes: BTreeMap<_, _> = [
+            (p0, primary),
+            (o_underlay, underlay),
+            (o_same_z, same_z),
+            (o_above, above),
+            (o_no_z, no_z),
+            (o_other_crtc, other_crtc),
+        ]
+        .into_iter()
+        .collect();
+
+        let (_, mut crtc0) = test_crtc(40, 0, false, 100);
+        crtc0.possible_planes =
+            HashSet::from([p0, o_underlay, o_same_z, o_above, o_no_z, o_other_crtc]);
+        let crtcs: BTreeMap<_, _> = [(crtc0.handle, crtc0)].into_iter().collect();
+        let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40], None)]
+            .into_iter()
+            .collect();
+
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
+        assert_eq!(selected.len(), 1);
+        let overlays: Vec<PlaneId> = selected[0].overlay_planes().map(|p| p.handle).collect();
+        assert_eq!(overlays, vec![o_above, o_no_z]);
     }
 }
 

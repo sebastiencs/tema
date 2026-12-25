@@ -74,6 +74,8 @@ pub(super) struct PrimaryPlaneProps {
     pub(super) fb_damage_clips: Option<PropId>,
     pub(super) hotspot_x: Option<PropId>,
     pub(super) hotspot_y: Option<PropId>,
+    pub(super) color_encoding: Option<PropId>,
+    pub(super) color_range: Option<PropId>,
     pub(super) geometry_props: [PropId; 8],
 }
 
@@ -400,6 +402,8 @@ pub(super) enum PlaneCommit {
         /// `Some((hx, hy))` writes `HOTSPOT_X = hx, HOTSPOT_Y = hy` when the plane
         /// exposes those properties; `None` omits hotspot properties (primary planes).
         hotspot: Option<(i32, i32)>,
+        color_encoding: Option<u64>,
+        color_range: Option<u64>,
     },
     /// Minimal plane detach (`FB_ID = 0, CRTC_ID = 0`), used for `stale_non_primary_planes`.
     Detach { handle: PlaneId, fb_id: PropId, crtc_id: PropId },
@@ -415,6 +419,8 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
             in_fence_fd,
             damage_clips,
             hotspot,
+            color_encoding,
+            color_range,
         } => {
             req.set(props.handle, props.fb_id, fb);
             req.set(props.handle, props.crtc_id, crtc);
@@ -434,6 +440,12 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
                 if let Some(prop) = props.hotspot_y {
                     req.set(props.handle, prop, i64::from(hy));
                 }
+            }
+            if let (Some(prop), Some(val)) = (props.color_encoding, color_encoding) {
+                req.set(props.handle, prop, val);
+            }
+            if let (Some(prop), Some(val)) = (props.color_range, color_range) {
+                req.set(props.handle, prop, val);
             }
         }
         PlaneCommit::Detach { handle, fb_id, crtc_id } => {
@@ -511,6 +523,8 @@ impl Drm {
                 in_fence_fd,
                 damage_clips: Some(0),
                 hotspot,
+                color_encoding: None,
+                color_range: None,
             },
         );
     }
@@ -897,6 +911,8 @@ impl Drm {
                     in_fence_fd,
                     damage_clips,
                     hotspot: None,
+                    color_encoding: None,
+                    color_range: None,
                 },
             );
             if let Some(pending) = pending_modeset {
@@ -1254,6 +1270,8 @@ impl Drm {
                 in_fence_fd,
                 damage_clips: Some(0),
                 hotspot: None,
+                color_encoding: None,
+                color_range: None,
             },
         );
         self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
@@ -1431,6 +1449,8 @@ mod tests {
             fb_damage_clips: with_optional_props.then(|| test_prop(13)),
             hotspot_x: with_hotspot.then(|| test_prop(14)),
             hotspot_y: with_hotspot.then(|| test_prop(15)),
+            color_encoding: with_optional_props.then(|| test_prop(16)),
+            color_range: with_optional_props.then(|| test_prop(17)),
             geometry_props: [
                 test_prop(20),
                 test_prop(21),
@@ -1470,6 +1490,8 @@ mod tests {
                 in_fence_fd: Some(19),
                 damage_clips: Some(88),
                 hotspot: None,
+                color_encoding: None,
+                color_range: None,
             },
         );
         let mut expected_primary = AtomicReq::new();
@@ -1494,6 +1516,8 @@ mod tests {
                 in_fence_fd: Some(-1),
                 damage_clips: Some(0),
                 hotspot: Some((-3, 7)),
+                color_encoding: Some(2),
+                color_range: Some(1),
             },
         );
         let mut expected_bare = AtomicReq::new();
@@ -1512,6 +1536,8 @@ mod tests {
                 in_fence_fd: None,
                 damage_clips: None,
                 hotspot: None,
+                color_encoding: None,
+                color_range: None,
             },
         );
         let mut expected_omitted = AtomicReq::new();
@@ -1532,6 +1558,8 @@ mod tests {
                 in_fence_fd: Some(25),
                 damage_clips: Some(0),
                 hotspot: Some((-3, 7)),
+                color_encoding: None,
+                color_range: None,
             },
         );
         let mut expected_cursor = AtomicReq::new();
@@ -1556,6 +1584,8 @@ mod tests {
                 in_fence_fd: Some(-1),
                 damage_clips: Some(0),
                 hotspot: Some((0, 0)),
+                color_encoding: None,
+                color_range: None,
             },
         );
         let mut expected_hidden = AtomicReq::new();
@@ -1584,5 +1614,31 @@ mod tests {
         let mut expected_detach = AtomicReq::new();
         detach_plane(&mut expected_detach, detach_handle, detach_fb, detach_crtc);
         assert_reqs_equal(&staged_detach, &expected_detach);
+
+        // 5. Overlay plane attach stages COLOR_ENCODING and COLOR_RANGE when Some and omits when None.
+        let mut staged_yuv = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_yuv,
+            &PlaneCommit::Attach {
+                props: primary_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: Some(-1),
+                damage_clips: Some(0),
+                hotspot: None,
+                color_encoding: Some(2),
+                color_range: Some(1),
+            },
+        );
+        let mut expected_yuv = AtomicReq::new();
+        expected_yuv.set(primary_props.handle, primary_props.fb_id, Some(fb));
+        expected_yuv.set(primary_props.handle, primary_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_yuv, primary_props, geom);
+        expected_yuv.set(primary_props.handle, primary_props.in_fence_fd.unwrap(), -1i64);
+        expected_yuv.set(primary_props.handle, primary_props.fb_damage_clips.unwrap(), 0u64);
+        expected_yuv.set(primary_props.handle, primary_props.color_encoding.unwrap(), 2u64);
+        expected_yuv.set(primary_props.handle, primary_props.color_range.unwrap(), 1u64);
+        assert_reqs_equal(&staged_yuv, &expected_yuv);
     }
 }

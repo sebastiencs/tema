@@ -431,6 +431,8 @@ mod tests {
                 hotspot_x: None,
                 hotspot_y: None,
                 size_hints: Vec::new(),
+                yuv: Default::default(),
+                zpos: None,
             },
         )
     }
