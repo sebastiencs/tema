@@ -171,6 +171,7 @@ pub struct VirtualOutputConfig {
     pub refresh_millihz: i32,
     pub scale: Option<f64>,
     pub position: Option<(i32, i32)>,
+    pub mirror: Option<String>,
 }
 
 impl PartialEq for VirtualOutputConfig {
@@ -181,6 +182,7 @@ impl PartialEq for VirtualOutputConfig {
             && self.refresh_millihz == other.refresh_millihz
             && optional_bits(self.scale) == optional_bits(other.scale)
             && self.position == other.position
+            && self.mirror == other.mirror
     }
 }
 
@@ -208,6 +210,7 @@ pub struct RuntimeConfig {
     output_vrr: BTreeMap<String, VrrMode>,
     output_workspaces: BTreeMap<String, usize>,
     output_color: BTreeMap<String, OutputColorConfig>,
+    output_mirrors: BTreeMap<String, String>,
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
     pub idle: IdleConfig,
@@ -922,6 +925,7 @@ pub(crate) struct VirtualOutputConfigFile {
     pub(crate) mode: Option<String>,
     pub(crate) scale: Option<f64>,
     pub(crate) position: Option<(i32, i32)>,
+    pub(crate) mirror: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1074,6 +1078,7 @@ pub(crate) struct OutputConfigFile {
     pub(crate) vrr: BTreeMap<String, String>,
     pub(crate) workspaces: BTreeMap<String, usize>,
     pub(crate) color: BTreeMap<String, OutputColorFile>,
+    pub(crate) mirrors: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -1297,7 +1302,35 @@ fn compile_virtual_output(entry: VirtualOutputConfigFile) -> anyhow::Result<Virt
         refresh_millihz: mode.refresh_mhz.unwrap_or(60_000),
         scale: entry.scale,
         position: entry.position,
+        mirror: entry.mirror,
     })
+}
+
+/// Validates that logical output mirror edges contain no empty names,
+/// self-mirrors, cycles, or chains.
+pub fn validate_output_mirrors(mirrors: &BTreeMap<String, String>) -> Result<(), String> {
+    for (target, source) in mirrors {
+        if target.trim().is_empty() {
+            return Err("mirror target output name must not be empty".to_string());
+        }
+        if source.trim().is_empty() {
+            return Err(format!("mirror source for output `{target}` must not be empty"));
+        }
+        if target == source {
+            return Err(format!("output `{target}` cannot mirror itself"));
+        }
+        if let Some(upstream) = mirrors.get(source) {
+            if upstream == target {
+                return Err(format!(
+                    "mirror cycle between `{target}` and `{source}` is not allowed"
+                ));
+            }
+            return Err(format!(
+                "chained mirror `{target}` -> `{source}` -> `{upstream}` is not allowed"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1626,6 +1659,23 @@ impl RuntimeConfig {
             virtual_outputs.push(compile_virtual_output(entry)?);
         }
 
+        let mut output_mirrors = parsed.output.mirrors;
+        for vo in &virtual_outputs {
+            if let Some(mirror) = &vo.mirror {
+                if let Some(existing) = output_mirrors.get(&vo.name) {
+                    if existing != mirror {
+                        bail!(
+                            "conflicting mirror configuration for `{}` (`{existing}` vs `{mirror}`)",
+                            vo.name
+                        );
+                    }
+                } else {
+                    output_mirrors.insert(vo.name.clone(), mirror.clone());
+                }
+            }
+        }
+        validate_output_mirrors(&output_mirrors).map_err(|err| anyhow!(err))?;
+
         Ok(Self {
             path,
             included_paths: Vec::new(),
@@ -1681,6 +1731,7 @@ impl RuntimeConfig {
             output_vrr,
             output_workspaces,
             output_color: output_colors_from_file(parsed.output.color)?,
+            output_mirrors,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
@@ -2098,6 +2149,26 @@ impl RuntimeConfig {
             }
         }
 
+        let mut output_mirrors = parsed.output.mirrors;
+        for vo in &virtual_outputs {
+            if let Some(mirror) = &vo.mirror {
+                if let Some(existing) = output_mirrors.get(&vo.name) {
+                    if existing != mirror {
+                        errors.push(format!(
+                            "conflicting mirror configuration for `{}` (`{existing}` vs `{mirror}`)",
+                            vo.name
+                        ));
+                    }
+                } else {
+                    output_mirrors.insert(vo.name.clone(), mirror.clone());
+                }
+            }
+        }
+        if let Err(err) = validate_output_mirrors(&output_mirrors) {
+            errors.push(err);
+            output_mirrors.clear();
+        }
+
         let mut exec_once = Vec::with_capacity(parsed.general.exec_once.len());
         for command in parsed.general.exec_once {
             if command.trim().is_empty() {
@@ -2175,6 +2246,7 @@ impl RuntimeConfig {
             output_vrr,
             output_workspaces,
             output_color,
+            output_mirrors,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
@@ -2222,6 +2294,7 @@ impl RuntimeConfig {
             output_vrr: BTreeMap::new(),
             output_workspaces: BTreeMap::new(),
             output_color: BTreeMap::new(),
+            output_mirrors: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
             idle: IdleConfig::default(),
@@ -2281,6 +2354,11 @@ impl RuntimeConfig {
             .get(output_name)
             .copied()
             .unwrap_or(OutputColorConfig::DEFAULT)
+    }
+
+    /// Configured mirror source for `output_name`, if any.
+    pub fn output_mirror(&self, output_name: &str) -> Option<&str> {
+        self.output_mirrors.get(output_name).map(String::as_str)
     }
 
     /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.

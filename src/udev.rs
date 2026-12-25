@@ -2515,6 +2515,7 @@ mod tests {
             refresh_millihz: 60_000,
             scale: Some(1.5),
             position: Some((100, 200)),
+            mirror: None,
         });
         let mut dispatcher = crate::runner::Dispatcher::default();
 

@@ -203,6 +203,7 @@ pub fn test_output(
         preferred_mode: None,
         color_description: crate::color::ColorManager::new().srgb_gamma22(),
         management: Default::default(),
+        mirror_of: None,
     }
 }
 

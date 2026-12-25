@@ -375,6 +375,8 @@ pub struct Output {
     pub color_description: Rc<ImageDescription>,
     /// Output-management data (`zwlr_output_manager_v1`).
     pub management: OutputManagementState,
+    /// Source output name when this output logically mirrors another output.
+    pub mirror_of: Option<String>,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -481,6 +483,7 @@ impl Output {
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
             management: OutputManagementState::default(),
+            mirror_of: None,
         };
         output.refresh_from_backend(drm);
         output
@@ -533,6 +536,7 @@ impl Output {
                 disabled: false,
                 adaptive_sync: None,
             },
+            mirror_of: None,
         }
     }
 
@@ -8170,6 +8174,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8199,6 +8204,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -8238,6 +8244,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let second_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8267,6 +8274,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -8306,6 +8314,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8335,6 +8344,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -8388,6 +8398,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let real_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
@@ -8417,6 +8428,7 @@ mod tests {
             preferred_mode: None,
             color_description: stock_output_color(),
             management: Default::default(),
+            mirror_of: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);

@@ -313,6 +313,11 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::SetOutputMirror { .. }) = serde_json::from_str::<Request>(line) {
+            return self.enqueue_or_close(&proto::encode_line(&Reply::Error(
+                "output mirroring not wired yet".to_string(),
+            )));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -465,6 +470,9 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::RemoveVirtualOutput { .. }) => {
             Reply::Error("remove_virtual_output needs a connection".to_string())
         }
+        Ok(Request::SetOutputMirror { .. }) => {
+            Reply::Error("set_output_mirror needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -516,7 +524,8 @@ fn request_error(line: &str) -> String {
         | "kill_window"
         | "config_errors"
         | "create_virtual_output"
-        | "remove_virtual_output" => "malformed request".to_string(),
+        | "remove_virtual_output"
+        | "set_output_mirror" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
