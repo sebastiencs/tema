@@ -3204,6 +3204,7 @@ impl WlSurface {
         &self,
         payload: &SurfaceCommitPayload,
         drm_tag: u64,
+        udmabuf: &crate::udmabuf::UdmabufHolder,
     ) -> Option<ProspectiveShmUpload> {
         if self.has_cursor_role() {
             return None;
@@ -3251,6 +3252,7 @@ impl WlSurface {
                             desc,
                             fourcc,
                             damage: crate::render::AsyncShmDamage::Full,
+                            udmabuf: buffer_content.shm_udmabuf(udmabuf),
                         },
                         retained_buffer,
                     });
@@ -3283,6 +3285,7 @@ impl WlSurface {
                 desc,
                 fourcc,
                 damage,
+                udmabuf: buffer_content.shm_udmabuf(udmabuf),
             },
             retained_buffer,
         })
@@ -13225,7 +13228,7 @@ mod tests {
 
         // First commit (format_key is None) promotes to Full damage.
         let first = surface
-            .prospective_shm_upload(&payload, 42)
+            .prospective_shm_upload(&payload, 42, &state.udmabuf)
             .expect("first SHM commit should upload");
         assert_eq!(first.request.key, surface.shm_texture_key());
         assert_eq!(first.request.tag, 42);
@@ -13241,7 +13244,7 @@ mod tests {
         partial_payload.damage_buffer = vec![DamageRect { x: 2, y: 4, width: 6, height: 8 }];
         partial_payload.damage_surface = vec![DamageRect { x: 20, y: 10, width: 10, height: 5 }];
         let partial = surface
-            .prospective_shm_upload(&partial_payload, 99)
+            .prospective_shm_upload(&partial_payload, 99, &state.udmabuf)
             .expect("partial SHM commit should upload");
         assert_eq!(partial.request.tag, 99);
         assert_eq!(
@@ -13255,16 +13258,20 @@ mod tests {
 
         // Null detach and non-SHM buffers return None.
         assert!(surface
-            .prospective_shm_upload(&WlSurface::test_payload(Some(None)), 42)
+            .prospective_shm_upload(&WlSurface::test_payload(Some(None)), 42, &state.udmabuf)
             .is_none());
         assert!(surface
-            .prospective_shm_upload(&WlSurface::test_payload(Some(Some(buf_sp))), 42)
+            .prospective_shm_upload(
+                &WlSurface::test_payload(Some(Some(buf_sp))),
+                42,
+                &state.udmabuf
+            )
             .is_none());
 
         // Cursor-role surfaces stay synchronous (Decision D2).
         surface.role = Role::Cursor;
         assert!(surface
-            .prospective_shm_upload(&partial_payload, 42)
+            .prospective_shm_upload(&partial_payload, 42, &state.udmabuf)
             .is_none());
     }
 
@@ -13283,7 +13290,9 @@ mod tests {
         // No on-screen buffer yet -> damage-only commit is a no-op.
         let mut damage_only = WlSurface::test_payload(None);
         damage_only.damage_buffer = vec![DamageRect { x: 5, y: 6, width: 10, height: 12 }];
-        assert!(surface.prospective_shm_upload(&damage_only, 7).is_none());
+        assert!(surface
+            .prospective_shm_upload(&damage_only, 7, &state.udmabuf)
+            .is_none());
 
         surface.on_screen.buffer = Some(attached.clone());
         surface.on_screen.logical_size = Some(SizeI { width: 100, height: 80 });
@@ -13291,11 +13300,13 @@ mod tests {
 
         // Empty damage-only commit -> None.
         let empty = WlSurface::test_payload(None);
-        assert!(surface.prospective_shm_upload(&empty, 7).is_none());
+        assert!(surface
+            .prospective_shm_upload(&empty, 7, &state.udmabuf)
+            .is_none());
 
         // Non-empty damage-only commit -> Partial damage and retains on_screen BufferContent.
         let upload = surface
-            .prospective_shm_upload(&damage_only, 7)
+            .prospective_shm_upload(&damage_only, 7, &state.udmabuf)
             .expect("damage-only commit should schedule upload");
         assert_eq!(
             upload.request.damage,
@@ -13354,6 +13365,7 @@ mod tests {
             },
             fourcc: DrmFourcc::Argb8888,
             damage: AsyncShmDamage::Full,
+            udmabuf: None,
         };
 
         let t_parent = crate::async_shm::begin_upload_on_state(

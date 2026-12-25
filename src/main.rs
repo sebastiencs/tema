@@ -227,6 +227,7 @@ mod tiling;
 mod toplevel_icon;
 mod transform;
 mod udev;
+mod udmabuf;
 mod utils;
 mod visual_animation;
 mod wayland_objects;

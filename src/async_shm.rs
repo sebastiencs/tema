@@ -734,6 +734,7 @@ mod tests {
             },
             fourcc: DrmFourcc::Argb8888,
             damage: AsyncShmDamage::Full,
+            udmabuf: None,
         }
     }
 

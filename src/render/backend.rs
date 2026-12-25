@@ -70,6 +70,7 @@ pub(crate) struct AsyncShmUploadRequest {
     pub desc: crate::buffer_content::ShmReadDesc,
     pub fourcc: DrmFourcc,
     pub damage: AsyncShmDamage,
+    pub udmabuf: Option<crate::buffer_content::ShmUdmabuf>,
 }
 
 /// Wait tokens returned by a backend step. At least one field must be `Some`.

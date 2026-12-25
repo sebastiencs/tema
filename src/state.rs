@@ -1247,6 +1247,7 @@ pub struct State {
     /// device or mapped BO is torn down.
     pub(crate) cpu_worker: Option<crate::cpu_worker::CpuWorker>,
     pub(crate) async_shm: crate::async_shm::AsyncShmDriver,
+    pub(crate) udmabuf: crate::udmabuf::UdmabufHolder,
     pub drm: IndexMap<DrmId, Drm>,
     pub outputs: IndexMap<OutputId, Output>,
     pub active_output: Option<OutputId>,
@@ -1497,6 +1498,7 @@ impl State {
             inputs: Default::default(),
             cpu_worker: None,
             async_shm: crate::async_shm::AsyncShmDriver::new(),
+            udmabuf: crate::udmabuf::UdmabufHolder::new(),
             drm: Default::default(),
             outputs: Default::default(),
             active_output: None,

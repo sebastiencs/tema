@@ -2707,6 +2707,7 @@ mod tests {
                 },
                 fourcc: DrmFourcc::Argb8888,
                 damage,
+                udmabuf: None,
             };
             let mut step = renderer.begin_async_shm_upload(transfer_id, req);
             loop {

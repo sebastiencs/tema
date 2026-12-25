@@ -2029,6 +2029,7 @@ mod tests {
             },
             fourcc: DrmFourcc::Argb8888,
             damage,
+            udmabuf: None,
         }
     }
 

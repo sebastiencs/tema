@@ -228,9 +228,11 @@ fn prepare_async_shm(
     match &mut update.shm_upload {
         content_update::AsyncShmUploadState::Pending => {
             if let Some(drm_id) = crate::async_shm::target_drm_for_surface(state, active_output) {
-                let prospective = surface
-                    .rref(state)
-                    .prospective_shm_upload(&update.payload, crate::async_shm::drm_cpu_tag(drm_id));
+                let prospective = surface.rref(state).prospective_shm_upload(
+                    &update.payload,
+                    crate::async_shm::drm_cpu_tag(drm_id),
+                    &state.udmabuf,
+                );
                 if let Some(prospective) = prospective {
                     let uploaded_damage = prospective.request.damage.clone();
                     match crate::async_shm::begin_upload_on_state(

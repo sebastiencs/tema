@@ -1,4 +1,9 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    os::fd::OwnedFd,
+    rc::Rc,
+    sync::Arc,
+};
 
 use crate::{
     clients::Resolved,
@@ -99,6 +104,12 @@ impl Drop for BufferContent {
     }
 }
 
+#[derive(Debug, Default)]
+struct UdmabufCache {
+    cached: Option<ShmUdmabuf>,
+    creation_impossible: bool,
+}
+
 #[derive(Debug)]
 enum BufferBacking {
     Shm {
@@ -108,6 +119,7 @@ enum BufferBacking {
         stride: usize,
         format: &'static Format,
         mem: Rc<SharedMemory>,
+        udmabuf_cache: RefCell<UdmabufCache>,
     },
     Dmabuf {
         dmabuf: DmaBuf,
@@ -124,6 +136,19 @@ enum BufferBacking {
 fn unorm32_to_unorm8(value: u32) -> u8 {
     let max = u64::from(u32::MAX);
     ((u64::from(value) * 255 + max / 2) / max) as u8
+}
+
+/// Cached `/dev/udmabuf` dma-buf for a sealed `wl_shm` buffer.
+#[derive(Clone, Debug)]
+pub(crate) struct ShmUdmabuf {
+    pub fd: Arc<OwnedFd>,
+    /// Sub-page byte offset from the start of `fd` to the buffer's first pixel.
+    pub offset: usize,
+    /// Total byte size of the `udmabuf` dma-buf (multiple of host page size).
+    pub size: usize,
+    /// Set by a backend when direct linear image import fails (e.g. unaligned stride/offset),
+    /// while leaving `fd` usable for discrete Vulkan `VkBuffer` DMA.
+    pub zero_copy_rejected: Rc<Cell<bool>>,
 }
 
 /// Buffer-level metadata paired with its thread-safe [`ShmReadBacking`].
@@ -295,6 +320,7 @@ impl BufferContent {
                     .map_err(|_| WlBufferError::InvalidParams)?,
                 format,
                 mem,
+                udmabuf_cache: RefCell::new(UdmabufCache::default()),
             },
         }))
     }
@@ -386,7 +412,7 @@ impl BufferContent {
     /// Thread-safe SHM pixel backing and geometry, or `None` for non-SHM or out-of-bounds buffers.
     pub(crate) fn shm_read_backing(&self) -> Option<ShmReadDesc> {
         match &self.backing {
-            BufferBacking::Shm { offset, width, height, stride, format, mem } => {
+            BufferBacking::Shm { offset, width, height, stride, format, mem, .. } => {
                 let len = stride.checked_mul(*height)?;
                 if !offset.checked_add(len).is_some_and(|end| end <= mem.len()) {
                     return None;
@@ -403,10 +429,55 @@ impl BufferContent {
         }
     }
 
+    /// Return (or lazily create and cache) the `/dev/udmabuf` backing for a sealed SHM buffer.
+    /// Returns `None` for non-SHM buffers, unsealed memfds, sub-page-oversized ranges, or
+    /// when `/dev/udmabuf` is unavailable.
+    pub(crate) fn shm_udmabuf(&self, holder: &crate::udmabuf::UdmabufHolder) -> Option<ShmUdmabuf> {
+        let BufferBacking::Shm { offset, height, stride, mem, udmabuf_cache, .. } = &self.backing
+        else {
+            return None;
+        };
+        let mut cache = udmabuf_cache.borrow_mut();
+        if let Some(u) = &cache.cached {
+            return Some(u.clone());
+        }
+        if cache.creation_impossible {
+            return None;
+        }
+        let Some(sealed_fd) = mem.sealed_fd() else {
+            cache.creation_impossible = true;
+            return None;
+        };
+        let Some(len) = stride.checked_mul(*height) else {
+            cache.creation_impossible = true;
+            return None;
+        };
+        let page_size = crate::udmabuf::host_page_size();
+        let Some((aligned_offset, aligned_size, sub_offset)) =
+            crate::udmabuf::aligned_udmabuf_range(*offset, len, mem.len(), page_size)
+        else {
+            cache.creation_impossible = true;
+            return None;
+        };
+        let Some(fd) = holder.create_dmabuf(sealed_fd, aligned_offset as u64, aligned_size as u64)
+        else {
+            cache.creation_impossible = true;
+            return None;
+        };
+        let udmabuf = ShmUdmabuf {
+            fd: Arc::new(fd),
+            offset: sub_offset,
+            size: aligned_size,
+            zero_copy_rejected: Rc::new(Cell::new(false)),
+        };
+        cache.cached = Some(udmabuf.clone());
+        Some(udmabuf)
+    }
+
     /// CPU pixels for an actual `wl_shm` buffer (excluding `SinglePixel` and `Dmabuf`).
     pub(crate) fn shm_buffer_sample(&self) -> Option<ShmSample<'_>> {
         match &self.backing {
-            BufferBacking::Shm { offset, width, height, stride, format, mem } => {
+            BufferBacking::Shm { offset, width, height, stride, format, mem, .. } => {
                 let bytes = stride.saturating_mul(*height);
                 let end = offset.checked_add(bytes)?;
                 if end > mem.len() {
@@ -505,7 +576,7 @@ impl BufferContent {
 
     /// Square SHM icon pixels, tightly packed. `XRGB8888` alpha is forced to opaque.
     pub(crate) fn copy_shm_square_argb(&self) -> Result<(u32, Vec<u8>), IconBufferError> {
-        let BufferBacking::Shm { offset, width, height, stride, format, mem } = &self.backing
+        let BufferBacking::Shm { offset, width, height, stride, format, mem, .. } = &self.backing
         else {
             return Err(IconBufferError::NotShm);
         };
@@ -656,5 +727,130 @@ mod tests {
 
         let single_pixel = BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
         assert!(single_pixel.shm_read_backing().is_none());
+    }
+
+    #[test]
+    fn shm_udmabuf_returns_none_for_unsealed_and_caches_negative() {
+        let holder = crate::udmabuf::UdmabufHolder::new();
+
+        // Single-pixel buffer returns None.
+        let single_pixel = BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        assert!(single_pixel.shm_udmabuf(&holder).is_none());
+
+        // Unsealed SHM buffer returns None and sets creation_impossible.
+        let bytes = vec![0x55u8; 4096];
+        let mem = crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&bytes);
+        let unsealed = BufferContent::new_shm(0, 16, 16, 64, crate::drm::ARGB8888, mem).unwrap();
+        assert!(unsealed.shm_udmabuf(&holder).is_none());
+        assert!(unsealed.shm_udmabuf(&holder).is_none());
+        match &unsealed.backing {
+            super::BufferBacking::Shm { udmabuf_cache, .. } => {
+                let cache = udmabuf_cache.borrow();
+                assert!(cache.cached.is_none());
+                assert!(cache.creation_impossible);
+            }
+            _ => unreachable!(),
+        }
+
+        // Sealed memfd whose rounded end exceeds mem_len also sets creation_impossible.
+        let name = std::ffi::CString::new("udmabuf-short-sealed").unwrap();
+        let raw_fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 2048) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+        let short_mem =
+            crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(fd.as_raw_fd(), 2048)
+                .unwrap();
+        let short_shm =
+            BufferContent::new_shm(0, 16, 16, 64, crate::drm::ARGB8888, short_mem).unwrap();
+        assert!(short_shm.shm_udmabuf(&holder).is_none());
+        match &short_shm.backing {
+            super::BufferBacking::Shm { udmabuf_cache, .. } => {
+                let cache = udmabuf_cache.borrow();
+                assert!(cache.cached.is_none());
+                assert!(cache.creation_impossible);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn shm_udmabuf_creates_and_caches_for_sealed_memfd_if_available() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let page_size = crate::udmabuf::host_page_size();
+        let mem_len = page_size * 2;
+        let sub_offset = 512usize;
+        let stride = 64usize;
+        let height = 16usize;
+
+        let mut bytes = vec![0u8; mem_len];
+        for (i, b) in bytes[sub_offset..sub_offset + stride * height]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+
+        let name = std::ffi::CString::new("udmabuf-test-sealed").unwrap();
+        let raw_fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), mem_len as libc::off_t) }, 0);
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    bytes[written..].as_ptr().cast(),
+                    bytes.len() - written,
+                    written as libc::off_t,
+                )
+            };
+            assert!(n > 0);
+            written += n as usize;
+        }
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+
+        let mem =
+            crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(fd.as_raw_fd(), mem_len)
+                .unwrap();
+        let content = BufferContent::new_shm(
+            sub_offset as i32,
+            16,
+            height as i32,
+            stride as i32,
+            crate::drm::ARGB8888,
+            mem,
+        )
+        .unwrap();
+
+        let holder = crate::udmabuf::UdmabufHolder::new();
+        let Some(first) = content.shm_udmabuf(&holder) else {
+            eprintln!("skipping /dev/udmabuf live test: /dev/udmabuf unavailable");
+            assert!(content.shm_udmabuf(&holder).is_none());
+            return;
+        };
+
+        assert_eq!(first.offset, sub_offset);
+        assert_eq!(first.size, page_size);
+        assert!(!first.zero_copy_rejected.get());
+
+        // Second lookup must return the cached dma-buf fd and shared rejection flag.
+        let second = content.shm_udmabuf(&holder).expect("cached udmabuf");
+        assert!(std::sync::Arc::ptr_eq(&first.fd, &second.fd));
+        assert!(std::rc::Rc::ptr_eq(&first.zero_copy_rejected, &second.zero_copy_rejected));
     }
 }

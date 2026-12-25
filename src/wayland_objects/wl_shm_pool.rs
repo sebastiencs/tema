@@ -370,6 +370,13 @@ impl SharedMemory {
         }
     }
 
+    pub(crate) fn sealed_fd(&self) -> Option<&Arc<OwnedFd>> {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { fd, .. } => Some(fd),
+            SharedMemoryBacking::Unsealed { .. } => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_registered_for_sigbus(&self) -> bool {
         matches!(self.backing, SharedMemoryBacking::Unsealed { .. })
