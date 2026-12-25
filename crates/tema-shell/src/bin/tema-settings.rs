@@ -218,6 +218,8 @@ struct WindowState {
     logical_h: u32,
     scale_120: u32,
     dirty: bool,
+    layout_dirty: bool,
+    frame_pending: bool,
     view: SettingsView,
     status: SettingsStatus,
     pointer_pos: Option<(f64, f64)>,
@@ -240,6 +242,8 @@ impl WindowState {
             logical_h: DEFAULT_WINDOW_HEIGHT,
             scale_120: 120,
             dirty: false,
+            layout_dirty: true,
+            frame_pending: false,
             view: SettingsView::new(),
             status: SettingsStatus::default(),
             pointer_pos: None,
@@ -1112,6 +1116,7 @@ fn handle_shortcut_rebind_action(
         window.view.close_modal();
     }
     window.dirty = true;
+    window.layout_dirty = true;
 }
 
 fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut WindowState) {
@@ -1336,21 +1341,37 @@ fn present_window(
             .as_ref()
             .expect("render target initialized");
         gpu.renderer.begin_frame(target, config.theme.background);
-        window.view.paint(
-            &mut gpu.renderer,
-            &mut gpu.text,
-            config,
-            compositor,
-            dbus,
-            audio,
-            about,
-            desktop,
-            &window.status,
-            phys_w,
-            phys_h,
-            scale,
-        );
+        if window.layout_dirty
+            || !window.view.paint_scroll_only(
+                &mut gpu.renderer,
+                &mut gpu.text,
+                config,
+                phys_w,
+                phys_h,
+                scale,
+            )
+        {
+            window.view.paint(
+                &mut gpu.renderer,
+                &mut gpu.text,
+                config,
+                compositor,
+                dbus,
+                audio,
+                about,
+                desktop,
+                &window.status,
+                phys_w,
+                phys_h,
+                scale,
+            );
+        }
         gpu.renderer.end_frame();
+
+        if !window.frame_pending {
+            client.request_frame(ids.surface_id);
+            window.frame_pending = true;
+        }
 
         let wl_buffer_id = window.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_xdg_buffer(
@@ -1367,6 +1388,10 @@ fn present_window(
             .create_solid_shm_buffer(phys_w, phys_h, config.theme.background)
             .map_err(|e| format!("create_solid_shm_buffer: {e}"))?;
         buf.busy = true;
+        if !window.frame_pending {
+            client.request_frame(ids.surface_id);
+            window.frame_pending = true;
+        }
         client.present_xdg_buffer(
             ids,
             window.pending_serial.take(),
@@ -1380,25 +1405,26 @@ fn present_window(
     }
 
     window.dirty = false;
+    window.layout_dirty = false;
     Ok(())
 }
 
 fn reload_compositor_settings(
     tema_config_path: &Path,
     compositor_ui: &mut CompositorUiData,
-    dirty: &mut bool,
-) {
+) -> bool {
     match read_compositor_settings(tema_config_path) {
         Ok(new_settings) => {
             if new_settings != compositor_ui.settings {
                 compositor_ui.settings = new_settings;
-                *dirty = true;
+                return true;
             }
         }
         Err(err) => {
             log::warn!("failed to reload compositor config {}: {err}", tema_config_path.display());
         }
     }
+    false
 }
 
 fn run_settings(opts: CliOptions) -> Result<(), String> {
@@ -1540,9 +1566,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             && dbus_snap.wifi.scanning)
             || (window.view.active_page() == SettingsPage::Bluetooth
                 && dbus_snap.bluetooth.discovering);
-        let timeout_ms: u16 = if window.view.is_scroll_animating() {
-            8
-        } else if scanning_active {
+        let timeout_ms: u16 = if scanning_active {
             90
         } else {
             tema_ipc
@@ -1561,13 +1585,6 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
 
         let now = Instant::now();
-        let scroll_dt = now
-            .saturating_duration_since(last_scroll_tick)
-            .as_secs_f32();
-        last_scroll_tick = now;
-        if window.view.tick_scroll_animation(scroll_dt) {
-            window.dirty = true;
-        }
         if scanning_active
             && now.saturating_duration_since(last_spinner_tick) >= Duration::from_millis(90)
         {
@@ -1575,6 +1592,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             window.view.set_spinner_frame(spinner_frame);
             last_spinner_tick = now;
             window.dirty = true;
+            window.layout_dirty = true;
         }
         if let Some(deadline) = wifi_scan_deadline {
             if now >= deadline {
@@ -1586,6 +1604,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
             sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
             window.dirty = true;
+            window.layout_dirty = true;
         }
 
         if dbus.drain_wakeup() {
@@ -1602,6 +1621,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     window.dragging_slider = None;
                 }
                 window.dirty = true;
+                window.layout_dirty = true;
             }
         }
 
@@ -1610,6 +1630,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             if next_snap != audio_snap {
                 audio_snap = next_snap;
                 window.dirty = true;
+                window.layout_dirty = true;
             }
         }
 
@@ -1620,29 +1641,28 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         if new_cfg != config {
                             config = new_cfg;
                             window.dirty = true;
+                            window.layout_dirty = true;
                         }
                     }
                     Err(err) => {
                         log::warn!("failed to reload config {}: {err}", opts.config_path.display());
                     }
                 }
-                if same_config_path {
-                    reload_compositor_settings(
-                        &opts.tema_config_path,
-                        &mut compositor_ui,
-                        &mut window.dirty,
-                    );
+                if same_config_path
+                    && reload_compositor_settings(&opts.tema_config_path, &mut compositor_ui)
+                {
+                    window.dirty = true;
+                    window.layout_dirty = true;
                 }
             }
         }
 
         if let Some(watcher) = tema_watcher.as_mut() {
-            if watcher.drain_changed() {
-                reload_compositor_settings(
-                    &opts.tema_config_path,
-                    &mut compositor_ui,
-                    &mut window.dirty,
-                );
+            if watcher.drain_changed()
+                && reload_compositor_settings(&opts.tema_config_path, &mut compositor_ui)
+            {
+                window.dirty = true;
+                window.layout_dirty = true;
             }
         }
 
@@ -1663,12 +1683,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     window.configured = true;
                     window.pending_serial = Some(serial);
                     window.dirty = true;
+                    window.layout_dirty = true;
                 }
                 ShellEvent::FractionalScale { surface_id, scale_120 }
                     if surface_id == ids.surface_id =>
                 {
                     window.scale_120 = scale_120;
                     window.dirty = true;
+                    window.layout_dirty = true;
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
                     if gpu.is_some() {
@@ -1687,7 +1709,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 }
                 ShellEvent::Key { keysym, utf8, pressed: true, modifiers } => {
                     match window.view.handle_key(keysym, &utf8, modifiers) {
-                        SettingsKeyOutcome::Redraw => window.dirty = true,
+                        SettingsKeyOutcome::Redraw => {
+                            window.dirty = true;
+                            window.layout_dirty = true;
+                        }
                         SettingsKeyOutcome::Action(action) => {
                             match action {
                                 act @ (SettingsAction::ConfirmBluetoothPairing { .. }
@@ -1708,6 +1733,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
+                            window.layout_dirty = true;
                         }
                         SettingsKeyOutcome::Unhandled => {
                             if keysym == xkbcommon::xkb::keysyms::KEY_Escape {
@@ -1724,13 +1750,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
                     let phys_x = x as f32 * scale;
                     let phys_y = y as f32 * scale;
-                    window.dirty |= window.view.set_hovered(phys_x, phys_y);
+                    if window.view.set_hovered(phys_x, phys_y) {
+                        window.dirty = true;
+                        window.layout_dirty = true;
+                    }
                 }
                 ShellEvent::PointerLeave { surface_id } if surface_id == ids.surface_id => {
                     window.pointer_pos = None;
                     window.dragging_slider = None;
-                    window.dirty |= window.view.end_scrollbar_drag();
-                    window.dirty |= window.view.clear_hover();
+                    if window.view.end_scrollbar_drag() {
+                        window.dirty = true;
+                        window.layout_dirty = true;
+                    }
+                    if window.view.clear_hover() {
+                        window.dirty = true;
+                        window.layout_dirty = true;
+                    }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } if surface_id == ids.surface_id => {
                     window.pointer_pos = Some((x, y));
@@ -1759,16 +1794,23 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     &mut window.status,
                                 ),
                             };
-                            window.dirty |= changed;
+                            if changed {
+                                window.dirty = true;
+                                window.layout_dirty = true;
+                            }
                         }
-                    } else {
-                        window.dirty |= window.view.set_hovered(phys_x, phys_y);
+                    } else if window.view.set_hovered(phys_x, phys_y) {
+                        window.dirty = true;
+                        window.layout_dirty = true;
                     }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
                     if !pressed {
                         window.dragging_slider = None;
-                        window.dirty |= window.view.end_scrollbar_drag();
+                        if window.view.end_scrollbar_drag() {
+                            window.dirty = true;
+                            window.layout_dirty = true;
+                        }
                     } else if surface_id == ids.surface_id && button == wl_pointer::BTN_LEFT {
                         let Some((x, y)) = window.pointer_pos else {
                             continue;
@@ -1779,6 +1821,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         if window.view.begin_scrollbar_drag(phys_x, phys_y) {
                             window.dragging_slider = None;
                             window.dirty = true;
+                            window.layout_dirty = true;
                         } else if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
                             window.dragging_slider = Some(slider);
                             let changed = match act {
@@ -1799,7 +1842,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     &mut window.status,
                                 ),
                             };
-                            window.dirty |= changed;
+                            if changed {
+                                window.dirty = true;
+                                window.layout_dirty = true;
+                            }
                         } else if let Some(action) = window.view.hit_test(phys_x, phys_y) {
                             match action {
                                 SettingsAction::SelectPage(page) => {
@@ -1818,6 +1864,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
                                     }
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::CloseWindow => break 'main_loop Ok(()),
                                 SettingsAction::DragWindow => {
@@ -1841,6 +1888,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                     handle_wifi_action(act, &dbus, &mut window);
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 act @ (SettingsAction::ToggleBluetooth(_)
                                 | SettingsAction::ToggleBluetoothScan
@@ -1853,6 +1901,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::CancelBluetoothPairing(_)) => {
                                     handle_bluetooth_action(act, &dbus, &mut window);
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 act @ (SettingsAction::SetDefaultAudioSink(_)
                                 | SettingsAction::SetDefaultAudioSource(_)
@@ -1860,22 +1909,30 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetInputVolume(_)
                                 | SettingsAction::SetAudioNodeVolume { .. }
                                 | SettingsAction::SetAudioNodeMute { .. }) => {
-                                    window.dirty |= handle_sound_action(&audio, &audio_snap, act);
+                                    if handle_sound_action(&audio, &audio_snap, act) {
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                 }
                                 act @ (SettingsAction::SetBrightnessPct(_)
                                 | SettingsAction::SetPowerProfile(_)) => {
-                                    window.dirty |= handle_power_action(&dbus, &dbus_snap, act);
+                                    if handle_power_action(&dbus, &dbus_snap, act) {
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                 }
                                 SettingsAction::SetNtp(enabled) => {
                                     if dbus_snap.datetime.ntp != enabled {
                                         dbus.send_system(SystemCommand::SetNtp(enabled));
                                         window.dirty = true;
+                                        window.layout_dirty = true;
                                     }
                                 }
                                 SettingsAction::SetTimezone(tz) => {
                                     if dbus_snap.datetime.timezone != tz {
                                         dbus.send_system(SystemCommand::SetTimezone(tz));
                                         window.dirty = true;
+                                        window.layout_dirty = true;
                                     }
                                 }
                                 SettingsAction::SetDnd(enabled) => {
@@ -1915,6 +1972,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         }
                                     }
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::SetDefaultApp { category, desktop_id } => {
                                     match default_apps::set_default_app(category, &desktop_id) {
@@ -1934,15 +1992,18 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         }
                                     }
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::SelectDisplayOutput(name) => {
                                     compositor_ui.selected_output = Some(name);
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::KeepDisplayChanges => {
                                     pending_display_revert = None;
                                     compositor_ui.display_revert_secs_left = None;
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::RevertDisplayChanges => {
                                     revert_pending_display_changes(
@@ -1952,6 +2013,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         &mut window.status,
                                         &mut window.dirty,
                                     );
+                                    window.layout_dirty = true;
                                 }
                                 act @ (SettingsAction::SetOutputMode(_, _)
                                 | SettingsAction::SetOutputPosition(_, _, _)
@@ -1971,7 +2033,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         Some(&tema_ipc),
                                         &mut window.status,
                                     );
-                                    window.dirty |= changed;
+                                    if changed {
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                     if changed && !window.status.is_error {
                                         let deadline = Instant::now() + Duration::from_secs(15);
                                         if let Some((_, existing_deadline)) =
@@ -1983,6 +2048,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         }
                                         compositor_ui.display_revert_secs_left = Some(15);
                                         window.dirty = true;
+                                        window.layout_dirty = true;
                                     }
                                 }
                                 SettingsAction::OpenShortcutCapture { old_combo, action_label } => {
@@ -1991,6 +2057,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         .open_shortcut_capture_modal(old_combo, action_label);
                                     window.dragging_slider = None;
                                     window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 act @ SettingsAction::RebindShortcut { .. } => {
                                     handle_shortcut_rebind_action(
@@ -2004,7 +2071,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     );
                                 }
                                 other => {
-                                    window.dirty |= apply_setting_action(
+                                    if apply_setting_action(
                                         other,
                                         &mut config,
                                         &opts.config_path,
@@ -2012,7 +2079,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         &opts.tema_config_path,
                                         Some(&tema_ipc),
                                         &mut window.status,
-                                    );
+                                    ) {
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -2025,8 +2095,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     let pointer_phys = window
                         .pointer_pos
                         .map(|(px, py)| (px as f32 * scale, py as f32 * scale));
-                    last_scroll_tick = Instant::now();
+                    let was_animating = window.view.is_scroll_animating();
+                    if !was_animating {
+                        last_scroll_tick = Instant::now();
+                    }
                     window.dirty |= window.view.scroll_axis_smooth(value, scale, pointer_phys);
+                }
+                ShellEvent::FrameDone { surface_id } if surface_id == ids.surface_id => {
+                    window.frame_pending = false;
+                    let frame_now = Instant::now();
+                    let scroll_dt = frame_now
+                        .saturating_duration_since(last_scroll_tick)
+                        .as_secs_f32();
+                    last_scroll_tick = frame_now;
+                    if window.view.tick_scroll_animation(scroll_dt) {
+                        window.dirty = true;
+                    }
                 }
                 ShellEvent::OutputReady(_)
                 | ShellEvent::OutputRemoved { .. }
@@ -2065,6 +2149,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     &mut window.status,
                     &mut window.dirty,
                 );
+                window.layout_dirty = true;
             } else {
                 let secs = (deadline.saturating_duration_since(now).as_millis() as u64)
                     .div_ceil(1000)
@@ -2072,11 +2157,12 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 if compositor_ui.display_revert_secs_left != Some(secs) {
                     compositor_ui.display_revert_secs_left = Some(secs);
                     window.dirty = true;
+                    window.layout_dirty = true;
                 }
             }
         }
 
-        if window.configured && window.dirty {
+        if window.configured && window.dirty && (!window.frame_pending || window.layout_dirty) {
             if let Err(err) = present_window(
                 &mut client,
                 gpu.as_mut(),
