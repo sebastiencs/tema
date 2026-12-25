@@ -47,13 +47,14 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        fade_rgba, launcher_logical_size, layout::HitId, BarAction, BarView, BentoMonitorView,
-        ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
-        LauncherIconCache, LauncherUiAction, LauncherView, MediaPopupAction, MediaPopupView,
-        MonitorAction, NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction,
-        PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, ToastAction, TrayMenuAction, TrayMenuView,
-        WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
+        fade_rgba, launcher_logical_size, layout::HitId, switcher_strip_logical_size, BarAction,
+        BarView, BentoMonitorView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
+        ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, MediaPopupAction,
+        MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
+        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H,
         BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
         COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
@@ -547,6 +548,29 @@ struct PreviewSurface {
     closing: bool,
     close_at: Option<Instant>,
     capture_jobs: Vec<CaptureJob>,
+}
+
+struct WindowSwitcherSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    cards: Vec<SwitcherCardData>,
+    selected_index: usize,
+    textures: HashMap<String, GlesTexture>,
+    capture_jobs: Vec<CaptureJob>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: WindowSwitcherView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    dirty: bool,
 }
 
 struct NotificationSurface {
@@ -3986,6 +4010,7 @@ fn sync_polkit_modal(
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    switcher_popup: &mut Option<WindowSwitcherSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
@@ -4029,6 +4054,7 @@ fn sync_polkit_modal(
             client,
         );
         close_preview_popup(preview_popup, preview_texture_cache, client);
+        close_window_switcher(switcher_popup, client);
         close_control_center(
             control_center,
             backdrop,
@@ -4239,6 +4265,341 @@ fn start_preview_captures(
             }
         }
     }
+}
+
+fn build_switcher_cards(
+    state: &TemaState,
+    desktop_entries: &[DesktopEntry],
+) -> (Vec<SwitcherCardData>, usize) {
+    let mut cards = Vec::with_capacity(state.window_switcher.window_ids.len());
+    let mut selected_index = 0;
+    for &id in &state.window_switcher.window_ids {
+        let Some(w) = state.windows.iter().find(|w| w.id == id) else {
+            continue;
+        };
+        let selected = state.window_switcher.selected_id == Some(w.id);
+        if selected {
+            selected_index = cards.len();
+        }
+        cards.push(SwitcherCardData {
+            window_id: w.id,
+            title: w.title.clone(),
+            app_id: w.app_id.clone(),
+            workspace_index: w.workspace_index,
+            foreign_toplevel_id: w.foreign_toplevel_id.clone(),
+            icon_key: tema_shell::launcher::query::resolve_window_icon_name(w, desktop_entries),
+            selected,
+            xwayland: w.xwayland,
+        });
+    }
+    (cards, selected_index)
+}
+
+fn close_window_switcher(
+    switcher_popup: &mut Option<WindowSwitcherSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut switcher) = switcher_popup.take() {
+        for job in switcher.capture_jobs.drain(..) {
+            cleanup_capture_job(job, client);
+        }
+        switcher.textures.clear();
+        switcher.targets.clear();
+        switcher.swapchain.clear(client);
+        for buf in switcher.shm_buffers.drain(..) {
+            client.destroy_buffer(buf.buffer_id);
+        }
+        client.destroy_layer_surface(&switcher.ids);
+    }
+}
+
+fn start_window_switcher_captures(
+    switcher: &mut WindowSwitcherSurface,
+    client: &mut WaylandClient,
+    gpu_available: bool,
+) {
+    if !gpu_available || !client.can_capture_toplevels() {
+        return;
+    }
+    let visible = switcher
+        .view
+        .visible_range(switcher.cards.len(), switcher.selected_index);
+    for card in &switcher.cards[visible] {
+        let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
+            continue;
+        };
+        if switcher.textures.contains_key(toplevel_id)
+            || switcher
+                .capture_jobs
+                .iter()
+                .any(|job| job.toplevel_id == toplevel_id)
+        {
+            continue;
+        }
+        let Some(handle_id) = client.toplevel_handle_by_identifier(toplevel_id) else {
+            continue;
+        };
+        match client.create_toplevel_capture_session(handle_id) {
+            Ok((source_id, session_id)) => {
+                switcher.capture_jobs.push(CaptureJob {
+                    toplevel_id: toplevel_id.to_string(),
+                    source_id,
+                    session_id,
+                    frame_id: None,
+                    shm_buf: None,
+                    dmabuf_slots: [None, None],
+                    active_slot: 0,
+                    next_capture_at: None,
+                    pending_constraints: None,
+                });
+            }
+            Err(err) => {
+                log::debug!("create_toplevel_capture_session({toplevel_id}) failed: {err}");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_window_switcher(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    switcher: &mut WindowSwitcherSurface,
+    config: &ShellConfig,
+    launcher_icons: &mut LauncherIconCache,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&switcher.ids, switcher.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            switcher.ids.surface_id,
+            &mut switcher.swapchain,
+            &mut switcher.swapchain_generation,
+            &mut switcher.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            switcher.dirty = true;
+            return Ok(());
+        };
+
+        switcher.dirty = false;
+        let target = switcher.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        switcher.view.paint(
+            &mut gpu.renderer,
+            &mut gpu.text,
+            config,
+            &switcher.cards,
+            switcher.selected_index,
+            &switcher.textures,
+            launcher_icons,
+            phys_w,
+            phys_h,
+            scale,
+        );
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = switcher.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &switcher.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        switcher.dirty = false;
+        let buf = client
+            .ack_and_present_solid(
+                &switcher.ids,
+                serial,
+                logical_w,
+                logical_h,
+                switcher.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid window switcher: {e}"))?;
+        switcher.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_window_switcher(
+    switcher_popup: &mut Option<WindowSwitcherSurface>,
+    tema: &TemaState,
+    desktop_entries: &[DesktopEntry],
+    polkit_modal: &Option<PolkitModalSurface>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    control_center: &mut Option<ControlCenterSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu_available: bool,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    bars: &[BarSurface],
+) -> Result<(), String> {
+    if !tema.window_switcher.active || polkit_modal.is_some() {
+        close_window_switcher(switcher_popup, client);
+        return Ok(());
+    }
+
+    let (cards, selected_index) = build_switcher_cards(tema, desktop_entries);
+    if cards.is_empty() {
+        close_window_switcher(switcher_popup, client);
+        return Ok(());
+    }
+
+    let output_id = tema.window_switcher.output.as_deref().and_then(|name| {
+        client
+            .outputs()
+            .iter()
+            .find(|o| o.name.as_deref() == Some(name))
+            .map(|o| o.wl_output_id)
+    });
+    let output_name = tema
+        .window_switcher
+        .output
+        .clone()
+        .or_else(|| resolved_output_name(output_id, bars, client));
+    let (w, h) = switcher_strip_logical_size(cards.len(), config.switcher.card_width);
+
+    let needs_recreate = switcher_popup
+        .as_ref()
+        .is_some_and(|s| s.output_id != output_id || s.output_name != output_name);
+    if needs_recreate {
+        close_window_switcher(switcher_popup, client);
+    }
+
+    if let Some(switcher) = switcher_popup.as_mut() {
+        if switcher.logical_size != (w, h) {
+            switcher.logical_size = (w, h);
+            client.set_layer_size(switcher.ids.layer_surface_id, w, h);
+            if switcher.configured.is_some() {
+                switcher.configured = Some((w, h));
+            }
+        }
+        switcher.cards = cards;
+        switcher.selected_index = selected_index;
+        switcher.dirty = true;
+        start_window_switcher_captures(switcher, client, gpu_available);
+        return Ok(());
+    }
+
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        control_center,
+        tray_menu_popup,
+        client,
+    );
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
+    }
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+        dbus,
+    );
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        launcher_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-window-switcher",
+            w,
+            h,
+            Anchor::empty(),
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface window-switcher: {e}"))?;
+
+    let initial_scale_120 =
+        resolved_output_scale_120(output_id, output_name.as_deref(), bars, tema, client);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut switcher = WindowSwitcherSurface {
+        output_id,
+        output_name,
+        ids,
+        configured: None,
+        logical_size: (w, h),
+        scale_120: initial_scale_120,
+        cards,
+        selected_index,
+        textures: HashMap::new(),
+        capture_jobs: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view: WindowSwitcherView::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        dirty: true,
+    };
+    start_window_switcher_captures(&mut switcher, client, gpu_available);
+    log::debug!(
+        "opened window switcher output={:?} ({:?}) {}x{}",
+        switcher.output_id,
+        switcher.output_name,
+        w,
+        h
+    );
+    *switcher_popup = Some(switcher);
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6717,6 +7078,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut media_art_tex = MediaArtTextureCache::default();
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
+    let mut switcher_popup: Option<WindowSwitcherSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
     let mut preview_texture_cache: HashMap<String, GlesTexture> = HashMap::new();
     let mut tray_menu_popup: Option<TrayMenuSurface> = None;
@@ -6969,6 +7331,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             ipc_changed = true;
         }
         if ipc_changed {
+            sync_window_switcher(
+                &mut switcher_popup,
+                tema_ipc.state(),
+                &desktop_entries,
+                &polkit_modal,
+                &mut launcher_popup,
+                &mut key_repeat,
+                &mut control_center,
+                &mut monitor_popup,
+                &mut monitor_hover,
+                &mut media_popup,
+                &mut media_hover,
+                &mut preview_popup,
+                &mut preview_texture_cache,
+                &mut tray_menu_popup,
+                &mut pending_tray_menu_anchor,
+                &mut backdrop,
+                &mut collector,
+                &mut client,
+                gpu.is_some(),
+                &config,
+                &dbus,
+                &bars,
+            )?;
             if let Some(preview) = preview_popup.as_mut() {
                 let cards = collect_preview_cards(
                     tema_ipc.state(),
@@ -7291,6 +7677,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                         );
                     }
+                    if switcher_popup
+                        .as_ref()
+                        .is_some_and(|s| s.output_id == Some(wl_output_id))
+                    {
+                        close_window_switcher(&mut switcher_popup, &mut client);
+                    }
                     if tray_menu_popup
                         .as_ref()
                         .is_some_and(|m| m.output_id == wl_output_id)
@@ -7543,6 +7935,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 preview.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { switcher.logical_size.0 } else { width };
+                        let h = if height == 0 { switcher.logical_size.1 } else { height };
+                        switcher.configured = Some((w, h));
+                        switcher.dirty = true;
+                        present_window_switcher(
+                            &mut client,
+                            gpu.as_mut(),
+                            switcher,
+                            &config,
+                            &mut launcher_icons,
+                            Some(serial),
+                            w,
+                            h,
+                        )?;
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -7810,6 +8220,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         );
                         continue;
                     }
+                    if switcher_popup
+                        .as_ref()
+                        .is_some_and(|s| s.ids.surface_id == surface_id)
+                    {
+                        close_window_switcher(&mut switcher_popup, &mut client);
+                        continue;
+                    }
                     if notif_surface
                         .as_ref()
                         .is_some_and(|n| n.ids.surface_id == surface_id)
@@ -7980,6 +8397,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 preview.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        switcher.scale_120 = scale_120;
+                        switcher.dirty = true;
+                        if let Some((w, h)) = switcher.configured {
+                            present_window_switcher(
+                                &mut client,
+                                gpu.as_mut(),
+                                switcher,
+                                &config,
+                                &mut launcher_icons,
+                                None,
+                                w,
+                                h,
+                            )?;
+                        }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -8126,6 +8561,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_cc = false;
                     let mut released_menu = false;
                     let mut released_preview = false;
+                    let mut released_switcher = false;
                     let mut released_notif = false;
                     let mut released_polkit = false;
                     let mut released_launcher = false;
@@ -8185,6 +8621,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if preview.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_preview = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(switcher) = switcher_popup.as_mut() {
+                                if switcher.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_switcher = true;
                                 }
                             }
                         }
@@ -8333,6 +8777,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 client.destroy_buffer(buffer_id);
                                 handled = true;
                                 released_preview = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(switcher) = switcher_popup.as_mut() {
+                            if let Some(pos) = switcher
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                switcher.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_switcher = true;
                             }
                         }
                     }
@@ -8592,6 +9050,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             )?;
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if released_switcher {
+                        if let Some(switcher) = switcher_popup.as_mut() {
+                            if switcher.dirty {
+                                if let Some((w, h)) = switcher.configured {
+                                    present_window_switcher(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        switcher,
+                                        &config,
+                                        &mut launcher_icons,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
                                 }
                             }
                         }
@@ -9017,6 +9493,40 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         preview.last_cursor_shape = Some(shape);
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        switcher.pointer_enter_serial = Some(serial);
+                        switcher.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&switcher.ids, switcher.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if switcher.view.set_hovered(phys_x, phys_y) {
+                            switcher.dirty = true;
+                        }
+                        let hit = switcher.view.hit_test(phys_x, phys_y);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        switcher.last_cursor_shape = Some(shape);
+                        if switcher.dirty {
+                            if let Some((w, h)) = switcher.configured {
+                                present_window_switcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    switcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -9244,6 +9754,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             preview
                                 .close_at
                                 .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                        }
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        switcher.pointer_enter_serial = None;
+                        switcher.last_cursor_shape = None;
+                        switcher.pointer_pos = None;
+                        if switcher.view.clear_hover() {
+                            switcher.dirty = true;
+                            if let Some((w, h)) = switcher.configured {
+                                present_window_switcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    switcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
                         }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
@@ -9580,6 +10112,43 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if preview.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 preview.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        switcher.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&switcher.ids, switcher.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if switcher.view.set_hovered(phys_x, phys_y) {
+                            switcher.dirty = true;
+                        }
+                        let hit = switcher.view.hit_test(phys_x, phys_y);
+                        if let Some(serial) = switcher.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if switcher.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                switcher.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if switcher.dirty {
+                            if let Some((w, h)) = switcher.configured {
+                                present_window_switcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    switcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
                             }
                         }
                     } else if let Some(notif) = notif_surface
@@ -10697,6 +11266,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
+                        } else if let Some(switcher) = switcher_popup
+                            .as_ref()
+                            .filter(|s| s.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = switcher.pointer_pos {
+                                    let scale = effective_scale(&switcher.ids, switcher.scale_120);
+                                    if let Some(WindowSwitcherAction::FocusWindow(id)) = switcher
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        if let Err(e) = tema_ipc.focus_window(id) {
+                                            log::warn!("focus_window({id}) failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
                         } else if let Some(notif) = notif_surface
                             .as_ref()
                             .filter(|n| n.ids.surface_id == surface_id)
@@ -11607,6 +12193,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 cleanup_capture_job(job, &mut client);
                             }
                         }
+                        if let Some(switcher) = switcher_popup.as_mut() {
+                            if switcher.textures.remove(&identifier).is_some() {
+                                switcher.dirty = true;
+                            }
+                            while let Some(pos) = switcher
+                                .capture_jobs
+                                .iter()
+                                .position(|job| job.toplevel_id == identifier)
+                            {
+                                let job = switcher.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                            }
+                        }
                     }
                 }
                 ShellEvent::CaptureConstraints { session_id, constraints } => {
@@ -11627,6 +12226,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                         ) {
                             let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                        }
+                    } else if let Some(pos) = switcher_popup.as_ref().and_then(|s| {
+                        s.capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                    }) {
+                        let switcher = switcher_popup.as_mut().expect("checked");
+                        if switcher.capture_jobs[pos].frame_id.is_some() {
+                            switcher.capture_jobs[pos].pending_constraints = Some(constraints);
+                            continue;
+                        }
+                        if !apply_preview_capture_constraints(
+                            &mut switcher.capture_jobs[pos],
+                            &constraints,
+                            gpu.as_ref(),
+                            &mut client,
+                        ) {
+                            let job = switcher.capture_jobs.remove(pos);
                             cleanup_capture_job(job, &mut client);
                         }
                     } else if active_screenshot_capture
@@ -11783,6 +12401,46 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 preview.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(pos) = switcher_popup.as_ref().and_then(|s| {
+                        s.capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                    }) {
+                        let switcher = switcher_popup.as_mut().expect("checked");
+                        let job = switcher.capture_jobs.remove(pos);
+                        let toplevel_id = job.toplevel_id.clone();
+                        let active_slot = job.active_slot;
+                        if let Some(buf) = job.dmabuf_slots[active_slot].as_ref() {
+                            if let Some(gpu_state) = gpu.as_ref() {
+                                match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
+                                    Ok(tex) => {
+                                        switcher.textures.insert(toplevel_id.clone(), tex);
+                                        switcher.dirty = true;
+                                    }
+                                    Err(err) => {
+                                        log::debug!(
+                                            "switcher import_dmabuf_texture({toplevel_id}) failed: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(buf) = job.shm_buf.as_ref() {
+                            if let Some(gpu_state) = gpu.as_mut() {
+                                let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
+                                match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
+                                    Ok(tex) => {
+                                        switcher.textures.insert(toplevel_id.clone(), tex);
+                                        switcher.dirty = true;
+                                    }
+                                    Err(err) => {
+                                        log::debug!(
+                                            "switcher upload_rgba_texture({toplevel_id}) failed: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        cleanup_capture_job(job, &mut client);
                     } else if active_screenshot_capture
                         .as_ref()
                         .is_some_and(|cap| cap.frame_id == Some(frame_id))
@@ -11943,6 +12601,44 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             continue;
                         }
                     }
+                    if let Some(switcher) = switcher_popup.as_mut() {
+                        if let Some(pos) = switcher
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                        {
+                            log::debug!(
+                                "switcher capture frame failed: frame={frame_id} reason={reason}"
+                            );
+                            if reason == ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS
+                                && switcher.capture_jobs[pos]
+                                    .dmabuf_slots
+                                    .iter()
+                                    .any(Option::is_some)
+                            {
+                                client.destroy_capture_frame(frame_id);
+                                let job = &mut switcher.capture_jobs[pos];
+                                job.frame_id = None;
+                                cleanup_dmabuf_slots(&mut job.dmabuf_slots, &mut client);
+                                job.next_capture_at = None;
+                                if let Some(constraints) = job.pending_constraints.take() {
+                                    if !apply_preview_capture_constraints(
+                                        job,
+                                        &constraints,
+                                        gpu.as_ref(),
+                                        &mut client,
+                                    ) {
+                                        let job = switcher.capture_jobs.remove(pos);
+                                        cleanup_capture_job(job, &mut client);
+                                    }
+                                }
+                            } else {
+                                let job = switcher.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                            }
+                            continue;
+                        }
+                    }
                     if active_screenshot_capture
                         .as_ref()
                         .is_some_and(|cap| cap.frame_id == Some(frame_id))
@@ -11965,6 +12661,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         {
                             log::debug!("capture session stopped: session={session_id}");
                             let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                            continue;
+                        }
+                    }
+                    if let Some(switcher) = switcher_popup.as_mut() {
+                        if let Some(pos) = switcher
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                        {
+                            log::debug!("switcher capture session stopped: session={session_id}");
+                            let job = switcher.capture_jobs.remove(pos);
                             cleanup_capture_job(job, &mut client);
                             continue;
                         }
@@ -12282,6 +12990,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut control_center,
                 &mut preview_popup,
                 &mut preview_texture_cache,
+                &mut switcher_popup,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut launcher_popup,
@@ -12812,6 +13521,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
+        if let Some(switcher) = switcher_popup.as_mut() {
+            if switcher.dirty {
+                if let Some((w, h)) = switcher.configured {
+                    present_window_switcher(
+                        &mut client,
+                        gpu.as_mut(),
+                        switcher,
+                        &config,
+                        &mut launcher_icons,
+                        None,
+                        w,
+                        h,
+                    )?;
+                }
+            }
+        }
         if bars_dirty {
             for bar in &mut bars {
                 if let Some((w, h)) = bar.configured {
@@ -12852,6 +13577,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut client,
     );
     close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
+    close_window_switcher(&mut switcher_popup, &mut client);
     close_control_center(
         &mut control_center,
         &mut backdrop,
@@ -12902,6 +13628,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(preview_popup);
+    drop(switcher_popup);
     drop(control_center);
     drop(monitor_popup);
     drop(media_popup);
@@ -13810,5 +14537,64 @@ mod tests {
             assert!(!state.split_actions_focused);
             assert_eq!(state.action_selected, 0);
         }
+    }
+
+    #[test]
+    fn build_switcher_cards_preserves_order_skips_missing_and_tracks_selected() {
+        use tema_ipc::{Window, WindowSwitcherState};
+
+        let make_win = |id: u64, app_id: &str, ws: Option<u32>, xwayland: bool| Window {
+            id,
+            title: format!("Title {id}"),
+            app_id: app_id.to_string(),
+            workspace: ws.map(|i| format!("ws-{i}")),
+            output: Some("DP-1".to_string()),
+            floating: false,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: ws,
+            foreign_toplevel_id: Some(format!("tl-{id}")),
+            rect: None,
+            xwayland,
+        };
+
+        let state = TemaState {
+            windows: vec![
+                make_win(10, "foot", Some(1), false),
+                make_win(20, "chromium", Some(2), true),
+                make_win(30, "firefox", Some(3), false),
+            ],
+            window_switcher: WindowSwitcherState {
+                active: true,
+                selected_id: Some(20),
+                window_ids: vec![30, 999, 20, 10],
+                output: Some("DP-1".to_string()),
+            },
+            ..Default::default()
+        };
+
+        let (cards, selected_idx) = build_switcher_cards(&state, &[]);
+        assert_eq!(selected_idx, 1);
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0].window_id, 30);
+        assert!(!cards[0].selected);
+        assert_eq!(cards[1].window_id, 20);
+        assert!(cards[1].selected);
+        assert!(cards[1].xwayland);
+        assert_eq!(cards[1].workspace_index, Some(2));
+        assert_eq!(cards[1].icon_key.as_deref(), Some("chromium"));
+        assert_eq!(cards[2].window_id, 10);
+        assert!(!cards[2].selected);
+
+        let mut missing_selected = state;
+        missing_selected.window_switcher.selected_id = Some(999);
+        let (cards, fallback_idx) = build_switcher_cards(&missing_selected, &[]);
+        assert_eq!(fallback_idx, 0);
+        assert!(cards.iter().all(|c| !c.selected));
     }
 }
