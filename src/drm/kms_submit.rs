@@ -1,15 +1,23 @@
-use std::os::fd::{OwnedFd, RawFd};
+use std::{
+    os::fd::{AsRawFd, OwnedFd, RawFd},
+    time::{Duration, Instant},
+};
 
 use crate::{
-    kms::{AtomicCommitFlags, AtomicReq, ConnectorId, CrtcId, FbId, PlaneId, PropId},
+    kms::{AtomicCommitFlags, AtomicReq, ConnectorId, CrtcId, FbId, ModeRect, PlaneId, PropId},
     region::DamageRegion,
     state::OutputId,
     sync::BufferReleaseToken,
+    ENABLE_DAMAGE,
 };
 
 use super::{
-    CursorPlaneCandidate, DirectScanoutCandidate, Drm, Plane, RecordedEffectState, SceneItemState,
-    SubmissionPresentationFeedback, SubmittedFrameRegistration, SurfaceKey,
+    cursor_in_fence_value, cursor_plane_commit_dimensions, dropped_in_fence_wait,
+    einval_counts_as_content_type_rejection, pending_modeset_scope, rejected_explicit_kms_sync,
+    render_commit_attempts, retired_mode_blob, stale_non_primary_planes, CursorPlaneCandidate,
+    DirectScanoutCandidate, Drm, ExternalScanoutFb, OptionalColorEinval, PendingModesetScope,
+    Plane, ProgrammedHdr, PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
+    SubmissionPresentationFeedback, SubmittedFrame, SubmittedFrameRegistration, SurfaceKey,
 };
 
 /// CRTC and SRC rectangles for a primary plane. SRC is 16.16 fixed point.
@@ -377,6 +385,961 @@ pub(super) fn append_cursor_hotspot_properties(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PlaneCommit {
+    /// Full plane state update (used for primary plane attach, cursor plane attach,
+    /// and cursor plane hide/clear with `crtc: None, fb: None` + zeroed geometry,
+    /// `in_fence_fd: Some(-1)`, `damage_clips: Some(0)`, `hotspot: Some((0, 0))`).
+    Attach {
+        props: PrimaryPlaneProps,
+        crtc: Option<CrtcId>,
+        fb: Option<FbId>,
+        geometry: Option<PrimaryPlaneGeometry>,
+        in_fence_fd: Option<i64>,
+        damage_clips: Option<u64>,
+        /// `Some((hx, hy))` writes `HOTSPOT_X = hx, HOTSPOT_Y = hy` when the plane
+        /// exposes those properties; `None` omits hotspot properties (primary planes).
+        hotspot: Option<(i32, i32)>,
+    },
+    /// Minimal plane detach (`FB_ID = 0, CRTC_ID = 0`), used for `stale_non_primary_planes`.
+    Detach { handle: PlaneId, fb_id: PropId, crtc_id: PropId },
+}
+
+pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
+    match *commit {
+        PlaneCommit::Attach {
+            props,
+            crtc,
+            fb,
+            geometry,
+            in_fence_fd,
+            damage_clips,
+            hotspot,
+        } => {
+            req.set(props.handle, props.fb_id, fb);
+            req.set(props.handle, props.crtc_id, crtc);
+            if let Some(geometry) = geometry {
+                append_primary_plane_geometry(req, props, geometry);
+            }
+            if let (Some(prop), Some(fd)) = (props.in_fence_fd, in_fence_fd) {
+                req.set(props.handle, prop, fd);
+            }
+            if let (Some(prop), Some(clips)) = (props.fb_damage_clips, damage_clips) {
+                req.set(props.handle, prop, clips);
+            }
+            if let Some((hx, hy)) = hotspot {
+                if let Some(prop) = props.hotspot_x {
+                    req.set(props.handle, prop, i64::from(hx));
+                }
+                if let Some(prop) = props.hotspot_y {
+                    req.set(props.handle, prop, i64::from(hy));
+                }
+            }
+        }
+        PlaneCommit::Detach { handle, fb_id, crtc_id } => {
+            detach_plane(req, handle, fb_id, crtc_id);
+        }
+    }
+}
+
+impl Drm {
+    fn append_cursor_plane_changes(
+        &self,
+        drm_crtc_id: u32,
+        changes: &mut AtomicReq,
+        cursor: Option<&CursorPlaneCandidate>,
+    ) {
+        let Some(output) = self.output(drm_crtc_id) else {
+            return;
+        };
+        let Some(plane) = output.in_use.cursor_plane() else {
+            return;
+        };
+        let crtc = output.in_use.crtc.handle;
+        let (cursor_plane_width, cursor_plane_height, cursor_src_width, cursor_src_height) =
+            cursor_plane_commit_dimensions(self.cursor_plane_size_for_crtc(drm_crtc_id));
+        let (fb, crtc_value, geometry) = match cursor {
+            Some(cursor) => (
+                Some(
+                    output
+                        .cursor_slot(cursor.slot)
+                        .expect("cursor plane slot missing during atomic commit")
+                        .buffer
+                        .framebuffer
+                        .id(),
+                ),
+                Some(crtc),
+                PrimaryPlaneGeometry {
+                    crtc_x: cursor.x as u64,
+                    crtc_y: cursor.y as u64,
+                    crtc_width: cursor_plane_width,
+                    crtc_height: cursor_plane_height,
+                    src_x: 0,
+                    src_y: 0,
+                    src_width: cursor_src_width,
+                    src_height: cursor_src_height,
+                },
+            ),
+            None => (
+                None,
+                None,
+                PrimaryPlaneGeometry {
+                    crtc_x: 0,
+                    crtc_y: 0,
+                    crtc_width: 0,
+                    crtc_height: 0,
+                    src_x: 0,
+                    src_y: 0,
+                    src_width: 0,
+                    src_height: 0,
+                },
+            ),
+        };
+        let in_fence_fd = Some(
+            cursor
+                .map(|cursor| cursor_in_fence_value(&cursor.completion))
+                .unwrap_or(-1),
+        );
+        let hotspot = Some(cursor.map(|c| (c.hotspot_x, c.hotspot_y)).unwrap_or((0, 0)));
+        stage_plane_commit(
+            changes,
+            &PlaneCommit::Attach {
+                props: plane.commit_props(),
+                crtc: crtc_value,
+                fb,
+                geometry: Some(geometry),
+                in_fence_fd,
+                damage_clips: Some(0),
+                hotspot,
+            },
+        );
+    }
+
+    fn async_flip_gate(
+        &self,
+        drm_crtc_id: u32,
+        geometry: PrimaryPlaneGeometry,
+        cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
+    ) -> Option<AsyncFlipGate> {
+        let output = self.output(drm_crtc_id)?;
+        Some(AsyncFlipGate {
+            supports_async_flip: self.supports_async_flip,
+            pending_modeset: output.pending_modeset.is_some(),
+            committed_geometry: output.committed_primary_geometry,
+            geometry,
+            committed_cursor: output.committed_cursor,
+            cursor: recorded_cursor(cursor),
+            cursor_newly_uploaded: cursor
+                .is_some_and(|cursor| !cursor.completion.used_blocking_fallback),
+            gamma_dirty: output.color_state.gamma_dirty,
+            degamma_dirty: output.color_state.degamma_dirty,
+            ctm_dirty: output.color_state.ctm_dirty,
+            hdr_dirty: output.hdr_update().is_some(),
+            content_type_dirty: output.content_type_update(now).is_some(),
+            committed_vrr_enabled: output.committed_vrr_enabled,
+            vrr_enabled: output.in_use.crtc.vrr_enabled,
+        })
+    }
+
+    pub(super) fn async_flip_block(
+        &self,
+        drm_crtc_id: u32,
+        geometry: PrimaryPlaneGeometry,
+        cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
+    ) -> Option<AsyncFlipBlock> {
+        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, now) else {
+            return Some(AsyncFlipBlock::Capability);
+        };
+        async_flip_block_reason(&gate)
+    }
+
+    fn async_flip_allowed(
+        &self,
+        drm_crtc_id: u32,
+        geometry: PrimaryPlaneGeometry,
+        cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
+    ) -> bool {
+        self.async_flip_block(drm_crtc_id, geometry, cursor, now)
+            .is_none()
+    }
+
+    pub(super) fn requested_render_geometry(&self, drm_crtc_id: u32) -> PrimaryPlaneGeometry {
+        let output = self
+            .output(drm_crtc_id)
+            .expect("missing DRM output pipeline for submit");
+        if let Some(pending) = output.pending_modeset {
+            return pending.geometry;
+        }
+        if let Some(geometry) = output.committed_primary_geometry {
+            return geometry;
+        }
+        let buffer = output.render_buffer();
+        primary_plane_geometry(buffer.width as u64, buffer.height as u64)
+    }
+
+    fn commit_async_primary_plane(
+        &mut self,
+        drm_crtc_id: u32,
+        plane: PrimaryPlaneProps,
+        fb: FbId,
+        fence: Option<&OwnedFd>,
+        damage_rects: Option<&Vec<ModeRect>>,
+        submission_id: u64,
+    ) -> std::io::Result<Option<u64>> {
+        let can_program_fence = plane.in_fence_fd.is_some()
+            && self
+                .output(drm_crtc_id)
+                .is_some_and(|output| output.allow_in_fence_fd);
+        if async_fence_plan(fence.is_some(), can_program_fence) == AsyncFencePlan::CpuWait {
+            if let Some(fence) = fence {
+                self.wait_fence_dup(fence, "fence before an async page flip without IN_FENCE_FD");
+            }
+        }
+        let programmed_fence = match async_fence_plan(fence.is_some(), can_program_fence) {
+            AsyncFencePlan::Program => fence.map(|fence| fence.as_raw_fd()),
+            AsyncFencePlan::None | AsyncFencePlan::CpuWait => None,
+        };
+        let (damage, mut damage_blob_guard) = match damage_rects {
+            None => (None, None),
+            Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => (Some(0), None),
+            Some(rects) => {
+                match self
+                    .fd
+                    .kms()
+                    .create_blob_slice(rects)
+                    .map(|id| u64::from(id.raw()))
+                {
+                    Ok(blob_id) => {
+                        let guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        (Some(blob_id), guard)
+                    }
+                    Err(error) => {
+                        log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
+                        (None, None)
+                    }
+                }
+            }
+        };
+        let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
+        self.fd
+            .kms()
+            .atomic_commit(&changes, async_page_flip_flags(), submission_id)?;
+        Ok(damage_blob_guard
+            .as_mut()
+            .and_then(PropertyBlobGuard::disarm))
+    }
+
+    fn note_async_flip_rejected(&mut self, drm_crtc_id: u32, error: &std::io::Error) {
+        let Some(output) = self.output_mut(drm_crtc_id) else {
+            return;
+        };
+        output.async_flip_rejections = output.async_flip_rejections.saturating_add(1);
+        let count = output.async_flip_rejections;
+        if log_async_flip_rejection(count) {
+            log::debug!(
+                "async page flip rejected on {} (attempt {count}): {error}",
+                output.output_name()
+            );
+        }
+    }
+
+    fn note_successful_commit(
+        &mut self,
+        drm_crtc_id: u32,
+        geometry: Option<PrimaryPlaneGeometry>,
+        cursor: Option<&CursorPlaneCandidate>,
+        kind: CommittedFramebufferKind,
+    ) {
+        let Some(output) = self.output_mut(drm_crtc_id) else {
+            return;
+        };
+        if geometry.is_some() {
+            output.committed_primary_geometry = geometry;
+        }
+        output.committed_cursor = Some(recorded_cursor(cursor));
+        output.committed_vrr_enabled = Some(output.in_use.crtc.vrr_enabled);
+        if output.committed_fb_kind != Some(kind) {
+            log::debug!("{}: primary plane now shows {}", output.output_name(), kind.label());
+            output.committed_fb_kind = Some(kind);
+        }
+    }
+
+    fn submit_render_buffer(
+        &mut self,
+        drm_crtc_id: u32,
+        render_completion: &crate::render::gles::RenderCompletion,
+        damage: &DamageRegion,
+        history_damage: &DamageRegion,
+        output_id: Option<OutputId>,
+        scene: Vec<SceneItemState>,
+        in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
+        presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
+        mut cursor_plane: Option<CursorPlaneCandidate>,
+        release_tokens: Vec<BufferReleaseToken>,
+        effects: Vec<RecordedEffectState>,
+        scene_build_duration: Duration,
+        render_started_at: Instant,
+        protected: bool,
+        async_flip: bool,
+    ) -> std::io::Result<SubmittedFrameRegistration> {
+        // One clock read for every content-type decision of this submission: the async
+        // gate, the attempt loop and the colour changes must agree on whether a write is due.
+        let now = Instant::now();
+        let (primary_plane, fb, crtc) = {
+            let output = self
+                .output(drm_crtc_id)
+                .expect("missing DRM output pipeline for submit");
+            let (primary_plane, _) = output.in_use.primary_plane();
+            let fb = output.render_buffer().drm_fb.id();
+            (primary_plane.commit_props(), fb, output.in_use.crtc.handle)
+        };
+        let rects: Vec<ModeRect> = damage
+            .rects()
+            .iter()
+            .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
+            .collect();
+        let (want_damage_clips, want_in_fence, pending_modeset, crtc_commit, detached_planes) = {
+            let output = self.output(drm_crtc_id).unwrap();
+            let pending_modeset = output.pending_modeset;
+            let crtc_commit = pending_modeset
+                .and_then(|pending| pending.crtc)
+                .map(|crtc_state| PendingCrtcCommit {
+                    crtc: output.in_use.crtc.handle,
+                    active_prop: output.in_use.crtc.active_prop,
+                    mode_id_prop: output.in_use.crtc.mode_id_prop,
+                    connector: output.in_use.connector.handler,
+                    connector_crtc_prop: output.in_use.connector.crtc_id_prop,
+                    mode_blob_id: crtc_state.mode_blob_id,
+                    link_status_good: output.in_use.connector.link_status_reset(),
+                });
+            let detached_planes = if pending_modeset.is_some() {
+                stale_non_primary_planes(&output.in_use, crtc_commit.is_some())
+            } else {
+                Vec::new()
+            };
+            (
+                ENABLE_DAMAGE
+                    && output.allow_fb_damage_clips
+                    && primary_plane.fb_damage_clips.is_some()
+                    && !rects.is_empty(),
+                output.allow_in_fence_fd
+                    && primary_plane.in_fence_fd.is_some()
+                    && render_completion.in_fence_fd.is_some(),
+                pending_modeset,
+                crtc_commit,
+                detached_planes,
+            )
+        };
+        if async_flip {
+            let geometry = self.requested_render_geometry(drm_crtc_id);
+            if self.async_flip_allowed(drm_crtc_id, geometry, cursor_plane.as_ref(), now) {
+                let use_damage_rects = ENABLE_DAMAGE
+                    && self
+                        .output(drm_crtc_id)
+                        .is_some_and(|output| output.allow_fb_damage_clips)
+                    && !rects.is_empty();
+                let empty_damage = Vec::new();
+                let damage_rects = primary_plane
+                    .fb_damage_clips
+                    .is_some()
+                    .then_some(if use_damage_rects { &rects } else { &empty_damage });
+                let submission_id = self
+                    .output_mut(drm_crtc_id)
+                    .unwrap()
+                    .allocate_submission_id();
+                let commit_started_at = Instant::now();
+                match self.commit_async_primary_plane(
+                    drm_crtc_id,
+                    primary_plane,
+                    fb,
+                    render_completion.in_fence_fd.as_ref(),
+                    damage_rects,
+                    submission_id,
+                ) {
+                    Ok(damage_blob) => {
+                        self.note_successful_commit(
+                            drm_crtc_id,
+                            Some(geometry),
+                            cursor_plane.as_ref(),
+                            CommittedFramebufferKind::RenderBuffer,
+                        );
+                        let submitted_at = Instant::now();
+                        let render_submit_duration =
+                            commit_started_at.saturating_duration_since(render_started_at);
+                        let commit_duration =
+                            submitted_at.saturating_duration_since(commit_started_at);
+                        let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
+                        let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                            submission_id,
+                            output_id,
+                            scene,
+                            in_frame_surfaces,
+                            surface_revisions,
+                            presentation_feedbacks.clone(),
+                            false,
+                            effects,
+                            scene_build_duration,
+                            render_submit_duration,
+                            commit_duration,
+                            submitted_at,
+                            protected,
+                            true,
+                        );
+                        let in_frame_surfaces = submission.in_frame_surfaces.clone();
+                        self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
+                            SubmittedFrame::Composited {
+                                buffer_index,
+                                damage: history_damage.clone(),
+                                submission,
+                                damage_blob,
+                                cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                                release_tokens,
+                            },
+                        );
+                        return Ok(SubmittedFrameRegistration {
+                            in_frame_surfaces,
+                            submission_id,
+                            output_id,
+                            zero_copy: false,
+                            presentation_feedbacks,
+                            async_flip: true,
+                            is_modeset: false,
+                            hdr_rejected: false,
+                        });
+                    }
+                    Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
+                }
+            }
+        }
+        let writes_content_type = self
+            .output(drm_crtc_id)
+            .is_some_and(|output| output.content_type_update(now).is_some());
+        let pending_hdr_update = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.hdr_update());
+        let writes_hdr = pending_hdr_update.is_some();
+        let mut color_einval = OptionalColorEinval::default();
+        let mut last_error = None;
+
+        let render_fence_present = render_completion.in_fence_fd.is_some();
+        let cursor_fence_present = cursor_plane.as_ref().is_some_and(|cursor| {
+            !cursor.completion.used_blocking_fallback && cursor.completion.in_fence_fd.is_some()
+        });
+        let mut waited_dropped_fence = false;
+        for attempt in render_commit_attempts(
+            want_damage_clips,
+            want_in_fence,
+            writes_content_type,
+            writes_hdr,
+        ) {
+            let (wait_render, wait_cursor) =
+                dropped_in_fence_wait(attempt.in_fence, render_fence_present, cursor_fence_present);
+            if wait_render && !waited_dropped_fence {
+                waited_dropped_fence = true;
+                if let Some(fence) = render_completion.in_fence_fd.as_ref() {
+                    self.wait_fence_dup(
+                        fence,
+                        "render fence before a KMS commit without IN_FENCE_FD",
+                    );
+                }
+                if wait_cursor {
+                    if let Some(fence) = cursor_plane
+                        .as_ref()
+                        .and_then(|cursor| cursor.completion.in_fence_fd.as_ref())
+                    {
+                        self.wait_fence_dup(
+                            fence,
+                            "cursor render fence before a KMS commit without IN_FENCE_FD",
+                        );
+                    }
+                }
+            }
+            let mut changes = AtomicReq::new();
+            let in_fence_fd = Some(if attempt.in_fence {
+                render_completion
+                    .in_fence_fd
+                    .as_ref()
+                    .map(|fd| fd.as_raw_fd() as i64)
+                    .unwrap_or(-1)
+            } else {
+                -1
+            });
+            let mut damage_blob_guard = None;
+            let damage_clips = if primary_plane.fb_damage_clips.is_some() && attempt.damage_clips {
+                if let Ok(blob_id) = self
+                    .fd
+                    .kms()
+                    .create_blob_slice(&rects)
+                    .map(|id| u64::from(id.raw()))
+                {
+                    damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                    Some(blob_id)
+                } else {
+                    log::warn!(
+                        "drm submit_render_buffer: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                    );
+                    Some(0)
+                }
+            } else {
+                Some(0)
+            };
+            stage_plane_commit(
+                &mut changes,
+                &PlaneCommit::Attach {
+                    props: primary_plane,
+                    crtc: Some(crtc),
+                    fb: Some(fb),
+                    geometry: pending_modeset.map(|pending| pending.geometry),
+                    in_fence_fd,
+                    damage_clips,
+                    hotspot: None,
+                },
+            );
+            if let Some(pending) = pending_modeset {
+                if let Some(setting) = self
+                    .output(drm_crtc_id)
+                    .and_then(|output| output.scanout_max_bpc)
+                {
+                    changes.set(setting.connector, setting.property, setting.bits);
+                }
+                if pending_modeset_scope(pending.crtc.is_some())
+                    == PendingModesetScope::PlaneCrtcConnector
+                {
+                    if let Some(commit) = crtc_commit {
+                        append_pending_crtc_properties(&mut changes, commit);
+                    }
+                }
+                for &(handle, fb_id, crtc_id) in &detached_planes {
+                    stage_plane_commit(
+                        &mut changes,
+                        &PlaneCommit::Detach { handle, fb_id, crtc_id },
+                    );
+                }
+            }
+            self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+
+            let color_blobs = match self.append_output_color_changes(
+                drm_crtc_id,
+                &mut changes,
+                attempt.hdr,
+                attempt.content_type,
+                now,
+            ) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
+                self.wait_cursor_render_from(cursor_plane.take());
+                return Err(error);
+            }
+
+            let commit_flags = render_buffer_commit_flags(
+                pending_modeset.is_some()
+                    || color_blobs.hdr_applied.is_some()
+                    || color_blobs.content_type_applied.is_some(),
+            );
+            let submission_id = self
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .allocate_submission_id();
+            let commit_started_at = Instant::now();
+            let commit_result = self
+                .fd
+                .kms()
+                .atomic_commit(&changes, commit_flags, submission_id);
+            match commit_result {
+                Ok(()) => {
+                    let damage_blob = damage_blob_guard
+                        .as_mut()
+                        .and_then(PropertyBlobGuard::disarm);
+                    let submitted_at = Instant::now();
+                    let render_submit_duration =
+                        commit_started_at.saturating_duration_since(render_started_at);
+                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
+                    let content_type_landed = color_einval.content_type_rejected(attempt);
+                    let hdr_landed = color_einval.hdr_rejected(attempt);
+                    self.finish_output_color_commit(drm_crtc_id, color_blobs);
+                    if einval_counts_as_content_type_rejection(content_type_landed, commit_flags) {
+                        self.note_content_type_rejected(drm_crtc_id);
+                    }
+                    let mut hdr_rejected = false;
+                    if hdr_landed {
+                        match pending_hdr_update {
+                            Some(ProgrammedHdr::On(_)) => {
+                                self.note_hdr_rejected(
+                                    drm_crtc_id,
+                                    "atomic commit rejected HDR properties with EINVAL",
+                                );
+                                hdr_rejected = true;
+                            }
+                            Some(ProgrammedHdr::Off) => {
+                                let blob_to_destroy =
+                                    self.output_mut(drm_crtc_id).and_then(|output| {
+                                        output.programmed_hdr = Some(ProgrammedHdr::Off);
+                                        output.hdr_kms_rejected = true;
+                                        output.held_hdr_blob.take().map(|b| b.id)
+                                    });
+                                if let Some(blob_id) = blob_to_destroy {
+                                    self.fd.destroy_blob_u64(blob_id);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if want_damage_clips && !attempt.damage_clips {
+                        log::warn!(
+                            "drm submit_render_buffer: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
+                            self.driver.name
+                        );
+                        self.output_mut(drm_crtc_id).unwrap().allow_fb_damage_clips = false;
+                    }
+                    if rejected_explicit_kms_sync(want_in_fence, attempt.in_fence) {
+                        log::warn!(
+                            "drm submit_render_buffer: driver rejected IN_FENCE_FD on {}, disabling explicit KMS in-fences",
+                            self.driver.name
+                        );
+                        let output = self.output_mut(drm_crtc_id).unwrap();
+                        output.allow_in_fence_fd = false;
+                        output.render_sync_mode = RenderSyncMode::BlockingFinishFallback;
+                    }
+                    if let Some(pending) = pending_modeset {
+                        let retired = pending.crtc.and_then(|crtc_state| {
+                            let output = self.output_mut(drm_crtc_id).unwrap();
+                            let previous = output
+                                .in_use
+                                .crtc
+                                .owned_mode_blob_id
+                                .replace(crtc_state.mode_blob_id);
+                            output.in_use.crtc.active = true;
+                            if let Some(ls) = output.in_use.connector.link_status.as_mut() {
+                                ls.is_bad = false;
+                            }
+                            retired_mode_blob(previous, crtc_state.mode_blob_id)
+                        });
+                        let prior_retiring = {
+                            let output = self.output_mut(drm_crtc_id).unwrap();
+                            output.pending_modeset = None;
+                            output.scanout_backoff.clear();
+                            output.committed_drm_mode = output.drm_mode;
+                            output.committed_configured_mode = output.configured_mode.clone();
+                            output.committed_scanout_max_bpc = output.scanout_max_bpc;
+                            if let Some(retired) = output.retired_mode.take() {
+                                output.retiring_mode_buffers.replace(retired.buffers)
+                            } else {
+                                None
+                            }
+                        };
+                        if prior_retiring.is_some() {
+                            self.renderer.make_current();
+                        }
+                        drop(prior_retiring);
+                        self.scanout_feedback_dirty = true;
+                        if let Some(blob) = retired {
+                            self.fd.destroy_blob_u64(blob);
+                        }
+                    }
+                    self.note_successful_commit(
+                        drm_crtc_id,
+                        pending_modeset.map(|pending| pending.geometry),
+                        cursor_plane.as_ref(),
+                        CommittedFramebufferKind::RenderBuffer,
+                    );
+                    let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
+                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                        submission_id,
+                        output_id,
+                        scene,
+                        in_frame_surfaces,
+                        surface_revisions,
+                        presentation_feedbacks.clone(),
+                        false,
+                        effects,
+                        scene_build_duration,
+                        render_submit_duration,
+                        commit_duration,
+                        submitted_at,
+                        protected,
+                        false,
+                    );
+                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
+                    self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
+                        SubmittedFrame::Composited {
+                            buffer_index,
+                            damage: history_damage.clone(),
+                            submission,
+                            damage_blob,
+                            cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                            release_tokens,
+                        },
+                    );
+                    return Ok(SubmittedFrameRegistration {
+                        in_frame_surfaces,
+                        submission_id,
+                        output_id,
+                        zero_copy: false,
+                        presentation_feedbacks,
+                        async_flip: false,
+                        is_modeset: commit_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
+                        hdr_rejected,
+                    });
+                }
+                Err(error) => {
+                    let content_type_written = color_blobs.content_type_applied.is_some();
+                    let hdr_written = color_blobs.hdr_applied.is_some();
+                    drop(color_blobs);
+                    drop(damage_blob_guard);
+                    let einval = error.raw_os_error() == Some(libc::EINVAL);
+                    if einval {
+                        color_einval.record(attempt, content_type_written, hdr_written);
+                    }
+                    let retryable = einval
+                        && (content_type_written
+                            || hdr_written
+                            || (want_damage_clips && attempt.damage_clips)
+                            || (want_in_fence && attempt.in_fence));
+                    if retryable {
+                        log::warn!(
+                            "drm submit_render_buffer: atomic commit rejected optional props (damage_clips={}, in_fence={}, content_type={}, hdr={}) on {}: {:?}",
+                            attempt.damage_clips,
+                            attempt.in_fence,
+                            content_type_written,
+                            hdr_written,
+                            self.driver.name,
+                            error
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(error);
+                }
+            }
+        }
+
+        let Some(error) = last_error else {
+            self.wait_cursor_render_from(cursor_plane.take());
+            return Err(std::io::Error::other("no atomic commit attempt executed"));
+        };
+        self.wait_cursor_render_from(cursor_plane.take());
+        Err(error)
+    }
+
+    fn submit_direct_scanout(
+        &mut self,
+        drm_crtc_id: u32,
+        candidate: DirectScanoutCandidate,
+        output_id: Option<OutputId>,
+        scene: Vec<SceneItemState>,
+        in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
+        presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
+        cursor_plane: &mut Option<CursorPlaneCandidate>,
+        cursor_release_tokens: Vec<BufferReleaseToken>,
+        scene_build_duration: Duration,
+        _render_started_at: Instant,
+        async_flip: bool,
+    ) -> Result<SubmittedFrameRegistration, DirectScanoutSubmitError> {
+        // One clock read for this scanout submission, shared by its async gate and colour changes.
+        let now = Instant::now();
+        let (primary_plane, crtc) = {
+            let output = self
+                .output(drm_crtc_id)
+                .expect("missing DRM output pipeline for scanout");
+            let (primary_plane, _) = output.in_use.primary_plane();
+            (primary_plane.commit_props(), output.in_use.crtc.handle)
+        };
+        let primary_allows_in_fence_fd = primary_plane.in_fence_fd.is_some()
+            && self
+                .output(drm_crtc_id)
+                .is_some_and(|output| output.allow_in_fence_fd);
+        let scanout_geometry =
+            primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
+        let acquire_fence =
+            resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
+                .map_err(DirectScanoutSubmitError::ExportFence)?;
+        let mut cursor_plane = cursor_plane.take();
+        if async_flip
+            && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref(), now)
+        {
+            let empty_damage = Vec::new();
+            let damage_rects = primary_plane
+                .fb_damage_clips
+                .is_some()
+                .then_some(&empty_damage);
+            let submission_id = self
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .allocate_submission_id();
+            let commit_started_at = Instant::now();
+            match self.commit_async_primary_plane(
+                drm_crtc_id,
+                primary_plane,
+                candidate.framebuffer.id(),
+                acquire_fence.as_fd(),
+                damage_rects,
+                submission_id,
+            ) {
+                Ok(_) => {
+                    self.note_successful_commit(
+                        drm_crtc_id,
+                        Some(scanout_geometry),
+                        cursor_plane.as_ref(),
+                        CommittedFramebufferKind::DirectScanout,
+                    );
+                    let submitted_at = Instant::now();
+                    let render_submit_duration = Duration::ZERO;
+                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
+                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                        submission_id,
+                        output_id,
+                        scene,
+                        in_frame_surfaces,
+                        surface_revisions,
+                        presentation_feedbacks.clone(),
+                        true,
+                        Vec::new(),
+                        scene_build_duration,
+                        render_submit_duration,
+                        commit_duration,
+                        submitted_at,
+                        false,
+                        true,
+                    );
+                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
+                    self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
+                        SubmittedFrame::DirectScanout {
+                            submission,
+                            scanout: ExternalScanoutFb {
+                                framebuffer: candidate.framebuffer,
+                                release_token: candidate.release_token,
+                            },
+                            cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                            cursor_release_tokens,
+                        },
+                    );
+                    return Ok(SubmittedFrameRegistration {
+                        in_frame_surfaces,
+                        submission_id,
+                        output_id,
+                        zero_copy: true,
+                        presentation_feedbacks,
+                        async_flip: true,
+                        is_modeset: false,
+                        hdr_rejected: false,
+                    });
+                }
+                Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
+            }
+        }
+
+        let mut changes = AtomicReq::new();
+        let in_fence_fd = acquire_fence
+            .as_fd()
+            .map(|fd| fd.as_raw_fd() as i64)
+            .or_else(|| primary_allows_in_fence_fd.then_some(-1));
+        stage_plane_commit(
+            &mut changes,
+            &PlaneCommit::Attach {
+                props: primary_plane,
+                crtc: Some(crtc),
+                fb: Some(candidate.framebuffer.id()),
+                geometry: Some(scanout_geometry),
+                in_fence_fd,
+                damage_clips: Some(0),
+                hotspot: None,
+            },
+        );
+        self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+
+        let color_blobs =
+            match self.append_output_color_changes(drm_crtc_id, &mut changes, true, true, now) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(DirectScanoutSubmitError::Commit(error));
+                }
+            };
+        if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
+            self.wait_cursor_render_from(cursor_plane.take());
+            return Err(DirectScanoutSubmitError::Commit(error));
+        }
+        let mut scanout_flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
+        if color_blobs.hdr_applied.is_some() || color_blobs.content_type_applied.is_some() {
+            scanout_flags |= AtomicCommitFlags::ALLOW_MODESET;
+        }
+        let submission_id = self
+            .output_mut(drm_crtc_id)
+            .unwrap()
+            .allocate_submission_id();
+        let commit_started_at = Instant::now();
+        let commit_result = self
+            .fd
+            .kms()
+            .atomic_commit(&changes, scanout_flags, submission_id);
+        drop(acquire_fence);
+        if let Err(error) = commit_result {
+            drop(color_blobs);
+            self.wait_cursor_render_from(cursor_plane.take());
+            return Err(DirectScanoutSubmitError::Commit(error));
+        }
+        self.finish_output_color_commit(drm_crtc_id, color_blobs);
+        self.note_successful_commit(
+            drm_crtc_id,
+            Some(scanout_geometry),
+            cursor_plane.as_ref(),
+            CommittedFramebufferKind::DirectScanout,
+        );
+        let submitted_at = Instant::now();
+        let render_submit_duration = Duration::ZERO;
+        let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
+        let submission = self.output(drm_crtc_id).unwrap().build_submission(
+            submission_id,
+            output_id,
+            scene,
+            in_frame_surfaces,
+            surface_revisions,
+            presentation_feedbacks.clone(),
+            true,
+            Vec::new(),
+            scene_build_duration,
+            render_submit_duration,
+            commit_duration,
+            submitted_at,
+            false,
+            false,
+        );
+        let in_frame_surfaces = submission.in_frame_surfaces.clone();
+        self.output_mut(drm_crtc_id)
+            .unwrap()
+            .mark_frame_submitted(SubmittedFrame::DirectScanout {
+                submission,
+                scanout: ExternalScanoutFb {
+                    framebuffer: candidate.framebuffer,
+                    release_token: candidate.release_token,
+                },
+                cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                cursor_release_tokens,
+            });
+        Ok(SubmittedFrameRegistration {
+            in_frame_surfaces,
+            submission_id,
+            output_id,
+            zero_copy: true,
+            presentation_feedbacks,
+            async_flip: false,
+            is_modeset: scanout_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
+            hdr_rejected: false,
+        })
+    }
+}
+
 pub(super) fn submit_render_buffer(
     drm: &mut Drm,
     drm_crtc_id: u32,
@@ -445,4 +1408,181 @@ pub(super) fn submit_direct_scanout(
         render_started_at,
         async_flip,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_prop(id: u32) -> PropId {
+        PropId::new(id).unwrap()
+    }
+
+    fn test_plane_props(
+        handle: u32,
+        with_optional_props: bool,
+        with_hotspot: bool,
+    ) -> PrimaryPlaneProps {
+        PrimaryPlaneProps {
+            handle: PlaneId::new(handle).unwrap(),
+            fb_id: test_prop(10),
+            crtc_id: test_prop(11),
+            in_fence_fd: with_optional_props.then(|| test_prop(12)),
+            fb_damage_clips: with_optional_props.then(|| test_prop(13)),
+            hotspot_x: with_hotspot.then(|| test_prop(14)),
+            hotspot_y: with_hotspot.then(|| test_prop(15)),
+            geometry_props: [
+                test_prop(20),
+                test_prop(21),
+                test_prop(22),
+                test_prop(23),
+                test_prop(24),
+                test_prop(25),
+                test_prop(26),
+                test_prop(27),
+            ],
+        }
+    }
+
+    fn assert_reqs_equal(actual: &AtomicReq, expected: &AtomicReq) {
+        assert_eq!(actual.objects(), expected.objects());
+        assert_eq!(actual.count_props_per_object(), expected.count_props_per_object());
+        assert_eq!(actual.props(), expected.props());
+        assert_eq!(actual.values(), expected.values());
+    }
+
+    #[test]
+    fn stage_plane_commit_attach_and_detach_stage_expected_properties() {
+        let crtc = CrtcId::new(40).unwrap();
+        let fb = FbId::new(50).unwrap();
+        let geom = primary_plane_geometry(1920, 1080);
+
+        // 1. Primary plane attach with geometry, fence, damage clips, no hotspot.
+        let primary_props = test_plane_props(100, true, false);
+        let mut staged_primary = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_primary,
+            &PlaneCommit::Attach {
+                props: primary_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: Some(19),
+                damage_clips: Some(88),
+                hotspot: None,
+            },
+        );
+        let mut expected_primary = AtomicReq::new();
+        expected_primary.set(primary_props.handle, primary_props.fb_id, Some(fb));
+        expected_primary.set(primary_props.handle, primary_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_primary, primary_props, geom);
+        expected_primary.set(primary_props.handle, primary_props.in_fence_fd.unwrap(), 19i64);
+        expected_primary.set(primary_props.handle, primary_props.fb_damage_clips.unwrap(), 88u64);
+        assert_reqs_equal(&staged_primary, &expected_primary);
+
+        // 2. Primary plane attach without geometry, fence, damage clips, or hotspot;
+        //    also verifies optional property guards when values are Some vs None.
+        let bare_props = test_plane_props(101, false, false);
+        let mut staged_bare = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_bare,
+            &PlaneCommit::Attach {
+                props: bare_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: None,
+                in_fence_fd: Some(-1),
+                damage_clips: Some(0),
+                hotspot: Some((-3, 7)),
+            },
+        );
+        let mut expected_bare = AtomicReq::new();
+        expected_bare.set(bare_props.handle, bare_props.fb_id, Some(fb));
+        expected_bare.set(bare_props.handle, bare_props.crtc_id, Some(crtc));
+        assert_reqs_equal(&staged_bare, &expected_bare);
+
+        let mut staged_omitted = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_omitted,
+            &PlaneCommit::Attach {
+                props: primary_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: None,
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+            },
+        );
+        let mut expected_omitted = AtomicReq::new();
+        expected_omitted.set(primary_props.handle, primary_props.fb_id, Some(fb));
+        expected_omitted.set(primary_props.handle, primary_props.crtc_id, Some(crtc));
+        assert_reqs_equal(&staged_omitted, &expected_omitted);
+
+        // 3. Cursor plane attach with signed negative hotspot and hidden cursor zeroing.
+        let cursor_props = test_plane_props(200, true, true);
+        let mut staged_cursor = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_cursor,
+            &PlaneCommit::Attach {
+                props: cursor_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: Some(25),
+                damage_clips: Some(0),
+                hotspot: Some((-3, 7)),
+            },
+        );
+        let mut expected_cursor = AtomicReq::new();
+        expected_cursor.set(cursor_props.handle, cursor_props.fb_id, Some(fb));
+        expected_cursor.set(cursor_props.handle, cursor_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_cursor, cursor_props, geom);
+        expected_cursor.set(cursor_props.handle, cursor_props.in_fence_fd.unwrap(), 25i64);
+        expected_cursor.set(cursor_props.handle, cursor_props.fb_damage_clips.unwrap(), 0u64);
+        expected_cursor.set(cursor_props.handle, cursor_props.hotspot_x.unwrap(), -3i64);
+        expected_cursor.set(cursor_props.handle, cursor_props.hotspot_y.unwrap(), 7i64);
+        assert_reqs_equal(&staged_cursor, &expected_cursor);
+
+        let zero_geom = primary_plane_geometry(0, 0);
+        let mut staged_hidden = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_hidden,
+            &PlaneCommit::Attach {
+                props: cursor_props,
+                crtc: None,
+                fb: None,
+                geometry: Some(zero_geom),
+                in_fence_fd: Some(-1),
+                damage_clips: Some(0),
+                hotspot: Some((0, 0)),
+            },
+        );
+        let mut expected_hidden = AtomicReq::new();
+        expected_hidden.set(cursor_props.handle, cursor_props.fb_id, None::<FbId>);
+        expected_hidden.set(cursor_props.handle, cursor_props.crtc_id, None::<CrtcId>);
+        append_primary_plane_geometry(&mut expected_hidden, cursor_props, zero_geom);
+        expected_hidden.set(cursor_props.handle, cursor_props.in_fence_fd.unwrap(), -1i64);
+        expected_hidden.set(cursor_props.handle, cursor_props.fb_damage_clips.unwrap(), 0u64);
+        expected_hidden.set(cursor_props.handle, cursor_props.hotspot_x.unwrap(), 0i64);
+        expected_hidden.set(cursor_props.handle, cursor_props.hotspot_y.unwrap(), 0i64);
+        assert_reqs_equal(&staged_hidden, &expected_hidden);
+
+        // 4. Plane detach matches detach_plane.
+        let detach_handle = PlaneId::new(300).unwrap();
+        let detach_fb = test_prop(30);
+        let detach_crtc = test_prop(31);
+        let mut staged_detach = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged_detach,
+            &PlaneCommit::Detach {
+                handle: detach_handle,
+                fb_id: detach_fb,
+                crtc_id: detach_crtc,
+            },
+        );
+        let mut expected_detach = AtomicReq::new();
+        detach_plane(&mut expected_detach, detach_handle, detach_fb, detach_crtc);
+        assert_reqs_equal(&staged_detach, &expected_detach);
+    }
 }
