@@ -56,8 +56,8 @@ pub use {
     },
     screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
     settings::{
-        CompositorUiData, SettingsAction, SettingsPage, SettingsSlider, SettingsStatus,
-        SettingsView,
+        CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsModal, SettingsPage,
+        SettingsSlider, SettingsStatus, SettingsView,
     },
     text_input::{TextInput, TextInputEvent},
     tray_menu::{TrayMenuAction, TrayMenuView},

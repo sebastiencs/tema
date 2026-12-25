@@ -9,14 +9,19 @@ use crate::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
         SwitcherStyle, ThemePreset,
     },
+    network::WifiState,
     render::{GlesRenderer, RectF, TextEngine},
     settings::kdl_edit::{
         CompositorSettings, OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS,
         MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
     },
-    ui::layout::{
-        compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, UiBackground, UiContent, UiNode,
+    ui::{
+        layout::{
+            compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, UiBackground, UiContent, UiNode,
+        },
+        text_input::{TextInput, TextInputEvent},
     },
+    wayland::xkb::KeyModifiers,
 };
 
 mod chrome;
@@ -58,6 +63,7 @@ const TERMINAL_PRESETS: [&str; 4] = ["alacritty -e", "kitty", "foot", "wezterm s
 /// Active navigation page in [`SettingsView`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsPage {
+    Wifi,
     #[default]
     Appearance,
     Bar,
@@ -70,6 +76,7 @@ pub enum SettingsPage {
 impl SettingsPage {
     fn title(self) -> &'static str {
         match self {
+            Self::Wifi => "Wi-Fi & Network",
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
@@ -78,6 +85,23 @@ impl SettingsPage {
             Self::NightLightInput => "Night Light & Input",
         }
     }
+}
+
+/// Active modal overlay state in [`SettingsView`].
+#[derive(Clone, Debug)]
+pub enum SettingsModal {
+    WifiPassword { ssid: String, input: TextInput, show_password: bool, error: Option<String> },
+}
+
+/// Outcome of routing a key press through [`SettingsView::handle_key`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsKeyOutcome {
+    /// Key was not consumed (no modal open; caller may handle e.g. Escape to quit).
+    Unhandled,
+    /// Modal text/state changed; redraw needed.
+    Redraw,
+    /// User pressed Enter in a modal, emitting an action to execute.
+    Action(SettingsAction),
 }
 
 /// Compositor state and settings shown in [`SettingsView`].
@@ -156,6 +180,14 @@ pub enum SettingsAction {
     SetNightLightTemperature(u32),
     SetNightLightBrightness(f32),
     SetTouchpadNaturalScroll(bool),
+    ToggleWifi(bool),
+    ScanWifi,
+    ConnectWifi { ssid: String, secured: bool, saved: bool },
+    DisconnectWifi,
+    ForgetWifi(String),
+    SubmitWifiPassword,
+    CancelModal,
+    ToggleShowPassword,
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -184,6 +216,7 @@ pub struct SettingsView {
     chrome_hits: HashMap<HitId, SettingsAction>,
     content_hits: HashMap<HitId, SettingsAction>,
     slider_rects: Vec<(SettingsSlider, RectF)>,
+    modal: Option<SettingsModal>,
 }
 
 impl Default for SettingsView {
@@ -207,7 +240,89 @@ impl SettingsView {
             chrome_hits: HashMap::new(),
             content_hits: HashMap::new(),
             slider_rects: Vec::new(),
+            modal: None,
         }
+    }
+
+    /// Return the currently open modal, if any.
+    pub fn modal(&self) -> Option<&SettingsModal> {
+        self.modal.as_ref()
+    }
+
+    /// Open the inline Wi-Fi passphrase modal for `ssid`.
+    pub fn open_wifi_password_modal(&mut self, ssid: String) {
+        self.modal = Some(SettingsModal::WifiPassword {
+            ssid,
+            input: TextInput::new(128),
+            show_password: false,
+            error: None,
+        });
+        self.hovered = None;
+    }
+
+    /// Close any open modal and clear active hover state.
+    pub fn close_modal(&mut self) {
+        self.modal = None;
+        self.hovered = None;
+    }
+
+    /// Toggle passphrase visibility when the Wi-Fi password modal is open.
+    pub fn toggle_modal_show_password(&mut self) {
+        if let Some(SettingsModal::WifiPassword { show_password, .. }) = &mut self.modal {
+            *show_password = !*show_password;
+        }
+    }
+
+    /// Update the validation or connection error shown in the Wi-Fi password modal.
+    pub fn set_modal_error(&mut self, error: Option<String>) {
+        if let Some(SettingsModal::WifiPassword { error: slot, .. }) = &mut self.modal {
+            *slot = error;
+        }
+    }
+
+    /// Return `(ssid, passphrase)` when the Wi-Fi password modal is open.
+    pub fn wifi_password_credentials(&self) -> Option<(String, String)> {
+        match &self.modal {
+            Some(SettingsModal::WifiPassword { ssid, input, .. }) => {
+                Some((ssid.clone(), input.text().to_string()))
+            }
+            None => None,
+        }
+    }
+
+    /// Route a key press into the active modal, returning [`SettingsKeyOutcome::Unhandled`]
+    /// when no modal is open.
+    pub fn handle_key(
+        &mut self,
+        keysym: u32,
+        utf8: &str,
+        modifiers: KeyModifiers,
+    ) -> SettingsKeyOutcome {
+        let Some(modal) = &mut self.modal else {
+            return SettingsKeyOutcome::Unhandled;
+        };
+
+        if keysym == xkbcommon::xkb::keysyms::KEY_Escape {
+            self.modal = None;
+            self.hovered = None;
+            return SettingsKeyOutcome::Redraw;
+        }
+
+        if keysym == xkbcommon::xkb::keysyms::KEY_Return
+            || keysym == xkbcommon::xkb::keysyms::KEY_KP_Enter
+        {
+            return SettingsKeyOutcome::Action(SettingsAction::SubmitWifiPassword);
+        }
+
+        match modal {
+            SettingsModal::WifiPassword { input, error, .. } => {
+                if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+            }
+        }
+
+        SettingsKeyOutcome::Redraw
     }
 
     /// Return the currently selected [`SettingsPage`].
@@ -306,6 +421,7 @@ impl SettingsView {
         text: &mut TextEngine,
         config: &ShellConfig,
         compositor: &CompositorUiData,
+        wifi: &WifiState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -349,6 +465,7 @@ impl SettingsView {
             self.active_page,
             config,
             compositor,
+            wifi,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -405,12 +522,13 @@ impl SettingsView {
         text: &mut TextEngine,
         config: &ShellConfig,
         compositor: &CompositorUiData,
+        wifi: &WifiState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, compositor, status, phys_w, phys_h, scale);
+        self.layout(text, config, compositor, wifi, status, phys_w, phys_h, scale);
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -568,9 +686,10 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
@@ -594,9 +713,10 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         let height_rect = view
             .slider_rects
@@ -644,9 +764,10 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetLauncherLayout(LauncherLayout::Palette),
@@ -671,13 +792,14 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
         // Small height forces scrolling so sliders can scroll above header.
-        view.layout(&mut text, &config, &compositor, &status, 920, 260, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
         assert!(view.max_scroll > 0.0);
         assert!(view.scroll_by(view.max_scroll));
-        view.layout(&mut text, &config, &compositor, &status, 920, 260, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 260, 1.0);
 
         let height_rect = view
             .slider_rects
@@ -714,9 +836,10 @@ mod tests {
             active_workspace: None,
             powered: true,
         });
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Auto),
@@ -768,9 +891,10 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
@@ -833,9 +957,10 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Lift),
@@ -846,6 +971,131 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn modal_key_routing_consumes_text_enter_and_escape() {
+        let mut view = SettingsView::new();
+        let no_mods = KeyModifiers::default();
+
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", no_mods),
+            SettingsKeyOutcome::Unhandled
+        );
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_a, "a", no_mods),
+            SettingsKeyOutcome::Unhandled
+        );
+
+        view.open_wifi_password_modal("CafeNet".to_string());
+        assert!(view.modal().is_some());
+        view.set_modal_error(Some("Previous error".to_string()));
+
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_p, "p", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.handle_key(0x00e9, "é", no_mods), SettingsKeyOutcome::Redraw);
+        assert_eq!(view.handle_key(0x1f680, "🚀", no_mods), SettingsKeyOutcome::Redraw);
+        assert_eq!(
+            view.wifi_password_credentials(),
+            Some(("CafeNet".to_string(), "pé🚀".to_string()))
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::WifiPassword { error: None, show_password: false, .. })
+        ));
+
+        view.toggle_modal_show_password();
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::WifiPassword { show_password: true, .. })
+        ));
+
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitWifiPassword)
+        );
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_KP_Enter, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitWifiPassword)
+        );
+
+        // Escape closes the modal cleanly and subsequent keys are Unhandled again.
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(view.modal().is_none());
+        assert_eq!(view.wifi_password_credentials(), None);
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", no_mods),
+            SettingsKeyOutcome::Unhandled
+        );
+    }
+
+    #[test]
+    fn sidebar_groups_include_wifi_hardware_and_tema() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &wifi, &status, 920, 640, 1.0);
+
+        fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
+            match &node.content {
+                UiContent::Text(spec) => out.push(spec.text.clone()),
+                UiContent::Container(children) => {
+                    for child in children {
+                        collect_texts(child, out);
+                    }
+                }
+            }
+        }
+        let mut chrome_hits = HashMap::new();
+        let chrome_tree = chrome::build_chrome_tree(
+            &config,
+            &status,
+            view.active_page(),
+            None,
+            SIDEBAR_WIDTH_LOGICAL,
+            HEADER_HEIGHT_LOGICAL,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut chrome_hits,
+        );
+        let mut labels = Vec::new();
+        collect_texts(&chrome_tree, &mut labels);
+        assert!(labels.iter().any(|t| t == "SYSTEM"), "missing SYSTEM section label: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "HARDWARE"),
+            "missing HARDWARE section label: {labels:?}"
+        );
+        assert!(labels.iter().any(|t| t == "TEMA"), "missing TEMA section label: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "Wi-Fi & Network"),
+            "missing Wi-Fi & Network nav pill: {labels:?}"
+        );
+
+        for page in [
+            SettingsPage::Wifi,
+            SettingsPage::DisplaysGaps,
+            SettingsPage::NightLightInput,
+            SettingsPage::Appearance,
+            SettingsPage::Bar,
+            SettingsPage::Launcher,
+            SettingsPage::WindowSwitcher,
+        ] {
+            let target = SettingsAction::SelectPage(page);
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
     }

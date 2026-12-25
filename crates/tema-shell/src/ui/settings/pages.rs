@@ -10,6 +10,7 @@ use crate::{
         AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
         ThemePreset,
     },
+    network::WifiState,
     settings::kdl_edit::{OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS, MIN_NIGHT_BRIGHTNESS},
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
@@ -31,6 +32,7 @@ pub(super) fn build_page_content(
     page: SettingsPage,
     config: &ShellConfig,
     compositor: &CompositorUiData,
+    _wifi: &WifiState,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -40,6 +42,7 @@ pub(super) fn build_page_content(
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
     match page {
+        SettingsPage::Wifi => Vec::new(),
         SettingsPage::Appearance => {
             let presets = [
                 (ThemePreset::ClearNavy, "Clear Navy"),
