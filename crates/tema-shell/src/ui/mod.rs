@@ -18,6 +18,7 @@ pub mod settings;
 pub mod text_input;
 pub mod tray_menu;
 pub mod wallpaper;
+pub mod window_inspector;
 pub mod window_switcher;
 
 pub use {
@@ -62,6 +63,9 @@ pub use {
     text_input::{TextInput, TextInputEvent},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
+    window_inspector::{
+        format_window_rule, WindowInspectTarget, WindowInspectorAction, WindowInspectorView,
+    },
     window_switcher::{
         switcher_logical_size, switcher_logical_size_for_cards, switcher_strip_logical_size,
         switcher_strip_logical_size_for_cards, SwitcherCardData, WindowSwitcherAction,
