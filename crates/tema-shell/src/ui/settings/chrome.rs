@@ -163,6 +163,16 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
+            nav_pill(
+                "Keyboard",
+                SettingsPage::Keyboard,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
             nav_section_label("DESKTOP", theme, 8.0 * s, s),
             nav_pill(
                 "Notifications & Apps",

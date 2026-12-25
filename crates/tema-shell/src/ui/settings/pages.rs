@@ -577,6 +577,15 @@ pub(super) fn build_page_content(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Keyboard => super::keyboard::build_keyboard_page(
+            theme,
+            compositor,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::NotificationsApps => super::desktop::build_notifications_apps_page(
             theme,
             desktop,

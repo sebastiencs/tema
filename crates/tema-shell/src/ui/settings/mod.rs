@@ -36,6 +36,7 @@ mod datetime;
 mod desktop;
 mod displays;
 mod input;
+mod keyboard;
 mod pages;
 mod power;
 mod sound;
@@ -98,6 +99,7 @@ pub enum SettingsPage {
     TilingGaps,
     Displays,
     MouseTouchpad,
+    Keyboard,
     NotificationsApps,
     DateTime,
     UsersAbout,
@@ -117,6 +119,7 @@ impl SettingsPage {
             Self::TilingGaps => "Tiling & Gaps",
             Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
+            Self::Keyboard => "Keyboard",
             Self::NotificationsApps => "Notifications & Apps",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
@@ -258,6 +261,11 @@ pub enum SettingsAction {
     SetMouseLeftHanded(bool),
     SetMouseAccelProfile(AccelProfile),
     SetMouseAccelSpeed(f32),
+    SetKeyboardLayout(String),
+    SetKeyboardVariant(String),
+    SetKeyboardOptions(String),
+    SetKeyboardRepeatRate(i32),
+    SetKeyboardRepeatDelay(i32),
     ToggleWifi(bool),
     ScanWifi,
     ConnectWifi { ssid: String, secured: bool, saved: bool },
@@ -1573,6 +1581,7 @@ mod tests {
             labels.iter().any(|t| t == "Mouse & Touchpad"),
             "missing Mouse & Touchpad nav pill: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "Keyboard"), "missing Keyboard nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Notifications & Apps"),
             "missing Notifications & Apps nav pill: {labels:?}"
@@ -1593,6 +1602,7 @@ mod tests {
             SettingsPage::Power,
             SettingsPage::Displays,
             SettingsPage::MouseTouchpad,
+            SettingsPage::Keyboard,
             SettingsPage::NotificationsApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
@@ -2698,6 +2708,118 @@ mod tests {
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn keyboard_page_emits_layout_variant_options_and_repeat_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Keyboard);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetKeyboardLayout("us".to_string()),
+            SettingsAction::SetKeyboardLayout("fr".to_string()),
+            SettingsAction::SetKeyboardLayout("gb".to_string()),
+            SettingsAction::SetKeyboardLayout("de".to_string()),
+            SettingsAction::SetKeyboardLayout("es".to_string()),
+            SettingsAction::SetKeyboardLayout("it".to_string()),
+            SettingsAction::SetKeyboardLayout("ch".to_string()),
+            SettingsAction::SetKeyboardLayout("ca".to_string()),
+            SettingsAction::SetKeyboardVariant(String::new()),
+            SettingsAction::SetKeyboardVariant("intl".to_string()),
+            SettingsAction::SetKeyboardVariant("nodeadkeys".to_string()),
+            SettingsAction::SetKeyboardVariant("dvorak".to_string()),
+            SettingsAction::SetKeyboardVariant("colemak".to_string()),
+            SettingsAction::SetKeyboardOptions(String::new()),
+            SettingsAction::SetKeyboardOptions("ctrl:nocaps".to_string()),
+            SettingsAction::SetKeyboardOptions("caps:escape".to_string()),
+            SettingsAction::SetKeyboardOptions("ctrl:swapcaps".to_string()),
+            SettingsAction::SetKeyboardRepeatRate(15),
+            SettingsAction::SetKeyboardRepeatRate(25),
+            SettingsAction::SetKeyboardRepeatRate(35),
+            SettingsAction::SetKeyboardRepeatRate(50),
+            SettingsAction::SetKeyboardRepeatDelay(150),
+            SettingsAction::SetKeyboardRepeatDelay(250),
+            SettingsAction::SetKeyboardRepeatDelay(400),
+            SettingsAction::SetKeyboardRepeatDelay(600),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1200.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Custom layout, variant, options, and repeat values render custom pills/subtitles.
+        compositor.settings.keyboard_layout = "jp".to_string();
+        compositor.settings.keyboard_variant = "kana".to_string();
+        compositor.settings.keyboard_options = "compose:ralt".to_string();
+        compositor.settings.keyboard_repeat_rate = 40;
+        compositor.settings.keyboard_repeat_delay = 300;
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetKeyboardLayout("jp".to_string()),
+            SettingsAction::SetKeyboardVariant("kana".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing custom hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        let mut custom_hits = HashMap::new();
+        let custom_nodes = pages::build_page_content(
+            SettingsPage::Keyboard,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut custom_hits,
+        );
+        let mut custom_texts = Vec::new();
+        for node in &custom_nodes {
+            collect_texts(node, &mut custom_texts);
+        }
+        for expected in ["jp", "kana", "Custom: compose:ralt", "Custom: 40/s", "Custom: 300 ms"] {
+            assert!(
+                custom_texts.iter().any(|t| t == expected),
+                "missing custom keyboard text {expected:?} in {custom_texts:?}"
+            );
         }
     }
 }

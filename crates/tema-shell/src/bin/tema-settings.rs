@@ -448,6 +448,11 @@ fn apply_shell_action(
         | SettingsAction::SetMouseLeftHanded(_)
         | SettingsAction::SetMouseAccelProfile(_)
         | SettingsAction::SetMouseAccelSpeed(_)
+        | SettingsAction::SetKeyboardLayout(_)
+        | SettingsAction::SetKeyboardVariant(_)
+        | SettingsAction::SetKeyboardOptions(_)
+        | SettingsAction::SetKeyboardRepeatRate(_)
+        | SettingsAction::SetKeyboardRepeatDelay(_)
         | SettingsAction::ToggleWifi(_)
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
@@ -801,6 +806,39 @@ fn apply_compositor_action(
             }
             patch.idle_suspend_secs = Some(secs);
         }
+        SettingsAction::SetKeyboardLayout(layout) => {
+            let trimmed = layout.trim();
+            if compositor.settings.keyboard_layout == trimmed {
+                return false;
+            }
+            patch.keyboard_layout = Some(trimmed.to_string());
+        }
+        SettingsAction::SetKeyboardVariant(variant) => {
+            let trimmed = variant.trim();
+            if compositor.settings.keyboard_variant == trimmed {
+                return false;
+            }
+            patch.keyboard_variant = Some(trimmed.to_string());
+        }
+        SettingsAction::SetKeyboardOptions(options) => {
+            let trimmed = options.trim();
+            if compositor.settings.keyboard_options == trimmed {
+                return false;
+            }
+            patch.keyboard_options = Some(trimmed.to_string());
+        }
+        SettingsAction::SetKeyboardRepeatRate(rate) => {
+            if compositor.settings.keyboard_repeat_rate == rate {
+                return false;
+            }
+            patch.keyboard_repeat_rate = Some(rate);
+        }
+        SettingsAction::SetKeyboardRepeatDelay(delay) => {
+            if compositor.settings.keyboard_repeat_delay == delay {
+                return false;
+            }
+            patch.keyboard_repeat_delay = Some(delay);
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -917,6 +955,21 @@ fn apply_compositor_action(
             if let Some(v) = patch.mouse_accel_speed {
                 compositor.settings.mouse_accel_speed = v;
             }
+            if let Some(v) = patch.keyboard_layout {
+                compositor.settings.keyboard_layout = v;
+            }
+            if let Some(v) = patch.keyboard_variant {
+                compositor.settings.keyboard_variant = v;
+            }
+            if let Some(v) = patch.keyboard_options {
+                compositor.settings.keyboard_options = v;
+            }
+            if let Some(v) = patch.keyboard_repeat_rate {
+                compositor.settings.keyboard_repeat_rate = v;
+            }
+            if let Some(v) = patch.keyboard_repeat_delay {
+                compositor.settings.keyboard_repeat_delay = v;
+            }
             for (conn, scale) in patch.output_scales {
                 compositor.settings.output_scales.insert(conn, scale);
             }
@@ -983,7 +1036,12 @@ fn apply_setting_action(
         | SettingsAction::SetMouseAccelSpeed(_)
         | SettingsAction::SetIdleScreenBlank(_)
         | SettingsAction::SetIdleLock(_)
-        | SettingsAction::SetIdleSuspend(_) => {
+        | SettingsAction::SetIdleSuspend(_)
+        | SettingsAction::SetKeyboardLayout(_)
+        | SettingsAction::SetKeyboardVariant(_)
+        | SettingsAction::SetKeyboardOptions(_)
+        | SettingsAction::SetKeyboardRepeatRate(_)
+        | SettingsAction::SetKeyboardRepeatDelay(_) => {
             apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
         }
         _ => apply_shell_action(
@@ -2297,6 +2355,126 @@ mod tests {
         assert!(compositor.settings.mouse_left_handed);
         assert_eq!(compositor.settings.mouse_accel_profile, AccelProfile::Flat);
         assert!((compositor.settings.mouse_accel_speed - 0.45).abs() < 1e-4);
+
+        let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config");
+        assert_eq!(reloaded, compositor.settings);
+    }
+
+    #[test]
+    fn apply_setting_action_updates_keyboard_kdl() {
+        let dir = TempDir::new("apply-keyboard");
+        let config_path = dir.path().join("shell.kdl");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed shell config");
+        fs::write(&tema_config_path, "general {\n    outer-gap 4\n}\n").expect("seed tema config");
+
+        let mut config = config::load_from_path(&config_path).expect("load shell config");
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
+        };
+        let mut status = SettingsStatus::default();
+
+        // Default values should short-circuit as no-ops before any write.
+        for noop in [
+            SettingsAction::SetKeyboardLayout(" us ".to_string()),
+            SettingsAction::SetKeyboardVariant("   ".to_string()),
+            SettingsAction::SetKeyboardOptions("  ".to_string()),
+            SettingsAction::SetKeyboardRepeatRate(25),
+            SettingsAction::SetKeyboardRepeatDelay(250),
+        ] {
+            assert!(
+                !apply_setting_action(
+                    noop.clone(),
+                    &mut config,
+                    &config_path,
+                    &mut compositor,
+                    &tema_config_path,
+                    None,
+                    &mut status,
+                ),
+                "expected {noop:?} to be a no-op"
+            );
+            assert_eq!(status, SettingsStatus::default());
+        }
+
+        for action in [
+            SettingsAction::SetKeyboardLayout(" fr ".to_string()),
+            SettingsAction::SetKeyboardVariant(" intl ".to_string()),
+            SettingsAction::SetKeyboardOptions(" ctrl:nocaps ".to_string()),
+            SettingsAction::SetKeyboardRepeatRate(35),
+            SettingsAction::SetKeyboardRepeatDelay(400),
+        ] {
+            assert!(
+                apply_setting_action(
+                    action.clone(),
+                    &mut config,
+                    &config_path,
+                    &mut compositor,
+                    &tema_config_path,
+                    None,
+                    &mut status,
+                ),
+                "expected {action:?} to apply"
+            );
+            assert!(!status.is_error, "unexpected error status for {action:?}: {status:?}");
+            assert_eq!(status.message.as_deref(), Some("Saved"));
+        }
+
+        assert_eq!(compositor.settings.keyboard_layout, "fr");
+        assert_eq!(compositor.settings.keyboard_variant, "intl");
+        assert_eq!(compositor.settings.keyboard_options, "ctrl:nocaps");
+        assert_eq!(compositor.settings.keyboard_repeat_rate, 35);
+        assert_eq!(compositor.settings.keyboard_repeat_delay, 400);
+
+        // Trimmed matches against current state must short-circuit as no-ops.
+        status = SettingsStatus::default();
+        for noop in [
+            SettingsAction::SetKeyboardLayout("fr".to_string()),
+            SettingsAction::SetKeyboardVariant(" intl".to_string()),
+            SettingsAction::SetKeyboardOptions("ctrl:nocaps ".to_string()),
+            SettingsAction::SetKeyboardRepeatRate(35),
+            SettingsAction::SetKeyboardRepeatDelay(400),
+        ] {
+            assert!(
+                !apply_setting_action(
+                    noop.clone(),
+                    &mut config,
+                    &config_path,
+                    &mut compositor,
+                    &tema_config_path,
+                    None,
+                    &mut status,
+                ),
+                "expected {noop:?} to be a no-op"
+            );
+            assert_eq!(status, SettingsStatus::default());
+        }
+
+        // Clearing variant and options back to empty persists cleanly.
+        assert!(apply_setting_action(
+            SettingsAction::SetKeyboardVariant(String::new()),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(apply_setting_action(
+            SettingsAction::SetKeyboardOptions(String::new()),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(compositor.settings.keyboard_variant, "");
+        assert_eq!(compositor.settings.keyboard_options, "");
 
         let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config");
         assert_eq!(reloaded, compositor.settings);
