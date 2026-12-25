@@ -1,14 +1,28 @@
-//! Double-buffered Vulkan SHM slot tracking and staging `BufferImageCopy` builder.
+//! Double-buffered Vulkan SHM slot tracking, staging `BufferImageCopy` builder,
+//! and 2-stage async SHM transfer state machine.
+
+use std::{collections::BTreeMap, rc::Rc};
 
 use ash::vk;
 
 use crate::{
+    cpu_worker::{CpuJobOutcome, RawDstSlice, ShmCopyError, ShmCopyJob},
     kms::DrmFourcc,
     region::{DamageRegion, RectI, MAX_DAMAGE_RECTS},
-    render::AsyncShmDamage,
+    render::{
+        AsyncShmDamage, AsyncShmError, AsyncShmEvent, AsyncShmPending, AsyncShmStep,
+        AsyncShmTransferId, AsyncShmUploadRequest, BoundedLruCache, RendererError, ShmTextureKey,
+        MAX_SHM_CACHE_ENTRIES,
+    },
 };
 
-use super::texture::color_layers;
+use super::{
+    allocator::AllocatedBuffer,
+    command,
+    device::{PendingFrame, VulkanDevice},
+    texture::{color_layers, QueueOwnership, VulkanTexture},
+    CachedVulkanShm,
+};
 
 /// One slot (`front` or `back`) of a double-buffered SHM surface texture.
 #[derive(Debug)]
@@ -201,6 +215,698 @@ pub(super) fn build_staging_copy_regions(
         );
     }
     regions
+}
+
+#[derive(Default)]
+pub(super) struct VulkanSurfaceShm {
+    pub slots: VulkanDoubleBufferedShm<Rc<VulkanTexture>>,
+    pub staging: Option<Rc<AllocatedBuffer>>,
+}
+
+pub(super) struct VulkanAsyncTransfer {
+    pub key: ShmTextureKey,
+    pub back_texture: Rc<VulkanTexture>,
+    pub staging: Rc<AllocatedBuffer>,
+    pub regions: Vec<vk::BufferImageCopy>,
+    #[allow(dead_code)]
+    pub full_upload: bool,
+    /// True iff Stage 1 submitted a graphics->transfer ownership release barrier so Stage 2
+    /// must record the matching transfer-queue acquire barrier (guarantees matched release/acquire).
+    pub needs_transfer_acquire: bool,
+    pub stage: VulkanTransferStage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum VulkanTransferStage {
+    /// Stage 1: waiting for graphics release (`gfx_ready`) and/or `CpuWorker` copy (`cpu_ready`).
+    Staging { gfx_ready: bool, cpu_ready: bool },
+    /// Stage 2: transfer-queue `vkCmdCopyBufferToImage` submitted; waiting for its `SYNC_FD`.
+    Transferring,
+    /// Cancelled while `CpuWorker` was actively writing into `staging`; retain `staging` and
+    /// `back_texture` until `CpuJobDone` arrives so `AllocatedBuffer` is never unmapped mid-copy.
+    CancelledInFlight,
+}
+
+pub(super) struct VulkanAsyncShmState {
+    pub surfaces: BoundedLruCache<ShmTextureKey, VulkanSurfaceShm>,
+    pub transfers: BTreeMap<AsyncShmTransferId, VulkanAsyncTransfer>,
+}
+
+fn device_or_upload_error(device: &VulkanDevice) -> AsyncShmError {
+    if device.is_lost() {
+        AsyncShmError::DeviceLost
+    } else {
+        AsyncShmError::UploadFailed
+    }
+}
+
+fn map_renderer_error(device: &VulkanDevice, err: RendererError) -> AsyncShmError {
+    if matches!(err, RendererError::DeviceLost) || device.is_lost() {
+        AsyncShmError::DeviceLost
+    } else {
+        AsyncShmError::UploadFailed
+    }
+}
+
+impl VulkanAsyncShmState {
+    pub(super) fn new() -> Self {
+        Self {
+            surfaces: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            transfers: BTreeMap::new(),
+        }
+    }
+
+    fn invalidate_matching_back(&mut self, key: ShmTextureKey, tex: &Rc<VulkanTexture>) {
+        if let Some(entry) = self.surfaces.get_mut(&key) {
+            if entry
+                .slots
+                .back
+                .texture
+                .as_ref()
+                .is_some_and(|back_tex| Rc::ptr_eq(back_tex, tex))
+            {
+                entry.slots.invalidate_back();
+            }
+        }
+    }
+
+    fn clear_matching_back_damage(&mut self, key: ShmTextureKey, tex: &Rc<VulkanTexture>) {
+        if let Some(entry) = self.surfaces.get_mut(&key) {
+            if entry
+                .slots
+                .back
+                .texture
+                .as_ref()
+                .is_some_and(|back_tex| Rc::ptr_eq(back_tex, tex))
+            {
+                entry.slots.clear_back_damage();
+            }
+        }
+    }
+
+    pub(super) fn begin_upload(
+        &mut self,
+        device: &Rc<VulkanDevice>,
+        pending_frames: &mut Vec<PendingFrame>,
+        transfer_id: AsyncShmTransferId,
+        request: AsyncShmUploadRequest,
+    ) -> AsyncShmStep {
+        if device.is_lost() {
+            return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+        }
+        let Ok(width) = i32::try_from(request.desc.width) else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let Ok(height) = i32::try_from(request.desc.height) else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        if width <= 0 || height <= 0 || request.desc.bpp == 0 {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        }
+
+        if self.surfaces.peek(&request.key).is_none() {
+            self.surfaces
+                .insert(request.key, VulkanSurfaceShm::default());
+        }
+        let entry = self
+            .surfaces
+            .get_mut(&request.key)
+            .expect("inserted vulkan surface SHM entry");
+
+        let (needs_alloc, upload_rects) =
+            entry
+                .slots
+                .prepare_back_upload(width, height, request.fourcc, &request.damage);
+        if upload_rects.is_empty() && !needs_alloc {
+            return AsyncShmStep::Ready;
+        }
+        let full_upload = entry.slots.back.full_damage;
+
+        let (back_tex, bpp) = if needs_alloc {
+            match VulkanTexture::create_empty_shm(device, width, height, request.fourcc) {
+                Ok((tex, bpp)) => {
+                    entry.slots.back.texture = Some(Rc::clone(&tex));
+                    (tex, bpp)
+                }
+                Err(err) => {
+                    entry.slots.invalidate_back();
+                    return AsyncShmStep::Failed(map_renderer_error(device, err));
+                }
+            }
+        } else {
+            let tex = Rc::clone(
+                entry
+                    .slots
+                    .back
+                    .texture
+                    .as_ref()
+                    .expect("compatible back slot has texture"),
+            );
+            (tex, request.desc.bpp)
+        };
+
+        if request.desc.bpp != bpp {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        }
+
+        let Some(row_bytes) = (width as usize).checked_mul(bpp) else {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let Some(staging_stride) = row_bytes.checked_next_multiple_of(4) else {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let Some(raw_staging_size) = staging_stride.checked_mul(height as usize) else {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let staging_size = (raw_staging_size.max(4096)) as u64;
+        let regions = build_staging_copy_regions(width, height, staging_stride, bpp, &upload_rects);
+        if regions.is_empty() {
+            return AsyncShmStep::Ready;
+        }
+
+        let staging = match entry.staging.as_ref() {
+            Some(existing)
+                if existing.size() >= staging_size && Rc::strong_count(existing) == 1 =>
+            {
+                Rc::clone(existing)
+            }
+            _ => {
+                let buf = match AllocatedBuffer::create_persistently_mapped(
+                    device,
+                    staging_size,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                ) {
+                    Ok(buf) => Rc::new(buf),
+                    Err(err) => {
+                        log::error!("vulkan async shm staging alloc failed: {err}");
+                        entry.slots.invalidate_back();
+                        return AsyncShmStep::Failed(device_or_upload_error(device));
+                    }
+                };
+                entry.staging = Some(Rc::clone(&buf));
+                buf
+            }
+        };
+
+        let Some(dst_ptr) = staging.mapped_ptr() else {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let dst_len = usize::try_from(staging.size()).unwrap_or(0);
+        if dst_len < raw_staging_size {
+            entry.slots.invalidate_back();
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        }
+        let dst = unsafe { RawDstSlice::new(dst_ptr.as_ptr(), dst_len, staging_stride) };
+        let job = ShmCopyJob {
+            tag: request.tag,
+            backing: request.desc.backing,
+            width: request.desc.width,
+            height: request.desc.height,
+            src_stride: request.desc.stride,
+            bpp,
+            dst,
+            rects: upload_rects,
+        };
+
+        let (sync_file, gfx_ready, needs_transfer_acquire) = if let Some(tf) =
+            device.distinct_transfer_queue_family
+        {
+            if back_tex.layout().get() == vk::ImageLayout::UNDEFINED {
+                let fd = match back_tex.unsignaled_gfx_use_fd() {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        log::warn!("vulkan async shm last_gfx_use check failed: {err}");
+                        entry.slots.invalidate_back();
+                        return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                    }
+                };
+                let ready = fd.is_none();
+                back_tex.ownership().set(QueueOwnership::Transfer);
+                (fd, ready, false)
+            } else if full_upload {
+                match back_tex.ownership().get() {
+                    QueueOwnership::Graphics => {
+                        let fd = match back_tex.unsignaled_gfx_use_fd() {
+                            Ok(fd) => fd,
+                            Err(err) => {
+                                log::warn!("vulkan async shm last_gfx_use check failed: {err}");
+                                entry.slots.invalidate_back();
+                                return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                            }
+                        };
+                        let ready = fd.is_none();
+                        back_tex.layout().set(vk::ImageLayout::UNDEFINED);
+                        back_tex.ownership().set(QueueOwnership::Transfer);
+                        (fd, ready, false)
+                    }
+                    QueueOwnership::ReleasedToGraphics => {
+                        back_tex.layout().set(vk::ImageLayout::UNDEFINED);
+                        back_tex.ownership().set(QueueOwnership::Transfer);
+                        (None, true, false)
+                    }
+                    other => {
+                        log::warn!(
+                            "vulkan async shm unexpected back ownership on full upload: {other:?}"
+                        );
+                        entry.slots.invalidate_back();
+                        return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                    }
+                }
+            } else {
+                let graphics_family = device.graphics_queue_family;
+                let back_image = back_tex.image();
+                let released_to_gfx = match back_tex.ownership().get() {
+                    QueueOwnership::ReleasedToGraphics => true,
+                    QueueOwnership::Graphics => false,
+                    other => {
+                        log::warn!("vulkan async shm unexpected back ownership on partial upload: {other:?}");
+                        entry.slots.invalidate_back();
+                        return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                    }
+                };
+                let keep_alive: Box<dyn std::any::Any> = Box::new(Rc::clone(&back_tex));
+                let submitted = device.submit_graphics_oneshot_sync_fd(
+                    |vulkan, cmd| {
+                        if released_to_gfx {
+                            command::image_ownership_barrier(
+                                vulkan,
+                                cmd,
+                                back_image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::AccessFlags::empty(),
+                                vk::AccessFlags::empty(),
+                                tf,
+                                graphics_family,
+                            );
+                            command::image_ownership_barrier(
+                                vulkan,
+                                cmd,
+                                back_image,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                vk::AccessFlags::empty(),
+                                vk::AccessFlags::empty(),
+                                graphics_family,
+                                tf,
+                            );
+                        } else {
+                            command::image_ownership_barrier(
+                                vulkan,
+                                cmd,
+                                back_image,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                vk::AccessFlags::SHADER_READ,
+                                vk::AccessFlags::empty(),
+                                graphics_family,
+                                tf,
+                            );
+                        }
+                    },
+                    Some(keep_alive),
+                );
+                match submitted {
+                    Ok((frame, fd)) => {
+                        pending_frames.push(frame);
+                        if released_to_gfx {
+                            back_tex
+                                .layout()
+                                .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                        }
+                        back_tex
+                            .ownership()
+                            .set(QueueOwnership::ReleasingToTransfer);
+                        let ready = fd.is_none();
+                        (fd, ready, true)
+                    }
+                    Err(err) => {
+                        log::error!("vulkan async shm graphics release submit failed: {err}");
+                        entry.slots.invalidate_back();
+                        return AsyncShmStep::Failed(device_or_upload_error(device));
+                    }
+                }
+            }
+        } else {
+            let fd = match back_tex.unsignaled_gfx_use_fd() {
+                Ok(fd) => fd,
+                Err(err) => {
+                    log::warn!("vulkan async shm last_gfx_use check failed: {err}");
+                    entry.slots.invalidate_back();
+                    return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                }
+            };
+            let ready = fd.is_none();
+            (fd, ready, false)
+        };
+
+        self.transfers.insert(
+            transfer_id,
+            VulkanAsyncTransfer {
+                key: request.key,
+                back_texture: back_tex,
+                staging,
+                regions,
+                full_upload,
+                needs_transfer_acquire,
+                stage: VulkanTransferStage::Staging { gfx_ready, cpu_ready: false },
+            },
+        );
+        AsyncShmStep::Pending(AsyncShmPending { sync_file, cpu_job: Some(job) })
+    }
+
+    pub(super) fn advance_upload(
+        &mut self,
+        device: &Rc<VulkanDevice>,
+        pending_frames: &mut Vec<PendingFrame>,
+        transfer_id: AsyncShmTransferId,
+        event: AsyncShmEvent,
+    ) -> AsyncShmStep {
+        let Some(mut transfer) = self.transfers.remove(&transfer_id) else {
+            return AsyncShmStep::Failed(device_or_upload_error(device));
+        };
+
+        match (transfer.stage, event) {
+            (VulkanTransferStage::CancelledInFlight, AsyncShmEvent::CpuJobDone(_)) => {
+                AsyncShmStep::Failed(device_or_upload_error(device))
+            }
+            (VulkanTransferStage::CancelledInFlight, AsyncShmEvent::SyncFileReady { .. }) => {
+                self.transfers.insert(transfer_id, transfer);
+                if device.is_lost() {
+                    AsyncShmStep::Failed(AsyncShmError::DeviceLost)
+                } else {
+                    AsyncShmStep::Waiting
+                }
+            }
+            (
+                VulkanTransferStage::Staging { cpu_ready, .. },
+                AsyncShmEvent::SyncFileReady { ok },
+            ) => {
+                if !ok {
+                    self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                    if !cpu_ready {
+                        transfer.stage = VulkanTransferStage::CancelledInFlight;
+                        self.transfers.insert(transfer_id, transfer);
+                    }
+                    return AsyncShmStep::Failed(device_or_upload_error(device));
+                }
+                if !cpu_ready {
+                    transfer.stage =
+                        VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false };
+                    self.transfers.insert(transfer_id, transfer);
+                    return AsyncShmStep::Waiting;
+                }
+                self.submit_transfer(device, pending_frames, transfer_id, transfer)
+            }
+            (
+                VulkanTransferStage::Staging { gfx_ready, .. },
+                AsyncShmEvent::CpuJobDone(outcome),
+            ) => match outcome {
+                CpuJobOutcome::Failed(ShmCopyError::Truncated) => {
+                    if transfer.back_texture.ownership().get() != QueueOwnership::Graphics {
+                        self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                    }
+                    AsyncShmStep::Failed(AsyncShmError::Truncated)
+                }
+                CpuJobOutcome::Failed(_) | CpuJobOutcome::Cancelled => {
+                    if transfer.back_texture.ownership().get() != QueueOwnership::Graphics {
+                        self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                    }
+                    AsyncShmStep::Failed(device_or_upload_error(device))
+                }
+                CpuJobOutcome::Completed => {
+                    if !gfx_ready {
+                        transfer.stage =
+                            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: true };
+                        self.transfers.insert(transfer_id, transfer);
+                        return AsyncShmStep::Waiting;
+                    }
+                    self.submit_transfer(device, pending_frames, transfer_id, transfer)
+                }
+            },
+            (VulkanTransferStage::Transferring, AsyncShmEvent::SyncFileReady { ok }) => {
+                if !ok {
+                    self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                    return AsyncShmStep::Failed(device_or_upload_error(device));
+                }
+                self.clear_matching_back_damage(transfer.key, &transfer.back_texture);
+                AsyncShmStep::Ready
+            }
+            (VulkanTransferStage::Transferring, AsyncShmEvent::CpuJobDone(_)) => {
+                self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                AsyncShmStep::Failed(device_or_upload_error(device))
+            }
+        }
+    }
+
+    fn submit_transfer(
+        &mut self,
+        device: &Rc<VulkanDevice>,
+        pending_frames: &mut Vec<PendingFrame>,
+        transfer_id: AsyncShmTransferId,
+        mut transfer: VulkanAsyncTransfer,
+    ) -> AsyncShmStep {
+        if device.is_lost() {
+            self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+            return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+        }
+        if let Err(err) = transfer
+            .staging
+            .flush_non_coherent(0, transfer.staging.size())
+        {
+            log::error!("vulkan async shm staging flush failed: {err}");
+            self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+            return AsyncShmStep::Failed(device_or_upload_error(device));
+        }
+
+        let distinct_tf = device.distinct_transfer_queue_family;
+        let graphics_family = device.graphics_queue_family;
+        let back_image = transfer.back_texture.image();
+        let old_layout = transfer.back_texture.layout().get();
+        let staging_buffer = transfer.staging.buffer();
+        let regions = &transfer.regions;
+        let needs_transfer_acquire = transfer.needs_transfer_acquire;
+        let resources: Box<dyn std::any::Any> =
+            Box::new((Rc::clone(&transfer.back_texture), Rc::clone(&transfer.staging)));
+
+        let submitted = device.submit_transfer_oneshot_sync_fd(
+            |vulkan, cmd| {
+                if needs_transfer_acquire {
+                    let tf = distinct_tf
+                        .expect("needs_transfer_acquire requires distinct transfer family");
+                    command::image_ownership_barrier(
+                        vulkan,
+                        cmd,
+                        back_image,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        graphics_family,
+                        tf,
+                    );
+                } else if distinct_tf.is_some() {
+                    command::image_barrier(
+                        vulkan,
+                        cmd,
+                        back_image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                } else {
+                    let (src_stage, src_access) = match old_layout {
+                        vk::ImageLayout::UNDEFINED => {
+                            (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
+                        }
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                            (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ)
+                        }
+                        _ => (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::MEMORY_WRITE),
+                    };
+                    command::image_barrier(
+                        vulkan,
+                        cmd,
+                        back_image,
+                        old_layout,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        src_stage,
+                        vk::PipelineStageFlags::TRANSFER,
+                        src_access,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                }
+
+                unsafe {
+                    vulkan.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging_buffer,
+                        back_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        regions,
+                    );
+                }
+
+                if let Some(tf) = distinct_tf {
+                    command::image_ownership_barrier(
+                        vulkan,
+                        cmd,
+                        back_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::empty(),
+                        tf,
+                        graphics_family,
+                    );
+                } else {
+                    command::image_barrier(
+                        vulkan,
+                        cmd,
+                        back_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                }
+            },
+            Some(resources),
+        );
+
+        let (frame, sync_fd) = match submitted {
+            Ok(res) => res,
+            Err(err) => {
+                log::error!("vulkan async shm transfer submit failed: {err}");
+                self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                return AsyncShmStep::Failed(device_or_upload_error(device));
+            }
+        };
+
+        pending_frames.push(frame);
+        if distinct_tf.is_some() {
+            transfer
+                .back_texture
+                .ownership()
+                .set(QueueOwnership::ReleasedToGraphics);
+            transfer
+                .back_texture
+                .layout()
+                .set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        } else {
+            transfer
+                .back_texture
+                .ownership()
+                .set(QueueOwnership::Graphics);
+            transfer
+                .back_texture
+                .layout()
+                .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+
+        if let Some(fd) = sync_fd {
+            transfer.stage = VulkanTransferStage::Transferring;
+            self.transfers.insert(transfer_id, transfer);
+            AsyncShmStep::Pending(AsyncShmPending { sync_file: Some(fd), cpu_job: None })
+        } else {
+            self.clear_matching_back_damage(transfer.key, &transfer.back_texture);
+            AsyncShmStep::Ready
+        }
+    }
+
+    pub(super) fn cancel_upload(&mut self, transfer_id: AsyncShmTransferId) {
+        let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        let invalidate = transfer.back_texture.ownership().get() != QueueOwnership::Graphics
+            || matches!(transfer.stage, VulkanTransferStage::Transferring);
+        let key = transfer.key;
+        let back_tex = Rc::clone(&transfer.back_texture);
+        let stage = transfer.stage;
+        if invalidate {
+            self.invalidate_matching_back(key, &back_tex);
+        }
+        match stage {
+            VulkanTransferStage::Staging { cpu_ready: false, .. }
+            | VulkanTransferStage::CancelledInFlight => {
+                if let Some(transfer) = self.transfers.get_mut(&transfer_id) {
+                    transfer.stage = VulkanTransferStage::CancelledInFlight;
+                }
+            }
+            VulkanTransferStage::Staging { cpu_ready: true, .. }
+            | VulkanTransferStage::Transferring => {
+                self.transfers.remove(&transfer_id);
+            }
+        }
+    }
+
+    pub(super) fn on_device_lost(&mut self) {
+        self.surfaces.clear();
+        self.transfers.retain(|_, transfer| match transfer.stage {
+            VulkanTransferStage::Staging { cpu_ready: false, .. }
+            | VulkanTransferStage::CancelledInFlight => {
+                transfer.stage = VulkanTransferStage::CancelledInFlight;
+                true
+            }
+            VulkanTransferStage::Staging { cpu_ready: true, .. }
+            | VulkanTransferStage::Transferring => false,
+        });
+    }
+
+    pub(super) fn commit_front(
+        &mut self,
+        shm_textures: &mut BoundedLruCache<ShmTextureKey, CachedVulkanShm>,
+        key: ShmTextureKey,
+        revision: u64,
+        applied_damage: &[RectI],
+        full_damage: bool,
+    ) {
+        let Some(entry) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        entry
+            .slots
+            .commit_front(revision, applied_damage, full_damage);
+        if let (Some(tex), Some(fourcc)) =
+            (entry.slots.front.texture.as_ref(), entry.slots.front.fourcc)
+        {
+            shm_textures.insert(
+                key,
+                CachedVulkanShm {
+                    texture: Rc::clone(tex),
+                    revision,
+                    width: entry.slots.front.width,
+                    height: entry.slots.front.height,
+                    fourcc,
+                },
+            );
+        }
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        self.transfers.clear();
+        self.surfaces.clear();
+    }
 }
 
 #[cfg(test)]

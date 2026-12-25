@@ -23,10 +23,11 @@ use crate::{
     kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
-        BoundedLruCache, FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
-        RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
-        RendererCapabilities, RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
-        MAX_DMABUF_CACHE_ENTRIES, MAX_SHM_CACHE_ENTRIES,
+        AsyncShmEvent, AsyncShmStep, AsyncShmTransferId, AsyncShmUploadRequest, BoundedLruCache,
+        FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe, RenderCompletion,
+        RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererCapabilities, RendererError,
+        ShmImage, ShmTextureKey, ShmUploadDamage, Texture, MAX_DMABUF_CACHE_ENTRIES,
+        MAX_SHM_CACHE_ENTRIES,
     },
     sync::AcquireSync,
     transform::OutputPresentationTransform,
@@ -58,6 +59,7 @@ pub struct VulkanRenderer {
     draw: DrawState,
     dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
     shm_textures: BoundedLruCache<ShmTextureKey, CachedVulkanShm>,
+    async_shm: async_shm::VulkanAsyncShmState,
     pending_shm_uploads: Vec<PendingShmUpload>,
     pending_acquires: Vec<StashedSemaphore>,
     pending_frames: Vec<PendingFrame>,
@@ -120,6 +122,7 @@ impl VulkanRenderer {
             draw,
             dmabuf_textures: BoundedLruCache::new(MAX_DMABUF_CACHE_ENTRIES),
             shm_textures: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            async_shm: async_shm::VulkanAsyncShmState::new(),
             pending_shm_uploads: Vec::new(),
             pending_acquires: Vec::new(),
             pending_frames: Vec::new(),
@@ -130,6 +133,7 @@ impl VulkanRenderer {
         self.pending_shm_uploads.clear();
         self.shm_textures.clear();
         self.dmabuf_textures.clear();
+        self.async_shm.on_device_lost();
     }
 
     fn queue_shm_upload(&mut self, upload: PendingShmUpload) {
@@ -286,25 +290,32 @@ impl Renderer for VulkanRenderer {
                     return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
                 }
                 ShmUploadDamage::Partial(rects) => {
-                    let tex = {
-                        let entry = self
-                            .shm_textures
-                            .get_mut(&key)
-                            .expect("peeked entry exists");
-                        Rc::clone(&entry.texture)
-                    };
-                    let staged = tex.stage_shm_subrects(&self.device, image, rects);
-                    if let Some(upload) = self.finish_result(staged)? {
-                        self.queue_shm_upload(upload);
+                    let ownership_ok = self.shm_textures.peek(&key).is_some_and(|entry| {
+                        entry.texture.ownership().get() == texture::QueueOwnership::Graphics
+                    });
+                    if ownership_ok {
+                        self.async_shm.surfaces.remove(&key);
+                        let tex = {
+                            let entry = self
+                                .shm_textures
+                                .get_mut(&key)
+                                .expect("peeked entry exists");
+                            Rc::clone(&entry.texture)
+                        };
+                        let staged = tex.stage_shm_subrects(&self.device, image, rects);
+                        if let Some(upload) = self.finish_result(staged)? {
+                            self.queue_shm_upload(upload);
+                        }
+                        if let Some(entry) = self.shm_textures.get_mut(&key) {
+                            entry.revision = revision;
+                        }
+                        return Ok(tex as Rc<dyn Texture>);
                     }
-                    if let Some(entry) = self.shm_textures.get_mut(&key) {
-                        entry.revision = revision;
-                    }
-                    return Ok(tex as Rc<dyn Texture>);
                 }
                 ShmUploadDamage::Full => {}
             }
         }
+        self.async_shm.surfaces.remove(&key);
         let (width, height, fourcc) = (image.width, image.height, image.fourcc);
         let created = VulkanTexture::create_deferred_shm(&self.device, image);
         let (texture, upload) = self.finish_result(created)?;
@@ -324,6 +335,7 @@ impl Renderer for VulkanRenderer {
 
     fn invalidate_shm(&mut self, key: ShmTextureKey) {
         self.shm_textures.remove(&key);
+        self.async_shm.surfaces.remove(&key);
         self.pending_shm_uploads
             .retain(|u| u.texture.strong_count() > 0);
     }
@@ -507,6 +519,70 @@ impl Renderer for VulkanRenderer {
             log::warn!("vulkan fence wait failed: {error}");
             RendererError::FenceWaitFailed
         })
+    }
+
+    fn supports_async_shm(&self) -> bool {
+        true
+    }
+
+    fn begin_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        request: AsyncShmUploadRequest,
+    ) -> AsyncShmStep {
+        self.reap();
+        let step = self.async_shm.begin_upload(
+            &self.device,
+            &mut self.pending_frames,
+            transfer_id,
+            request,
+        );
+        if self.device.is_lost() {
+            self.reap();
+        }
+        step
+    }
+
+    fn advance_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        event: AsyncShmEvent,
+    ) -> AsyncShmStep {
+        self.reap();
+        let step = self.async_shm.advance_upload(
+            &self.device,
+            &mut self.pending_frames,
+            transfer_id,
+            event,
+        );
+        if self.device.is_lost() {
+            self.reap();
+        }
+        step
+    }
+
+    fn cancel_async_shm_upload(&mut self, transfer_id: AsyncShmTransferId) {
+        self.async_shm.cancel_upload(transfer_id);
+    }
+
+    fn commit_async_shm_front(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        applied_damage: &[RectI],
+        full_damage: bool,
+    ) {
+        self.async_shm.commit_front(
+            &mut self.shm_textures,
+            key,
+            revision,
+            applied_damage,
+            full_damage,
+        );
+    }
+
+    fn cancel_all_async_shm(&mut self) {
+        self.async_shm.cancel_all();
     }
 }
 
