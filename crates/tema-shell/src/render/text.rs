@@ -54,6 +54,33 @@ pub struct ShapedText {
     pub quads: Vec<GlyphQuad>,
 }
 
+impl ShapedText {
+    /// Shift glyph quads so their tight ink bounding box starts at `(0, 0)` and
+    /// update `width`/`height` to match the ink extent. Ideal for centering
+    /// Nerd Font icon glyphs whose advance width differs from their visual ink box.
+    pub fn normalize_to_ink_bounds(&mut self) {
+        if self.quads.is_empty() {
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for q in &self.quads {
+            min_x = min_x.min(q.x);
+            min_y = min_y.min(q.y);
+            max_x = max_x.max(q.x + q.width);
+            max_y = max_y.max(q.y + q.height);
+        }
+        for q in &mut self.quads {
+            q.x -= min_x;
+            q.y -= min_y;
+        }
+        self.width = (max_x - min_x).max(0.0);
+        self.height = (max_y - min_y).max(0.0);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct AtlasEntry {
     x: u32,

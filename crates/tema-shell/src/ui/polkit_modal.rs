@@ -262,14 +262,27 @@ fn build_hero_emblem(theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
             fade_rgba(theme.highlight, 0.35),
         )),
         hit_id: None,
-        content: UiContent::Container(vec![text_node(
+        content: UiContent::Container(vec![icon_node(
             SHIELD_ICON,
             theme,
             20.0 * s,
-            false,
             theme.highlight,
-            None,
         )]),
+    }
+}
+
+fn icon_node(glyph: &str, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.to_string(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold: false,
+            color,
+        }),
     }
 }
 
@@ -430,14 +443,7 @@ fn build_password_field(
         },
         background: UiBackground::None,
         hit_id: Some(HIT_TOGGLE_REVEAL),
-        content: UiContent::Container(vec![text_node(
-            eye_glyph,
-            theme,
-            14.0 * s,
-            false,
-            theme.muted,
-            None,
-        )]),
+        content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, theme.muted)]),
     };
 
     UiNode {

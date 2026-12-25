@@ -861,7 +861,7 @@ mod tests {
 
     fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
         match &node.content {
-            UiContent::Text(spec) => out.push(spec.text.clone()),
+            UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
             UiContent::Container(children) => {
                 for child in children {
                     collect_texts(child, out);

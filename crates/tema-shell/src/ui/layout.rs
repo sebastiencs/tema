@@ -36,6 +36,8 @@ pub struct TextSpec {
 pub enum UiContent {
     Container(Vec<UiNode>),
     Text(TextSpec),
+    /// Single-glyph icon normalized to its tight ink bounding box for exact centering.
+    Icon(TextSpec),
 }
 
 /// Declarative UI layout node backed by `taffy`.
@@ -264,7 +266,8 @@ fn build_taffy_tree<'a>(
                 children: built_children,
             })
         }
-        UiContent::Text(spec) => {
+        UiContent::Text(spec) | UiContent::Icon(spec) => {
+            let is_icon = matches!(node.content, UiContent::Icon(_));
             let mut style = node.style.clone();
             let shaped = if style.display == Display::None {
                 None
@@ -272,13 +275,16 @@ fn build_taffy_tree<'a>(
                 let max_width = definite_lpa(style.max_size.width)
                     .or_else(|| style.size.width.into_option())
                     .filter(|&w| w > 0.0);
-                let shaped = text.shape_line(
+                let mut shaped = text.shape_line(
                     &spec.text,
                     &spec.font_family,
                     spec.font_size_px,
                     spec.bold,
                     max_width,
                 );
+                if is_icon {
+                    shaped.normalize_to_ink_bounds();
+                }
                 let border_box_adj_w = if style.box_sizing == BoxSizing::BorderBox {
                     definite_lp(style.padding.left)
                         + definite_lp(style.padding.right)
@@ -348,7 +354,9 @@ fn collect_output(
         out.hit_rects.push(HitRect { id, rect });
     }
 
-    if let (UiContent::Text(spec), Some(shaped)) = (&node.ui_node.content, node.shaped) {
+    if let (UiContent::Text(spec) | UiContent::Icon(spec), Some(shaped)) =
+        (&node.ui_node.content, node.shaped)
+    {
         let text_x = abs_x + layout.border.left + layout.padding.left;
         let text_y = abs_y + layout.border.top + layout.padding.top;
         out.draw_ops
