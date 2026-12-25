@@ -15,6 +15,7 @@ pub mod screenshot_overlay;
 pub mod text_input;
 pub mod tray_menu;
 pub mod wallpaper;
+pub mod window_switcher;
 
 pub use {
     anim::{lerp_rgba, AnimFloat, CubicBezier, MotionFloat, SpringFloat},
@@ -49,4 +50,8 @@ pub use {
     text_input::{TextInput, TextInputEvent},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
+    window_switcher::{
+        switcher_strip_logical_size, SwitcherCardData, WindowSwitcherAction, WindowSwitcherView,
+        SWITCHER_MAX_VISIBLE_STRIP_CARDS,
+    },
 };
