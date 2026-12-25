@@ -10959,11 +10959,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         preview.pointer_inside = true;
                         preview.close_at = None;
+                        let mut needs_present = false;
                         if preview.closing {
                             preview.closing = false;
                             preview
                                 .view
                                 .set_open(true, config.animations.style, Instant::now());
+                            needs_present = true;
+                        }
+                        preview.pointer_enter_serial = Some(serial);
+                        preview.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&preview.ids, preview.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if preview.view.set_hovered(phys_x, phys_y, Instant::now()) {
+                            needs_present = true;
+                        }
+                        if needs_present {
                             if let Some((w, h)) = preview.configured {
                                 present_preview(
                                     &mut client,
@@ -10977,12 +10989,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
-                        preview.pointer_enter_serial = Some(serial);
-                        preview.pointer_pos = Some((x, y));
-                        let scale = effective_scale(&preview.ids, preview.scale_120);
-                        let hit = preview
-                            .view
-                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let hit = preview.view.hit_test(phys_x, phys_y);
                         let shape = if hit.is_some() {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
                         } else {
@@ -11320,6 +11327,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         preview.pointer_enter_serial = None;
                         preview.last_cursor_shape = None;
                         preview.pointer_pos = None;
+                        if preview.view.clear_hover(leave_now) {
+                            if let Some((w, h)) = preview.configured {
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
                         if !preview.closing {
                             preview
                                 .close_at
@@ -11710,9 +11731,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         preview.pointer_pos = Some((x, y));
                         let scale = effective_scale(&preview.ids, preview.scale_120);
-                        let hit = preview
-                            .view
-                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if preview.view.set_hovered(phys_x, phys_y, Instant::now()) {
+                            if let Some((w, h)) = preview.configured {
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        let hit = preview.view.hit_test(phys_x, phys_y);
                         if let Some(serial) = preview.pointer_enter_serial {
                             let shape = if hit.is_some() {
                                 wp_cursor_shape_device_v1::SHAPE_POINTER

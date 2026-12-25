@@ -11,7 +11,7 @@ use taffy::{
 };
 
 use crate::{
-    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, SwitcherAnimation, ThemeConfig},
     render::{cover_uv_rect, GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
@@ -25,6 +25,9 @@ use crate::{
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const GLIDE_DURATION: Duration = Duration::from_millis(160);
+const HOVER_IN_DURATION: Duration = Duration::from_millis(140);
+const HOVER_OUT_DURATION: Duration = Duration::from_millis(120);
+const RING_DURATION: Duration = Duration::from_millis(160);
 const MAX_PREVIEW_CARDS: usize = 5;
 const THUMB_HEIGHT_LOGICAL: u32 = 200;
 const MIN_THUMB_HEIGHT_LOGICAL: u32 = 90;
@@ -120,12 +123,24 @@ pub struct WorkspacePreviewView {
     anim_style: AnimationStyle,
     open_anim: MotionFloat,
     glide_x: MotionFloat,
+    hovered_window_id: Option<u64>,
+    hover_anims: HashMap<u64, MotionFloat>,
+    ring_x: MotionFloat,
+    ring_y: MotionFloat,
+    ring_w: MotionFloat,
+    ring_h: MotionFloat,
+    ring_alpha: MotionFloat,
+    ring_initialized: bool,
+    last_animation: SwitcherAnimation,
+    last_scale: f32,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, PreviewAction>,
     thumb_rects: Vec<(RectF, Option<String>)>,
+    thumb_window_ids: Vec<u64>,
     cache_key: Option<PreviewLayoutCacheKey>,
     base_layout: LayoutOutput,
     base_thumb_rects: Vec<(RectF, Option<String>)>,
+    base_thumb_window_ids: Vec<u64>,
     base_hit_actions: HashMap<HitId, PreviewAction>,
     #[cfg(test)]
     layout_recompute_count: usize,
@@ -145,23 +160,125 @@ impl WorkspacePreviewView {
             anim_style: AnimationStyle::Smooth,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             glide_x: MotionFloat::new(0.0, AnimationStyle::Smooth, GLIDE_DURATION, GLIDE_DURATION),
+            hovered_window_id: None,
+            hover_anims: HashMap::new(),
+            ring_x: MotionFloat::new(0.0, AnimationStyle::Smooth, RING_DURATION, RING_DURATION),
+            ring_y: MotionFloat::new(0.0, AnimationStyle::Smooth, RING_DURATION, RING_DURATION),
+            ring_w: MotionFloat::new(0.0, AnimationStyle::Smooth, RING_DURATION, RING_DURATION),
+            ring_h: MotionFloat::new(0.0, AnimationStyle::Smooth, RING_DURATION, RING_DURATION),
+            ring_alpha: MotionFloat::new(
+                0.0,
+                AnimationStyle::Smooth,
+                HOVER_IN_DURATION,
+                HOVER_OUT_DURATION,
+            ),
+            ring_initialized: false,
+            last_animation: SwitcherAnimation::Lift,
+            last_scale: 1.0,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             thumb_rects: Vec::new(),
+            thumb_window_ids: Vec::new(),
             cache_key: None,
             base_layout: LayoutOutput::default(),
             base_thumb_rects: Vec::new(),
+            base_thumb_window_ids: Vec::new(),
             base_hit_actions: HashMap::new(),
             #[cfg(test)]
             layout_recompute_count: 0,
         }
     }
 
-    /// Update the active [`AnimationStyle`] for open/close and horizontal glide animations.
+    /// Update the active [`AnimationStyle`] for open/close, glide, and card hover animations.
     pub fn set_animation_style(&mut self, style: AnimationStyle) {
         self.anim_style = style;
         self.open_anim.set_style(style);
         self.glide_x.set_style(style);
+        for anim in self.hover_anims.values_mut() {
+            anim.set_style(style);
+        }
+        self.ring_x.set_style(style);
+        self.ring_y.set_style(style);
+        self.ring_w.set_style(style);
+        self.ring_h.set_style(style);
+        self.ring_alpha.set_style(style);
+    }
+
+    /// Update the hovered card from physical pointer coordinates `(phys_x, phys_y)`.
+    /// Returns `true` if the hovered window changed.
+    pub fn set_hovered(&mut self, phys_x: f32, phys_y: f32, now: Instant) -> bool {
+        let next = match self.hit_test(phys_x, phys_y) {
+            Some(PreviewAction::FocusWindow(wid)) => Some(wid),
+            None => None,
+        };
+        if next == self.hovered_window_id {
+            return false;
+        }
+        self.hovered_window_id = next;
+        self.update_hover_targets(now);
+        true
+    }
+
+    /// Clear any active card hover, smoothly animating hover effects back to rest.
+    /// Returns `true` if a card was previously hovered.
+    pub fn clear_hover(&mut self, now: Instant) -> bool {
+        if self.hovered_window_id.is_none() {
+            return false;
+        }
+        self.hovered_window_id = None;
+        self.update_hover_targets(now);
+        true
+    }
+
+    fn update_hover_targets(&mut self, now: Instant) {
+        for (&wid, anim) in &mut self.hover_anims {
+            let target = if self.hovered_window_id == Some(wid) { 1.0 } else { 0.0 };
+            anim.set_style(self.anim_style);
+            anim.set_target(target, now);
+        }
+        if let Some(wid) = self.hovered_window_id {
+            let anim = self.hover_anims.entry(wid).or_insert_with(|| {
+                MotionFloat::new(0.0, self.anim_style, HOVER_IN_DURATION, HOVER_OUT_DURATION)
+            });
+            anim.set_style(self.anim_style);
+            anim.set_target(1.0, now);
+        }
+
+        if matches!(self.last_animation, SwitcherAnimation::Glide | SwitcherAnimation::Both) {
+            if let Some(target_rect) = self.hovered_window_id.and_then(|wid| {
+                self.thumb_window_ids
+                    .iter()
+                    .zip(self.thumb_rects.iter())
+                    .find(|&(&id, _)| id == wid)
+                    .map(|(_, (rect, _))| {
+                        preview_animated_thumb_rect(
+                            *rect,
+                            1.0,
+                            self.last_animation,
+                            self.last_scale,
+                        )
+                    })
+            }) {
+                if !self.ring_initialized || self.ring_alpha.value() <= 0.01 {
+                    self.ring_x.snap(target_rect.x);
+                    self.ring_y.snap(target_rect.y);
+                    self.ring_w.snap(target_rect.width);
+                    self.ring_h.snap(target_rect.height);
+                    self.ring_initialized = true;
+                } else {
+                    self.ring_x.set_target(target_rect.x, now);
+                    self.ring_y.set_target(target_rect.y, now);
+                    self.ring_w.set_target(target_rect.width, now);
+                    self.ring_h.set_target(target_rect.height, now);
+                }
+                self.ring_alpha.set_target(1.0, now);
+            } else {
+                self.ring_alpha.set_target(0.0, now);
+            }
+        } else {
+            self.ring_alpha.snap(0.0);
+            self.ring_initialized = false;
+        }
     }
 
     /// Start opening or closing the popup with `style`, smoothly reversing if already in flight.
@@ -216,16 +333,37 @@ impl WorkspacePreviewView {
             && self.open_anim.value() <= 0.001
     }
 
-    /// Advance open and glide animations to `now`, returning `true` if any value changed.
+    /// Advance open, glide, and card hover animations to `now`, returning `true` if any value changed.
     pub fn step_animations(&mut self, now: Instant) -> bool {
-        let open_changed = self.open_anim.step(now);
-        let glide_changed = self.glide_x.step(now);
-        open_changed || glide_changed
+        let mut changed = self.open_anim.step(now);
+        changed |= self.glide_x.step(now);
+        for anim in self.hover_anims.values_mut() {
+            changed |= anim.step(now);
+        }
+        changed |= self.ring_x.step(now);
+        changed |= self.ring_y.step(now);
+        changed |= self.ring_w.step(now);
+        changed |= self.ring_h.step(now);
+        changed |= self.ring_alpha.step(now);
+        if self.hovered_window_id.is_none()
+            && !self.ring_alpha.is_active()
+            && self.ring_alpha.value() <= 0.001
+        {
+            self.ring_initialized = false;
+        }
+        changed
     }
 
-    /// Whether either the open or horizontal glide animation is currently active.
+    /// Whether any preview animation (open, glide, hover lift, or gliding ring) is currently active.
     pub fn has_active_animations(&self) -> bool {
-        self.open_anim.is_active() || self.glide_x.is_active()
+        self.open_anim.is_active()
+            || self.glide_x.is_active()
+            || self.hover_anims.values().any(MotionFloat::is_active)
+            || self.ring_x.is_active()
+            || self.ring_y.is_active()
+            || self.ring_w.is_active()
+            || self.ring_h.is_active()
+            || self.ring_alpha.is_active()
     }
 
     /// Compute logical popup `(width, height)` for up to 5 adaptive-width cards arranged side-by-side.
@@ -281,9 +419,13 @@ impl WorkspacePreviewView {
             scale,
         );
 
+        self.last_animation = config.switcher.animation;
+        self.last_scale = s;
+
         if self.cache_key != Some(cache_key) {
             self.base_hit_actions.clear();
             self.base_thumb_rects.clear();
+            self.base_thumb_window_ids.clear();
 
             let border_w = (1.0 * s).max(1.0);
             let pad = (OUTER_PAD_LOGICAL as f32 * s - border_w).max(0.0);
@@ -372,7 +514,9 @@ impl WorkspacePreviewView {
                     let toplevel_id = visible_cards
                         .get(idx)
                         .and_then(|c| c.foreign_toplevel_id.clone());
+                    let wid = visible_cards.get(idx).map(|c| c.window_id).unwrap_or(0);
                     self.base_thumb_rects.push((hr.rect, toplevel_id));
+                    self.base_thumb_window_ids.push(wid);
                     false
                 } else {
                     true
@@ -388,7 +532,18 @@ impl WorkspacePreviewView {
 
         self.last_layout = self.base_layout.clone();
         self.thumb_rects = self.base_thumb_rects.clone();
+        self.thumb_window_ids = self.base_thumb_window_ids.clone();
         self.hit_actions = self.base_hit_actions.clone();
+
+        self.hover_anims
+            .retain(|wid, _| self.thumb_window_ids.contains(wid));
+        if let Some(wid) = self.hovered_window_id {
+            if !self.thumb_window_ids.contains(&wid) {
+                self.hovered_window_id = None;
+                self.ring_alpha.snap(0.0);
+                self.ring_initialized = false;
+            }
+        }
 
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
@@ -440,34 +595,116 @@ impl WorkspacePreviewView {
         let anim_scale = (0.95 + 0.05 * raw_p).max(0.0);
         let s = scale.max(0.5);
         let thumb_radius = 10.0 * s * anim_scale;
-        let thumb_border_w = (1.5 * s).max(1.5) * anim_scale;
+        let base_border_w = (1.5 * s).max(1.5) * anim_scale;
         let open_p = self.open_progress();
         let tint = fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), open_p);
         if tint.a == 0 {
             return;
         }
-        let default_border_color = fade_rgba(config.theme.accent, open_p);
-        let focused_border_color = fade_rgba(config.theme.highlight, open_p);
+        let animation = config.switcher.animation;
+        let mut draw_order: Vec<usize> = Vec::with_capacity(self.thumb_rects.len());
+        for idx in 0..self.thumb_rects.len() {
+            if self.thumb_window_ids.get(idx).copied() != self.hovered_window_id {
+                draw_order.push(idx);
+            }
+        }
+        for idx in 0..self.thumb_rects.len() {
+            if self.thumb_window_ids.get(idx).copied() == self.hovered_window_id {
+                draw_order.push(idx);
+            }
+        }
 
-        for (idx, (rect, toplevel_id)) in self.thumb_rects.iter().enumerate() {
-            let Some(id) = toplevel_id.as_deref() else {
-                continue;
-            };
-            let Some(tex) = textures.get(id) else {
-                continue;
-            };
+        for idx in draw_order {
+            let (resting_rect, toplevel_id) = &self.thumb_rects[idx];
+            let wid = self.thumb_window_ids.get(idx).copied().unwrap_or(0);
+            let hover_t = self
+                .hover_anims
+                .get(&wid)
+                .map(|m| m.value().clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let draw_rect =
+                preview_animated_thumb_rect(*resting_rect, hover_t, animation, s * anim_scale);
             let focused = cards.get(idx).is_some_and(|c| c.focused);
-            let thumb_border_color =
-                if focused { focused_border_color } else { default_border_color };
-            let uv = cover_uv_rect(*rect, tex.width(), tex.height());
-            renderer.draw_texture_uv(*rect, thumb_radius, tex.as_ref(), uv, tint);
+            let base_border_color =
+                if focused { config.theme.highlight } else { config.theme.accent };
+            let (thumb_border_w, thumb_border_color) = match animation {
+                SwitcherAnimation::Lift => {
+                    let bw = base_border_w + (0.75 * s * hover_t * anim_scale);
+                    let bc = fade_rgba(
+                        lerp_rgba(base_border_color, config.theme.highlight, hover_t),
+                        open_p,
+                    );
+                    (bw, bc)
+                }
+                SwitcherAnimation::Glide | SwitcherAnimation::Both => {
+                    (base_border_w, fade_rgba(base_border_color, open_p))
+                }
+            };
+            let shadow_radius = (8.0 + 10.0 * hover_t) * s * anim_scale;
+            let shadow_offset_y = (2.0 + 4.0 * hover_t) * s * anim_scale;
+            let shadow_alpha = ((96.0 + 56.0 * hover_t).round() as u8).min(255);
+
             renderer.draw_rounded_rect(
-                *rect,
+                draw_rect,
+                RoundedRectStyle {
+                    fill: fade_rgba(config.theme.background, open_p),
+                    radius: thumb_radius,
+                    border_width: 0.0,
+                    border_color: Rgba::new(0, 0, 0, 0),
+                    shadow_radius,
+                    shadow_offset_y,
+                    shadow_color: fade_rgba(Rgba::new(0, 0, 0, shadow_alpha), open_p),
+                },
+            );
+            if let Some(tex) = toplevel_id.as_deref().and_then(|id| textures.get(id)) {
+                let uv = cover_uv_rect(draw_rect, tex.width(), tex.height());
+                renderer.draw_texture_uv(draw_rect, thumb_radius, tex.as_ref(), uv, tint);
+            }
+            renderer.draw_rounded_rect(
+                draw_rect,
                 rounded_style(
                     Rgba::new(0, 0, 0, 0),
                     thumb_radius,
                     thumb_border_w,
                     thumb_border_color,
+                ),
+            );
+        }
+
+        let ring_a = self.ring_alpha.value().clamp(0.0, 1.0) * open_p;
+        if matches!(animation, SwitcherAnimation::Glide | SwitcherAnimation::Both)
+            && self.ring_initialized
+            && ring_a > 0.01
+            && !self.thumb_rects.is_empty()
+        {
+            let ring_rect = RectF {
+                x: self.ring_x.value() - 1.5 * s,
+                y: self.ring_y.value() - 1.5 * s,
+                width: self.ring_w.value() + 3.0 * s,
+                height: self.ring_h.value() + 3.0 * s,
+            };
+            let halo_rect = RectF {
+                x: ring_rect.x - 3.0 * s,
+                y: ring_rect.y - 3.0 * s,
+                width: ring_rect.width + 6.0 * s,
+                height: ring_rect.height + 6.0 * s,
+            };
+            renderer.draw_rounded_rect(
+                halo_rect,
+                rounded_style(
+                    Rgba::new(0, 0, 0, 0),
+                    thumb_radius + 4.5 * s,
+                    (4.5 * s).max(3.5),
+                    fade_rgba(config.theme.highlight, 0.22 * ring_a),
+                ),
+            );
+            renderer.draw_rounded_rect(
+                ring_rect,
+                rounded_style(
+                    Rgba::new(0, 0, 0, 0),
+                    thumb_radius + 1.5 * s,
+                    (2.25 * s).max(2.0),
+                    fade_rgba(config.theme.highlight, ring_a),
                 ),
             );
         }
@@ -526,6 +763,39 @@ pub fn card_thumb_size_logical(aspect_ratio: Option<f32>, fallback_card_width: u
 /// (`width / height`), falling back to a bounded width derived from `fallback_card_width`.
 pub fn card_thumb_width_logical(aspect_ratio: Option<f32>, fallback_card_width: u32) -> u32 {
     card_thumb_size_logical(aspect_ratio, fallback_card_width).0
+}
+
+fn preview_animated_thumb_rect(
+    resting: RectF,
+    t: f32,
+    animation: SwitcherAnimation,
+    s: f32,
+) -> RectF {
+    let (lift, scale_extra) = match animation {
+        SwitcherAnimation::Lift => (6.0 * s * t, 0.04 * t),
+        SwitcherAnimation::Glide => (0.0, 0.0),
+        SwitcherAnimation::Both => (5.0 * s * t, 0.03 * t),
+    };
+    if lift.abs() < 1e-4 && scale_extra.abs() < 1e-4 {
+        return resting;
+    }
+    let scale = 1.0 + scale_extra;
+    let cx = resting.x + resting.width * 0.5;
+    let cy = resting.y + resting.height * 0.5;
+    let new_w = resting.width * scale;
+    let new_h = resting.height * scale;
+    RectF {
+        x: cx - new_w * 0.5,
+        y: cy - new_h * 0.5 - lift,
+        width: new_w,
+        height: new_h,
+    }
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |u: u8, v: u8| -> u8 { ((u as f32) + ((v as f32) - (u as f32)) * t).round() as u8 };
+    Rgba::new(lerp(a.r, b.r), lerp(a.g, b.g), lerp(a.b, b.b), lerp(a.a, b.a))
 }
 
 fn popup_size_for_cards_width(cards_w: u32) -> (u32, u32) {
@@ -689,10 +959,10 @@ fn build_card_node(
 
     let title_text = truncate_chars(&title_raw, max_chars);
     let thumb_border_w = (1.5 * s).max(1.5);
-    let (thumb_border_color, dot_color, title_color) = if card.focused {
-        (theme.highlight, theme.highlight, theme.text)
+    let (dot_color, title_color) = if card.focused {
+        (theme.highlight, theme.text)
     } else {
-        (theme.accent, theme.muted, theme.secondary_text)
+        (theme.muted, theme.secondary_text)
     };
 
     let thumb_box = UiNode {
@@ -706,15 +976,7 @@ fn build_card_node(
             border: uniform_padding(thumb_border_w),
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(RoundedRectStyle {
-            fill: theme.background,
-            radius: 10.0 * s,
-            border_width: thumb_border_w,
-            border_color: thumb_border_color,
-            shadow_radius: 8.0 * s,
-            shadow_offset_y: 2.0 * s,
-            shadow_color: Rgba::new(0, 0, 0, 96),
-        }),
+        background: UiBackground::None,
         hit_id: Some(sentinel_id),
         content: UiContent::Container(Vec::new()),
     };
@@ -916,8 +1178,9 @@ mod tests {
         assert_eq!(view.hit_test(2.0, 2.0), None);
         assert_eq!(view.hit_test(phys_w + 10.0, phys_h * 0.5), None);
 
-        // Borderless cards have no outer card surface box; focused thumbnail uses highlight border
-        // and unfocused uses accent, with subtle drop shadow and 6 px footer status dots.
+        // Borderless cards have no outer card surface box and no static thumbnail boxes in
+        // `last_layout` (thumbnails, shadows, and borders are painted dynamically in
+        // `build_and_render` so hover lift/scale never leaves a static box behind).
         let rounded: Vec<_> = view
             .last_layout()
             .draw_ops
@@ -930,15 +1193,9 @@ mod tests {
         assert!(!rounded
             .iter()
             .any(|(_, style)| style.fill == config.theme.surface));
-        assert!(rounded.iter().any(|(_, style)| {
-            style.fill == config.theme.background
-                && style.border_color == config.theme.highlight
-                && (style.radius - 10.0).abs() < 1e-3
-                && (style.border_width - 1.5).abs() < 1e-3
-                && (style.shadow_radius - 8.0).abs() < 1e-3
-                && (style.shadow_offset_y - 2.0).abs() < 1e-3
-                && style.shadow_color == Rgba::new(0, 0, 0, 96)
-        }));
+        assert!(!rounded
+            .iter()
+            .any(|(_, style)| (style.radius - 10.0).abs() < 1e-3));
         assert!(rounded.iter().any(|(rect, style)| {
             style.fill == config.theme.highlight
                 && (rect.width - 6.0).abs() < 1e-3
@@ -1175,32 +1432,6 @@ mod tests {
 
         assert_eq!(cover_uv_rect(r_portrait, 900, 1200), [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(cover_uv_rect(r_landscape, 1920, 1200), [0.0, 0.0, 1.0, 1.0]);
-
-        // Verify thumbnail placeholders use thumb_radius = 10.0, 1.5 px border, and subtle shadow.
-        assert!(view.last_layout().draw_ops.iter().any(|op| {
-            matches!(
-                op,
-                DrawOp::RoundedRect { style, .. }
-                    if style.fill == config.theme.background
-                        && (style.radius - 10.0).abs() < 1e-3
-                        && (style.border_width - 1.5).abs() < 1e-3
-                        && style.border_color == config.theme.accent
-                        && (style.shadow_radius - 8.0).abs() < 1e-3
-                        && (style.shadow_offset_y - 2.0).abs() < 1e-3
-                        && style.shadow_color == Rgba::new(0, 0, 0, 96)
-            )
-        }));
-        assert!(view.last_layout().draw_ops.iter().any(|op| {
-            matches!(
-                op,
-                DrawOp::RoundedRect { style, .. }
-                    if style.fill == config.theme.background
-                        && (style.radius - 10.0).abs() < 1e-3
-                        && (style.border_width - 1.5).abs() < 1e-3
-                        && style.border_color == config.theme.highlight
-                        && (style.shadow_radius - 8.0).abs() < 1e-3
-            )
-        }));
     }
 
     fn assert_rect_eq(a: RectF, b: RectF) {
@@ -1479,5 +1710,65 @@ mod tests {
         let uv_28 = cover_uv_rect(r_wide, 2800, 1000);
         assert!(uv_28[0] < 0.002 && uv_28[2] > 0.996);
         assert_eq!(cover_uv_rect(r_tall, 450, 1000), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn preview_hover_animations_follow_switcher_animation_modes_and_settle() {
+        let cards = sample_cards();
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, 248);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+
+        for mode in [SwitcherAnimation::Lift, SwitcherAnimation::Glide, SwitcherAnimation::Both] {
+            config.switcher.animation = mode;
+            let mut view = WorkspacePreviewView::new();
+            view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+
+            let r0 = view.thumb_rects()[0].0;
+            let r1 = view.thumb_rects()[1].0;
+            let t0 = Instant::now();
+
+            assert!(view.set_hovered(r0.x + r0.width * 0.5, r0.y + r0.height * 0.5, t0));
+            assert!(view.has_active_animations());
+            // Re-hovering the same card is a no-op.
+            assert!(!view.set_hovered(r0.x + r0.width * 0.5, r0.y + r0.height * 0.5, t0));
+
+            // Advance midway and then settle.
+            assert!(view.step_animations(t0 + Duration::from_millis(60)));
+            view.step_animations(t0 + Duration::from_millis(400));
+            assert!(!view.has_active_animations());
+
+            let anim_r0 = preview_animated_thumb_rect(r0, 1.0, mode, 1.0);
+            match mode {
+                SwitcherAnimation::Lift => {
+                    assert!(anim_r0.y < r0.y - 5.0);
+                    assert!(anim_r0.width > r0.width);
+                }
+                SwitcherAnimation::Glide => {
+                    assert_rect_eq(anim_r0, r0);
+                    assert!(view.ring_initialized);
+                    assert!((view.ring_x.value() - r0.x).abs() < 0.5);
+                }
+                SwitcherAnimation::Both => {
+                    assert!(anim_r0.y < r0.y - 4.0);
+                    assert!(view.ring_initialized);
+                }
+            }
+
+            // Move hover to card 1: triggers animation (glide ring + lift transfer).
+            let t1 = t0 + Duration::from_millis(500);
+            assert!(view.set_hovered(r1.x + r1.width * 0.5, r1.y + r1.height * 0.5, t1));
+            assert!(view.has_active_animations());
+            view.step_animations(t1 + Duration::from_millis(400));
+            assert!(!view.has_active_animations());
+
+            // Clear hover: fades back to rest and resets ring_initialized.
+            let t2 = t1 + Duration::from_millis(500);
+            assert!(view.clear_hover(t2));
+            assert!(view.has_active_animations());
+            view.step_animations(t2 + Duration::from_millis(400));
+            assert!(!view.has_active_animations());
+            assert!(!view.ring_initialized);
+        }
     }
 }
