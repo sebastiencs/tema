@@ -913,13 +913,34 @@ impl Wm {
         if let Some(atoms) = atoms {
             toplevel.refresh(&props, parent, &atoms, ctx.wire_scale());
         }
+        let app_id = toplevel.app_id().to_string();
+        let title = toplevel.title().to_string();
         let object = ctx.state.insert_object(toplevel);
         ctx.state.insert_window(window_id, surface, object);
         reveal(Some(surface), ctx);
-        let floating = match &self.phase {
+        let rule = crate::window_rules::resolve_window_rules(
+            &ctx.state.config.window_rules,
+            &app_id,
+            &title,
+        );
+        if let Some(ws_index) = rule.workspace {
+            let current_ws = ctx
+                .state
+                .managed_window_state(window_id)
+                .map(|m| m.workspace_id);
+            if let Some(target_ws) = current_ws.and_then(|cur| {
+                crate::window_rules::workspace_id_for_rule_index(ctx.state, cur, ws_index)
+            }) {
+                ctx.state.assign_window_to_workspace(window_id, target_ws);
+            } else {
+                log::debug!("window-rule workspace {ws_index} out of bounds for `{app_id}`");
+            }
+        }
+        let default_floating = match &self.phase {
             WmPhase::Ready(ready) => props::wants_floating(&props, &ready.atoms),
             _ => false,
         };
+        let floating = rule.floating.unwrap_or(default_floating);
         let fullscreen = props.fullscreen;
         if let Some(window) = self.windows.get_mut(&id) {
             window.shown = true;
@@ -936,9 +957,9 @@ impl Wm {
                 commits_blocked: false,
             });
         }
-        if floating {
+        if floating && !fullscreen {
             ctx.state.set_window_floating(window_id, true);
-            self.place_floating(id, ctx);
+            self.place_floating(id, ctx, rule.size, rule.center.unwrap_or(true));
         } else if fullscreen {
             ctx.state.set_window_fullscreen(window_id, true);
         }
@@ -968,7 +989,13 @@ impl Wm {
         self.refresh_transient_children(id, ctx);
     }
 
-    fn place_floating(&mut self, id: Window, ctx: &mut WmCtx<'_>) {
+    fn place_floating(
+        &mut self,
+        id: Window,
+        ctx: &mut WmCtx<'_>,
+        size_override: Option<(i32, i32)>,
+        center: bool,
+    ) {
         let Some((surface, geometry, tema_window, transient)) =
             self.windows.get(&id).and_then(|window| {
                 Some((
@@ -983,10 +1010,14 @@ impl Wm {
         };
         let insets = crate::root_geometry::effective_decoration_insets(ctx.state, surface);
         let scale = ctx.wire_scale();
-        let content_width =
-            scale.size_to_logical(i32::try_from(geometry.width).unwrap_or(i32::MAX));
-        let content_height =
-            scale.size_to_logical(i32::try_from(geometry.height).unwrap_or(i32::MAX));
+        let (content_width, content_height) = if let Some((w, h)) = size_override {
+            (w, h)
+        } else {
+            (
+                scale.size_to_logical(i32::try_from(geometry.width).unwrap_or(i32::MAX)),
+                scale.size_to_logical(i32::try_from(geometry.height).unwrap_or(i32::MAX)),
+            )
+        };
         let mut frame_width = content_width
             .saturating_add(insets.left)
             .saturating_add(insets.right);
@@ -1014,18 +1045,37 @@ impl Wm {
         if frame_height > bounds.height {
             frame_height = bounds.height;
         }
-        let frame_x = clamp_origin(
-            anchor.x + (anchor.width - frame_width) / 2,
-            frame_width,
-            bounds.x,
-            bounds.width,
-        );
-        let frame_y = clamp_origin(
-            anchor.y + (anchor.height - frame_height) / 2,
-            frame_height,
-            bounds.y,
-            bounds.height,
-        );
+        let (frame_x, frame_y) = if center {
+            (
+                clamp_origin(
+                    anchor.x + (anchor.width - frame_width) / 2,
+                    frame_width,
+                    bounds.x,
+                    bounds.width,
+                ),
+                clamp_origin(
+                    anchor.y + (anchor.height - frame_height) / 2,
+                    frame_height,
+                    bounds.y,
+                    bounds.height,
+                ),
+            )
+        } else {
+            (
+                clamp_origin(
+                    scale.pos_to_logical(geometry.x).saturating_sub(insets.left),
+                    frame_width,
+                    bounds.x,
+                    bounds.width,
+                ),
+                clamp_origin(
+                    scale.pos_to_logical(geometry.y).saturating_sub(insets.top),
+                    frame_height,
+                    bounds.y,
+                    bounds.height,
+                ),
+            )
+        };
         if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
             wl_surface.set_root_position(
                 frame_x.saturating_add(insets.left),
@@ -1039,7 +1089,10 @@ impl Wm {
         let placed_height = frame_height
             .saturating_sub(insets.top)
             .saturating_sub(insets.bottom);
-        if placed_width != content_width || placed_height != content_height {
+        if size_override.is_some()
+            || placed_width != content_width
+            || placed_height != content_height
+        {
             if let Some(managed) = self
                 .windows
                 .get_mut(&id)

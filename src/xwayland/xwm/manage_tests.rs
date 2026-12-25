@@ -3586,3 +3586,133 @@ fn floating_resize_snaps_to_icccm_size_increments() {
         )],
     );
 }
+
+#[test]
+fn window_rule_floats_sizes_and_assigns_workspace_for_x11_window() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let output = add_output(&mut state);
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("XTerm".to_string()),
+            title: None,
+            floating: Some(true),
+            center: None,
+            size: Some((500, 300)),
+            workspace: Some(2),
+        });
+
+    let managed = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "Term",
+        "XTerm",
+    );
+
+    let group_id = state.workspace_group_for_output(output).expect("group");
+    let expected_workspace = state
+        .workspace_groups
+        .try_get(group_id)
+        .expect("group")
+        .workspaces[1];
+    let managed_window = state
+        .managed_window_state(managed.window)
+        .expect("managed window");
+    assert_eq!(managed_window.mode, crate::state::ManagedWindowMode::Floating);
+    assert_eq!(managed_window.workspace_id, expected_workspace);
+    assert_eq!(
+        wm.windows
+            .get(&Window(0x50))
+            .expect("xwindow")
+            .managed
+            .expect("managed")
+            .floating_size,
+        Some((500, 300))
+    );
+}
+
+#[test]
+fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x11_window() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let output = add_output(&mut state);
+    state.xwayland_wire_scale = WireScale::new(2);
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("Uncentered".to_string()),
+            title: None,
+            floating: Some(true),
+            center: Some(false),
+            size: Some((200, 100)),
+            workspace: Some(99),
+        });
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("ForcedTile".to_string()),
+            title: None,
+            floating: Some(false),
+            center: None,
+            size: None,
+            workspace: None,
+        });
+
+    // pair_box places created window at X (30, 40) -> logical (15, 20) at WireScale::new(2).
+    let uncentered = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "Uncentered",
+        "Uncentered",
+    );
+    let active_ws = state
+        .active_workspace_for_output(output)
+        .expect("active ws");
+    let uncentered_state = state
+        .managed_window_state(uncentered.window)
+        .expect("uncentered state");
+    assert_eq!(uncentered_state.mode, crate::state::ManagedWindowMode::Floating);
+    assert_eq!(uncentered_state.workspace_id, active_ws);
+    assert_eq!(super::tests::root_position(&state, uncentered.surface), (15, 20));
+    assert_eq!(
+        wm.windows
+            .get(&Window(0x50))
+            .expect("xwindow")
+            .managed
+            .expect("managed")
+            .floating_size,
+        Some((200, 100))
+    );
+
+    // Dialog window overridden to tiled via `floating: Some(false)`.
+    let forced_tile = manage_with(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x51),
+        81,
+        2,
+        100,
+        80,
+        "Dialog",
+        "ForcedTile",
+        |ready, property| {
+            (property == ready._NET_WM_WINDOW_TYPE)
+                .then(|| cardinals(&[ready._NET_WM_WINDOW_TYPE_DIALOG.0]))
+        },
+    );
+    assert!(state.window_is_tiled(forced_tile.window));
+}
