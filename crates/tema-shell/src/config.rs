@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     io::ErrorKind,
     os::unix::io::{AsRawFd, RawFd},
@@ -302,8 +303,10 @@ pub enum ConfigError {
     InvalidValue { field: String, message: String },
 }
 
-pub fn default_config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+fn config_base_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -311,8 +314,19 @@ pub fn default_config_path() -> PathBuf {
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".config"))
                 .unwrap_or_else(|| PathBuf::from(".config"))
-        });
-    base.join("tema-shell").join("config.kdl")
+        })
+}
+
+/// Unified default config path: `$XDG_CONFIG_HOME/tema/config.kdl`
+/// (falling back to `$HOME/.config/tema/config.kdl`).
+pub fn default_config_path() -> PathBuf {
+    config_base_dir().join("tema").join("config.kdl")
+}
+
+/// Legacy standalone config path: `$XDG_CONFIG_HOME/tema-shell/config.kdl`
+/// (falling back to `$HOME/.config/tema-shell/config.kdl`).
+pub fn legacy_config_path() -> PathBuf {
+    config_base_dir().join("tema-shell").join("config.kdl")
 }
 
 pub fn parse_hex_rgba(s: &str) -> Result<Rgba, ConfigError> {
@@ -345,8 +359,8 @@ pub fn parse_hex_rgba(s: &str) -> Result<Rgba, ConfigError> {
     Ok(Rgba::new(r, g, b, a))
 }
 
-pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
-    let doc = source.parse::<KdlDocument>().map_err(|err| {
+fn parse_kdl_document(source: &str) -> Result<KdlDocument, ConfigError> {
+    source.parse::<KdlDocument>().map_err(|err| {
         let (offset, message) = err
             .diagnostics
             .iter()
@@ -363,10 +377,10 @@ pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
             .unwrap_or_else(|| (0, "invalid KDL syntax".to_string()));
         let (line, column) = offset_to_line_col(source, offset);
         ConfigError::Syntax { line, column, message }
-    })?;
+    })
+}
 
-    let mut config = ShellConfig::default();
-
+fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), ConfigError> {
     for node in doc.nodes() {
         let name = normalize_key(node.name().value());
         match name.as_str() {
@@ -386,15 +400,267 @@ pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
         }
     }
 
+    Ok(())
+}
+
+fn require_shell_block(node: &KdlNode) -> Result<&KdlDocument, ConfigError> {
+    ensure_no_entries(node, "shell")?;
+    node.children()
+        .ok_or_else(|| invalid("shell", "expected `{ ... }` block"))
+}
+
+fn parse_include_node(node: &KdlNode) -> Result<(String, bool), ConfigError> {
+    ensure_no_children(node, "include")?;
+
+    let mut positional = Vec::new();
+    for entry in node.entries() {
+        if entry.name().is_none() {
+            positional.push(entry.value());
+        }
+    }
+    if positional.len() != 1 {
+        return Err(invalid(
+            "include",
+            format!(
+                "expected exactly 1 positional argument in `include`, got {}",
+                positional.len()
+            ),
+        ));
+    }
+    let raw_path = expect_string("include", positional[0])?;
+    if raw_path.is_empty() {
+        return Err(invalid("include", "`include` path must not be empty"));
+    }
+
+    let mut optional = false;
+    let mut seen_props = BTreeSet::new();
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        if !seen_props.insert(key) {
+            return Err(invalid("include", format!("duplicate property `{key}` in `include`")));
+        }
+        match key {
+            "optional" => {
+                optional = expect_bool("include", entry.value())?;
+            }
+            other => {
+                return Err(invalid("include", format!("unknown property `{other}` in `include`")));
+            }
+        }
+    }
+
+    Ok((raw_path.to_string(), optional))
+}
+
+fn resolve_include_path(base_file: &Path, raw: &str) -> Result<PathBuf, ConfigError> {
+    let home = std::env::var_os("HOME");
+    resolve_include_path_with_home(base_file, raw, home.as_deref())
+}
+
+fn resolve_include_path_with_home(
+    base_file: &Path,
+    raw: &str,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, ConfigError> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = home.filter(|h| !h.is_empty()).ok_or_else(|| {
+            invalid("include", format!("cannot expand `~` in include `{raw}`: HOME is not set"))
+        })?;
+        let home_path = Path::new(home);
+        if raw == "~" {
+            Ok(home_path.to_path_buf())
+        } else {
+            Ok(home_path.join(&raw[2..]))
+        }
+    } else if Path::new(raw).is_absolute() {
+        Ok(PathBuf::from(raw))
+    } else {
+        Ok(base_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw))
+    }
+}
+
+fn load_unified_doc_recursive(
+    path: &Path,
+    doc: &KdlDocument,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    config: &mut ShellConfig,
+    saw_shell: &mut bool,
+) -> Result<(), ConfigError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(invalid(
+            "include",
+            format!("include depth exceeded maximum ({MAX_INCLUDE_DEPTH})"),
+        ));
+    }
+
+    let canonical_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if active_stack.contains(&canonical_key) {
+        return Err(invalid(
+            "include",
+            format!("circular config include detected: `{}`", path.display()),
+        ));
+    }
+
+    active_stack.push(canonical_key);
+    let result = (|| {
+        for node in doc.nodes() {
+            match node.name().value() {
+                "include" => {
+                    let (raw_path, optional) = parse_include_node(node)?;
+                    let target_path = resolve_include_path(path, &raw_path)?;
+                    let child_source = match std::fs::read_to_string(&target_path) {
+                        Ok(contents) => contents,
+                        Err(err) if err.kind() == ErrorKind::NotFound && optional => continue,
+                        Err(source) => return Err(ConfigError::Io { path: target_path, source }),
+                    };
+                    let child_doc = parse_kdl_document(&child_source)?;
+                    load_unified_doc_recursive(
+                        &target_path,
+                        &child_doc,
+                        depth + 1,
+                        active_stack,
+                        config,
+                        saw_shell,
+                    )?;
+                }
+                "shell" => {
+                    let children = require_shell_block(node)?;
+                    apply_shell_nodes(children, config)?;
+                    *saw_shell = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })();
+    active_stack.pop();
+    result
+}
+
+fn is_unified_kdl_doc(doc: &KdlDocument) -> bool {
+    doc.nodes().iter().any(|node| {
+        matches!(
+            node.name().value(),
+            "shell"
+                | "include"
+                | "general"
+                | "binds"
+                | "mouse-binds"
+                | "gestures"
+                | "input"
+                | "tiling"
+                | "decorations"
+                | "effects"
+                | "night-light"
+                | "xwayland"
+                | "session-management"
+                | "color-management"
+                | "seat"
+                | "idle"
+        )
+    })
+}
+
+pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
+    let doc = parse_kdl_document(source)?;
+    let mut config = ShellConfig::default();
+    apply_shell_nodes(&doc, &mut config)?;
     Ok(config)
 }
 
-pub fn load_from_path(path: &Path) -> Result<ShellConfig, ConfigError> {
-    match std::fs::read_to_string(path) {
-        Ok(source) => parse_kdl(&source),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ShellConfig::default()),
-        Err(source) => Err(ConfigError::Io { path: path.to_path_buf(), source }),
+/// Parses `shell { ... }` blocks from a unified `tema` KDL document string,
+/// ignoring unrelated compositor sections and `include` directives.
+/// Returns `(config, saw_shell_block)`.
+pub fn parse_unified_kdl(source: &str) -> Result<(ShellConfig, bool), ConfigError> {
+    let doc = parse_kdl_document(source)?;
+    let mut config = ShellConfig::default();
+    let mut saw_shell = false;
+    for node in doc.nodes() {
+        if node.name().value() == "shell" {
+            let children = require_shell_block(node)?;
+            apply_shell_nodes(children, &mut config)?;
+            saw_shell = true;
+        }
     }
+    Ok((config, saw_shell))
+}
+
+/// Loads `ShellConfig` from a unified `tema` config file, following `include`
+/// directives (`~`/`~/`, absolute, relative, `optional=#true`, depth cap 16,
+/// cycle detection) in document order (later-overrides-earlier).
+/// Returns `(config, saw_shell_block)`.
+pub fn load_unified_from_path(path: &Path) -> Result<(ShellConfig, bool), ConfigError> {
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok((ShellConfig::default(), false));
+        }
+        Err(source) => return Err(ConfigError::Io { path: path.to_path_buf(), source }),
+    };
+
+    let doc = parse_kdl_document(&source)?;
+    let mut config = ShellConfig::default();
+    let mut active_stack = Vec::new();
+    let mut saw_shell = false;
+    load_unified_doc_recursive(path, &doc, 0, &mut active_stack, &mut config, &mut saw_shell)?;
+    Ok((config, saw_shell))
+}
+
+fn load_legacy_fallback(legacy_path: &Path) -> Result<Option<ShellConfig>, ConfigError> {
+    match std::fs::read_to_string(legacy_path) {
+        Ok(legacy_source) => parse_kdl(&legacy_source).map(Some),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Io { path: legacy_path.to_path_buf(), source }),
+    }
+}
+
+fn load_from_path_with_paths(
+    path: &Path,
+    default_path: &Path,
+    legacy_path: &Path,
+) -> Result<ShellConfig, ConfigError> {
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if path == default_path {
+                if let Some(cfg) = load_legacy_fallback(legacy_path)? {
+                    return Ok(cfg);
+                }
+            }
+            return Ok(ShellConfig::default());
+        }
+        Err(source) => return Err(ConfigError::Io { path: path.to_path_buf(), source }),
+    };
+
+    let doc = parse_kdl_document(&source)?;
+    if path == default_path || is_unified_kdl_doc(&doc) {
+        let mut config = ShellConfig::default();
+        let mut active_stack = Vec::new();
+        let mut saw_shell = false;
+        load_unified_doc_recursive(path, &doc, 0, &mut active_stack, &mut config, &mut saw_shell)?;
+        if !saw_shell && path == default_path {
+            if let Some(cfg) = load_legacy_fallback(legacy_path)? {
+                return Ok(cfg);
+            }
+        }
+        Ok(config)
+    } else {
+        let mut config = ShellConfig::default();
+        apply_shell_nodes(&doc, &mut config)?;
+        Ok(config)
+    }
+}
+
+pub fn load_from_path(path: &Path) -> Result<ShellConfig, ConfigError> {
+    load_from_path_with_paths(path, &default_config_path(), &legacy_config_path())
 }
 
 pub struct ConfigWatcher {
@@ -1823,5 +2089,197 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_unified_kdl_extracts_shell_block_and_ignores_compositor_sections() {
+        let unified = r#"
+            general {
+                outer-gap 12
+            }
+            animations {
+                duration-ms 180
+            }
+            output "eDP-1" {
+                scale 1.5
+            }
+            binds {
+                Mod+Return { spawn "foot"; }
+            }
+            shell {
+                theme preset="tokyo_night"
+                bar position="top" height=42
+                switcher style="dock"
+            }
+        "#;
+
+        let (cfg, saw_shell) = parse_unified_kdl(unified).expect("valid unified KDL");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.bar.position, BarPosition::Top);
+        assert_eq!(cfg.bar.height, 42);
+        assert_eq!(cfg.switcher.style, SwitcherStyle::Dock);
+
+        let (no_shell_cfg, no_shell) =
+            parse_unified_kdl("general { outer-gap 8 }\n").expect("unified without shell");
+        assert!(!no_shell);
+        assert_eq!(no_shell_cfg, ShellConfig::default());
+
+        assert!(matches!(
+            parse_unified_kdl("shell preset=\"tokyo_night\""),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "shell"
+        ));
+        assert!(matches!(
+            parse_unified_kdl("shell"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "shell"
+        ));
+    }
+
+    #[test]
+    fn load_unified_from_path_follows_includes_later_overrides_earlier() {
+        let dir = unique_temp_dir("unified-include");
+        let base_path = dir.join("base.kdl");
+        let root_path = dir.join("config.kdl");
+
+        fs::write(
+            &base_path,
+            r#"
+                shell {
+                    theme preset="graphite_ice"
+                    bar height=40
+                }
+            "#,
+        )
+        .expect("write base");
+
+        fs::write(
+            &root_path,
+            r#"
+                include "base.kdl"
+                include "missing.kdl" optional=#true
+                shell {
+                    bar height=48
+                }
+            "#,
+        )
+        .expect("write root");
+
+        let (cfg, saw_shell) = load_unified_from_path(&root_path).expect("load unified");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg.bar.height, 48);
+
+        // Missing root file returns default with saw_shell == false.
+        let (missing_cfg, missing_saw) =
+            load_unified_from_path(&dir.join("does-not-exist.kdl")).expect("missing root");
+        assert!(!missing_saw);
+        assert_eq!(missing_cfg, ShellConfig::default());
+
+        // Missing required include returns ConfigError::Io.
+        let req_missing_root = dir.join("req-missing.kdl");
+        fs::write(&req_missing_root, "include \"absent.kdl\"\n").expect("write req missing");
+        assert!(matches!(
+            load_unified_from_path(&req_missing_root),
+            Err(ConfigError::Io { ref path, .. }) if path == &dir.join("absent.kdl")
+        ));
+
+        // Include cycle returns ConfigError::InvalidValue with field == "include".
+        let cycle_a = dir.join("cycle-a.kdl");
+        let cycle_b = dir.join("cycle-b.kdl");
+        fs::write(&cycle_a, "include \"cycle-b.kdl\"\n").expect("write cycle a");
+        fs::write(&cycle_b, "include \"cycle-a.kdl\"\n").expect("write cycle b");
+        assert!(matches!(
+            load_unified_from_path(&cycle_a),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "include"
+        ));
+
+        // Depth cap > 16 returns ConfigError::InvalidValue with field == "include".
+        let depth_dir = dir.join("depth");
+        fs::create_dir_all(&depth_dir).expect("create depth dir");
+        for level in 1..=18 {
+            let file = depth_dir.join(format!("l{level}.kdl"));
+            let content = if level < 18 {
+                format!("include \"l{}.kdl\"\n", level + 1)
+            } else {
+                "shell { bar height=50 }\n".to_string()
+            };
+            fs::write(&file, content).expect("write depth file");
+        }
+        assert!(matches!(
+            load_unified_from_path(&depth_dir.join("l1.kdl")),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "include"
+        ));
+
+        // Malformed include returns ConfigError::InvalidValue with field == "include".
+        let bad_include = dir.join("bad-include.kdl");
+        for snippet in [
+            "include",
+            "include \"\"",
+            "include 1",
+            "include \"a.kdl\" \"b.kdl\"",
+            "include \"a.kdl\" unknown=#true",
+            "include \"a.kdl\" optional=\"yes\"",
+            "include \"a.kdl\" optional=#true optional=#false",
+            "include \"a.kdl\" { child; }",
+        ] {
+            fs::write(&bad_include, snippet).expect("write bad include");
+            assert!(
+                matches!(
+                    load_unified_from_path(&bad_include),
+                    Err(ConfigError::InvalidValue { ref field, .. }) if field == "include"
+                ),
+                "expected invalid include error for `{snippet}`"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_path_handles_legacy_fallback_and_standalone_compat() {
+        let dir = unique_temp_dir("legacy-fallback");
+        let default_path = dir.join("tema").join("config.kdl");
+        let legacy_path = dir.join("tema-shell").join("config.kdl");
+        let standalone_path = dir.join("standalone.kdl");
+
+        fs::create_dir_all(default_path.parent().expect("default parent")).expect("mkdir tema");
+        fs::create_dir_all(legacy_path.parent().expect("legacy parent")).expect("mkdir legacy");
+
+        fs::write(&legacy_path, "theme preset=\"graphite_ice\"\nbar height=44\n")
+            .expect("write legacy");
+        fs::write(&standalone_path, "bar position=\"top\" height=36\n").expect("write standalone");
+
+        // (a) Missing unified file falls back to legacy file.
+        let cfg_missing = load_from_path_with_paths(&default_path, &default_path, &legacy_path)
+            .expect("fallback on missing unified");
+        assert_eq!(cfg_missing.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg_missing.bar.height, 44);
+
+        // (b) Unified file without shell { ... } falls back to legacy file.
+        fs::write(&default_path, "general { outer-gap 8 }\n").expect("write unified without shell");
+        let cfg_no_shell = load_from_path_with_paths(&default_path, &default_path, &legacy_path)
+            .expect("fallback when unified has no shell block");
+        assert_eq!(cfg_no_shell.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg_no_shell.bar.height, 44);
+
+        // (c) Unified file with shell { ... } does NOT fall back to legacy file.
+        fs::write(
+            &default_path,
+            "general { outer-gap 8 }\nshell {\n    theme preset=\"tokyo_night\"\n}\n",
+        )
+        .expect("write unified with shell");
+        let cfg_with_shell = load_from_path_with_paths(&default_path, &default_path, &legacy_path)
+            .expect("unified with shell block");
+        assert_eq!(cfg_with_shell.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg_with_shell.bar.height, BarConfig::default().height);
+
+        // (d) Standalone non-default path parses directly.
+        let cfg_standalone =
+            load_from_path_with_paths(&standalone_path, &default_path, &legacy_path)
+                .expect("standalone path");
+        assert_eq!(cfg_standalone.bar.position, BarPosition::Top);
+        assert_eq!(cfg_standalone.bar.height, 36);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
