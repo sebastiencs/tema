@@ -15,11 +15,11 @@ use crate::{
         AccelProfileConfig, ActionFile, BlurConfigFile, BorderDecorationConfigFile,
         ClickMethodConfig, ColorManagementConfigFile, ConfigFile, DecorationsConfigFile,
         DeviceMatchFile, EffectsConfigFile, GeneralConfigFile, IdleConfigFile, IdleTimeoutFile,
-        InputConfigFile, InputDeviceConfigFile, MouseBindingAction, NightLightConfigFile,
-        OpacityConfigFile, OutputColorFile, OutputConfigFile, OutputScaleSettingFile,
-        PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile, SessionManagementConfigFile,
-        ShadowDecorationConfigFile, TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile,
-        XwaylandConfigFile,
+        InputConfigFile, InputDeviceConfigFile, KeyboardConfigFile, MouseBindingAction,
+        NightLightConfigFile, OpacityConfigFile, OutputColorFile, OutputConfigFile,
+        OutputScaleSettingFile, PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile,
+        SessionManagementConfigFile, ShadowDecorationConfigFile, TapButtonMapConfig,
+        TilingConfigFile, TilingDragConfigFile, XwaylandConfigFile,
     },
     window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace},
 };
@@ -1557,6 +1557,11 @@ fn parse_input(doc: &KdlDocument, out: &mut InputConfigFile) -> anyhow::Result<(
     for node in doc.nodes() {
         let name = node.name().value();
         match name {
+            "keyboard" => {
+                mark_seen(&mut seen, name, "input")?;
+                let children = require_block(node, "input.keyboard")?;
+                parse_keyboard_children(children, &mut out.keyboard)?;
+            }
             "touchpad" => {
                 mark_seen(&mut seen, name, "input")?;
                 let children = require_block(node, "input.touchpad")?;
@@ -1581,6 +1586,26 @@ fn parse_input(doc: &KdlDocument, out: &mut InputConfigFile) -> anyhow::Result<(
                 });
             }
             other => bail!("unknown node `{other}` in `input`"),
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_keyboard_children(doc: &KdlDocument, out: &mut KeyboardConfigFile) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        let ctx = format!("input.keyboard.{name}");
+        mark_seen(&mut seen, name, "input.keyboard")?;
+        match name {
+            "layout" => out.layout = Some(single_string(node, &ctx)?),
+            "variant" => out.variant = Some(single_string(node, &ctx)?),
+            "options" => out.options = Some(single_string(node, &ctx)?),
+            "repeat-rate" => out.repeat_rate = Some(single_i32(node, &ctx)?),
+            "repeat-delay" => out.repeat_delay = Some(single_i32(node, &ctx)?),
+            other => bail!("unknown node `{other}` in `input.keyboard`"),
         }
     }
 

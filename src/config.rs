@@ -289,7 +289,29 @@ pub struct InputDeviceConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardConfig {
+    pub layout: String,
+    pub variant: String,
+    pub options: String,
+    pub repeat_rate: i32,
+    pub repeat_delay: i32,
+}
+
+impl Default for KeyboardConfig {
+    fn default() -> Self {
+        Self {
+            layout: "us".to_string(),
+            variant: String::new(),
+            options: String::new(),
+            repeat_rate: 25,
+            repeat_delay: 250,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputConfig {
+    pub keyboard: KeyboardConfig,
     pub touchpad: PointerDeviceConfig,
     pub mouse: PointerDeviceConfig,
     pub devices: Vec<InputDeviceConfig>,
@@ -298,6 +320,7 @@ pub struct InputConfig {
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
+            keyboard: KeyboardConfig::default(),
             touchpad: PointerDeviceConfig { tap: Some(true), ..PointerDeviceConfig::default() },
             mouse: PointerDeviceConfig::default(),
             devices: Vec::new(),
@@ -868,7 +891,17 @@ pub(crate) struct ConfigFile {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct KeyboardConfigFile {
+    pub(crate) layout: Option<String>,
+    pub(crate) variant: Option<String>,
+    pub(crate) options: Option<String>,
+    pub(crate) repeat_rate: Option<i32>,
+    pub(crate) repeat_delay: Option<i32>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct InputConfigFile {
+    pub(crate) keyboard: KeyboardConfigFile,
     pub(crate) touchpad: PointerDeviceConfigFile,
     pub(crate) mouse: PointerDeviceConfigFile,
     pub(crate) devices: Vec<InputDeviceConfigFile>,
@@ -1889,6 +1922,11 @@ impl RuntimeConfig {
         }
         let idle = IdleConfig { before_sleep, after_sleep, on_lock, on_unlock, timeouts };
 
+        let keyboard = ok_or_push(
+            parse_keyboard_config(&parsed.input.keyboard),
+            KeyboardConfig::default(),
+            &mut errors,
+        );
         let mut touchpad = ok_or_push(
             parse_pointer_device_config("input.touchpad", parsed.input.touchpad),
             PointerDeviceConfig::default(),
@@ -1928,7 +1966,7 @@ impl RuntimeConfig {
                 settings,
             });
         }
-        let input = InputConfig { touchpad, mouse, devices: input_devices };
+        let input = InputConfig { keyboard, touchpad, mouse, devices: input_devices };
 
         let mut seats = Vec::with_capacity(parsed.seat.len());
         let mut seen_seats = BTreeSet::new();
@@ -3625,7 +3663,44 @@ fn parse_pointer_device_config(
     })
 }
 
+fn sanitize_keyboard_str(
+    field: &str,
+    raw: Option<&String>,
+    default: String,
+) -> anyhow::Result<String> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim().to_string();
+            if trimmed.contains('\0') {
+                bail!("input.keyboard.{field} must not contain NUL bytes");
+            }
+            Ok(trimmed)
+        }
+        None => Ok(default),
+    }
+}
+
+fn parse_keyboard_config(file: &KeyboardConfigFile) -> anyhow::Result<KeyboardConfig> {
+    let defaults = KeyboardConfig::default();
+    let layout = sanitize_keyboard_str("layout", file.layout.as_ref(), defaults.layout)?;
+    if layout.is_empty() {
+        bail!("input.keyboard.layout must not be empty");
+    }
+    let variant = sanitize_keyboard_str("variant", file.variant.as_ref(), defaults.variant)?;
+    let options = sanitize_keyboard_str("options", file.options.as_ref(), defaults.options)?;
+    let repeat_rate = file.repeat_rate.unwrap_or(defaults.repeat_rate);
+    if !(1..=200).contains(&repeat_rate) {
+        bail!("input.keyboard.repeat-rate must be in 1..=200, got {repeat_rate}");
+    }
+    let repeat_delay = file.repeat_delay.unwrap_or(defaults.repeat_delay);
+    if !(50..=5000).contains(&repeat_delay) {
+        bail!("input.keyboard.repeat-delay must be in 50..=5000, got {repeat_delay}");
+    }
+    Ok(KeyboardConfig { layout, variant, options, repeat_rate, repeat_delay })
+}
+
 fn parse_input_config(file: InputConfigFile) -> anyhow::Result<InputConfig> {
+    let keyboard = parse_keyboard_config(&file.keyboard)?;
     let mut touchpad = parse_pointer_device_config("input.touchpad", file.touchpad)?;
     if touchpad.tap.is_none() {
         touchpad.tap = Some(true);
@@ -3647,7 +3722,7 @@ fn parse_input_config(file: InputConfigFile) -> anyhow::Result<InputConfig> {
             settings,
         });
     }
-    Ok(InputConfig { touchpad, mouse, devices })
+    Ok(InputConfig { keyboard, touchpad, mouse, devices })
 }
 
 fn unit_action(
@@ -8117,6 +8192,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("input.device[0]"), "{err:#}");
+    }
+
+    #[test]
+    fn input_keyboard_config_parses_valid_and_rejects_invalid() {
+        let xkb = Xkb::new();
+
+        // Defaults
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.input.keyboard, KeyboardConfig::default());
+        assert_eq!(defaults.input.keyboard.layout, "us");
+        assert_eq!(defaults.input.keyboard.variant, "");
+        assert_eq!(defaults.input.keyboard.options, "");
+        assert_eq!(defaults.input.keyboard.repeat_rate, 25);
+        assert_eq!(defaults.input.keyboard.repeat_delay, 250);
+
+        // Valid custom values (including trimming whitespace)
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            input {
+                keyboard {
+                    layout " fr,us "
+                    variant " oss, "
+                    options " ctrl:nocaps,grp:alt_shift_toggle "
+                    repeat-rate 40
+                    repeat-delay 300
+                }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(parsed.input.keyboard.layout, "fr,us");
+        assert_eq!(parsed.input.keyboard.variant, "oss,");
+        assert_eq!(parsed.input.keyboard.options, "ctrl:nocaps,grp:alt_shift_toggle");
+        assert_eq!(parsed.input.keyboard.repeat_rate, 40);
+        assert_eq!(parsed.input.keyboard.repeat_delay, 300);
+
+        // Strict rejections
+        for (kdl, expected) in [
+            ("input {\n    keyboard {\n        layout \"   \"\n    }\n}\n", "layout"),
+            ("input {\n    keyboard {\n        layout \"us\\u{0}\"\n    }\n}\n", "NUL"),
+            ("input {\n    keyboard {\n        variant \"alt\\u{0}\"\n    }\n}\n", "NUL"),
+            ("input {\n    keyboard {\n        options \"ctrl:nocaps\\u{0}\"\n    }\n}\n", "NUL"),
+            ("input {\n    keyboard {\n        repeat-rate 0\n    }\n}\n", "repeat-rate"),
+            ("input {\n    keyboard {\n        repeat-rate 999\n    }\n}\n", "repeat-rate"),
+            ("input {\n    keyboard {\n        repeat-delay 49\n    }\n}\n", "repeat-delay"),
+            ("input {\n    keyboard {\n        repeat-delay 5001\n    }\n}\n", "repeat-delay"),
+            ("input {\n    keyboard {\n        unknown \"x\"\n    }\n}\n", "unknown"),
+            (
+                "input {\n    keyboard {\n        layout \"us\"\n        layout \"fr\"\n    }\n}\n",
+                "duplicate",
+            ),
+        ] {
+            let err = RuntimeConfig::parse_for_test(kdl, &xkb).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in error for `{kdl}`: {err:#}"
+            );
+        }
+
+        // Permissive loader: falls back to KeyboardConfig::default() and records error
+        for invalid_kdl in [
+            "input {\n    keyboard {\n        repeat-rate 0\n    }\n}\n",
+            "input {\n    keyboard {\n        repeat-rate 999\n    }\n}\n",
+            "input {\n    keyboard {\n        layout \"\"\n    }\n}\n",
+        ] {
+            let (parsed_file, _inc, parse_errors) =
+                crate::kdl_config::parse_config_file_with_base_permissive(
+                    Path::new("config.kdl"),
+                    invalid_kdl,
+                )
+                .unwrap();
+            assert!(parse_errors.is_empty(), "{parse_errors:?}");
+            let (cfg, compile_errors) =
+                RuntimeConfig::compile_permissive(PathBuf::from("config.kdl"), parsed_file, &xkb);
+            assert_eq!(compile_errors.len(), 1, "{compile_errors:?}");
+            assert_eq!(cfg.input.keyboard, KeyboardConfig::default());
+        }
     }
 
     #[test]
