@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
+    LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
@@ -754,25 +755,41 @@ impl SettingsView {
             border_w,
             &mut self.content_hits,
         );
-        let content_root = UiNode {
+        let content_column = UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size {
-                    width: Dimension::length(content_rect.width),
-                    height: Dimension::auto(),
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                max_size: Size {
+                    width: LengthPercentageAuto::length(700.0 * s),
+                    height: LengthPercentageAuto::auto(),
                 },
-                padding: uniform_padding(pad),
                 gap: Size {
                     width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(16.0 * s),
+                    height: LengthPercentage::length(14.0 * s),
                 },
                 ..Default::default()
             },
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(content_children),
+        };
+        let content_root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size {
+                    width: Dimension::length(content_rect.width),
+                    height: Dimension::auto(),
+                },
+                padding: uniform_padding(pad),
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![content_column]),
         };
 
         let mut content_layout = compute_layout(
@@ -3428,5 +3445,47 @@ mod tests {
         // Escape closes the capture modal cleanly.
         assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
         assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn content_column_centers_and_clamps_width_on_wide_viewport() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            1200,
+            640,
+            1.0,
+        );
+
+        let first_card = view
+            .content_layout
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("expected at least one RoundedRect card in content_layout");
+        assert!(
+            first_card.width <= 700.0 + 1.0,
+            "expected card width <= 700.0 + 1.0, got {}",
+            first_card.width
+        );
+        let card_center_x = first_card.x + first_card.width * 0.5;
+        let content_center_x = view.content_rect.x + view.content_rect.width * 0.5;
+        assert!(
+            (card_center_x - content_center_x).abs() <= 1.0,
+            "expected card centered at {content_center_x}, got {card_center_x}"
+        );
     }
 }

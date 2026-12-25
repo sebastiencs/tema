@@ -17,6 +17,8 @@ const FALLBACK_FONT_FAMILIES: &[&str] = &[
     "Adwaita Sans",
     "Cantarell",
 ];
+const SANS_FALLBACK_FONT_FAMILIES: &[&str] =
+    &["Adwaita Sans", "Inter", "Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans"];
 
 /// Bounding rectangle of atlas pixels modified since the last upload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,16 +377,27 @@ fn resolve_family_from_iter<'a>(requested: &str, faces: impl Iterator<Item = &'a
     "monospace".to_string()
 }
 
-fn select_best_fallback_family<'a>(faces: impl Iterator<Item = &'a str>) -> Option<String> {
-    let mut fallback_matches: [Option<String>; FALLBACK_FONT_FAMILIES.len()] = Default::default();
+fn select_best_from_candidates<'a>(
+    faces: impl Iterator<Item = &'a str>,
+    candidates: &[&str],
+) -> Option<String> {
+    let mut fallback_matches: Vec<Option<String>> = vec![None; candidates.len()];
     for name in faces {
-        for (idx, candidate) in FALLBACK_FONT_FAMILIES.iter().enumerate() {
+        for (idx, candidate) in candidates.iter().enumerate() {
             if fallback_matches[idx].is_none() && name.eq_ignore_ascii_case(candidate) {
                 fallback_matches[idx] = Some(name.to_string());
             }
         }
     }
     fallback_matches.into_iter().flatten().next()
+}
+
+fn select_best_fallback_family<'a>(faces: impl Iterator<Item = &'a str>) -> Option<String> {
+    select_best_from_candidates(faces, FALLBACK_FONT_FAMILIES)
+}
+
+fn select_best_sans_fallback_family<'a>(faces: impl Iterator<Item = &'a str>) -> Option<String> {
+    select_best_from_candidates(faces, SANS_FALLBACK_FONT_FAMILIES)
 }
 
 fn family_from_name(name: &str) -> Family<'_> {
@@ -422,9 +435,18 @@ impl TextEngine {
                 .faces()
                 .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
         );
+        let best_sans = select_best_sans_fallback_family(
+            font_system
+                .db()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+        )
+        .or_else(|| best.clone());
         if let Some(best) = best {
             font_system.db_mut().set_monospace_family(&best);
-            font_system.db_mut().set_sans_serif_family(&best);
+        }
+        if let Some(best_sans) = best_sans {
+            font_system.db_mut().set_sans_serif_family(&best_sans);
         }
         Self {
             font_system,
@@ -726,5 +748,20 @@ mod tests {
         let shaped = engine.shape_line("Hello", "NonExistentTemaFont", 14.0, false, None);
         assert!(shaped.width > 0.0);
         assert!(engine.resolved_families.contains_key("NonExistentTemaFont"));
+    }
+
+    #[test]
+    fn select_best_sans_fallback_prefers_proportional_fonts() {
+        assert_eq!(
+            select_best_sans_fallback_family(
+                ["JetBrainsMono Nerd Font", "Inter", "Adwaita Sans"].into_iter(),
+            ),
+            Some("Adwaita Sans".to_string())
+        );
+        assert_eq!(
+            select_best_sans_fallback_family(["JetBrainsMono Nerd Font", "Inter"].into_iter()),
+            Some("Inter".to_string())
+        );
+        assert_eq!(select_best_sans_fallback_family(["JetBrainsMono Nerd Font"].into_iter()), None);
     }
 }

@@ -11,7 +11,10 @@ use crate::{
 };
 
 use super::{
-    widgets::{alloc_hit, is_action_hovered, rounded_style, text_node, uniform_padding, zero_rgba},
+    widgets::{
+        alloc_hit, icon_node, is_action_hovered, rounded_style, text_node, uniform_padding,
+        zero_rgba, UI_FONT_FAMILY,
+    },
     HoverTarget, SettingsAction, SettingsPage, SettingsStatus, FIRST_CHROME_HIT_ID,
 };
 
@@ -33,23 +36,34 @@ pub(super) fn build_chrome_tree(
     let mut next_hit_id = FIRST_CHROME_HIT_ID;
 
     let brand_hit = alloc_hit(&mut next_hit_id, hits, SettingsAction::DragWindow);
-    let brand_dot = UiNode {
+    let brand_badge = UiNode {
         style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
             size: Size {
-                width: Dimension::length(8.0 * s),
-                height: Dimension::length(8.0 * s),
+                width: Dimension::length(22.0 * s),
+                height: Dimension::length(22.0 * s),
             },
+            border: uniform_padding(border_w),
             flex_shrink: 0.0,
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.highlight, 0.22),
+            6.0 * s,
+            border_w,
             theme.highlight,
-            999.0 * s,
-            0.0,
-            zero_rgba(),
         )),
         hit_id: None,
-        content: UiContent::Container(Vec::new()),
+        content: UiContent::Container(vec![icon_node(
+            "\u{f0493}",
+            theme,
+            12.0 * s,
+            theme.highlight,
+        )]),
     };
     let brand_header = UiNode {
         style: Style {
@@ -76,7 +90,7 @@ pub(super) fn build_chrome_tree(
         background: UiBackground::None,
         hit_id: Some(brand_hit),
         content: UiContent::Container(vec![
-            brand_dot,
+            brand_badge,
             text_node("Tema Settings", theme, 14.0 * s, true, theme.text),
         ]),
     };
@@ -103,6 +117,7 @@ pub(super) fn build_chrome_tree(
         content: UiContent::Container(vec![
             nav_section_label("SYSTEM", theme, 4.0 * s, s),
             nav_pill(
+                "\u{f05a9}",
                 "Wi-Fi & Network",
                 SettingsPage::Wifi,
                 active_page,
@@ -113,6 +128,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f00af}",
                 "Bluetooth",
                 SettingsPage::Bluetooth,
                 active_page,
@@ -123,6 +139,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f057e}",
                 "Sound",
                 SettingsPage::Sound,
                 active_page,
@@ -133,6 +150,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0079}",
                 "Power & Brightness",
                 SettingsPage::Power,
                 active_page,
@@ -144,6 +162,7 @@ pub(super) fn build_chrome_tree(
             ),
             nav_section_label("HARDWARE", theme, 8.0 * s, s),
             nav_pill(
+                "\u{f0379}",
                 "Displays",
                 SettingsPage::Displays,
                 active_page,
@@ -154,6 +173,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f037d}",
                 "Mouse & Touchpad",
                 SettingsPage::MouseTouchpad,
                 active_page,
@@ -164,6 +184,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f030c}",
                 "Keyboard & Shortcuts",
                 SettingsPage::Keyboard,
                 active_page,
@@ -175,6 +196,7 @@ pub(super) fn build_chrome_tree(
             ),
             nav_section_label("DESKTOP", theme, 8.0 * s, s),
             nav_pill(
+                "\u{f009a}",
                 "Notifications & Apps",
                 SettingsPage::NotificationsApps,
                 active_page,
@@ -185,6 +207,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0954}",
                 "Date & Time",
                 SettingsPage::DateTime,
                 active_page,
@@ -195,6 +218,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0004}",
                 "Users & About",
                 SettingsPage::UsersAbout,
                 active_page,
@@ -206,6 +230,7 @@ pub(super) fn build_chrome_tree(
             ),
             nav_section_label("TEMA", theme, 8.0 * s, s),
             nav_pill(
+                "\u{f03d8}",
                 "Appearance",
                 SettingsPage::Appearance,
                 active_page,
@@ -216,6 +241,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f056e}",
                 "Bar",
                 SettingsPage::Bar,
                 active_page,
@@ -226,6 +252,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0349}",
                 "Launcher",
                 SettingsPage::Launcher,
                 active_page,
@@ -236,6 +263,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f05af}",
                 "Window Switcher",
                 SettingsPage::WindowSwitcher,
                 active_page,
@@ -246,6 +274,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0570}",
                 "Tiling & Gaps",
                 SettingsPage::TilingGaps,
                 active_page,
@@ -327,6 +356,24 @@ pub(super) fn build_chrome_tree(
     let mut right_items = Vec::new();
     if let Some(msg) = status.message.as_deref().filter(|m| !m.is_empty()) {
         let pill_color = if status.is_error { theme.danger } else { theme.success };
+        let status_dot = UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(6.0 * s),
+                    height: Dimension::length(6.0 * s),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                pill_color,
+                999.0 * s,
+                0.0,
+                zero_rgba(),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
         right_items.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -340,16 +387,23 @@ pub(super) fn build_chrome_tree(
                     bottom: LengthPercentage::length(4.0 * s),
                 },
                 border: uniform_padding(border_w),
+                gap: Size {
+                    width: LengthPercentage::length(6.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
                 ..Default::default()
             },
             background: UiBackground::RoundedRect(rounded_style(
-                fade_rgba(pill_color, 0.16),
+                fade_rgba(pill_color, 0.12),
                 999.0 * s,
                 border_w,
-                fade_rgba(pill_color, 0.65),
+                fade_rgba(pill_color, 0.45),
             )),
             hit_id: None,
-            content: UiContent::Container(vec![text_node(msg, theme, 11.0 * s, true, pill_color)]),
+            content: UiContent::Container(vec![
+                status_dot,
+                text_node(msg, theme, 11.0 * s, true, pill_color),
+            ]),
         });
     }
 
@@ -517,7 +571,7 @@ fn nav_section_label(label: &str, theme: &ThemeConfig, top_margin: f32, s: f32) 
         hit_id: None,
         content: UiContent::Text(TextSpec {
             text: label.to_string(),
-            font_family: theme.font.clone(),
+            font_family: UI_FONT_FAMILY.to_string(),
             font_size_px: 10.0 * s,
             bold: true,
             color: theme.muted,
@@ -527,6 +581,7 @@ fn nav_section_label(label: &str, theme: &ThemeConfig, top_margin: f32, s: f32) 
 
 #[allow(clippy::too_many_arguments)]
 fn nav_pill(
+    icon: &str,
     label: &str,
     page: SettingsPage,
     active_page: SettingsPage,
@@ -569,6 +624,25 @@ fn nav_pill(
         content: UiContent::Container(Vec::new()),
     };
 
+    let icon_color = if active { theme.highlight } else { text_color };
+    let icon_slot = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size {
+                width: Dimension::length(18.0 * s),
+                height: Dimension::length(18.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![icon_node(icon, theme, 12.5 * s, icon_color)]),
+    };
+
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -595,6 +669,7 @@ fn nav_pill(
         hit_id: Some(hit_id),
         content: UiContent::Container(vec![
             indicator,
+            icon_slot,
             text_node(label, theme, 12.0 * s, active, text_color),
         ]),
     }

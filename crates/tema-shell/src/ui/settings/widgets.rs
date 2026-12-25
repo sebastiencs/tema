@@ -69,9 +69,11 @@ pub(super) fn rounded_style(
     }
 }
 
-pub(super) fn text_node(
+pub(super) const UI_FONT_FAMILY: &str = "sans-serif";
+
+fn text_node_with_family(
     label: impl Into<String>,
-    theme: &ThemeConfig,
+    font_family: String,
     size_px: f32,
     bold: bool,
     color: Rgba,
@@ -82,9 +84,44 @@ pub(super) fn text_node(
         hit_id: None,
         content: UiContent::Text(TextSpec {
             text: label.into(),
-            font_family: theme.font.clone(),
+            font_family,
             font_size_px: size_px,
             bold,
+            color,
+        }),
+    }
+}
+
+pub(super) fn text_node(
+    label: impl Into<String>,
+    _theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    text_node_with_family(label, UI_FONT_FAMILY.to_string(), size_px, bold, color)
+}
+
+pub(super) fn mono_text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    text_node_with_family(label, theme.font.clone(), size_px, bold, color)
+}
+
+pub(super) fn icon_node(glyph: &str, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.to_string(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold: false,
             color,
         }),
     }
@@ -115,65 +152,148 @@ pub(super) fn theme_swatch_card(
         (border_w, active_theme.accent, fade_rgba(active_theme.background, 0.7))
     };
 
-    let swatch_colors = [preview.background, preview.surface, preview.highlight, preview.accent];
-    let swatch_dots: Vec<UiNode> = swatch_colors
-        .into_iter()
-        .map(|color| UiNode {
-            style: Style {
-                size: Size {
-                    width: Dimension::length(16.0 * s),
-                    height: Dimension::length(16.0 * s),
-                },
-                border: uniform_padding(border_w),
-                box_sizing: BoxSizing::BorderBox,
-                ..Default::default()
+    let mini_window_accent = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(3.0 * s),
             },
-            background: UiBackground::RoundedRect(rounded_style(
-                color,
-                999.0 * s,
-                border_w,
-                fade_rgba(preview.text, 0.2),
-            )),
-            hit_id: None,
-            content: UiContent::Container(Vec::new()),
-        })
-        .collect();
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.highlight,
+            2.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let mini_window = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(0.72),
+                height: Dimension::length(28.0 * s),
+            },
+            padding: uniform_padding(4.0 * s),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.surface,
+            4.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![mini_window_accent]),
+    };
+
+    let mini_bar_dot = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(4.0 * s),
+                height: Dimension::length(4.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.highlight,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let mini_bar = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(9.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(4.0 * s),
+                right: LengthPercentage::length(4.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.surface,
+            3.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![mini_bar_dot]),
+    };
 
     let preview_banner = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FLEX_START,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(58.0 * s),
+            },
+            padding: uniform_padding(6.0 * s),
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.background,
+            7.0 * s,
+            border_w,
+            preview.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![mini_window, mini_bar]),
+    };
+
+    let label_color = if active { active_theme.text } else { active_theme.secondary_text };
+    let mut footer_children = vec![text_node(label, active_theme, 12.0 * s, active, label_color)];
+    if active {
+        footer_children.push(text_node(
+            "Active",
+            active_theme,
+            10.5 * s,
+            true,
+            fade_rgba(active_theme.highlight, 0.8),
+        ));
+    }
+    let footer_row = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::SPACE_BETWEEN,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(42.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(10.0 * s),
-                right: LengthPercentage::length(10.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
             gap: Size {
                 width: LengthPercentage::length(6.0 * s),
                 height: LengthPercentage::ZERO,
             },
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            preview.background,
-            8.0 * s,
-            border_w,
-            preview.accent,
-        )),
+        background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(swatch_dots),
+        content: UiContent::Container(footer_children),
     };
 
-    let label_color = if active { active_theme.text } else { active_theme.secondary_text };
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -200,10 +320,7 @@ pub(super) fn theme_swatch_card(
             border_color,
         )),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![
-            preview_banner,
-            text_node(label, active_theme, 12.0 * s, active, label_color),
-        ]),
+        content: UiContent::Container(vec![preview_banner, footer_row]),
     }
 }
 
@@ -219,7 +336,12 @@ pub(super) fn setting_card(
             flex_direction: FlexDirection::Column,
             box_sizing: BoxSizing::BorderBox,
             size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: uniform_padding(16.0 * s),
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(14.0 * s),
+                bottom: LengthPercentage::length(14.0 * s),
+            },
             border: uniform_padding(border_w),
             gap: Size {
                 width: LengthPercentage::ZERO,
@@ -231,7 +353,7 @@ pub(super) fn setting_card(
             theme.surface,
             12.0 * s,
             border_w,
-            theme.accent,
+            fade_rgba(theme.text, 0.08),
         )),
         hit_id: None,
         content: UiContent::Container(children),
@@ -334,17 +456,51 @@ pub(super) fn segmented_pills(
     let pills: Vec<UiNode> = options
         .iter()
         .map(|(label, active, action)| {
-            pill_button(
-                theme,
-                label,
-                *active,
-                Some(action.clone()),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            )
+            let is_hovered = is_action_hovered(hovered, action);
+            let hit_id = alloc_hit(next_hit_id, hits, action.clone());
+            let (fill, text_color) = if *active {
+                (fade_rgba(theme.highlight, 0.28), theme.text)
+            } else if is_hovered {
+                (fade_rgba(theme.text, 0.06), theme.text)
+            } else {
+                (zero_rgba(), theme.secondary_text)
+            };
+
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    flex_shrink: 0.0,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::auto(),
+                        height: Dimension::length(26.0 * s),
+                    },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(11.0 * s),
+                        right: LengthPercentage::length(11.0 * s),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fill,
+                    6.0 * s,
+                    0.0,
+                    zero_rgba(),
+                )),
+                hit_id: Some(hit_id),
+                content: UiContent::Container(vec![text_node(
+                    *label,
+                    theme,
+                    11.5 * s,
+                    *active,
+                    text_color,
+                )]),
+            }
         })
         .collect();
 
@@ -354,13 +510,21 @@ pub(super) fn segmented_pills(
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            padding: uniform_padding(3.0 * s),
+            border: uniform_padding(border_w),
             gap: Size {
-                width: LengthPercentage::length(8.0 * s),
+                width: LengthPercentage::length(2.0 * s),
                 height: LengthPercentage::ZERO,
             },
             ..Default::default()
         },
-        background: UiBackground::None,
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.text, 0.08),
+        )),
         hit_id: None,
         content: UiContent::Container(pills),
     }
@@ -439,8 +603,8 @@ pub(super) fn toggle_switch(
     let knob = UiNode {
         style: Style {
             size: Size {
-                width: Dimension::length(18.0 * s),
-                height: Dimension::length(18.0 * s),
+                width: Dimension::length(16.0 * s),
+                height: Dimension::length(16.0 * s),
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -468,8 +632,8 @@ pub(super) fn toggle_switch(
             flex_shrink: 0.0,
             box_sizing: BoxSizing::BorderBox,
             size: Size {
-                width: Dimension::length(44.0 * s),
-                height: Dimension::length(24.0 * s),
+                width: Dimension::length(40.0 * s),
+                height: Dimension::length(22.0 * s),
             },
             padding: taffy::Rect {
                 left: LengthPercentage::length(3.0 * s),
@@ -543,7 +707,7 @@ pub(super) fn slider_block(
                     theme.accent,
                 )),
                 hit_id: None,
-                content: UiContent::Container(vec![text_node(
+                content: UiContent::Container(vec![mono_text_node(
                     value_label,
                     theme,
                     11.5 * s,
@@ -554,13 +718,20 @@ pub(super) fn slider_block(
         ]),
     };
 
-    let thumb_d = 16.0 * s;
-    let track_h = 22.0 * s;
+    let thumb_d = 14.0 * s;
     let thumb = UiNode {
         style: Style {
+            box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::length(thumb_d),
                 height: Dimension::length(thumb_d),
+            },
+            border: uniform_padding(2.0 * s),
+            margin: taffy::Rect {
+                left: LengthPercentageAuto::length(-thumb_d * clamped),
+                right: LengthPercentageAuto::ZERO,
+                top: LengthPercentageAuto::ZERO,
+                bottom: LengthPercentageAuto::ZERO,
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -568,8 +739,8 @@ pub(super) fn slider_block(
         background: UiBackground::RoundedRect(rounded_style(
             theme.text,
             999.0 * s,
-            border_w,
-            fade_rgba(theme.background, 0.45),
+            2.0 * s,
+            theme.highlight,
         )),
         hit_id: None,
         content: UiContent::Container(Vec::new()),
@@ -577,24 +748,9 @@ pub(super) fn slider_block(
 
     let fill_node = UiNode {
         style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::FLEX_END,
-            box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::percent(clamped),
                 height: Dimension::percent(1.0),
-            },
-            min_size: Size {
-                width: LengthPercentageAuto::length(thumb_d + 6.0 * s),
-                height: LengthPercentageAuto::auto(),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(3.0 * s),
-                right: LengthPercentage::length(3.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -606,31 +762,47 @@ pub(super) fn slider_block(
             zero_rgba(),
         )),
         hit_id: None,
-        content: UiContent::Container(vec![thumb]),
+        content: UiContent::Container(Vec::new()),
     };
 
-    let track_border = if is_hovered { theme.highlight } else { theme.accent };
+    let track_fill =
+        if is_hovered { fade_rgba(theme.text, 0.18) } else { fade_rgba(theme.text, 0.12) };
+    let visual_track = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_START,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(5.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            track_fill,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![fill_node, thumb]),
+    };
+
     let track = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
-            box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::percent(1.0),
-                height: Dimension::length(track_h),
+                height: Dimension::length(22.0 * s),
             },
-            border: uniform_padding(border_w),
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            999.0 * s,
-            border_w,
-            track_border,
-        )),
+        background: UiBackground::None,
         hit_id: Some(slider.hit_id()),
-        content: UiContent::Container(vec![fill_node]),
+        content: UiContent::Container(vec![visual_track]),
     };
 
     UiNode {
@@ -889,7 +1061,7 @@ fn passkey_badge(theme: &ThemeConfig, code: u32, s: f32, border_w: f32) -> UiNod
             theme.highlight,
         )),
         hit_id: None,
-        content: UiContent::Container(vec![text_node(
+        content: UiContent::Container(vec![mono_text_node(
             format_passkey(code),
             theme,
             26.0 * s,
@@ -1215,13 +1387,11 @@ pub(super) fn build_shortcut_capture_modal(
             theme.highlight,
         )),
         hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            capture_text,
-            theme,
-            13.0 * s,
-            capture_bold,
-            capture_color,
-        )]),
+        content: UiContent::Container(vec![if captured.is_some() {
+            mono_text_node(capture_text, theme, 13.0 * s, capture_bold, capture_color)
+        } else {
+            text_node(capture_text, theme, 13.0 * s, capture_bold, capture_color)
+        }]),
     };
 
     let save_action = captured.map(|new_combo| SettingsAction::RebindShortcut {
