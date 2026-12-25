@@ -28,6 +28,7 @@ use crate::{
     seats::SeatId,
     state::{FractionalScale, ManagedWindowMode, State, WorkspaceGroupId, WorkspaceId},
     window::WindowId,
+    window_rules::{WindowRule, WindowRuleFile},
     xkb::{KeyboardState, Xkb},
 };
 
@@ -177,6 +178,7 @@ pub struct RuntimeConfig {
     pub idle: IdleConfig,
     pub input: InputConfig,
     pub seats: Vec<SeatConfig>,
+    pub window_rules: Vec<WindowRule>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,6 +851,7 @@ pub(crate) struct ConfigFile {
     pub(crate) idle: IdleConfigFile,
     pub(crate) input: InputConfigFile,
     pub(crate) seat: Vec<SeatConfigFile>,
+    pub(crate) window_rules: Vec<WindowRuleFile>,
 }
 
 #[derive(Debug, Default)]
@@ -1446,6 +1449,10 @@ impl RuntimeConfig {
             }
             seats.push(SeatConfig { name: seat.name, devices });
         }
+        let mut window_rules = Vec::with_capacity(parsed.window_rules.len());
+        for rule in parsed.window_rules {
+            window_rules.push(compile_window_rule(rule)?);
+        }
 
         Ok(Self {
             path,
@@ -1503,6 +1510,7 @@ impl RuntimeConfig {
             idle,
             input,
             seats,
+            window_rules,
         })
     }
 
@@ -1876,6 +1884,13 @@ impl RuntimeConfig {
             }
             seats.push(SeatConfig { name: seat.name, devices });
         }
+        let mut window_rules = Vec::with_capacity(parsed.window_rules.len());
+        for rule in parsed.window_rules {
+            match compile_window_rule(rule) {
+                Ok(compiled) => window_rules.push(compiled),
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
 
         let mut exec_once = Vec::with_capacity(parsed.general.exec_once.len());
         for command in parsed.general.exec_once {
@@ -1955,6 +1970,7 @@ impl RuntimeConfig {
             idle,
             input,
             seats,
+            window_rules,
         };
         (config, errors)
     }
@@ -1996,6 +2012,7 @@ impl RuntimeConfig {
             idle: IdleConfig::default(),
             input: InputConfig::default(),
             seats: Vec::new(),
+            window_rules: Vec::new(),
         }
     }
 
@@ -3306,6 +3323,45 @@ fn compositor_action_from_file(
         ),
         other => bail!("binding `{description}` has unknown action `{other}`"),
     }
+}
+
+fn compile_window_rule(file: WindowRuleFile) -> anyhow::Result<WindowRule> {
+    if file.app_id.as_deref().is_some_and(str::is_empty) {
+        bail!("`window-rule.match.app-id` must not be empty");
+    }
+    if file.title.as_deref().is_some_and(str::is_empty) {
+        bail!("`window-rule.match.title` must not be empty");
+    }
+    if file.app_id.is_none() && file.title.is_none() {
+        bail!("`window-rule.match` requires at least one of `app-id` or `title`");
+    }
+    if let Some((w, h)) = file.size {
+        if w <= 0 || h <= 0 {
+            bail!("`window-rule.size` dimensions must be greater than 0, got {w}x{h}");
+        }
+    }
+    if let Some(ws) = file.workspace {
+        if ws < 1 {
+            bail!("`window-rule.workspace` must be >= 1, got {ws}");
+        }
+    }
+    if file.floating.is_none()
+        && file.center.is_none()
+        && file.size.is_none()
+        && file.workspace.is_none()
+    {
+        bail!(
+            "`window-rule` must specify at least one action (`floating`, `center`, `size`, `workspace`)"
+        );
+    }
+    Ok(WindowRule {
+        app_id: file.app_id,
+        title: file.title,
+        floating: file.floating,
+        center: file.center,
+        size: file.size,
+        workspace: file.workspace,
+    })
 }
 
 fn parse_idle_config(file: IdleConfigFile) -> anyhow::Result<IdleConfig> {
@@ -8263,5 +8319,57 @@ mod tests {
         assert_eq!(cfg.output_color("HDMI-A-1").mode, OutputColorMode::Hdr);
         assert_eq!(cfg.output_color("HDMI-A-1").bitdepth, 10);
         assert_eq!(cfg.input.touchpad.tap, Some(true));
+    }
+
+    #[test]
+    fn permissive_startup_keeps_valid_window_rules_when_one_rule_is_invalid() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            r#"
+            window-rule {
+                match app-id="tema-settings"
+                floating #true
+                center #true
+                size 900 640
+            }
+            window-rule {
+                match app-id="broken"
+                size 0 100
+            }
+            window-rule {
+                match title="*Picture-in-Picture*"
+                floating #true
+                workspace 3
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let (cfg, errors) = RuntimeConfig::load_initial_from_paths(&path, None, &xkb);
+        assert_eq!(errors.len(), 1, "expected 1 error, got {errors:?}");
+        assert_eq!(
+            cfg.window_rules,
+            vec![
+                WindowRule {
+                    app_id: Some("tema-settings".to_string()),
+                    title: None,
+                    floating: Some(true),
+                    center: Some(true),
+                    size: Some((900, 640)),
+                    workspace: None,
+                },
+                WindowRule {
+                    app_id: None,
+                    title: Some("*Picture-in-Picture*".to_string()),
+                    floating: Some(true),
+                    center: None,
+                    size: None,
+                    workspace: Some(3),
+                },
+            ]
+        );
     }
 }

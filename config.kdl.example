@@ -338,3 +338,15 @@ gestures {
 //     device sysname="event7"
 //     device id-path="pci-0000:00:14.0-usb-0:3:1.0"
 // }
+
+// Optional per-window initial-map rules (repeatable).
+// `match` supports exact strings or glob wildcards (`*` for 0+ chars, `?` for 1 char)
+// on `app-id` and/or `title`; when both are specified, both must match.
+// Matching rules merge in file order; later rules override earlier fields.
+// Actions: `floating #true/#false`, `center #true/#false`, `size <w> <h>`, `workspace <index>`.
+// window-rule {
+//     match app-id="tema-settings"
+//     floating #true
+//     center #true
+//     size 900 640
+// }

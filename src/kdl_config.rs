@@ -21,6 +21,7 @@ use crate::{
         ShadowDecorationConfigFile, TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile,
         XwaylandConfigFile,
     },
+    window_rules::WindowRuleFile,
 };
 
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -528,6 +529,19 @@ fn apply_doc_permissive(
                     errors.push(format!("{err:#}"));
                 }
             }
+            "window-rule" => {
+                let children = match require_block(node, "window-rule") {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                match parse_window_rule(children) {
+                    Ok(rule) => config.window_rules.push(rule),
+                    Err(err) => errors.push(format!("{err:#}")),
+                }
+            }
             other => errors.push(format!("unknown top-level config section `{other}`")),
         }
     }
@@ -715,6 +729,10 @@ fn apply_doc(
             "shell" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let _ = require_block(node, "shell")?;
+            }
+            "window-rule" => {
+                let children = require_block(node, "window-rule")?;
+                config.window_rules.push(parse_window_rule(children)?);
             }
             other => bail!("unknown top-level config section `{other}`"),
         }
@@ -1847,6 +1865,117 @@ fn parse_idle_timeout(node: &KdlNode) -> anyhow::Result<IdleTimeoutFile> {
     let on_timeout =
         on_timeout.ok_or_else(|| anyhow::anyhow!("missing `on-timeout` in `{ctx}`"))?;
     Ok(IdleTimeoutFile { timeout, on_timeout, on_resume, ignore_inhibitors })
+}
+
+fn parse_window_rule(children: &KdlDocument) -> anyhow::Result<WindowRuleFile> {
+    let mut rule = WindowRuleFile::default();
+    let mut seen = BTreeSet::new();
+    let mut has_match = false;
+
+    for child in children.nodes() {
+        let name = child.name().value();
+        let ctx = format!("window-rule.{name}");
+        match name {
+            "match" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                reject_args(child, &ctx)?;
+                reject_children(child, &ctx)?;
+                let mut seen_props = BTreeSet::new();
+                for entry in child.entries() {
+                    let Some(prop) = entry.name() else {
+                        continue;
+                    };
+                    let key = prop.value();
+                    mark_seen(&mut seen_props, key, &ctx)?;
+                    let prop_ctx = format!("{ctx}.{key}");
+                    match key {
+                        "app-id" => {
+                            let val = entry.value().as_string().ok_or_else(|| {
+                                anyhow::anyhow!("expected string for property `{key}` in `{ctx}`")
+                            })?;
+                            if val.is_empty() {
+                                bail!("`{prop_ctx}` must not be empty");
+                            }
+                            rule.app_id = Some(val.to_string());
+                        }
+                        "title" => {
+                            let val = entry.value().as_string().ok_or_else(|| {
+                                anyhow::anyhow!("expected string for property `{key}` in `{ctx}`")
+                            })?;
+                            if val.is_empty() {
+                                bail!("`{prop_ctx}` must not be empty");
+                            }
+                            rule.title = Some(val.to_string());
+                        }
+                        other => bail!("unknown property `{other}` in `{ctx}`"),
+                    }
+                }
+                if rule.app_id.is_none() && rule.title.is_none() {
+                    bail!("`{ctx}` requires at least one of `app-id` or `title`");
+                }
+                has_match = true;
+            }
+            "floating" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                rule.floating = Some(single_bool(child, &ctx)?);
+            }
+            "center" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                rule.center = Some(single_bool(child, &ctx)?);
+            }
+            "size" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                reject_properties(child, &ctx)?;
+                reject_children(child, &ctx)?;
+                let args = positional_values(child);
+                if args.len() != 2 {
+                    bail!(
+                        "expected 2 positional arguments (<width> <height>) in `{ctx}`, got {}",
+                        args.len()
+                    );
+                }
+                let parse_dim = |val: &KdlValue, axis: &str| -> anyhow::Result<i32> {
+                    let int = val
+                        .as_integer()
+                        .ok_or_else(|| anyhow::anyhow!("expected integer {axis} in `{ctx}`"))?;
+                    let dim = i32::try_from(int).map_err(|_| {
+                        anyhow::anyhow!("integer {int} out of range for i32 in `{ctx}`")
+                    })?;
+                    if dim <= 0 {
+                        bail!("{axis} in `{ctx}` must be greater than 0, got {dim}");
+                    }
+                    Ok(dim)
+                };
+                let w = parse_dim(args[0], "width")?;
+                let h = parse_dim(args[1], "height")?;
+                rule.size = Some((w, h));
+            }
+            "workspace" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                let ws = single_u32(child, &ctx)?;
+                if ws < 1 {
+                    bail!("`{ctx}` must be >= 1, got {ws}");
+                }
+                rule.workspace = Some(ws);
+            }
+            other => bail!("unknown node `{other}` in `window-rule`"),
+        }
+    }
+
+    if !has_match {
+        bail!("missing `match` in `window-rule`");
+    }
+    if rule.floating.is_none()
+        && rule.center.is_none()
+        && rule.size.is_none()
+        && rule.workspace.is_none()
+    {
+        bail!(
+            "`window-rule` must specify at least one action (`floating`, `center`, `size`, `workspace`)"
+        );
+    }
+
+    Ok(rule)
 }
 #[cfg(test)]
 mod tests {
@@ -3582,5 +3711,66 @@ mod tests {
         assert_eq!(parsed_bad.general.outer_gap, 12);
         assert!(bad_errors.iter().any(|e| e.contains("shell")), "got: {bad_errors:?}");
         assert!(bad_errors.iter().any(|e| e.contains("duplicate `shell`")), "got: {bad_errors:?}");
+    }
+
+    #[test]
+    fn parses_window_rules_and_rejects_invalid_ones() {
+        let valid_kdl = r#"
+            window-rule {
+                match app-id="tema-settings"
+                floating #true
+                center #true
+                size 900 640
+                workspace 2
+            }
+            window-rule {
+                match app-id="org.example.*" title="*Preferences*"
+                floating #false
+            }
+        "#;
+
+        let parsed = parse_config_file(valid_kdl).expect("valid window-rule blocks should parse");
+        assert_eq!(
+            parsed.window_rules,
+            vec![
+                WindowRuleFile {
+                    app_id: Some("tema-settings".to_string()),
+                    title: None,
+                    floating: Some(true),
+                    center: Some(true),
+                    size: Some((900, 640)),
+                    workspace: Some(2),
+                },
+                WindowRuleFile {
+                    app_id: Some("org.example.*".to_string()),
+                    title: Some("*Preferences*".to_string()),
+                    floating: Some(false),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+            ]
+        );
+
+        let invalid_cases = [
+            // missing `match`
+            "window-rule { floating #true; }",
+            // no actions
+            "window-rule { match app-id=\"foo\"; }",
+            // size 0 100
+            "window-rule { match app-id=\"foo\"; size 0 100; }",
+            // workspace 0
+            "window-rule { match app-id=\"foo\"; workspace 0; }",
+            // duplicate child
+            "window-rule { match app-id=\"foo\"; floating #true; floating #false; }",
+            // unknown property in match
+            "window-rule { match app-id=\"foo\" class=\"bar\"; floating #true; }",
+            // empty app-id
+            "window-rule { match app-id=\"\"; floating #true; }",
+        ];
+
+        for bad_kdl in invalid_cases {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
     }
 }

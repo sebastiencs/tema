@@ -229,6 +229,7 @@ mod utils;
 mod visual_animation;
 mod wayland_objects;
 mod window;
+mod window_rules;
 mod window_switcher;
 mod wire_scale;
 mod x11;
