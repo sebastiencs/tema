@@ -1938,6 +1938,7 @@ pub(super) fn claim_requests(
         atoms._NET_CLIENT_LIST,
         atoms._NET_CLIENT_LIST_STACKING,
         atoms._NET_WM_SYNC_REQUEST,
+        atoms._NET_WM_PING,
     ];
     let name = change_property_utf8(check, atoms._NET_WM_NAME, atoms.UTF8_STRING, "tema");
     let on_root =
@@ -2178,6 +2179,7 @@ fn complete(
             XwaylandAction::KeyboardFocus
                 | XwaylandAction::SelectionChanged(_)
                 | XwaylandAction::SelectionCancelled { .. }
+                | XwaylandAction::Wm { event: WmEvent::Ping { .. }, .. }
         )
     });
     assert_eq!(actions.len(), 1);
@@ -2264,4 +2266,197 @@ impl Drop for Reap {
             nix::sys::wait::WaitPidFlag::WEXITED,
         );
     }
+}
+
+#[test]
+fn net_wm_ping_root_pong_and_legacy_window_exempt() {
+    use std::time::{Duration, Instant};
+
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let ready_atoms = super::manage_tests::atoms(&wm);
+    let root = match &wm.phase {
+        WmPhase::Ready(ready) => ready.root,
+        _ => panic!("ready"),
+    };
+
+    // 1. Window advertising _NET_WM_PING receives a ping, times out into ANR,
+    //    and clears ANR when the client forwards the ClientMessage to root.
+    let window = Window(0x50);
+    let managed = super::manage_tests::manage_with(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        window,
+        80,
+        1,
+        10,
+        12,
+        "PingApp",
+        "PingClass",
+        |atoms, prop| {
+            (prop == atoms.WM_PROTOCOLS)
+                .then(|| super::manage_tests::cardinals(&[atoms._NET_WM_PING.0]))
+        },
+    );
+
+    let t0 = Instant::now();
+    crate::anr::ping_window(&mut state, managed.window, t0, &mut dispatcher);
+    let ping_action = dispatcher
+        .test_take_queued_actions::<XwaylandAction>()
+        .into_iter()
+        .find(|action| {
+            matches!(
+                action,
+                XwaylandAction::Wm { event: WmEvent::Ping { window: w, .. }, .. } if *w == window
+            )
+        })
+        .expect("WmEvent::Ping queued");
+    let serial = match &ping_action {
+        XwaylandAction::Wm { event: WmEvent::Ping { serial, .. }, .. } => *serial,
+        _ => unreachable!(),
+    };
+
+    let sent = {
+        let mut ctx = WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.handle(
+            match ping_action {
+                XwaylandAction::Wm { event, .. } => event,
+                _ => unreachable!(),
+            },
+            &mut ctx,
+        )
+        .unwrap();
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces)
+    };
+    let mut ping_data = ClientMessageData::default();
+    ping_data.set_data32([ready_atoms._NET_WM_PING.0, serial, window.0, 0, 0]);
+    let ping_msg = ClientMessage {
+        send_event: true,
+        sequence: 0,
+        format: 32,
+        window,
+        r#type: ready_atoms.WM_PROTOCOLS,
+        data: ping_data,
+    };
+    let ping_bytes = event_bytes(|writer| ping_msg.serialize(writer));
+    expect_requests(
+        sent,
+        vec![testing::encode(
+            &SendEvent {
+                propagate: 0,
+                destination: window,
+                event_mask: EventMask::NoEvent,
+                event: &ping_bytes,
+            },
+            0,
+        )],
+    );
+
+    crate::anr::on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+    assert!(crate::anr::has_unresponsive(&state));
+
+    let mut pong_data = ClientMessageData::default();
+    pong_data.set_data32([ready_atoms._NET_WM_PING.0, serial, window.0, 0, 0]);
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::ClientMessage(ClientMessage {
+            send_event: false,
+            sequence: 0,
+            format: 32,
+            window: root,
+            r#type: ready_atoms.WM_PROTOCOLS,
+            data: pong_data,
+        }),
+    );
+    assert!(!crate::anr::has_unresponsive(&state));
+
+    // 2. Legacy window without _NET_WM_PING in WM_PROTOCOLS is immediately resolved
+    //    and never flagged ANR.
+    let legacy = Window(0x51);
+    let legacy_managed = super::manage_tests::manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        legacy,
+        81,
+        2,
+        "Legacy",
+        "XTerm",
+    );
+    crate::anr::ping_window(&mut state, legacy_managed.window, t0, &mut dispatcher);
+    let legacy_sent = {
+        let actions = dispatcher.test_take_queued_actions::<XwaylandAction>();
+        let mut ctx = WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        for action in actions {
+            if let XwaylandAction::Wm { event: event @ WmEvent::Ping { .. }, .. } = action {
+                wm.handle(event, &mut ctx).unwrap();
+            }
+        }
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces)
+    };
+    assert!(legacy_sent.is_empty());
+    crate::anr::on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+    assert!(!crate::anr::has_unresponsive(&state));
+}
+
+#[test]
+fn kill_window_on_xwayland_dispatches_wm_kill_and_sends_kill_client() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let window = Window(0x60);
+    let managed = super::manage_tests::manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        window,
+        82,
+        1,
+        "HungX",
+        "XApp",
+    );
+    set_pid(&mut wm, &mut state, &mut dispatcher, &surfaces, window, 4242);
+
+    assert_eq!(
+        state
+            .toplevel(managed.window)
+            .and_then(|toplevel| toplevel.xwayland_pid()),
+        Some(4242)
+    );
+
+    assert!(crate::anr::kill_window(&mut state, managed.window, &mut dispatcher));
+    let kill_action = dispatcher
+        .test_take_queued_actions::<XwaylandAction>()
+        .into_iter()
+        .find(|action| {
+            matches!(
+                action,
+                XwaylandAction::Wm { event: WmEvent::Kill { window: killed }, .. }
+                    if *killed == window
+            )
+        })
+        .expect("WmEvent::Kill queued");
+    let sent = match kill_action {
+        XwaylandAction::Wm { event, .. } => {
+            handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, event)
+        }
+        _ => unreachable!(),
+    };
+    expect_requests(sent, vec![testing::encode(&crate::x11::KillClient { resource: window.0 }, 0)]);
 }

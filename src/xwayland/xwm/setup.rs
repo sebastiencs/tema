@@ -112,7 +112,7 @@ fn selection_window(
     Ok(window)
 }
 
-fn supported_atoms(atoms: &crate::x11::Atoms) -> [Atom; 12] {
+fn supported_atoms(atoms: &crate::x11::Atoms) -> [Atom; 13] {
     [
         atoms._NET_WM_STATE,
         atoms._NET_ACTIVE_WINDOW,
@@ -126,5 +126,6 @@ fn supported_atoms(atoms: &crate::x11::Atoms) -> [Atom; 12] {
         atoms._NET_CLIENT_LIST,
         atoms._NET_CLIENT_LIST_STACKING,
         atoms._NET_WM_SYNC_REQUEST,
+        atoms._NET_WM_PING,
     ]
 }

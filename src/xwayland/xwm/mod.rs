@@ -145,6 +145,15 @@ pub(crate) enum WmEvent {
     Close {
         window: Window,
     },
+    /// Send a `_NET_WM_PING` `ClientMessage` (or immediately pong legacy windows).
+    Ping {
+        window: Window,
+        serial: u32,
+    },
+    /// Terminate the X client connection via X11 `KillClient`.
+    Kill {
+        window: Window,
+    },
     /// The size of an interactive resize. Applied in a later phase.
     Resize {
         window: Window,
@@ -296,8 +305,10 @@ impl Wm {
                 WmEvent::Property { window, atom, result } => {
                     self.on_property_reply(window, atom, result, ctx)
                 }
-                WmEvent::ClientPid { window, result } => self.on_client_pid(window, result),
+                WmEvent::ClientPid { window, result } => self.on_client_pid(window, result, ctx),
                 WmEvent::Close { window } => self.close(window),
+                WmEvent::Ping { window, serial } => self.ping(window, serial, ctx),
+                WmEvent::Kill { window } => self.kill(window),
                 WmEvent::Resize { window, width, height, resizing } => {
                     self.resize(window, width, height, resizing, ctx)
                 }

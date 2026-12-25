@@ -40,6 +40,7 @@ pub(crate) struct XToplevel {
     maximized: bool,
     fullscreen_requested: bool,
     accepts_focus: bool,
+    pid: Option<u32>,
 }
 
 impl XToplevel {
@@ -56,7 +57,12 @@ impl XToplevel {
             maximized: false,
             fullscreen_requested: false,
             accepts_focus: true,
+            pid: None,
         }
+    }
+
+    pub(super) fn set_pid(&mut self, pid: Option<u32>) {
+        self.pid = pid;
     }
 
     /// Copies the fields the layout reads. Size hints are stored in logical
@@ -174,6 +180,28 @@ impl Toplevel for XToplevel {
         dispatcher.dispatch(XwaylandAction::Wm {
             run: self.run,
             event: WmEvent::Close { window: self.x_window },
+        });
+    }
+
+    fn is_xwayland(&self) -> bool {
+        true
+    }
+
+    fn xwayland_pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    fn request_xwayland_ping(&self, serial: u32, dispatcher: &mut Dispatcher) {
+        dispatcher.dispatch(XwaylandAction::Wm {
+            run: self.run,
+            event: WmEvent::Ping { window: self.x_window, serial },
+        });
+    }
+
+    fn request_xwayland_kill(&self, dispatcher: &mut Dispatcher) {
+        dispatcher.dispatch(XwaylandAction::Wm {
+            run: self.run,
+            event: WmEvent::Kill { window: self.x_window },
         });
     }
 

@@ -39,6 +39,12 @@ pub enum Request {
     FocusWindow {
         id: u64,
     },
+    WaitWindow {
+        id: u64,
+    },
+    KillWindow {
+        id: u64,
+    },
     Subscribe {
         events: Vec<Topic>,
     },
@@ -102,6 +108,7 @@ pub enum Topic {
     ConfigErrors,
     Bell,
     WindowSwitcher,
+    Anr,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +148,16 @@ pub enum Event {
     ConfigErrors { errors: Vec<String> },
     Bell { window: Option<u64> },
     WindowSwitcher(WindowSwitcherState),
+    Anr { windows: Vec<AnrWindow> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnrWindow {
+    pub window_id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub pid: Option<u32>,
+    pub xwayland: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +706,8 @@ mod tests {
             Request::SetNightLight { enabled: None, temperature: Some(4_000), brightness: None },
         );
         assert_json(&Request::ConfigErrors, r#"{"request":"config_errors"}"#);
+        assert_json(&Request::WaitWindow { id: 12 }, r#"{"request":"wait_window","id":12}"#);
+        assert_json(&Request::KillWindow { id: 12 }, r#"{"request":"kill_window","id":12}"#);
     }
 
     #[test]
@@ -1065,6 +1084,32 @@ mod tests {
             )
             .unwrap(),
             active
+        );
+    }
+
+    #[test]
+    fn anr_topic_and_event_round_trip() {
+        assert_json(&Topic::Anr, r#""anr""#);
+        assert_json(&Event::Anr { windows: Vec::new() }, r#"{"event":"anr","windows":[]}"#);
+        let windows = vec![
+            AnrWindow {
+                window_id: 42,
+                app_id: "org.example.App".to_string(),
+                title: "Hung Window".to_string(),
+                pid: Some(1234),
+                xwayland: false,
+            },
+            AnrWindow {
+                window_id: 7,
+                app_id: "xterm".to_string(),
+                title: "XTerm".to_string(),
+                pid: None,
+                xwayland: true,
+            },
+        ];
+        assert_json(
+            &Event::Anr { windows },
+            r#"{"event":"anr","windows":[{"window_id":42,"app_id":"org.example.App","title":"Hung Window","pid":1234,"xwayland":false},{"window_id":7,"app_id":"xterm","title":"XTerm","pid":null,"xwayland":true}]}"#,
         );
     }
 }

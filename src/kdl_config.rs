@@ -1021,6 +1021,10 @@ fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Resu
                 mark_seen(&mut seen, name, "general")?;
                 out.workspaces = single_u32(node, &ctx)? as usize;
             }
+            "anr-timeout-ms" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.anr_timeout_ms = single_u32(node, &ctx)?;
+            }
             "exec-once" => {
                 reject_properties(node, &ctx)?;
                 reject_children(node, &ctx)?;
@@ -2143,6 +2147,7 @@ mod tests {
             defaults.general.fullscreen_hides_top_layer
         );
         assert_eq!(parsed.general.vrr, defaults.general.vrr);
+        assert_eq!(parsed.general.anr_timeout_ms, defaults.general.anr_timeout_ms);
         assert!(parsed.general.exec_once.is_empty());
 
         assert_eq!(parsed.xwayland.enabled, defaults.xwayland.enabled);
@@ -2181,6 +2186,7 @@ mod tests {
                 send-content-type #false
                 fullscreen-hides-top-layer #false
                 vrr "auto"
+                anr-timeout-ms 3000
                 exec-once "quickshell" "waybar"
                 exec-once "mako"
             }
@@ -2217,6 +2223,7 @@ mod tests {
         assert!(!parsed.general.send_content_type);
         assert!(!parsed.general.fullscreen_hides_top_layer);
         assert_eq!(parsed.general.vrr, "auto");
+        assert_eq!(parsed.general.anr_timeout_ms, 3000);
         assert_eq!(parsed.general.exec_once, vec!["quickshell", "waybar", "mako"]);
 
         assert!(!parsed.xwayland.enabled);

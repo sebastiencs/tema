@@ -498,6 +498,7 @@ pub struct GeneralConfig {
     pub vrr: VrrMode,
     pub workspaces: usize,
     pub exec_once: Vec<String>,
+    pub anr_timeout_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1261,6 +1262,7 @@ pub(crate) struct GeneralConfigFile {
     pub(crate) vrr: String,
     pub(crate) workspaces: usize,
     pub(crate) exec_once: Vec<String>,
+    pub(crate) anr_timeout_ms: u32,
 }
 
 impl RuntimeConfig {
@@ -1569,6 +1571,7 @@ impl RuntimeConfig {
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
                 workspaces: general_workspaces,
                 exec_once: parse_exec_once(parsed.general.exec_once)?,
+                anr_timeout_ms: parsed.general.anr_timeout_ms,
             },
             xwayland: XwaylandConfig {
                 enabled: parsed.xwayland.enabled,
@@ -2052,6 +2055,7 @@ impl RuntimeConfig {
                 vrr,
                 workspaces: general_workspaces,
                 exec_once,
+                anr_timeout_ms: parsed.general.anr_timeout_ms,
             },
             xwayland: XwaylandConfig { enabled: parsed.xwayland.enabled, scaling_mode },
             session_management: SessionManagementConfig {
@@ -2114,6 +2118,7 @@ impl RuntimeConfig {
                 vrr: GeneralConfig::default_vrr(),
                 workspaces: GeneralConfig::default_workspaces(),
                 exec_once: Vec::new(),
+                anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
             },
             xwayland: XwaylandConfig::default(),
             session_management: SessionManagementConfig::default(),
@@ -2363,6 +2368,10 @@ impl GeneralConfig {
     pub fn default_workspaces() -> usize {
         DEFAULT_WORKSPACES_PER_OUTPUT
     }
+
+    pub fn default_anr_timeout_ms() -> u32 {
+        5000
+    }
 }
 
 impl Default for DecorationsConfig {
@@ -2489,6 +2498,7 @@ impl Default for GeneralConfigFile {
             vrr: "on".to_string(),
             workspaces: GeneralConfig::default_workspaces(),
             exec_once: Vec::new(),
+            anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
         }
     }
 }
@@ -6145,6 +6155,32 @@ mod tests {
         assert!(changed);
         assert!(!state.config.general.fullscreen_hides_top_layer);
         assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn anr_timeout_ms_defaults_to_5000_and_parses_override() {
+        let xkb = Xkb::new();
+        assert_eq!(
+            RuntimeConfig::parse_for_test("", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            5000
+        );
+        assert_eq!(
+            RuntimeConfig::parse_for_test("general {\n    anr-timeout-ms 0\n}\n", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            0
+        );
+        assert_eq!(
+            RuntimeConfig::parse_for_test("general {\n    anr-timeout-ms 2500\n}\n", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            2500
+        );
     }
 
     #[test]

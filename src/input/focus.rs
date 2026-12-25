@@ -114,6 +114,9 @@ fn set_keyboard_focus_with_snapshot(
             .map(SurfaceFocus::new)
             .unwrap_or(new_focus);
         state.seats[seat].remember_keyboard_focus(root_focus);
+        if let Some(window) = state.window_for_root(root_focus.surface) {
+            crate::anr::ping_window(state, window, std::time::Instant::now(), dispatcher);
+        }
     }
     let affected_rects = [old_focus, new_focus].into_iter().filter_map(|focus| {
         let focus = focus?;

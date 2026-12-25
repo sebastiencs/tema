@@ -14,6 +14,7 @@ use std::{
     },
     path::PathBuf,
     rc::Rc,
+    time::Instant,
 };
 
 use crate::{
@@ -103,6 +104,12 @@ pub(crate) enum IpcServerAction {
         index: u32,
     },
     FocusWindow {
+        id: u64,
+    },
+    WaitWindow {
+        id: u64,
+    },
+    KillWindow {
         id: u64,
     },
     Stop,
@@ -310,6 +317,16 @@ impl Model for IpcServer {
                     );
                 }
             }
+            IpcServerAction::WaitWindow { id } => {
+                if let Some(window) = state.window_from_ipc_id(id) {
+                    crate::anr::wait_window(state, window, Instant::now(), dispatcher);
+                }
+            }
+            IpcServerAction::KillWindow { id } => {
+                if let Some(window) = state.window_from_ipc_id(id) {
+                    crate::anr::kill_window(state, window, dispatcher);
+                }
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);
@@ -339,6 +356,7 @@ impl IpcServer {
                         proto::Topic::Windows
                             | proto::Topic::WindowSwitcher
                             | proto::Topic::ConfigErrors
+                            | proto::Topic::Anr
                     ))
                     || subscribed.contains(&topic)
                 {
@@ -384,6 +402,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.config_errors != next.config_errors {
         topics.push(proto::Topic::ConfigErrors);
+    }
+    if previous.anr != next.anr {
+        topics.push(proto::Topic::Anr);
     }
     topics
 }
@@ -1024,6 +1045,62 @@ mod tests {
             vec!["{\"event\":\"config_errors\",\"errors\":[]}\n"]
         );
         assert!(sent_lines(&mut dispatcher, all_id).is_empty());
+    }
+
+    #[test]
+    fn anr_topic_reaches_explicit_subscribers_only_and_wait_window_clears_it() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut manager = ClientManager::bind(dir.path.join("wl")).unwrap();
+        let mut fixture = open_toplevel();
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        fixture.state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::Anr]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+        server.last = snapshot::build(&fixture.state);
+
+        let t0 = std::time::Instant::now();
+        let timeout_ms = u64::from(fixture.state.config.general.anr_timeout_ms);
+        crate::anr::ping_window(&mut fixture.state, fixture.window, t0, &mut fixture.dispatcher);
+        crate::anr::on_timer_fired(
+            &mut fixture.state,
+            t0 + std::time::Duration::from_millis(timeout_ms + 1),
+            &mut fixture.dispatcher,
+        );
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+
+        let flagged = snapshot::build(&fixture.state);
+        assert_eq!(flagged.anr.len(), 1);
+        assert_eq!(flagged.anr[0].window_id, fixture.window.as_u64());
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&flagged, proto::Topic::Anr)]
+        );
+        assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
+
+        server
+            .process(
+                &mut fixture.state,
+                IpcServerAction::WaitWindow { id: fixture.window.as_u64() },
+                &mut fixture.dispatcher,
+            )
+            .unwrap();
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+
+        let cleared = snapshot::build(&fixture.state);
+        assert!(cleared.anr.is_empty());
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&cleared, proto::Topic::Anr)]
+        );
+        assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

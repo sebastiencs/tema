@@ -1,4 +1,5 @@
 pub mod anim;
+pub mod anr_modal;
 pub mod backdrop;
 pub mod bar;
 pub mod config_error_banner;
@@ -23,6 +24,7 @@ pub mod window_switcher;
 
 pub use {
     anim::{lerp_rgba, AnimFloat, CubicBezier, MotionFloat, SpringFloat},
+    anr_modal::{AnrModalAction, AnrModalView, ANR_LOGICAL_H, ANR_LOGICAL_W},
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
     config_error_banner::{ConfigErrorBannerView, CONFIG_ERROR_BANNER_MAX_LINES},

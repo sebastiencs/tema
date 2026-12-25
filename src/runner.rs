@@ -872,6 +872,7 @@ impl Runner {
                     self.stop_loaded_singleton::<crate::eis::control::EisControlServer>(
                         &mut dispatcher,
                     );
+                    self.stop_loaded_singleton::<crate::anr_timer::AnrTimer>(&mut dispatcher);
                     self.maybe_remove_models(&mut dispatcher);
                     continue;
                 }
