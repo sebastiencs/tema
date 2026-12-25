@@ -7,7 +7,7 @@ use crate::{
     protocol_generated::WlBufferId,
     render::ShmTextureKey,
     state::State,
-    wayland_objects::wl_shm_pool::SharedMemory,
+    wayland_objects::wl_shm_pool::{SharedMemory, ShmReadBacking},
 };
 
 #[derive(Default)]
@@ -124,6 +124,16 @@ enum BufferBacking {
 fn unorm32_to_unorm8(value: u32) -> u8 {
     let max = u64::from(u32::MAX);
     ((u64::from(value) * 255 + max / 2) / max) as u8
+}
+
+/// Buffer-level metadata paired with its thread-safe [`ShmReadBacking`].
+#[derive(Clone, Debug)]
+pub(crate) struct ShmReadDesc {
+    pub backing: ShmReadBacking,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub bpp: usize,
 }
 
 /// One CPU-side sample: bytes borrowed from the buffer's SHM pool, or the
@@ -373,6 +383,26 @@ impl BufferContent {
         }
     }
 
+    /// Thread-safe SHM pixel backing and geometry, or `None` for non-SHM or out-of-bounds buffers.
+    pub(crate) fn shm_read_backing(&self) -> Option<ShmReadDesc> {
+        match &self.backing {
+            BufferBacking::Shm { offset, width, height, stride, format, mem } => {
+                let len = stride.checked_mul(*height)?;
+                if !offset.checked_add(len).is_some_and(|end| end <= mem.len()) {
+                    return None;
+                }
+                Some(ShmReadDesc {
+                    backing: mem.read_backing(*offset, len),
+                    width: *width,
+                    height: *height,
+                    stride: *stride,
+                    bpp: format.bpp as usize,
+                })
+            }
+            BufferBacking::Dmabuf { .. } | BufferBacking::SinglePixel { .. } => None,
+        }
+    }
+
     /// CPU pixels for an actual `wl_shm` buffer (excluding `SinglePixel` and `Dmabuf`).
     pub(crate) fn shm_buffer_sample(&self) -> Option<ShmSample<'_>> {
         match &self.backing {
@@ -605,5 +635,26 @@ mod tests {
         let (dmabufs, shms) = super::take_pending_texture_invalidations();
         assert_eq!(dmabufs, vec![id]);
         assert!(shms.is_empty());
+    }
+
+    #[test]
+    fn shm_read_backing_returns_desc_for_shm_and_none_for_single_pixel() {
+        let width = 3;
+        let height = 2;
+        let stride = 16;
+        let bytes: Vec<u8> = (0u8..32).collect();
+        let mem = crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&bytes);
+        let shm_content =
+            BufferContent::new_shm(0, width, height, stride, crate::drm::ARGB8888, mem).unwrap();
+
+        let desc = shm_content.shm_read_backing().expect("SHM read desc");
+        assert_eq!(desc.width, 3);
+        assert_eq!(desc.height, 2);
+        assert_eq!(desc.stride, 16);
+        assert_eq!(desc.bpp, 4);
+        assert_eq!(desc.backing.len(), 32);
+
+        let single_pixel = BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        assert!(single_pixel.shm_read_backing().is_none());
     }
 }
