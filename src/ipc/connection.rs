@@ -265,7 +265,39 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::WaitWindow { id }) = serde_json::from_str::<Request>(line) {
+            return self.dispatch_window_action(
+                state,
+                id,
+                IpcServerAction::WaitWindow { id },
+                dispatcher,
+            );
+        }
+        if let Ok(Request::KillWindow { id }) = serde_json::from_str::<Request>(line) {
+            return self.dispatch_window_action(
+                state,
+                id,
+                IpcServerAction::KillWindow { id },
+                dispatcher,
+            );
+        }
         self.enqueue_or_close(&handle_line(state, line))
+    }
+
+    fn dispatch_window_action(
+        &mut self,
+        state: &State,
+        id: u64,
+        action: IpcServerAction,
+        dispatcher: &mut Dispatcher,
+    ) -> bool {
+        let reply = if state.window_from_ipc_id(id).is_some() {
+            dispatcher.dispatch(action);
+            Reply::Ok(Response::Done)
+        } else {
+            Reply::Error("no such window".to_string())
+        };
+        self.enqueue_or_close(&proto::encode_line(&reply))
     }
 
     /// Empty `events` subscribes to every topic. The reply is `subscribed`,
@@ -386,6 +418,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::FocusWindow { .. }) => {
             Reply::Error("focus_window needs a connection".to_string())
         }
+        Ok(Request::WaitWindow { .. }) => {
+            Reply::Error("wait_window needs a connection".to_string())
+        }
+        Ok(Request::KillWindow { .. }) => {
+            Reply::Error("kill_window needs a connection".to_string())
+        }
         Ok(Request::ConfigErrors) => {
             Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state)))
         }
@@ -424,7 +462,7 @@ fn request_error(line: &str) -> String {
         "version" | "outputs" | "workspaces" | "windows" | "focused_window" | "subscribe"
         | "window_icon" | "set_output_power" | "seats" | "move_device" | "get_night_light"
         | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window"
-        | "config_errors" => "malformed request".to_string(),
+        | "wait_window" | "kill_window" | "config_errors" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1031,5 +1069,50 @@ mod tests {
                 .as_slice(),
             [IpcServerAction::FocusWindow { id }] if *id == expected_id
         ));
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"wait_window\",\"id\":999}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no such window\"}\n");
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"kill_window\",\"id\":999}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no such window\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        let wait_req = format!("{{\"request\":\"wait_window\",\"id\":{expected_id}}}\n");
+        assert!(connection.ingest(&state, wait_req.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::WaitWindow { id }] if *id == expected_id
+        ));
+
+        let kill_req = format!("{{\"request\":\"kill_window\",\"id\":{expected_id}}}\n");
+        assert!(connection.ingest(&state, kill_req.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::KillWindow { id }] if *id == expected_id
+        ));
+
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"wait_window"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"kill_window"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
     }
 }

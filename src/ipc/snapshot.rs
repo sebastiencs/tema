@@ -19,6 +19,7 @@ pub(crate) struct IpcSnapshot {
     pub night_light: proto::NightLightInfo,
     pub window_switcher: proto::WindowSwitcherState,
     pub config_errors: Vec<String>,
+    pub anr: Vec<proto::AnrWindow>,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -33,7 +34,21 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
             .as_ref()
             .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state()),
         config_errors: config_errors(state),
+        anr: anr(state),
     }
+}
+
+fn anr(state: &State) -> Vec<proto::AnrWindow> {
+    crate::anr::active_unresponsive(state)
+        .into_iter()
+        .map(|info| proto::AnrWindow {
+            window_id: info.window_id.as_u64(),
+            app_id: info.app_id,
+            title: info.title,
+            pid: info.pid,
+            xwayland: info.xwayland,
+        })
+        .collect()
 }
 
 pub(crate) fn config_errors(state: &State) -> Vec<String> {
@@ -66,6 +81,7 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::WindowSwitcher => {
             Some(proto::Event::WindowSwitcher(snapshot.window_switcher.clone()))
         }
+        proto::Topic::Anr => Some(proto::Event::Anr { windows: snapshot.anr.clone() }),
     }
 }
 
@@ -436,6 +452,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::WindowSwitcher),
             Some(proto::Event::WindowSwitcher(proto::WindowSwitcherState::default()))
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::Anr),
+            Some(proto::Event::Anr { windows: Vec::new() })
         );
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());
     }
