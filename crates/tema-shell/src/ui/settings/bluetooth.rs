@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
@@ -13,11 +13,23 @@ use crate::{
 
 use super::{
     widgets::{
-        pill_button, rounded_style, row_with_control, setting_card, setting_header,
-        setting_row_card, text_node, toggle_switch, uniform_padding,
+        card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
+        mono_text_node, pill_button, rounded_style, section_group, section_header_row,
+        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction,
 };
+
+fn device_icon_glyph(icon: Option<&str>) -> &'static str {
+    match icon {
+        Some("audio-headphones" | "audio-headset") => "\u{f02cb}",
+        Some("audio-card" | "audio-speakers") => "\u{f057e}",
+        Some("input-keyboard") => "\u{f030c}",
+        Some("input-mouse") => "\u{f037d}",
+        Some("input-gaming") => "\u{f0297}",
+        _ => "\u{f00af}",
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_bluetooth_page(
@@ -30,17 +42,23 @@ pub(super) fn build_bluetooth_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     if !bt.available {
-        return vec![setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Bluetooth Unavailable",
-                Some("No BlueZ Bluetooth adapter was detected on this system."),
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f00af}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Bluetooth Unavailable",
+                        Some("No BlueZ Bluetooth adapter was detected on this system."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        )];
+        );
+        return vec![grouped_card(theme, vec![row], s, border_w)];
     }
 
     let connected_count = bt.devices.iter().filter(|d| d.connected).count();
@@ -64,8 +82,21 @@ pub(super) fn build_bluetooth_page(
         next_hit_id,
         hits,
     );
-    let mut cards =
-        vec![setting_row_card(theme, "Bluetooth", Some(&status_subtitle), bt_toggle, s, border_w)];
+    let master_row = card_row(
+        vec![
+            icon_leading(
+                icon_badge("\u{f00af}", theme, bt.powered, s, border_w),
+                growing_column(
+                    vec![setting_header(theme, "Bluetooth", Some(&status_subtitle), s)],
+                    0.0,
+                ),
+                s,
+            ),
+            bt_toggle,
+        ],
+        s,
+    );
+    let mut cards = vec![grouped_card(theme, vec![master_row], s, border_w)];
 
     if let Some(err) = bt.last_error.as_deref().filter(|e| !e.is_empty()) {
         cards.push(UiNode {
@@ -98,88 +129,70 @@ pub(super) fn build_bluetooth_page(
 
     if bt.powered {
         let scan_label = if bt.discovering { "Stop Scan" } else { "Scan" };
-        let scan_btn = pill_button(
+        let scan_btn = ghost_button(
             theme,
             scan_label,
-            bt.discovering,
+            false,
             Some(SettingsAction::ToggleBluetoothScan),
             hovered,
             s,
-            border_w,
             next_hit_id,
             hits,
         );
-        let mut dev_children = vec![row_with_control(theme, "Devices", None, scan_btn, s)];
+        let mut dev_rows = Vec::new();
 
         if bt.devices.is_empty() {
-            dev_children.push(text_node(
-                "No devices found — click Scan to discover",
-                theme,
-                12.0 * s,
-                false,
-                theme.muted,
+            dev_rows.push(card_row(
+                vec![text_node(
+                    "No devices found — click Scan to discover",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
             ));
         } else {
             for dev in &bt.devices {
-                let mut parts = Vec::new();
-                if !dev.address.is_empty() {
-                    parts.push(dev.address.clone());
-                }
-                if let Some(pct) = dev.battery_pct {
-                    parts.push(format!("{pct}%"));
-                }
-                let state_label = if dev.connected {
-                    "Connected"
-                } else if dev.paired {
-                    "Paired"
-                } else {
-                    "Available"
-                };
-                parts.push(state_label.to_string());
-                if dev.trusted {
-                    parts.push("Trusted".to_string());
-                }
-                let subtitle = parts.join(" · ");
-
                 let display_name = if dev.name.is_empty() { &dev.address } else { &dev.name };
-                let left_col = UiNode {
-                    style: Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        flex_grow: 1.0,
-                        flex_basis: Dimension::length(0.0),
-                        min_size: Size {
-                            width: LengthPercentageAuto::length(0.0),
-                            height: LengthPercentageAuto::auto(),
-                        },
-                        gap: Size {
-                            width: LengthPercentage::ZERO,
-                            height: LengthPercentage::length(3.0 * s),
-                        },
-                        ..Default::default()
-                    },
-                    background: UiBackground::None,
-                    hit_id: None,
-                    content: UiContent::Container(vec![
-                        text_node(display_name, theme, 13.0 * s, dev.connected, theme.text),
-                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                    ]),
-                };
+                let mut left_lines =
+                    vec![text_node(display_name, theme, 13.0 * s, dev.connected, theme.text)];
+                if !dev.address.is_empty() {
+                    left_lines.push(mono_text_node(
+                        &dev.address,
+                        theme,
+                        11.0 * s,
+                        false,
+                        theme.muted,
+                    ));
+                }
+
+                let left_col = icon_leading(
+                    icon_badge(
+                        device_icon_glyph(dev.icon.as_deref()),
+                        theme,
+                        dev.connected,
+                        s,
+                        border_w,
+                    ),
+                    growing_column(left_lines, 3.0 * s),
+                    s,
+                );
 
                 let mut controls = Vec::new();
                 if let Some(pct) = dev.battery_pct {
-                    controls.push(status_badge(
+                    controls.push(status_pill(
                         theme,
                         &format!("{pct}%"),
                         theme.secondary_text,
-                        fade_rgba(theme.accent, 0.25),
-                        theme.accent,
+                        fade_rgba(theme.text, 0.06),
+                        fade_rgba(theme.text, 0.12),
                         s,
                         border_w,
                     ));
                 }
                 if dev.connected {
-                    controls.push(status_badge(
+                    controls.push(status_pill(
                         theme,
                         "Connected",
                         theme.highlight,
@@ -226,28 +239,26 @@ pub(super) fn build_bluetooth_page(
                 }
 
                 if dev.paired {
-                    controls.push(pill_button(
+                    controls.push(ghost_button(
                         theme,
                         if dev.trusted { "Untrust" } else { "Trust" },
-                        dev.trusted,
+                        false,
                         Some(SettingsAction::SetBluetoothTrusted {
                             path: dev.object_path.clone(),
                             trusted: !dev.trusted,
                         }),
                         hovered,
                         s,
-                        border_w,
                         next_hit_id,
                         hits,
                     ));
-                    controls.push(pill_button(
+                    controls.push(ghost_button(
                         theme,
                         "Remove",
-                        false,
+                        true,
                         Some(SettingsAction::RemoveBluetooth(dev.object_path.clone())),
                         hovered,
                         s,
-                        border_w,
                         next_hit_id,
                         hits,
                     ));
@@ -270,73 +281,16 @@ pub(super) fn build_bluetooth_page(
                     content: UiContent::Container(controls),
                 };
 
-                let row_border = if dev.connected { theme.highlight } else { theme.accent };
-                dev_children.push(UiNode {
-                    style: Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::CENTER,
-                        justify_content: JustifyContent::SPACE_BETWEEN,
-                        box_sizing: BoxSizing::BorderBox,
-                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                        padding: uniform_padding(12.0 * s),
-                        border: uniform_padding(border_w),
-                        gap: Size {
-                            width: LengthPercentage::length(12.0 * s),
-                            height: LengthPercentage::ZERO,
-                        },
-                        ..Default::default()
-                    },
-                    background: UiBackground::RoundedRect(rounded_style(
-                        fade_rgba(theme.background, 0.55),
-                        8.0 * s,
-                        border_w,
-                        row_border,
-                    )),
-                    hit_id: None,
-                    content: UiContent::Container(vec![left_col, right_row]),
-                });
+                dev_rows.push(card_row(vec![left_col, right_row], s));
             }
         }
 
-        cards.push(setting_card(theme, dev_children, s, border_w));
+        cards.push(section_group(
+            section_header_row(theme, "Devices", Some(scan_btn), s),
+            grouped_card(theme, dev_rows, s, border_w),
+            s,
+        ));
     }
 
     cards
-}
-
-fn status_badge(
-    theme: &ThemeConfig,
-    label: &str,
-    text_color: crate::config::Rgba,
-    fill: crate::config::Rgba,
-    border_color: crate::config::Rgba,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            box_sizing: BoxSizing::BorderBox,
-            padding: taffy::Rect {
-                left: LengthPercentage::length(10.0 * s),
-                right: LengthPercentage::length(10.0 * s),
-                top: LengthPercentage::length(4.0 * s),
-                bottom: LengthPercentage::length(4.0 * s),
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fill,
-            999.0 * s,
-            border_w,
-            border_color,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(label, theme, 11.0 * s, true, text_color)]),
-    }
 }

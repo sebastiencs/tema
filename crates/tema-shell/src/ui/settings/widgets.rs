@@ -443,6 +443,340 @@ pub(super) fn setting_row_card(
     setting_card(theme, vec![row], s, border_w)
 }
 
+pub(super) fn hairline_divider(theme: &ThemeConfig, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length((1.0 * s).max(1.0)),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.text, 0.07),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    }
+}
+
+pub(super) fn grouped_card(
+    theme: &ThemeConfig,
+    rows: Vec<UiNode>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let mut children = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            children.push(hairline_divider(theme, s));
+        }
+        children.push(row);
+    }
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            12.0 * s,
+            border_w,
+            fade_rgba(theme.text, 0.08),
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn card_row(children: Vec<UiNode>, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(11.0 * s),
+                bottom: LengthPercentage::length(11.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn icon_badge(
+    glyph: &str,
+    theme: &ThemeConfig,
+    accent_tinted: bool,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border_color, icon_color) = if accent_tinted {
+        (fade_rgba(theme.highlight, 0.14), fade_rgba(theme.highlight, 0.35), theme.highlight)
+    } else {
+        (fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.08), theme.secondary_text)
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(30.0 * s),
+                height: Dimension::length(30.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border_color)),
+        hit_id: None,
+        content: UiContent::Container(vec![icon_node(glyph, theme, 15.0 * s, icon_color)]),
+    }
+}
+
+pub(super) fn growing_column(children: Vec<UiNode>, gap_px: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(gap_px),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn icon_leading(badge: UiNode, body: UiNode, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![badge, body]),
+    }
+}
+
+pub(super) fn section_header_row(
+    theme: &ThemeConfig,
+    title: &str,
+    trailing: Option<UiNode>,
+    s: f32,
+) -> UiNode {
+    let mut children = vec![text_node(title, theme, 12.0 * s, true, theme.secondary_text)];
+    if let Some(node) = trailing {
+        children.push(node);
+    }
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(4.0 * s),
+                right: LengthPercentage::length(4.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::length(2.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn section_group(header: UiNode, card: UiNode, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(6.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![header, card]),
+    }
+}
+
+pub(super) fn kv_row(
+    theme: &ThemeConfig,
+    label: &str,
+    value: &str,
+    mono_value: bool,
+    s: f32,
+) -> UiNode {
+    let mut key_node = text_node(label, theme, 12.5 * s, false, theme.secondary_text);
+    key_node.style.flex_shrink = 0.0;
+
+    let mut val_node = if mono_value {
+        mono_text_node(value, theme, 12.5 * s, false, theme.text)
+    } else {
+        text_node(value, theme, 12.5 * s, false, theme.text)
+    };
+    val_node.style.flex_shrink = 1.0;
+    val_node.style.min_size = Size {
+        width: LengthPercentageAuto::length(0.0),
+        height: LengthPercentageAuto::auto(),
+    };
+
+    card_row(vec![key_node, val_node], s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ghost_button(
+    theme: &ThemeConfig,
+    label: &str,
+    danger: bool,
+    action: Option<SettingsAction>,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let is_hovered = action
+        .as_ref()
+        .is_some_and(|act| is_action_hovered(hovered, act));
+    let hit_id = action.map(|act| alloc_hit(next_hit_id, hits, act));
+
+    let text_color = if danger {
+        theme.danger
+    } else if is_hovered {
+        theme.text
+    } else {
+        theme.secondary_text
+    };
+    let fill = if is_hovered {
+        if danger {
+            fade_rgba(theme.danger, 0.14)
+        } else {
+            fade_rgba(theme.text, 0.07)
+        }
+    } else {
+        zero_rgba()
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(26.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, 0.0, zero_rgba())),
+        hit_id,
+        content: UiContent::Container(vec![text_node(label, theme, 11.5 * s, false, text_color)]),
+    }
+}
+
+pub(super) fn status_pill(
+    _theme: &ThemeConfig,
+    label: &str,
+    text_color: Rgba,
+    fill: Rgba,
+    border_color: Rgba,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(9.0 * s),
+                right: LengthPercentage::length(9.0 * s),
+                top: LengthPercentage::length(3.0 * s),
+                bottom: LengthPercentage::length(3.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fill,
+            999.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(label, _theme, 11.0 * s, true, text_color)]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn segmented_pills(
     theme: &ThemeConfig,

@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    JustifyContent, LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
+    LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
     audio::{AudioDevice, AudioState},
     config::ThemeConfig,
-    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
+    ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        pill_button, rounded_style, row_with_control, setting_card, setting_header, slider_block,
-        text_node, toggle_switch, uniform_padding,
+        card_row, grouped_card, growing_column, icon_badge, icon_leading, mono_text_node,
+        pill_button, row_with_control, section_group, section_header_row, setting_header,
+        slider_block, text_node, toggle_switch,
     },
     HoverTarget, SettingsAction, SettingsSlider,
 };
@@ -32,23 +33,29 @@ pub(super) fn build_sound_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     if !audio.available {
-        return vec![setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Audio Unavailable",
-                Some("Could not connect to PipeWire."),
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f057e}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Audio Unavailable",
+                        Some("Could not connect to PipeWire."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        )];
+        );
+        return vec![grouped_card(theme, vec![row], s, border_w)];
     }
 
-    let output_card = build_device_card(
+    let output_section = build_device_section(
         theme,
         "Output",
-        "Speakers, headphones, and master volume",
+        "\u{f057e}",
         &audio.sinks,
         audio.default_sink(),
         "No output devices found",
@@ -61,10 +68,10 @@ pub(super) fn build_sound_page(
         hits,
     );
 
-    let input_card = build_device_card(
+    let input_section = build_device_section(
         theme,
         "Input",
-        "Microphone and input gain",
+        "\u{f036c}",
         &audio.sources,
         audio.default_source(),
         "No input devices found",
@@ -77,40 +84,37 @@ pub(super) fn build_sound_page(
         hits,
     );
 
-    let mut app_children =
-        vec![setting_header(theme, "Applications", Some("Per-application playback streams"), s)];
-
+    let mut app_rows = Vec::new();
     if audio.streams.is_empty() {
-        app_children.push(text_node(
-            "No applications are currently playing audio.",
-            theme,
-            12.0 * s,
-            false,
-            theme.muted,
+        app_rows.push(card_row(
+            vec![text_node(
+                "No applications are currently playing audio.",
+                theme,
+                12.0 * s,
+                false,
+                theme.muted,
+            )],
+            s,
         ));
     } else {
         for stream in &audio.streams {
-            app_children.push(build_stream_row(
-                theme,
-                stream,
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            ));
+            app_rows.push(build_stream_row(theme, stream, hovered, s, border_w, next_hit_id, hits));
         }
     }
 
-    let apps_card = setting_card(theme, app_children, s, border_w);
-    vec![output_card, input_card, apps_card]
+    let apps_section = section_group(
+        section_header_row(theme, "Applications", None, s),
+        grouped_card(theme, app_rows, s, border_w),
+        s,
+    );
+    vec![output_section, input_section, apps_section]
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_device_card(
+fn build_device_section(
     theme: &ThemeConfig,
     title: &str,
-    subtitle: &str,
+    icon_glyph: &str,
     devices: &[AudioDevice],
     active_device: Option<&AudioDevice>,
     empty_label: &str,
@@ -122,10 +126,10 @@ fn build_device_card(
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let mut children = vec![setting_header(theme, title, Some(subtitle), s)];
+    let mut rows = Vec::new();
 
-    if devices.is_empty() {
-        children.push(text_node(empty_label, theme, 12.0 * s, false, theme.muted));
+    let selector_body = if devices.is_empty() {
+        text_node(empty_label, theme, 12.0 * s, false, theme.muted)
     } else {
         let pills: Vec<UiNode> = devices
             .iter()
@@ -144,12 +148,17 @@ fn build_device_card(
                 )
             })
             .collect();
-        children.push(UiNode {
+        UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::Wrap,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                min_size: Size {
+                    width: LengthPercentageAuto::length(0.0),
+                    height: LengthPercentageAuto::auto(),
+                },
                 gap: Size {
                     width: LengthPercentage::length(8.0 * s),
                     height: LengthPercentage::length(8.0 * s),
@@ -159,22 +168,33 @@ fn build_device_card(
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(pills),
-        });
-    }
+        }
+    };
+    rows.push(card_row(
+        vec![icon_leading(
+            icon_badge(icon_glyph, theme, active_device.is_some(), s, border_w),
+            selector_body,
+            s,
+        )],
+        s,
+    ));
 
     if let Some(dev) = active_device {
         let ratio =
             (dev.volume_pct.min(MAX_VOLUME_PCT) as f32 / MAX_VOLUME_PCT as f32).clamp(0.0, 1.0);
-        children.push(slider_block(
-            theme,
-            "Volume",
-            Some("0%–150%"),
-            format!("{}%", dev.volume_pct),
-            slider,
-            ratio,
-            hovered,
+        rows.push(card_row(
+            vec![slider_block(
+                theme,
+                "Volume",
+                Some("0%–150%"),
+                format!("{}%", dev.volume_pct),
+                slider,
+                ratio,
+                hovered,
+                s,
+                border_w,
+            )],
             s,
-            border_w,
         ));
         let mute_toggle = toggle_switch(
             theme,
@@ -186,10 +206,14 @@ fn build_device_card(
             next_hit_id,
             hits,
         );
-        children.push(row_with_control(theme, "Mute", None, mute_toggle, s));
+        rows.push(card_row(vec![row_with_control(theme, "Mute", None, mute_toggle, s)], s));
     }
 
-    setting_card(theme, children, s, border_w)
+    section_group(
+        section_header_row(theme, title, None, s),
+        grouped_card(theme, rows, s, border_w),
+        s,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,31 +226,18 @@ fn build_stream_row(
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let label_node = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            min_size: Size {
-                width: LengthPercentageAuto::length(0.0),
-                height: LengthPercentageAuto::auto(),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            &stream.description,
-            theme,
-            13.0 * s,
-            !stream.muted,
-            theme.text,
-        )]),
-    };
+    let label_node = icon_leading(
+        icon_badge("\u{f057e}", theme, !stream.muted, s, border_w),
+        growing_column(
+            vec![text_node(&stream.description, theme, 13.0 * s, !stream.muted, theme.text)],
+            0.0,
+        ),
+        s,
+    );
 
     let vol_color = if stream.muted { theme.muted } else { theme.highlight };
-    let vol_label = text_node(format!("{}%", stream.volume_pct), theme, 12.0 * s, true, vol_color);
+    let vol_label =
+        mono_text_node(format!("{}%", stream.volume_pct), theme, 12.0 * s, true, vol_color);
     let dec_btn = pill_button(
         theme,
         "-",
@@ -284,29 +295,5 @@ fn build_stream_row(
         content: UiContent::Container(vec![vol_label, dec_btn, inc_btn, mute_btn]),
     };
 
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: uniform_padding(12.0 * s),
-            border: uniform_padding(border_w),
-            gap: Size {
-                width: LengthPercentage::length(12.0 * s),
-                height: LengthPercentage::ZERO,
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.background, 0.55),
-            8.0 * s,
-            border_w,
-            theme.accent,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![label_node, controls]),
-    }
+    card_row(vec![label_node, controls], s)
 }

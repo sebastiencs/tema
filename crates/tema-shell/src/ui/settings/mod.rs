@@ -3488,4 +3488,28 @@ mod tests {
             "expected card centered at {content_center_x}, got {card_center_x}"
         );
     }
+
+    #[test]
+    fn grouped_card_inserts_hairline_dividers_between_rows() {
+        let theme = ShellConfig::default().theme;
+        let rows = vec![
+            widgets::card_row(
+                vec![widgets::text_node("One", &theme, 12.0, false, theme.text)],
+                1.0,
+            ),
+            widgets::card_row(
+                vec![widgets::text_node("Two", &theme, 12.0, false, theme.text)],
+                1.0,
+            ),
+            widgets::card_row(
+                vec![widgets::text_node("Three", &theme, 12.0, false, theme.text)],
+                1.0,
+            ),
+        ];
+        let card = widgets::grouped_card(&theme, rows, 1.0, 1.0);
+        match &card.content {
+            UiContent::Container(children) => assert_eq!(children.len(), 5),
+            other => panic!("expected container, got {other:?}"),
+        }
+    }
 }

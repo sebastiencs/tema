@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
     config::ThemeConfig,
     network::WifiState,
-    ui::layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
+    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        pill_button, rounded_style, row_with_control, setting_card, setting_header,
-        setting_row_card, text_node, toggle_switch, uniform_padding,
+        card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading, kv_row,
+        pill_button, rounded_style, section_group, section_header_row, setting_header, status_pill,
+        text_node, toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction,
 };
@@ -32,17 +33,23 @@ pub(super) fn build_wifi_page(
     let mut cards = Vec::new();
 
     if !wifi.available {
-        cards.push(setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Wi-Fi Unavailable",
-                Some("No NetworkManager Wi-Fi adapter was detected on this system."),
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f05a9}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Wi-Fi Unavailable",
+                        Some("No NetworkManager Wi-Fi adapter was detected on this system."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![row], s, border_w));
     } else {
         let status_subtitle = if !wifi.enabled {
             "Wi-Fi is turned off".to_string()
@@ -62,14 +69,21 @@ pub(super) fn build_wifi_page(
             next_hit_id,
             hits,
         );
-        cards.push(setting_row_card(
-            theme,
-            "Wi-Fi",
-            Some(&status_subtitle),
-            wifi_toggle,
+        let row = card_row(
+            vec![
+                icon_leading(
+                    icon_badge("\u{f05a9}", theme, wifi.enabled, s, border_w),
+                    growing_column(
+                        vec![setting_header(theme, "Wi-Fi", Some(&status_subtitle), s)],
+                        0.0,
+                    ),
+                    s,
+                ),
+                wifi_toggle,
+            ],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![row], s, border_w));
     }
 
     if let Some(err) = &wifi.last_error {
@@ -102,27 +116,28 @@ pub(super) fn build_wifi_page(
     }
 
     if wifi.available && wifi.enabled {
-        let scan_btn = pill_button(
+        let scan_ghost_btn = ghost_button(
             theme,
             "Scan",
             false,
             Some(SettingsAction::ScanWifi),
             hovered,
             s,
-            border_w,
             next_hit_id,
             hits,
         );
-        let mut net_children =
-            vec![row_with_control(theme, "Available Networks", None, scan_btn, s)];
+        let mut net_rows = Vec::new();
 
         if wifi.access_points.is_empty() {
-            net_children.push(text_node(
-                "No networks found — click Scan to refresh",
-                theme,
-                12.0 * s,
-                false,
-                theme.muted,
+            net_rows.push(card_row(
+                vec![text_node(
+                    "No networks found — click Scan to refresh",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
             ));
         } else {
             for ap in &wifi.access_points {
@@ -130,33 +145,29 @@ pub(super) fn build_wifi_page(
                 let saved_suffix = if ap.saved { " · Saved" } else { "" };
                 let subtitle = format!("{}% · {security_label}{saved_suffix}", ap.strength);
 
-                let left_col = UiNode {
-                    style: Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        flex_grow: 1.0,
-                        flex_basis: Dimension::length(0.0),
-                        min_size: Size {
-                            width: LengthPercentageAuto::length(0.0),
-                            height: LengthPercentageAuto::auto(),
-                        },
-                        gap: Size {
-                            width: LengthPercentage::ZERO,
-                            height: LengthPercentage::length(3.0 * s),
-                        },
-                        ..Default::default()
-                    },
-                    background: UiBackground::None,
-                    hit_id: None,
-                    content: UiContent::Container(vec![
-                        text_node(&ap.ssid, theme, 13.0 * s, ap.active, theme.text),
-                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                    ]),
-                };
+                let left_col = icon_leading(
+                    icon_badge("\u{f05a9}", theme, ap.active, s, border_w),
+                    growing_column(
+                        vec![
+                            text_node(&ap.ssid, theme, 13.0 * s, ap.active, theme.text),
+                            text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                        ],
+                        3.0 * s,
+                    ),
+                    s,
+                );
 
                 let mut controls = Vec::new();
                 if ap.active {
-                    controls.push(status_badge(theme, "Connected", s, border_w));
+                    controls.push(status_pill(
+                        theme,
+                        "Connected",
+                        theme.highlight,
+                        fade_rgba(theme.highlight, 0.18),
+                        theme.highlight,
+                        s,
+                        border_w,
+                    ));
                     controls.push(pill_button(
                         theme,
                         "Disconnect",
@@ -187,27 +198,27 @@ pub(super) fn build_wifi_page(
                 }
 
                 if ap.saved {
-                    controls.push(pill_button(
+                    controls.push(ghost_button(
                         theme,
                         "Forget",
-                        false,
+                        true,
                         Some(SettingsAction::ForgetWifi(ap.ssid.clone())),
                         hovered,
                         s,
-                        border_w,
                         next_hit_id,
                         hits,
                     ));
                 }
 
-                let right_row = controls_row(controls, s);
-                let row_border = if ap.active { theme.highlight } else { theme.accent };
-                net_children
-                    .push(network_item_row(theme, left_col, right_row, row_border, s, border_w));
+                net_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
             }
         }
 
-        cards.push(setting_card(theme, net_children, s, border_w));
+        cards.push(section_group(
+            section_header_row(theme, "Available Networks", Some(scan_ghost_btn), s),
+            grouped_card(theme, net_rows, s, border_w),
+            s,
+        ));
     }
 
     if let Some(details) = &wifi.active_details {
@@ -225,60 +236,100 @@ pub(super) fn build_wifi_page(
             rows.push(("MAC Address", mac.to_string()));
         }
         if !rows.is_empty() {
-            let mut children = vec![setting_header(theme, "Active Connection Details", None, s)];
-            for (label, value) in rows {
-                children.push(info_row(theme, label, &value, s, border_w));
-            }
-            cards.push(setting_card(theme, children, s, border_w));
+            let kv_rows = rows
+                .into_iter()
+                .map(|(label, value)| kv_row(theme, label, &value, true, s))
+                .collect();
+            cards.push(section_group(
+                section_header_row(theme, "Active Connection Details", None, s),
+                grouped_card(theme, kv_rows, s, border_w),
+                s,
+            ));
         }
     }
 
     if wifi.wired.available {
-        let wired_status = if wifi.wired.connected { "Connected" } else { "Disconnected" };
-        let mut children = vec![setting_header(theme, "Wired Ethernet", Some(wired_status), s)];
+        let (wired_status, status_color, status_fill, status_border) = if wifi.wired.connected {
+            ("Connected", theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
+        } else {
+            (
+                "Disconnected",
+                theme.secondary_text,
+                fade_rgba(theme.text, 0.05),
+                fade_rgba(theme.text, 0.12),
+            )
+        };
+        let mut wired_rows = vec![card_row(
+            vec![
+                icon_leading(
+                    icon_badge("\u{f0200}", theme, wifi.wired.connected, s, border_w),
+                    growing_column(
+                        vec![text_node(
+                            "Ethernet",
+                            theme,
+                            13.0 * s,
+                            wifi.wired.connected,
+                            theme.text,
+                        )],
+                        0.0,
+                    ),
+                    s,
+                ),
+                status_pill(
+                    theme,
+                    wired_status,
+                    status_color,
+                    status_fill,
+                    status_border,
+                    s,
+                    border_w,
+                ),
+            ],
+            s,
+        )];
         if let Some(dev) = wifi.wired.device_name.as_deref().filter(|v| !v.is_empty()) {
-            children.push(info_row(theme, "Interface", dev, s, border_w));
+            wired_rows.push(kv_row(theme, "Interface", dev, true, s));
         }
         if let Some(ipv4) = wifi.wired.ipv4.as_deref().filter(|v| !v.is_empty()) {
-            children.push(info_row(theme, "IPv4", ipv4, s, border_w));
+            wired_rows.push(kv_row(theme, "IPv4", ipv4, true, s));
         }
         if let Some(mac) = wifi.wired.mac.as_deref().filter(|v| !v.is_empty()) {
-            children.push(info_row(theme, "MAC Address", mac, s, border_w));
+            wired_rows.push(kv_row(theme, "MAC Address", mac, true, s));
         }
-        cards.push(setting_card(theme, children, s, border_w));
+        cards.push(section_group(
+            section_header_row(theme, "Wired Ethernet", None, s),
+            grouped_card(theme, wired_rows, s, border_w),
+            s,
+        ));
     }
 
     if !wifi.vpns.is_empty() {
-        let mut vpn_children = vec![setting_header(theme, "VPN Connections", None, s)];
+        let mut vpn_rows = Vec::new();
         for vpn in &wifi.vpns {
             let subtitle = if vpn.active { "Connected" } else { "Disconnected" };
-            let left_col = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    flex_grow: 1.0,
-                    flex_basis: Dimension::length(0.0),
-                    min_size: Size {
-                        width: LengthPercentageAuto::length(0.0),
-                        height: LengthPercentageAuto::auto(),
-                    },
-                    gap: Size {
-                        width: LengthPercentage::ZERO,
-                        height: LengthPercentage::length(3.0 * s),
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(vec![
-                    text_node(&vpn.name, theme, 13.0 * s, vpn.active, theme.text),
-                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                ]),
-            };
+            let left_col = icon_leading(
+                icon_badge("\u{f132}", theme, vpn.active, s, border_w),
+                growing_column(
+                    vec![
+                        text_node(&vpn.name, theme, 13.0 * s, vpn.active, theme.text),
+                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                    ],
+                    3.0 * s,
+                ),
+                s,
+            );
 
             let mut controls = Vec::new();
             if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
-                controls.push(status_badge(theme, "Connected", s, border_w));
+                controls.push(status_pill(
+                    theme,
+                    "Connected",
+                    theme.highlight,
+                    fade_rgba(theme.highlight, 0.18),
+                    theme.highlight,
+                    s,
+                    border_w,
+                ));
                 controls.push(pill_button(
                     theme,
                     "Disconnect",
@@ -304,49 +355,16 @@ pub(super) fn build_wifi_page(
                 ));
             }
 
-            let right_row = controls_row(controls, s);
-            let row_border = if vpn.active { theme.highlight } else { theme.accent };
-            vpn_children
-                .push(network_item_row(theme, left_col, right_row, row_border, s, border_w));
+            vpn_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
         }
-        cards.push(setting_card(theme, vpn_children, s, border_w));
+        cards.push(section_group(
+            section_header_row(theme, "VPN Connections", None, s),
+            grouped_card(theme, vpn_rows, s, border_w),
+            s,
+        ));
     }
 
     cards
-}
-
-fn status_badge(theme: &ThemeConfig, label: &str, s: f32, border_w: f32) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            box_sizing: BoxSizing::BorderBox,
-            padding: taffy::Rect {
-                left: LengthPercentage::length(10.0 * s),
-                right: LengthPercentage::length(10.0 * s),
-                top: LengthPercentage::length(4.0 * s),
-                bottom: LengthPercentage::length(4.0 * s),
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.highlight, 0.18),
-            999.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            label,
-            theme,
-            11.0 * s,
-            true,
-            theme.highlight,
-        )]),
-    }
 }
 
 fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
@@ -365,104 +383,5 @@ fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(controls),
-    }
-}
-
-fn network_item_row(
-    theme: &ThemeConfig,
-    left_col: UiNode,
-    right_row: UiNode,
-    row_border: crate::config::Rgba,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: uniform_padding(12.0 * s),
-            border: uniform_padding(border_w),
-            gap: Size {
-                width: LengthPercentage::length(12.0 * s),
-                height: LengthPercentage::ZERO,
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.background, 0.55),
-            8.0 * s,
-            border_w,
-            row_border,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![left_col, right_row]),
-    }
-}
-
-fn info_row(theme: &ThemeConfig, label: &str, value: &str, s: f32, border_w: f32) -> UiNode {
-    let key_node = UiNode {
-        style: Style { flex_shrink: 0.0, ..Default::default() },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Text(TextSpec {
-            text: label.to_string(),
-            font_family: theme.font.clone(),
-            font_size_px: 12.0 * s,
-            bold: false,
-            color: theme.secondary_text,
-        }),
-    };
-    let val_node = UiNode {
-        style: Style {
-            flex_shrink: 1.0,
-            min_size: Size {
-                width: LengthPercentageAuto::length(0.0),
-                height: LengthPercentageAuto::auto(),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Text(TextSpec {
-            text: value.to_string(),
-            font_family: theme.font.clone(),
-            font_size_px: 12.5 * s,
-            bold: true,
-            color: theme.text,
-        }),
-    };
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::length(10.0 * s),
-                bottom: LengthPercentage::length(10.0 * s),
-            },
-            border: uniform_padding(border_w),
-            gap: Size {
-                width: LengthPercentage::length(16.0 * s),
-                height: LengthPercentage::ZERO,
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.background, 0.55),
-            8.0 * s,
-            border_w,
-            theme.accent,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![key_node, val_node]),
     }
 }

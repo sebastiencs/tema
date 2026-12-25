@@ -1,19 +1,18 @@
 use std::collections::HashMap;
 
-use taffy::{BoxSizing, LengthPercentage, Style};
-
 use crate::{
     battery::{BatteryState, BatteryStatus},
     config::ThemeConfig,
     settings::kdl_edit::CompositorSettings,
     system::{format_duration_hm, BrightnessState, PowerProfileState},
-    ui::layout::{HitId, UiBackground, UiContent, UiNode},
+    ui::layout::{fade_rgba, HitId, UiNode},
 };
 
 use super::{
     widgets::{
-        rounded_style, row_with_control, segmented_pills, setting_card, setting_header,
-        setting_row_card, slider_card, text_node, uniform_padding,
+        card_row, grouped_card, growing_column, icon_badge, icon_leading, row_with_control,
+        section_group, section_header_row, segmented_pills, setting_header, slider_block,
+        status_pill,
     },
     HoverTarget, SettingsAction, SettingsSlider,
 };
@@ -32,6 +31,7 @@ pub(super) fn build_power_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let mut cards = Vec::new();
+    let mut hw_rows = Vec::new();
 
     if battery.is_present {
         let pct = battery.percentage.round().clamp(0.0, 100.0) as u8;
@@ -47,50 +47,51 @@ pub(super) fn build_power_page(
             BatteryStatus::Full => "Full".to_string(),
             BatteryStatus::Unknown => "Status unknown".to_string(),
         };
-        let pct_pill = UiNode {
-            style: Style {
-                box_sizing: BoxSizing::BorderBox,
-                flex_shrink: 0.0,
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(10.0 * s),
-                    right: LengthPercentage::length(10.0 * s),
-                    top: LengthPercentage::length(4.0 * s),
-                    bottom: LengthPercentage::length(4.0 * s),
-                },
-                border: uniform_padding(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                6.0 * s,
-                border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![text_node(
-                format!("{pct}%"),
-                theme,
-                11.5 * s,
-                true,
-                theme.highlight,
-            )]),
-        };
-        cards.push(setting_row_card(theme, "Battery", Some(&subtitle), pct_pill, s, border_w));
+        let pct_pill = status_pill(
+            theme,
+            &format!("{pct}%"),
+            theme.highlight,
+            fade_rgba(theme.highlight, 0.14),
+            fade_rgba(theme.highlight, 0.35),
+            s,
+            border_w,
+        );
+        hw_rows.push(card_row(
+            vec![
+                icon_leading(
+                    icon_badge("\u{f0079}", theme, true, s, border_w),
+                    growing_column(vec![setting_header(theme, "Battery", Some(&subtitle), s)], 0.0),
+                    s,
+                ),
+                pct_pill,
+            ],
+            s,
+        ));
     }
 
     if let Some(device) = brightness.device.as_deref() {
         let pct = brightness.percent();
         let ratio = ((pct.clamp(5, 100) as f32 - 5.0) / 95.0).clamp(0.0, 1.0);
-        cards.push(slider_card(
-            theme,
-            "Display Brightness",
-            Some(&format!("Backlight: {device} (5%–100%)")),
-            format!("{pct}%"),
-            SettingsSlider::Brightness,
-            ratio,
-            hovered,
+        hw_rows.push(card_row(
+            vec![icon_leading(
+                icon_badge("\u{f00e0}", theme, true, s, border_w),
+                growing_column(
+                    vec![slider_block(
+                        theme,
+                        "Display Brightness",
+                        Some(&format!("Backlight: {device} (5%–100%)")),
+                        format!("{pct}%"),
+                        SettingsSlider::Brightness,
+                        ratio,
+                        hovered,
+                        s,
+                        border_w,
+                    )],
+                    0.0,
+                ),
+                s,
+            )],
             s,
-            border_w,
         ));
     }
 
@@ -109,42 +110,66 @@ pub(super) fn build_power_page(
             })
             .collect();
         if options.is_empty() {
-            cards.push(setting_card(
-                theme,
-                vec![setting_header(
-                    theme,
-                    "Power Profile",
-                    Some("No power profiles reported by power-profiles-daemon."),
+            hw_rows.push(card_row(
+                vec![icon_leading(
+                    icon_badge("\u{f0079}", theme, false, s, border_w),
+                    growing_column(
+                        vec![setting_header(
+                            theme,
+                            "Power Profile",
+                            Some("No power profiles reported by power-profiles-daemon."),
+                            s,
+                        )],
+                        0.0,
+                    ),
                     s,
                 )],
                 s,
-                border_w,
             ));
         } else {
             let pills = segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
-            cards.push(setting_row_card(
-                theme,
-                "Power Profile",
-                Some("System performance and energy efficiency mode"),
-                pills,
+            hw_rows.push(card_row(
+                vec![
+                    icon_leading(
+                        icon_badge("\u{f0079}", theme, true, s, border_w),
+                        growing_column(
+                            vec![setting_header(
+                                theme,
+                                "Power Profile",
+                                Some("System performance and energy efficiency mode"),
+                                s,
+                            )],
+                            0.0,
+                        ),
+                        s,
+                    ),
+                    pills,
+                ],
                 s,
-                border_w,
             ));
         }
     }
 
-    if cards.is_empty() {
-        cards.push(setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Power & Brightness",
-                Some("No battery, backlight, or power profile controls detected."),
+    if hw_rows.is_empty() {
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f0079}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Power & Brightness",
+                        Some("No battery, backlight, or power profile controls detected."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![row], s, border_w));
+    } else {
+        cards.push(grouped_card(theme, hw_rows, s, border_w));
     }
 
     let screen_blank_row = idle_timeout_row(
@@ -199,21 +224,10 @@ pub(super) fn build_power_page(
         hits,
     );
 
-    cards.push(setting_card(
-        theme,
-        vec![
-            setting_header(
-                theme,
-                "Idle & Sleep",
-                Some("Automatic screen blanking, locking, and suspend timeouts"),
-                s,
-            ),
-            screen_blank_row,
-            lock_row,
-            suspend_row,
-        ],
+    cards.push(section_group(
+        section_header_row(theme, "Idle & Sleep", None, s),
+        grouped_card(theme, vec![screen_blank_row, lock_row, suspend_row], s, border_w),
         s,
-        border_w,
     ));
 
     cards
@@ -243,5 +257,5 @@ fn idle_timeout_row(
         .map(|(label, val)| (*label, current == *val, make_action(*val)))
         .collect();
     let pills = segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
-    row_with_control(theme, title, Some(subtitle), pills, s)
+    card_row(vec![row_with_control(theme, title, Some(subtitle), pills, s)], s)
 }
