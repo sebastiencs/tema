@@ -1,19 +1,20 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    JustifyContent, LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
     config::ThemeConfig,
-    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
+    ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        pill_button, rounded_style, row_with_control, segmented_pills, setting_card,
-        setting_header, text_node, uniform_padding,
+        card_row, ghost_button, grouped_card, growing_column, keycaps_badge, mono_text_node,
+        pill_button, row_with_control, section_group, section_header_row, segmented_pills,
+        text_node,
     },
     CompositorUiData, HoverTarget, SettingsAction,
 };
@@ -36,6 +37,39 @@ const REPEAT_RATE_PRESETS: [(&str, i32); 4] =
     [("15/s", 15), ("25/s", 25), ("35/s", 35), ("50/s", 50)];
 const REPEAT_DELAY_PRESETS: [(&str, i32); 4] =
     [("150 ms", 150), ("250 ms", 250), ("400 ms", 400), ("600 ms", 600)];
+
+fn friendly_shortcut_label(action: &str) -> String {
+    let trimmed = action.trim();
+    match trimmed {
+        "quit" => "Quit Compositor".to_string(),
+        "reload-config" => "Reload Config".to_string(),
+        "close" => "Close Window".to_string(),
+        "focus-previous" => "Focus Previous Window".to_string(),
+        "focus-next" => "Focus Next Window".to_string(),
+        "toggle-floating" => "Toggle Floating".to_string(),
+        "toggle-fullscreen" => "Toggle Fullscreen".to_string(),
+        "toggle-maximize" => "Toggle Maximize".to_string(),
+        "toggle-shortcuts-inhibit" => "Toggle Shortcuts Inhibit".to_string(),
+        "workspace-next" => "Next Workspace".to_string(),
+        "workspace-previous" => "Previous Workspace".to_string(),
+        "power-off-outputs" => "Turn Off Monitors".to_string(),
+        "toggle-night-light" => "Toggle Night Light".to_string(),
+        "window-switcher-next" => "Next Window (Switcher)".to_string(),
+        "window-switcher-prev" => "Previous Window (Switcher)".to_string(),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("spawn ") {
+                let cmd = rest.trim().trim_matches('"').trim();
+                if let Some(first_word) = cmd.split_whitespace().next() {
+                    let basename = first_word.rsplit('/').next().unwrap_or(first_word);
+                    if !basename.is_empty() {
+                        return format!("Launch {basename}");
+                    }
+                }
+            }
+            action.to_string()
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_keyboard_page(
@@ -115,50 +149,42 @@ pub(super) fn build_keyboard_page(
         ));
     }
 
-    let variant_section = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(6.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![
-            text_node("Variant", theme, 12.0 * s, true, theme.secondary_text),
-            wrap_pill_group(variant_pills, s),
-        ]),
-    };
-
-    let layout_card = setting_card(
-        theme,
-        vec![
-            setting_header(
-                theme,
-                "Keyboard Layout",
-                Some("XKB keymap layout and variant saved to config.kdl"),
-                s,
-            ),
-            wrap_pill_group(layout_pills, s),
-            variant_section,
-        ],
+    let layout_row = card_row(
+        vec![growing_column(
+            vec![
+                text_node("Layout", theme, 13.0 * s, true, theme.text),
+                wrap_pill_group(layout_pills, s),
+            ],
+            8.0 * s,
+        )],
         s,
-        border_w,
+    );
+    let variant_row = card_row(
+        vec![growing_column(
+            vec![
+                text_node("Variant", theme, 13.0 * s, true, theme.text),
+                wrap_pill_group(variant_pills, s),
+            ],
+            8.0 * s,
+        )],
+        s,
+    );
+    let layout_section = section_group(
+        section_header_row(
+            theme,
+            "Keyboard Layout",
+            Some(text_node("Saved to config.kdl", theme, 11.0 * s, false, theme.muted)),
+            s,
+        ),
+        grouped_card(theme, vec![layout_row, variant_row], s, border_w),
+        s,
     );
 
-    let options_subtitle = if !settings.keyboard_options.is_empty()
+    let custom_options = (!settings.keyboard_options.is_empty()
         && !OPTIONS_PRESETS
             .iter()
-            .any(|&(_, opt)| opt == settings.keyboard_options)
-    {
-        format!("Custom: {}", settings.keyboard_options)
-    } else {
-        "Configure Caps Lock and XKB keyboard options".to_string()
-    };
+            .any(|&(_, opt)| opt == settings.keyboard_options))
+    .then(|| format!("Custom: {}", settings.keyboard_options));
     let options_pills: Vec<UiNode> = OPTIONS_PRESETS
         .iter()
         .map(|&(label, opt)| {
@@ -175,14 +201,22 @@ pub(super) fn build_keyboard_page(
             )
         })
         .collect();
-    let caps_card = setting_card(
-        theme,
-        vec![
-            setting_header(theme, "Caps Lock Behavior", Some(&options_subtitle), s),
-            wrap_pill_group(options_pills, s),
-        ],
+    let caps_section = section_group(
+        section_header_row(
+            theme,
+            "Caps Lock Behavior",
+            custom_options
+                .as_deref()
+                .map(|sub| text_node(sub, theme, 11.0 * s, false, theme.muted)),
+            s,
+        ),
+        grouped_card(
+            theme,
+            vec![card_row(vec![growing_column(vec![wrap_pill_group(options_pills, s)], 0.0)], s)],
+            s,
+            border_w,
+        ),
         s,
-        border_w,
     );
 
     let rate_subtitle = if REPEAT_RATE_PRESETS
@@ -204,7 +238,10 @@ pub(super) fn build_keyboard_page(
         })
         .collect();
     let rate_pills = segmented_pills(theme, &rate_options, hovered, s, border_w, next_hit_id, hits);
-    let rate_row = row_with_control(theme, "Repeat Rate", Some(&rate_subtitle), rate_pills, s);
+    let rate_row = card_row(
+        vec![row_with_control(theme, "Repeat Rate", Some(&rate_subtitle), rate_pills, s)],
+        s,
+    );
 
     let delay_subtitle = if REPEAT_DELAY_PRESETS
         .iter()
@@ -226,157 +263,96 @@ pub(super) fn build_keyboard_page(
         .collect();
     let delay_pills =
         segmented_pills(theme, &delay_options, hovered, s, border_w, next_hit_id, hits);
-    let delay_row = row_with_control(theme, "Repeat Delay", Some(&delay_subtitle), delay_pills, s);
-
-    let repeat_card = setting_card(
-        theme,
-        vec![
-            setting_header(
-                theme,
-                "Key Repeat",
-                Some("Repeat speed and initial hold delay for held keys"),
-                s,
-            ),
-            rate_row,
-            delay_row,
-        ],
+    let delay_row = card_row(
+        vec![row_with_control(theme, "Repeat Delay", Some(&delay_subtitle), delay_pills, s)],
         s,
-        border_w,
     );
 
-    let mut shortcut_children = vec![setting_header(
-        theme,
-        "Keyboard Shortcuts",
-        Some("Click Change to rebind a compositor shortcut"),
+    let repeat_section = section_group(
+        section_header_row(theme, "Key Repeat", None, s),
+        grouped_card(theme, vec![rate_row, delay_row], s, border_w),
         s,
-    )];
-    if settings.bindings.is_empty() {
-        shortcut_children.push(text_node(
-            "No shortcuts configured in config.kdl.",
-            theme,
-            12.0 * s,
-            false,
-            theme.muted,
-        ));
-    } else {
-        for binding in &settings.bindings {
-            let action_node = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    flex_grow: 1.0,
-                    flex_basis: Dimension::length(0.0),
-                    min_size: Size {
-                        width: LengthPercentageAuto::length(0.0),
-                        height: LengthPercentageAuto::auto(),
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(vec![text_node(
-                    &binding.action,
-                    theme,
-                    12.5 * s,
-                    false,
-                    theme.text,
-                )]),
-            };
+    );
 
-            let combo_badge = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    flex_shrink: 0.0,
-                    box_sizing: BoxSizing::BorderBox,
-                    padding: taffy::Rect {
-                        left: LengthPercentage::length(10.0 * s),
-                        right: LengthPercentage::length(10.0 * s),
-                        top: LengthPercentage::length(4.0 * s),
-                        bottom: LengthPercentage::length(4.0 * s),
-                    },
-                    border: uniform_padding(border_w),
-                    ..Default::default()
-                },
-                background: UiBackground::RoundedRect(rounded_style(
-                    fade_rgba(theme.accent, 0.25),
-                    999.0 * s,
-                    border_w,
-                    theme.accent,
-                )),
-                hit_id: None,
-                content: UiContent::Container(vec![text_node(
-                    &binding.combo,
-                    theme,
-                    11.5 * s,
-                    true,
-                    theme.secondary_text,
-                )]),
-            };
-
-            let change_btn = pill_button(
+    let shortcut_rows: Vec<UiNode> = if settings.bindings.is_empty() {
+        vec![card_row(
+            vec![text_node(
+                "No shortcuts configured in config.kdl.",
                 theme,
-                "Change",
+                12.0 * s,
                 false,
-                Some(SettingsAction::OpenShortcutCapture {
-                    old_combo: binding.combo.clone(),
-                    action_label: binding.action.clone(),
-                }),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            );
+                theme.muted,
+            )],
+            s,
+        )]
+    } else {
+        settings
+            .bindings
+            .iter()
+            .map(|binding| {
+                let friendly = friendly_shortcut_label(&binding.action);
+                let mut left_children =
+                    vec![text_node(&friendly, theme, 13.0 * s, true, theme.text)];
+                if friendly != binding.action {
+                    left_children.push(mono_text_node(
+                        &binding.action,
+                        theme,
+                        11.0 * s,
+                        false,
+                        theme.muted,
+                    ));
+                }
+                let action_node = growing_column(left_children, 2.0 * s);
 
-            let right_controls = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    flex_shrink: 0.0,
-                    gap: Size {
-                        width: LengthPercentage::length(8.0 * s),
-                        height: LengthPercentage::ZERO,
+                let combo_badge = keycaps_badge(theme, &binding.combo, s, border_w);
+                let change_btn = ghost_button(
+                    theme,
+                    "Change",
+                    false,
+                    Some(SettingsAction::OpenShortcutCapture {
+                        old_combo: binding.combo.clone(),
+                        action_label: binding.action.clone(),
+                    }),
+                    hovered,
+                    s,
+                    next_hit_id,
+                    hits,
+                );
+
+                let right_controls = UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        flex_shrink: 0.0,
+                        gap: Size {
+                            width: LengthPercentage::length(8.0 * s),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(vec![combo_badge, change_btn]),
-            };
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(vec![combo_badge, change_btn]),
+                };
 
-            shortcut_children.push(UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    justify_content: JustifyContent::SPACE_BETWEEN,
-                    box_sizing: BoxSizing::BorderBox,
-                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                    padding: uniform_padding(12.0 * s),
-                    border: uniform_padding(border_w),
-                    gap: Size {
-                        width: LengthPercentage::length(12.0 * s),
-                        height: LengthPercentage::ZERO,
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::RoundedRect(rounded_style(
-                    fade_rgba(theme.background, 0.55),
-                    8.0 * s,
-                    border_w,
-                    theme.accent,
-                )),
-                hit_id: None,
-                content: UiContent::Container(vec![action_node, right_controls]),
-            });
-        }
-    }
-    let shortcuts_card = setting_card(theme, shortcut_children, s, border_w);
+                card_row(vec![action_node, right_controls], s)
+            })
+            .collect()
+    };
 
-    vec![layout_card, caps_card, repeat_card, shortcuts_card]
+    let shortcuts_section = section_group(
+        section_header_row(
+            theme,
+            "Keyboard Shortcuts",
+            Some(text_node("Click Change to rebind", theme, 11.0 * s, false, theme.muted)),
+            s,
+        ),
+        grouped_card(theme, shortcut_rows, s, border_w),
+        s,
+    );
+
+    vec![layout_section, caps_section, repeat_section, shortcuts_section]
 }
 
 fn wrap_pill_group(pills: Vec<UiNode>, s: f32) -> UiNode {

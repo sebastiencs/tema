@@ -5,7 +5,7 @@ use {
         prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
         JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
     },
-    tema_ipc::Output,
+    tema_ipc::{Output, OutputModeInfo},
 };
 
 use crate::{
@@ -18,9 +18,10 @@ use crate::{
 
 use super::{
     widgets::{
-        is_action_hovered, pill_button, rounded_style, row_with_control, segmented_pills,
-        setting_card, setting_header, setting_row_card, slider_block, text_node, toggle_switch,
-        uniform_padding,
+        card_row, grouped_card, growing_column, icon_badge, icon_leading, is_action_hovered,
+        mono_text_node, pill_button, rounded_style, row_with_control, section_group,
+        section_header_row, segmented_pills, setting_header, slider_block, text_node,
+        toggle_switch, uniform_padding,
     },
     CompositorUiData, HoverTarget, SettingsAction, SettingsSlider, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
 };
@@ -53,15 +54,19 @@ pub(super) fn build_displays_page(
     }
 
     if compositor.outputs.is_empty() {
-        cards.push(setting_card(
-            theme,
-            vec![
-                setting_header(theme, "Displays", None, s),
-                text_node("No outputs reported by compositor", theme, 12.0 * s, false, theme.muted),
-            ],
+        let empty_row = card_row(
+            vec![growing_column(
+                vec![setting_header(
+                    theme,
+                    "Displays",
+                    Some("No outputs reported by compositor"),
+                    s,
+                )],
+                0.0,
+            )],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![empty_row], s, border_w));
     } else {
         let selected = compositor
             .selected_output
@@ -258,7 +263,7 @@ fn build_arrangement_card(
         let mut name_node = text_node(&o.name, theme, 11.5 * s, is_selected, name_color);
         name_node.style.max_size.width = LengthPercentageAuto::length(label_max_w);
 
-        let mut dim_node = text_node(dim_label, theme, 10.0 * s, false, theme.muted);
+        let mut dim_node = mono_text_node(dim_label, theme, 10.0 * s, false, theme.muted);
         dim_node.style.max_size.width = LengthPercentageAuto::length(label_max_w);
 
         tiles.push(UiNode {
@@ -351,93 +356,62 @@ fn build_arrangement_card(
         .saturating_add(POSITION_NUDGE_PX)
         .clamp(-MAX_OUTPUT_COORD, MAX_OUTPUT_COORD);
 
-    let controls = vec![
-        pill_button(
-            theme,
-            "Left -100",
-            false,
-            Some(SettingsAction::SetOutputPosition(selected.name.clone(), left_x, sel_y)),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ),
-        pill_button(
-            theme,
-            "Right +100",
-            false,
-            Some(SettingsAction::SetOutputPosition(selected.name.clone(), right_x, sel_y)),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ),
-        pill_button(
-            theme,
-            "Up -100",
-            false,
-            Some(SettingsAction::SetOutputPosition(selected.name.clone(), sel_x, up_y)),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ),
-        pill_button(
-            theme,
-            "Down +100",
-            false,
-            Some(SettingsAction::SetOutputPosition(selected.name.clone(), sel_x, down_y)),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ),
-        pill_button(
-            theme,
-            "Align Side-by-Side",
-            false,
-            Some(SettingsAction::AlignOutputsSideBySide),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ),
-    ];
-
-    let controls_row = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::length(8.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(controls),
-    };
-
-    let subtitle =
-        format!("Selected: {} at ({sel_x}, {sel_y}) · Click a display to configure", selected.name);
-
-    setting_card(
+    let nudge_pills = segmented_pills(
         theme,
-        vec![
-            setting_header(theme, "Display Arrangement", Some(&subtitle), s),
-            preview_box,
-            controls_row,
+        &[
+            (
+                "Left -100",
+                false,
+                SettingsAction::SetOutputPosition(selected.name.clone(), left_x, sel_y),
+            ),
+            (
+                "Right +100",
+                false,
+                SettingsAction::SetOutputPosition(selected.name.clone(), right_x, sel_y),
+            ),
+            (
+                "Up -100",
+                false,
+                SettingsAction::SetOutputPosition(selected.name.clone(), sel_x, up_y),
+            ),
+            (
+                "Down +100",
+                false,
+                SettingsAction::SetOutputPosition(selected.name.clone(), sel_x, down_y),
+            ),
         ],
+        hovered,
         s,
         border_w,
+        next_hit_id,
+        hits,
+    );
+    let align_btn = pill_button(
+        theme,
+        "Align Side-by-Side",
+        false,
+        Some(SettingsAction::AlignOutputsSideBySide),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let preview_row = card_row(vec![preview_box], s);
+    let controls_row = card_row(vec![nudge_pills, align_btn], s);
+    let header_trailing = mono_text_node(
+        format!("{} · ({}, {})", selected.name, sel_x, sel_y),
+        theme,
+        11.5 * s,
+        false,
+        theme.muted,
+    );
+
+    section_group(
+        section_header_row(theme, "Display Arrangement", Some(header_trailing), s),
+        grouped_card(theme, vec![preview_row, controls_row], s, border_w),
+        s,
     )
 }
 
@@ -463,26 +437,18 @@ fn build_selected_output_card(
         next_hit_id,
         hits,
     );
-    let enabled_row = row_with_control(
-        theme,
-        "Enabled",
-        Some("Enable or disable this display output"),
-        enabled_toggle,
+    let mut rows = vec![card_row(
+        vec![row_with_control(
+            theme,
+            "Enabled",
+            Some("Enable or disable this display output"),
+            enabled_toggle,
+            s,
+        )],
         s,
-    );
+    )];
 
-    let mut seen_modes = HashSet::new();
-    let mut mode_strings = Vec::new();
-    for m in &selected.modes {
-        if m.width <= 0 || m.height <= 0 {
-            continue;
-        }
-        let formatted = format_mode(m.width, m.height, m.refresh_mhz);
-        if seen_modes.insert(formatted.clone()) {
-            mode_strings.push(formatted);
-        }
-    }
-
+    let grouped = group_output_modes(&selected.modes);
     let live_mode = (selected.width > 0 && selected.height > 0)
         .then(|| format_mode(selected.width, selected.height, selected.refresh_mhz));
     let active_mode = compositor
@@ -491,37 +457,123 @@ fn build_selected_output_card(
         .get(&selected.name)
         .map(|m| m.trim().to_string())
         .or_else(|| live_mode.clone());
+    let active_res = active_mode
+        .as_deref()
+        .and_then(parse_mode_resolution)
+        .or_else(|| {
+            (selected.width > 0 && selected.height > 0).then_some((selected.width, selected.height))
+        })
+        .or_else(|| grouped.first().map(|(res, _)| *res));
 
-    let mode_section = if mode_strings.is_empty() {
-        vec![setting_header(
-            theme,
-            "Resolution & Refresh Rate",
-            Some("No modes advertised for this output"),
+    if grouped.is_empty() {
+        rows.push(card_row(
+            vec![setting_header(
+                theme,
+                "Resolution & Refresh Rate",
+                Some("No modes advertised for this output"),
+                s,
+            )],
             s,
-        )]
+        ));
     } else {
-        let mode_pills: Vec<UiNode> = mode_strings
+        let mut res_choices: Vec<((i32, i32), &Vec<String>)> = grouped
+            .iter()
+            .take(6)
+            .map(|(res, modes)| (*res, modes))
+            .collect();
+        if let Some(ar) = active_res {
+            if !res_choices.iter().any(|(res, _)| *res == ar) {
+                if let Some((_, modes)) = grouped.iter().find(|(res, _)| *res == ar) {
+                    res_choices.push((ar, modes));
+                }
+            }
+        }
+        let res_pills: Vec<UiNode> = res_choices
             .into_iter()
-            .map(|mode_str| {
-                let active = active_mode.as_deref() == Some(mode_str.as_str());
-                pill_button(
+            .filter_map(|((w, h), modes)| {
+                let best_mode = modes.first()?;
+                let label = format!("{w}x{h}");
+                let active = active_res == Some((w, h));
+                Some(pill_button(
                     theme,
-                    &mode_str,
+                    &label,
                     active,
-                    Some(SettingsAction::SetOutputMode(selected.name.clone(), mode_str.clone())),
+                    Some(SettingsAction::SetOutputMode(selected.name.clone(), best_mode.clone())),
                     hovered,
                     s,
                     border_w,
                     next_hit_id,
                     hits,
+                ))
+            })
+            .collect();
+        rows.push(card_row(
+            vec![growing_column(
+                vec![
+                    text_node("Resolution", theme, 13.0 * s, true, theme.text),
+                    wrap_pill_row(res_pills, s),
+                ],
+                8.0 * s,
+            )],
+            s,
+        ));
+
+        let (_, rate_modes) = active_res
+            .and_then(|ar| grouped.iter().find(|(res, _)| *res == ar))
+            .or_else(|| grouped.first())
+            .expect("grouped verified non-empty");
+        let rate_entries: Vec<(String, bool, SettingsAction)> = rate_modes
+            .iter()
+            .map(|mode_str| {
+                let label = mode_refresh_label(mode_str);
+                let active = active_mode.as_deref() == Some(mode_str.as_str());
+                (
+                    label,
+                    active,
+                    SettingsAction::SetOutputMode(selected.name.clone(), mode_str.clone()),
                 )
             })
             .collect();
-        vec![
-            setting_header(theme, "Resolution & Refresh Rate", None, s),
-            wrap_pill_row(mode_pills, s),
-        ]
-    };
+        if rate_entries.len() <= 5 {
+            let options: Vec<(&str, bool, SettingsAction)> = rate_entries
+                .iter()
+                .map(|(label, active, act)| (label.as_str(), *active, act.clone()))
+                .collect();
+            let rate_pills =
+                segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
+            rows.push(card_row(
+                vec![row_with_control(theme, "Refresh Rate", None, rate_pills, s)],
+                s,
+            ));
+        } else {
+            let rate_pills: Vec<UiNode> = rate_entries
+                .into_iter()
+                .map(|(label, active, action)| {
+                    pill_button(
+                        theme,
+                        &label,
+                        active,
+                        Some(action),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    )
+                })
+                .collect();
+            rows.push(card_row(
+                vec![growing_column(
+                    vec![
+                        text_node("Refresh Rate", theme, 13.0 * s, true, theme.text),
+                        wrap_pill_row(rate_pills, s),
+                    ],
+                    8.0 * s,
+                )],
+                s,
+            ));
+        }
+    }
 
     let scale_options = [
         ("Auto", OutputScaleSetting::Auto),
@@ -537,22 +589,19 @@ fn build_selected_output_card(
         .get(&selected.name)
         .copied()
         .unwrap_or(OutputScaleSetting::Auto);
-    let scale_pills: Vec<UiNode> = scale_options
+    let scale_entries: Vec<(&str, bool, SettingsAction)> = scale_options
         .iter()
         .map(|(label, target)| {
-            pill_button(
-                theme,
-                label,
+            (
+                *label,
                 output_scale_matches(configured_scale, *target),
-                Some(SettingsAction::SetOutputScale(selected.name.clone(), *target)),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
+                SettingsAction::SetOutputScale(selected.name.clone(), *target),
             )
         })
         .collect();
+    let scale_pills =
+        segmented_pills(theme, &scale_entries, hovered, s, border_w, next_hit_id, hits);
+    rows.push(card_row(vec![row_with_control(theme, "Scale", None, scale_pills, s)], s));
 
     let live_scale = (selected.scale.is_finite() && selected.scale > 0.0).then_some(selected.scale);
     let scale_subtitle = match configured_scale {
@@ -570,13 +619,16 @@ fn build_selected_output_card(
         format!("Scale: {scale_subtitle}")
     };
 
-    let mut children =
-        vec![setting_header(theme, &selected.name, Some(&status_text), s), enabled_row];
-    children.extend(mode_section);
-    children.push(setting_header(theme, "Scale", None, s));
-    children.push(wrap_pill_row(scale_pills, s));
-
-    setting_card(theme, children, s, border_w)
+    section_group(
+        section_header_row(
+            theme,
+            &selected.name,
+            Some(mono_text_node(status_text, theme, 11.5 * s, false, theme.muted)),
+            s,
+        ),
+        grouped_card(theme, rows, s, border_w),
+        s,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,11 +658,18 @@ fn build_vrr_card(
         next_hit_id,
         hits,
     );
-    setting_row_card(
+    grouped_card(
         theme,
-        "Variable Refresh Rate (VRR)",
-        Some("Adaptive sync mode for supported displays"),
-        vrr_pills,
+        vec![card_row(
+            vec![row_with_control(
+                theme,
+                "Variable Refresh Rate (VRR)",
+                Some("Adaptive sync mode for supported displays"),
+                vrr_pills,
+                s,
+            )],
+            s,
+        )],
         s,
         border_w,
     )
@@ -641,7 +700,26 @@ fn build_night_light_card(
         next_hit_id,
         hits,
     );
-    let nl_header = row_with_control(theme, "Night Light", Some(nl_subtitle), nl_toggle, s);
+    let nl_header_row = card_row(
+        vec![
+            icon_leading(
+                icon_badge(
+                    "\u{f0594}",
+                    theme,
+                    compositor.settings.night_light_enabled,
+                    s,
+                    border_w,
+                ),
+                growing_column(
+                    vec![setting_header(theme, "Night Light", Some(nl_subtitle), s)],
+                    0.0,
+                ),
+                s,
+            ),
+            nl_toggle,
+        ],
+        s,
+    );
 
     let temp_ratio = ((compositor.settings.night_light_temperature as f32 - NIGHT_TEMP_MIN as f32)
         / (NIGHT_TEMP_MAX - NIGHT_TEMP_MIN) as f32)
@@ -678,7 +756,69 @@ fn build_night_light_card(
         border_w,
     );
 
-    setting_card(theme, vec![nl_header, temp_block, brightness_block], s, border_w)
+    section_group(
+        section_header_row(theme, "Night Light", None, s),
+        grouped_card(
+            theme,
+            vec![nl_header_row, card_row(vec![temp_block], s), card_row(vec![brightness_block], s)],
+            s,
+            border_w,
+        ),
+        s,
+    )
+}
+
+fn group_output_modes(modes: &[OutputModeInfo]) -> Vec<((i32, i32), Vec<String>)> {
+    let mut by_res: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
+    for m in modes {
+        if m.width <= 0 || m.height <= 0 {
+            continue;
+        }
+        by_res
+            .entry((m.width, m.height))
+            .or_default()
+            .push(m.refresh_mhz);
+    }
+
+    let mut grouped: Vec<((i32, i32), Vec<String>)> = by_res
+        .into_iter()
+        .map(|((w, h), mut refreshes)| {
+            refreshes.sort_by(|a, b| b.cmp(a));
+            let mut seen = HashSet::new();
+            let mut formatted = Vec::new();
+            for refresh_mhz in refreshes {
+                let s = format_mode(w, h, refresh_mhz);
+                if seen.insert(s.clone()) {
+                    formatted.push(s);
+                }
+            }
+            ((w, h), formatted)
+        })
+        .collect();
+
+    grouped.sort_by(|((wa, ha), _), ((wb, hb), _)| {
+        let key_a = (*wa as i64 * *ha as i64, *wa, *ha);
+        let key_b = (*wb as i64 * *hb as i64, *wb, *hb);
+        key_b.cmp(&key_a)
+    });
+    grouped
+}
+
+fn parse_mode_resolution(mode: &str) -> Option<(i32, i32)> {
+    let res_part = mode.trim().split('@').next()?.trim();
+    let (w_str, h_str) = res_part
+        .split_once('x')
+        .or_else(|| res_part.split_once('X'))?;
+    let w = w_str.trim().parse::<i32>().ok().filter(|&v| v > 0)?;
+    let h = h_str.trim().parse::<i32>().ok().filter(|&v| v > 0)?;
+    Some((w, h))
+}
+
+fn mode_refresh_label(mode: &str) -> String {
+    match mode.split_once('@') {
+        Some((_, hz)) if !hz.trim().is_empty() => format!("{} Hz", hz.trim()),
+        _ => "Default".to_string(),
+    }
 }
 
 fn wrap_pill_row(pills: Vec<UiNode>, s: f32) -> UiNode {

@@ -777,6 +777,73 @@ pub(super) fn status_pill(
     }
 }
 
+pub(super) fn keycaps_badge(theme: &ThemeConfig, combo: &str, s: f32, border_w: f32) -> UiNode {
+    let mut tokens: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        tokens.push(combo);
+    }
+
+    let mut children = Vec::with_capacity(tokens.len().saturating_mul(2));
+    for (idx, token) in tokens.into_iter().enumerate() {
+        if idx > 0 {
+            children.push(text_node("+", theme, 10.0 * s, false, theme.muted));
+        }
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                flex_shrink: 0.0,
+                box_sizing: BoxSizing::BorderBox,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(7.0 * s),
+                    right: LengthPercentage::length(7.0 * s),
+                    top: LengthPercentage::length(3.0 * s),
+                    bottom: LengthPercentage::length(3.0 * s),
+                },
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.background,
+                6.0 * s,
+                border_w,
+                fade_rgba(theme.text, 0.14),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![mono_text_node(
+                token,
+                theme,
+                11.0 * s,
+                true,
+                theme.text,
+            )]),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: Size {
+                width: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn segmented_pills(
     theme: &ThemeConfig,

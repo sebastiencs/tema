@@ -3512,4 +3512,156 @@ mod tests {
             other => panic!("expected container, got {other:?}"),
         }
     }
+
+    #[test]
+    fn displays_modes_split_into_resolution_and_refresh_rate_without_duplication() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Displays);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let status = SettingsStatus::default();
+
+        let mode = |width, height, refresh_mhz| tema_ipc::OutputModeInfo {
+            width,
+            height,
+            refresh_mhz,
+            preferred: false,
+        };
+        let compositor = CompositorUiData {
+            outputs: vec![tema_ipc::Output {
+                name: "DP-1".to_string(),
+                make: "LG".to_string(),
+                model: "UltraGear".to_string(),
+                description: "Primary monitor".to_string(),
+                enabled: true,
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 240_000,
+                scale: 1.0,
+                active_workspace: None,
+                powered: true,
+                modes: vec![
+                    mode(3840, 2160, 240_000),
+                    mode(3840, 2160, 120_000),
+                    mode(3840, 2160, 60_000),
+                    mode(3840, 2160, 60_000),
+                    mode(2560, 1440, 144_000),
+                    mode(2560, 1440, 60_000),
+                    mode(1920, 1080, 144_000),
+                    mode(1920, 1080, 60_000),
+                    mode(1600, 900, 60_000),
+                    mode(1280, 1024, 60_000),
+                    mode(1280, 720, 60_000),
+                    mode(1024, 768, 60_000),
+                    mode(800, 600, 60_000),
+                ],
+            }],
+            ..Default::default()
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+
+        let mut direct_hits = HashMap::new();
+        let nodes = pages::build_page_content(
+            SettingsPage::Displays,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut direct_hits,
+        );
+        let mut texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut texts);
+        }
+
+        // Resolution pills appear once per unique resolution (3840x2160 also appears on the tile),
+        // capped to top 6 by area.
+        assert_eq!(texts.iter().filter(|t| t.as_str() == "3840x2160").count(), 2);
+        for res in ["2560x1440", "1920x1080", "1600x900", "1280x1024", "1280x720"] {
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == res).count(),
+                1,
+                "expected resolution {res:?} once in {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t == "1024x768"),
+            "expected >6th resolution capped: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "800x600"),
+            "expected >6th resolution capped: {texts:?}"
+        );
+
+        // Refresh rates for active 3840x2160 appear without duplication.
+        for hz in ["240 Hz", "120 Hz", "60 Hz"] {
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == hz).count(),
+                1,
+                "expected refresh rate {hz:?} once in {texts:?}"
+            );
+        }
+
+        // Best refresh rate for inactive 2560x1440 IS emitted; non-best rate is NOT emitted.
+        assert!(
+            view.content_hits
+                .values()
+                .any(|a| *a == SettingsAction::SetOutputMode("DP-1".into(), "2560x1440@144".into())),
+            "expected best mode for 2560x1440 in content_hits"
+        );
+        assert!(
+            !view
+                .content_hits
+                .values()
+                .any(|a| *a == SettingsAction::SetOutputMode("DP-1".into(), "2560x1440@60".into())),
+            "unexpected non-best refresh rate for inactive 2560x1440 in content_hits"
+        );
+
+        // If an active resolution is outside the top 6, it is appended so it remains visible.
+        let mut active_low_comp = compositor;
+        active_low_comp
+            .settings
+            .output_modes
+            .insert("DP-1".into(), "800x600@60".into());
+        let mut low_hits = HashMap::new();
+        let low_nodes = pages::build_page_content(
+            SettingsPage::Displays,
+            &config,
+            &active_low_comp,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut low_hits,
+        );
+        let mut low_texts = Vec::new();
+        for node in &low_nodes {
+            collect_texts(node, &mut low_texts);
+        }
+        assert!(low_texts.iter().any(|t| t == "800x600"), "active >6th res should appear");
+        assert!(!low_texts.iter().any(|t| t == "1024x768"), "inactive >6th res stays capped");
+    }
 }
