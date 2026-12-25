@@ -139,6 +139,7 @@ fn window_info(state: &State, window: WindowId) -> Option<proto::Window> {
         output: workspace_id.and_then(|id| first_output_name(state, id)),
         floating: managed.is_some_and(|managed| managed.mode == ManagedWindowMode::Floating),
         fullscreen: info.fullscreen,
+        maximized: state.window_is_maximized(window),
         tag: info.tag.map(str::to_owned),
         description: info.description.map(str::to_owned),
         icon: info.icon.map(|icon| proto::WindowIconInfo {

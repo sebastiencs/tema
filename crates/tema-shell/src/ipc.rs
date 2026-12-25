@@ -476,6 +476,7 @@ mod tests {
             output: Some("DP-1".to_string()),
             floating: false,
             fullscreen: false,
+            maximized: false,
             tag: None,
             description: None,
             icon: None,

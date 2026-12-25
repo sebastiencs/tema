@@ -229,6 +229,10 @@ pub struct Window {
     pub output: Option<String>,
     pub floating: bool,
     pub fullscreen: bool,
+    /// True when the window is in compositor-driven maximized (monocle) mode.
+    /// Omitted when false for wire compatibility with older clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
     /// Absent on older clients. An empty protocol string is stored as `None`.
     #[serde(default)]
     pub tag: Option<String>,
@@ -531,6 +535,7 @@ mod tests {
             output: Some("DP-1".to_string()),
             floating: false,
             fullscreen: false,
+            maximized: false,
             tag: None,
             description: None,
             icon: None,
@@ -864,6 +869,23 @@ mod tests {
         assert_json(
             &xw,
             r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":true}"#,
+        );
+    }
+
+    #[test]
+    fn window_maximized_round_trips_and_omits_when_false() {
+        let default_json = serde_json::to_string(&window()).unwrap();
+        assert!(!default_json.contains("maximized"));
+
+        let older = r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false}"#;
+        let decoded: Window = serde_json::from_str(older).unwrap();
+        assert!(!decoded.maximized);
+
+        let mut max_win = window();
+        max_win.maximized = true;
+        assert_json(
+            &max_win,
+            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"maximized":true,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none","xwayland":false}"#,
         );
     }
 

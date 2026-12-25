@@ -538,6 +538,9 @@ fn format_focused_window(window: Option<&proto::Window>) -> String {
         yes_no(window.floating),
         yes_no(window.fullscreen)
     );
+    if window.maximized {
+        text.push_str("  Maximized: yes\n");
+    }
     if window.modal {
         text.push_str("  Modal: yes\n");
     }
@@ -1138,6 +1141,7 @@ mod tests {
             output: Some("DP-1".to_string()),
             floating: false,
             fullscreen: false,
+            maximized: false,
             tag: None,
             description: None,
             icon: None,
@@ -1162,6 +1166,15 @@ mod tests {
         assert!(format_focused_window(Some(&sandboxed))
             .contains("  Sandbox: org.flatpak app=org.example.App instance=-\n"));
         assert!(!format_focused_window(Some(&window())).contains("Sandbox:"));
+    }
+
+    #[test]
+    fn focused_window_prints_maximized_when_true() {
+        let mut max_win = window();
+        max_win.maximized = true;
+        let rendered = format_focused_window(Some(&max_win));
+        assert!(rendered.contains("  Fullscreen: no\n  Maximized: yes\n"));
+        assert!(!format_focused_window(Some(&window())).contains("Maximized:"));
     }
 
     fn workspace(active: bool, focused: bool) -> proto::Workspace {
