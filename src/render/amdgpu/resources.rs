@@ -4,6 +4,7 @@
 
 use std::{
     any::Any,
+    cell::RefCell,
     collections::HashSet,
     fmt,
     os::fd::{AsFd, AsRawFd, OwnedFd},
@@ -55,6 +56,42 @@ pub(crate) struct AmdGpuTexture {
     pub yuv_size: [f32; 2],
     /// Deduplicated foreign dma-buf plane fds (empty for SHM/RGBA uploads).
     pub dmabuf_fds: Rc<Vec<OwnedFd>>,
+    /// Sync file from the latest explicit-sync GPU submission that sampled this texture.
+    pub last_gfx_use: Rc<RefCell<Option<Rc<OwnedFd>>>>,
+}
+
+impl AmdGpuTexture {
+    pub(crate) fn set_last_gfx_use(&self, sync_fd: Option<Rc<OwnedFd>>) {
+        *self.last_gfx_use.borrow_mut() = sync_fd;
+    }
+
+    /// Returns `Ok(Some(fd))` if `last_gfx_use` is present and still unsignaled
+    /// (checked non-blockingly via `crate::sync::AcquireSync::SyncFile(...).is_ready_now()`).
+    /// Clears `last_gfx_use` and returns `Ok(None)` when already signaled.
+    /// Returns `Err` if `try_clone_to_owned()` fails (never silently treating an unsignaled
+    /// BO as idle).
+    pub(crate) fn unsignaled_gfx_use_fd(&self) -> std::io::Result<Option<OwnedFd>> {
+        let maybe_fd = self.last_gfx_use.borrow().as_ref().map(Rc::clone);
+        let Some(fd) = maybe_fd else {
+            return Ok(None);
+        };
+        if crate::sync::AcquireSync::SyncFile(Rc::clone(&fd)).is_ready_now() {
+            *self.last_gfx_use.borrow_mut() = None;
+            return Ok(None);
+        }
+        fd.as_fd().try_clone_to_owned().map(Some)
+    }
+
+    /// Returns `(mapped_mut_ptr, mapped_len, stride_bytes)` for linear CPU-mapped non-YUV SHM BOs
+    /// (deriving `mapped_len` from `self.bo.as_slice().map(|s| s.len())` so `Doorbell` is excluded).
+    pub(crate) fn mapped_write_target(&self) -> Option<(*mut u8, usize, usize)> {
+        if self.yuv_mode != 0 || self.bo.is_foreign() {
+            return None;
+        }
+        let mapped_len = self.bo.as_slice()?.len();
+        let ptr = self.bo.mapped_ptr()?;
+        Some((ptr, mapped_len, self.surface.stride_bytes as usize))
+    }
 }
 
 impl fmt::Debug for AmdGpuTexture {
@@ -70,6 +107,7 @@ impl fmt::Debug for AmdGpuTexture {
             .field("meta_bo_handle", &self.meta_bo.as_ref().map(|b| b.handle()))
             .field("yuv_mode", &self.yuv_mode)
             .field("yuv_size", &self.yuv_size)
+            .field("has_last_gfx_use", &self.last_gfx_use.borrow().is_some())
             .finish()
     }
 }
@@ -586,6 +624,7 @@ fn import_yuv_dmabuf_texture(
         yuv_mode,
         yuv_size: [w as f32, h as f32],
         dmabuf_fds,
+        last_gfx_use: Rc::new(RefCell::new(None)),
     })
 }
 
@@ -644,6 +683,7 @@ fn import_tiled_color_dmabuf_texture(
                 yuv_mode: 0,
                 yuv_size: [0.0, 0.0],
                 dmabuf_fds,
+                last_gfx_use: Rc::new(RefCell::new(None)),
             })
         }
         Some(dcc_mod) => {
@@ -755,6 +795,7 @@ fn import_tiled_color_dmabuf_texture(
                 yuv_mode: 0,
                 yuv_size: [0.0, 0.0],
                 dmabuf_fds,
+                last_gfx_use: Rc::new(RefCell::new(None)),
             })
         }
     }
@@ -817,6 +858,7 @@ pub(crate) fn import_dmabuf_texture(
                 yuv_mode: 0,
                 yuv_size: [0.0, 0.0],
                 dmabuf_fds,
+                last_gfx_use: Rc::new(RefCell::new(None)),
             })
         }
         DecodedAmdModifier::Tiled { tile, dcc } => match source.format.drm {
@@ -967,20 +1009,22 @@ pub(crate) fn checked_rows(
     Ok((w, h, row_bytes))
 }
 
-fn upload_linear_texture(
+fn alloc_linear_color_texture(
     device: &Rc<AmdGpuDevice>,
-    bytes: &[u8],
     w: u32,
     h: u32,
-    src_stride: usize,
     row_bytes: usize,
     format: LinearColorFormat,
     is_opaque_format: bool,
 ) -> Result<AmdGpuTexture, RendererError> {
-    let gpu_stride = (row_bytes as u64).next_multiple_of(GFX11_LINEAR_ALIGN_BYTES) as u32;
-    let size = (u64::from(gpu_stride) * u64::from(h)).max(4096);
+    let gpu_stride = u32::try_from((row_bytes as u64).next_multiple_of(GFX11_LINEAR_ALIGN_BYTES))
+        .map_err(|_| RendererError::UploadFailed)?;
+    let size = u64::from(gpu_stride)
+        .checked_mul(u64::from(h))
+        .ok_or(RendererError::UploadFailed)?
+        .max(4096);
 
-    let mut bo = device
+    let bo = device
         .alloc_bo(
             BoDomain::GttWriteCombined,
             VaZone::Main,
@@ -994,16 +1038,6 @@ fn upload_linear_texture(
             RendererError::UploadFailed
         })?;
     let va = bo.va().ok_or(RendererError::UploadFailed)?;
-
-    {
-        let dst = bo.as_mut_slice().ok_or(RendererError::UploadFailed)?;
-        let gpu_stride_usize = gpu_stride as usize;
-        for y in 0..h as usize {
-            let src_off = y * src_stride;
-            let dst_off = y * gpu_stride_usize;
-            dst[dst_off..dst_off + row_bytes].copy_from_slice(&bytes[src_off..src_off + row_bytes]);
-        }
-    }
 
     let surface = LinearSurfaceDesc { va, width: w, height: h, stride_bytes: gpu_stride };
     let img_rsrc = build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(format))
@@ -1022,7 +1056,55 @@ fn upload_linear_texture(
         yuv_mode: 0,
         yuv_size: [0.0, 0.0],
         dmabuf_fds: Rc::new(Vec::new()),
+        last_gfx_use: Rc::new(RefCell::new(None)),
     })
+}
+
+/// Allocate an uninitialized, persistently-mapped `BoDomain::GttWriteCombined` linear
+/// `AmdGpuTexture` for async SHM upload without copying any pixels on the main thread.
+pub(crate) fn alloc_linear_shm_texture(
+    device: &Rc<AmdGpuDevice>,
+    width: i32,
+    height: i32,
+    fourcc: DrmFourcc,
+) -> Result<AmdGpuTexture, RendererError> {
+    let (format, is_opaque_format) = parse_m3b_color_fourcc(fourcc)?;
+    if width <= 0 || height <= 0 {
+        return Err(RendererError::UploadFailed);
+    }
+    let w = u32::try_from(width).map_err(|_| RendererError::UploadFailed)?;
+    let h = u32::try_from(height).map_err(|_| RendererError::UploadFailed)?;
+    if w > GFX11_MAX_DIM || h > GFX11_MAX_DIM {
+        return Err(RendererError::UploadFailed);
+    }
+    let row_bytes = (w as usize)
+        .checked_mul(format.bytes_per_pixel() as usize)
+        .ok_or(RendererError::UploadFailed)?;
+    alloc_linear_color_texture(device, w, h, row_bytes, format, is_opaque_format)
+}
+
+fn upload_linear_texture(
+    device: &Rc<AmdGpuDevice>,
+    bytes: &[u8],
+    w: u32,
+    h: u32,
+    src_stride: usize,
+    row_bytes: usize,
+    format: LinearColorFormat,
+    is_opaque_format: bool,
+) -> Result<AmdGpuTexture, RendererError> {
+    let mut tex = alloc_linear_color_texture(device, w, h, row_bytes, format, is_opaque_format)?;
+    {
+        let bo = Rc::get_mut(&mut tex.bo).ok_or(RendererError::UploadFailed)?;
+        let dst = bo.as_mut_slice().ok_or(RendererError::UploadFailed)?;
+        let gpu_stride_usize = tex.surface.stride_bytes as usize;
+        for y in 0..h as usize {
+            let src_off = y * src_stride;
+            let dst_off = y * gpu_stride_usize;
+            dst[dst_off..dst_off + row_bytes].copy_from_slice(&bytes[src_off..src_off + row_bytes]);
+        }
+    }
+    Ok(tex)
 }
 
 pub(crate) fn import_shm_texture(

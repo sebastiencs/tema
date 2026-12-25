@@ -33,9 +33,13 @@ pub(super) const MAX_FREE_DESCRIPTOR_POOLS: usize = 16;
 
 pub(super) struct VulkanDevice {
     pub(super) device: Device,
+    pub(super) is_integrated_gpu: bool,
     pub(super) graphics_queue: vk::Queue,
     pub(super) graphics_queue_family: u32,
+    pub(super) transfer_queue: vk::Queue,
+    pub(super) distinct_transfer_queue_family: Option<u32>,
     command_pool: vk::CommandPool,
+    transfer_command_pool: Option<vk::CommandPool>,
     /// Command buffers whose GPU work has finished. Jay keeps the same free list.
     ///
     /// Interior mutability because a finished `PendingFrame` recycles its
@@ -45,6 +49,7 @@ pub(super) struct VulkanDevice {
     /// arena design where the renderer is the sole owner and each frame is
     /// disposed through an explicit call that has `&mut` access.
     free_commands: RefCell<Vec<vk::CommandBuffer>>,
+    free_transfer_commands: RefCell<Vec<vk::CommandBuffer>>,
     /// Interior mutability because gpu-alloc takes `&mut GpuAllocator`, while
     /// a `GpuAllocation` frees its memory from its `Drop`, where only the
     /// shared `Rc<VulkanDevice>` is reachable. `RefCell` cannot hand out a
@@ -84,6 +89,7 @@ pub(super) struct PendingFrame {
     signal_semaphore: Option<vk::Semaphore>,
     descriptor_pools: Vec<vk::DescriptorPool>,
     command: vk::CommandBuffer,
+    is_transfer_command: bool,
 }
 
 impl PendingFrame {
@@ -166,7 +172,8 @@ impl Drop for PendingFrame {
                     }
                 }
             }
-            self.device.recycle_command(self.command);
+            self.device
+                .recycle_command(self.command, self.is_transfer_command);
         } else {
             // Fence is still unsignaled in flight (e.g. teardown timeout or manual device_lost):
             // do not destroy in-flight fence/semaphores/descriptor pools or recycle the executing command buffer.
@@ -214,6 +221,7 @@ impl DetachedSubmit {
             signal_semaphore: Some(self.signal),
             descriptor_pools,
             command: self.command,
+            is_transfer_command: false,
         };
         (self.sync_fd, frame)
     }
@@ -246,6 +254,9 @@ impl Drop for VulkanDevice {
                 .get_mut()
                 .cleanup(AshMemoryDevice::wrap(&self.device));
             self.device.destroy_command_pool(self.command_pool, None);
+            if let Some(pool) = self.transfer_command_pool {
+                self.device.destroy_command_pool(pool, None);
+            }
             self.device.destroy_device(None);
         }
     }
@@ -257,12 +268,15 @@ impl VulkanDevice {
         let (node_major, node_minor) = drm_node(drm)?;
         let (physical, render_node_dev) = find_physical_device(instance, node_major, node_minor)?;
         let properties = require_api_version(instance, physical, node_major, node_minor)?;
+        let is_integrated_gpu = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         require_extensions(instance, physical)?;
-        let queue_family = graphics_queue_family(instance, physical, node_major, node_minor)?;
+        let (queue_family, distinct_transfer_queue_family) =
+            select_queue_families(instance, physical, node_major, node_minor)?;
         sync::require_sync_file(instance, physical)?;
         let formats = format::query_formats(instance, physical)?;
         require_xrgb8888(&formats)?;
-        let device = create_device(instance, physical, queue_family)?;
+        let device =
+            create_device(instance, physical, queue_family, distinct_transfer_queue_family)?;
         let command_pool = match command::create_pool(&device, queue_family) {
             Ok(pool) => pool,
             Err(error) => {
@@ -270,10 +284,20 @@ impl VulkanDevice {
                 return Err(error);
             }
         };
+        let transfer_command_pool = match distinct_transfer_queue_family {
+            Some(transfer_family) => match command::create_pool(&device, transfer_family) {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    abandon(device, Some(command_pool), None);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         let command_buffer = match command::allocate_command(&device, command_pool) {
             Ok(buffer) => buffer,
             Err(error) => {
-                abandon(device, Some(command_pool));
+                abandon(device, Some(command_pool), transfer_command_pool);
                 return Err(format!("failed to allocate a vulkan command buffer: {error}"));
             }
         };
@@ -284,7 +308,7 @@ impl VulkanDevice {
         } {
             Ok(properties) => properties,
             Err(error) => {
-                abandon(device, Some(command_pool));
+                abandon(device, Some(command_pool), transfer_command_pool);
                 return Err(format!("failed to query vulkan memory properties: {error}"));
             }
         };
@@ -299,12 +323,21 @@ impl VulkanDevice {
                 .get_physical_device_memory_properties(physical)
         };
         let graphics_queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let transfer_queue = match distinct_transfer_queue_family {
+            Some(transfer_family) => unsafe { device.get_device_queue(transfer_family, 0) },
+            None => graphics_queue,
+        };
         Ok(Rc::new(Self {
             device,
+            is_integrated_gpu,
             graphics_queue,
             graphics_queue_family: queue_family,
+            transfer_queue,
+            distinct_transfer_queue_family,
             command_pool,
+            transfer_command_pool,
             free_commands: RefCell::new(vec![command_buffer]),
+            free_transfer_commands: RefCell::new(Vec::new()),
             allocator: UnsafeCell::new(allocator),
             external_memory,
             external_semaphore,
@@ -541,6 +574,11 @@ impl VulkanDevice {
         self.render_node_dev
     }
 
+    pub(super) fn transfer_queue_family(&self) -> u32 {
+        self.distinct_transfer_queue_family
+            .unwrap_or(self.graphics_queue_family)
+    }
+
     pub(super) fn allocator(&self) -> &mut GpuAllocator<vk::DeviceMemory> {
         // The compositor records on one thread. Allocations are not shared.
         unsafe { &mut *self.allocator.get() }
@@ -581,13 +619,39 @@ impl VulkanDevice {
             })
     }
 
-    fn record_submit(
-        &self,
-        waits: &[vk::Semaphore],
-        explicit: bool,
-        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<(), String>,
-    ) -> Result<RenderedSubmit, String> {
-        let command = self.checkout()?;
+    /// Record a one-shot command buffer on the graphics queue, submit it signaling an exportable
+    /// binary semaphore, and return `(PendingFrame, Option<OwnedFd>)` where `OwnedFd` is the
+    /// exported `SYNC_FD` (or `None` if already signaled).
+    pub(super) fn submit_graphics_oneshot_sync_fd(
+        self: &Rc<Self>,
+        record: impl FnOnce(&Device, vk::CommandBuffer),
+        resources: Option<Box<dyn Any>>,
+    ) -> Result<(PendingFrame, Option<OwnedFd>), String> {
+        self.submit_oneshot_sync_fd(false, record, resources)
+    }
+
+    /// Record a one-shot command buffer on the transfer queue (or graphics queue when
+    /// `distinct_transfer_queue_family` is `None`), submit it signaling an exportable binary
+    /// semaphore, and return `(PendingFrame, Option<OwnedFd>)`.
+    pub(super) fn submit_transfer_oneshot_sync_fd(
+        self: &Rc<Self>,
+        record: impl FnOnce(&Device, vk::CommandBuffer),
+        resources: Option<Box<dyn Any>>,
+    ) -> Result<(PendingFrame, Option<OwnedFd>), String> {
+        self.submit_oneshot_sync_fd(true, record, resources)
+    }
+
+    fn submit_oneshot_sync_fd(
+        self: &Rc<Self>,
+        use_transfer_queue: bool,
+        record: impl FnOnce(&Device, vk::CommandBuffer),
+        resources: Option<Box<dyn Any>>,
+    ) -> Result<(PendingFrame, Option<OwnedFd>), String> {
+        self.check_not_lost()
+            .map_err(|_| "vulkan device is lost".to_string())?;
+        let is_transfer_command = use_transfer_queue && self.transfer_command_pool.is_some();
+        let queue = if is_transfer_command { self.transfer_queue } else { self.graphics_queue };
+        let command = self.checkout_command(is_transfer_command)?;
         unsafe {
             if let Err(error) = self.device.begin_command_buffer(
                 command,
@@ -595,24 +659,97 @@ impl VulkanDevice {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             ) {
                 self.note_vk_error(error);
-                self.recycle_command(command);
+                self.recycle_command(command, is_transfer_command);
                 return Err(format!("failed to begin a vulkan command buffer: {error}"));
             }
-            if let Err(error) = record(&self.device, command) {
-                let _ = self.device.end_command_buffer(command);
-                self.recycle_command(command);
-                return Err(error);
-            }
+            record(&self.device, command);
             if let Err(error) = self.device.end_command_buffer(command) {
                 self.note_vk_error(error);
-                self.recycle_command(command);
+                self.recycle_command(command, is_transfer_command);
                 return Err(format!("failed to end a vulkan command buffer: {error}"));
             }
         }
         let fence = match self.checkout_fence() {
             Ok(fence) => fence,
             Err(error) => {
-                self.recycle_command(command);
+                self.recycle_command(command, is_transfer_command);
+                return Err(error);
+            }
+        };
+        let signal = match self.checkout_export_semaphore() {
+            Ok(semaphore) => semaphore,
+            Err(error) => {
+                self.recycle_fence(fence);
+                self.recycle_command(command, is_transfer_command);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.queue_submit(queue, command, &[], Some(signal), fence) {
+            self.recycle_fence(fence);
+            self.recycle_export_semaphore(signal);
+            self.recycle_command(command, is_transfer_command);
+            return Err(error);
+        }
+        let sync_fd = match self.export_sync_fd(signal) {
+            Ok(sync_fd) => sync_fd,
+            Err(error) => {
+                let waited = self.wait_fence_and_recycle(fence, command, is_transfer_command);
+                let fence_completed = matches!(&waited, Ok(()) | Err((_, true)));
+                if fence_completed {
+                    unsafe { self.device.destroy_semaphore(signal, None) };
+                } else {
+                    self.orphan_semaphore(signal);
+                }
+                return Err(error);
+            }
+        };
+        let frame = PendingFrame {
+            device: self.clone(),
+            resources,
+            recyclable: None,
+            fence,
+            fence_completed: Cell::new(false),
+            wait_semaphores: Vec::new(),
+            signal_semaphore: Some(signal),
+            descriptor_pools: Vec::new(),
+            command,
+            is_transfer_command,
+        };
+        Ok((frame, sync_fd))
+    }
+
+    fn record_submit(
+        &self,
+        waits: &[vk::Semaphore],
+        explicit: bool,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<(), String>,
+    ) -> Result<RenderedSubmit, String> {
+        let command = self.checkout_command(false)?;
+        unsafe {
+            if let Err(error) = self.device.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            ) {
+                self.note_vk_error(error);
+                self.recycle_command(command, false);
+                return Err(format!("failed to begin a vulkan command buffer: {error}"));
+            }
+            if let Err(error) = record(&self.device, command) {
+                let _ = self.device.end_command_buffer(command);
+                self.recycle_command(command, false);
+                return Err(error);
+            }
+            if let Err(error) = self.device.end_command_buffer(command) {
+                self.note_vk_error(error);
+                self.recycle_command(command, false);
+                return Err(format!("failed to end a vulkan command buffer: {error}"));
+            }
+        }
+        let fence = match self.checkout_fence() {
+            Ok(fence) => fence,
+            Err(error) => {
+                self.recycle_command(command, false);
                 return Err(error);
             }
         };
@@ -622,15 +759,17 @@ impl VulkanDevice {
                 Err(error) => {
                     if self.is_lost() {
                         unsafe { self.device.destroy_fence(fence, None) };
-                        self.recycle_command(command);
+                        self.recycle_command(command, false);
                         return Err(error);
                     }
                     log::warn!(
                         "vulkan explicit fence export failed, falling back to a blocking finish: {error}"
                     );
-                    if let Err(error) = self.queue_submit(command, waits, None, fence) {
+                    if let Err(error) =
+                        self.queue_submit(self.graphics_queue, command, waits, None, fence)
+                    {
                         self.recycle_fence(fence);
-                        self.recycle_command(command);
+                        self.recycle_command(command, false);
                         return Err(error);
                     }
                     return self.finish_blocked(fence, command, None);
@@ -641,16 +780,16 @@ impl VulkanDevice {
         };
         // Creating the export semaphore can fail before anything is queued. A
         // later export failure waits for the submission that already ran.
-        if let Err(error) = self.queue_submit(command, waits, signal, fence) {
+        if let Err(error) = self.queue_submit(self.graphics_queue, command, waits, signal, fence) {
             self.recycle_fence(fence);
             if let Some(semaphore) = signal {
                 self.recycle_export_semaphore(semaphore);
             }
-            self.recycle_command(command);
+            self.recycle_command(command, false);
             return Err(error);
         }
         let Some(signal) = signal else {
-            self.wait_fence_and_recycle(fence, command)
+            self.wait_fence_and_recycle(fence, command, false)
                 .map_err(|(error, _)| error)?;
             return Ok(RenderedSubmit::Blocked);
         };
@@ -679,7 +818,7 @@ impl VulkanDevice {
         command: vk::CommandBuffer,
         signal: Option<vk::Semaphore>,
     ) -> Result<RenderedSubmit, String> {
-        let waited = self.wait_fence_and_recycle(fence, command);
+        let waited = self.wait_fence_and_recycle(fence, command, false);
         let fence_completed = matches!(&waited, Ok(()) | Err((_, true)));
         if let Some(semaphore) = signal {
             if fence_completed {
@@ -696,6 +835,7 @@ impl VulkanDevice {
         &self,
         fence: vk::Fence,
         command: vk::CommandBuffer,
+        is_transfer_command: bool,
     ) -> Result<(), (String, bool)> {
         let waited = unsafe {
             self.device
@@ -704,14 +844,14 @@ impl VulkanDevice {
         match waited {
             Ok(()) => {
                 self.recycle_fence(fence);
-                self.recycle_command(command);
+                self.recycle_command(command, is_transfer_command);
                 Ok(())
             }
             Err(vk::Result::ERROR_DEVICE_LOST) => {
                 log::error!("vulkan fence wait failed: {}", vk::Result::ERROR_DEVICE_LOST);
                 self.mark_device_lost("vulkan fence wait returned VK_ERROR_DEVICE_LOST");
                 unsafe { self.device.destroy_fence(fence, None) };
-                self.recycle_command(command);
+                self.recycle_command(command, is_transfer_command);
                 Err((format!("vulkan fence wait failed: {}", vk::Result::ERROR_DEVICE_LOST), true))
             }
             Err(vk::Result::TIMEOUT) => {
@@ -731,6 +871,7 @@ impl VulkanDevice {
 
     fn queue_submit(
         &self,
+        queue: vk::Queue,
         command: vk::CommandBuffer,
         waits: &[vk::Semaphore],
         signal: Option<vk::Semaphore>,
@@ -749,7 +890,7 @@ impl VulkanDevice {
         }
         unsafe {
             self.device
-                .queue_submit(self.graphics_queue, std::slice::from_ref(&info), fence)
+                .queue_submit(queue, std::slice::from_ref(&info), fence)
         }
         .map_err(|error| {
             self.note_vk_error(error);
@@ -782,15 +923,22 @@ impl VulkanDevice {
         }
     }
 
-    fn checkout(&self) -> Result<vk::CommandBuffer, String> {
-        let command = match self.free_commands.borrow_mut().pop() {
+    fn checkout_command(&self, is_transfer_command: bool) -> Result<vk::CommandBuffer, String> {
+        let (free_list, pool) = if is_transfer_command {
+            (
+                &self.free_transfer_commands,
+                self.transfer_command_pool
+                    .expect("transfer command requested without distinct transfer command pool"),
+            )
+        } else {
+            (&self.free_commands, self.command_pool)
+        };
+        let command = match free_list.borrow_mut().pop() {
             Some(command) => command,
-            None => {
-                command::allocate_command(&self.device, self.command_pool).map_err(|error| {
-                    self.note_vk_error(error);
-                    format!("failed to allocate a vulkan command buffer: {error}")
-                })?
-            }
+            None => command::allocate_command(&self.device, pool).map_err(|error| {
+                self.note_vk_error(error);
+                format!("failed to allocate a vulkan command buffer: {error}")
+            })?,
         };
         if let Err(error) = unsafe {
             self.device
@@ -803,8 +951,12 @@ impl VulkanDevice {
         Ok(command)
     }
 
-    pub(super) fn recycle_command(&self, command: vk::CommandBuffer) {
-        self.free_commands.borrow_mut().push(command);
+    pub(super) fn recycle_command(&self, command: vk::CommandBuffer, is_transfer_command: bool) {
+        if is_transfer_command {
+            self.free_transfer_commands.borrow_mut().push(command);
+        } else {
+            self.free_commands.borrow_mut().push(command);
+        }
     }
 }
 
@@ -840,7 +992,7 @@ impl BlockedSyncFile {
                 return Err(error);
             }
         };
-        let command = match device.checkout() {
+        let command = match device.checkout_command(false) {
             Ok(command) => command,
             Err(error) => {
                 unsafe {
@@ -851,7 +1003,7 @@ impl BlockedSyncFile {
             }
         };
         let fail_recording = |error: String| -> Result<Self, String> {
-            device.recycle_command(command);
+            device.recycle_command(command, false);
             unsafe {
                 device.device.destroy_event(event, None);
                 device.device.destroy_semaphore(signal, None);
@@ -890,13 +1042,15 @@ impl BlockedSyncFile {
                 return Err(format!("failed to create a vulkan fence: {error}"));
             }
         };
-        if let Err(error) = device.queue_submit(command, &[], Some(signal), fence) {
+        if let Err(error) =
+            device.queue_submit(device.graphics_queue, command, &[], Some(signal), fence)
+        {
             unsafe {
                 device.device.destroy_fence(fence, None);
                 device.device.destroy_event(event, None);
                 device.device.destroy_semaphore(signal, None);
             }
-            device.recycle_command(command);
+            device.recycle_command(command, false);
             return Err(error);
         }
         let fd = match device.export_sync_fd(signal)? {
@@ -913,7 +1067,7 @@ impl BlockedSyncFile {
                     device.device.destroy_event(event, None);
                     device.device.destroy_semaphore(signal, None);
                 }
-                device.recycle_command(command);
+                device.recycle_command(command, false);
                 return Err("vulkan sync file was already signaled".to_string());
             }
         };
@@ -959,13 +1113,16 @@ impl Drop for BlockedSyncFile {
             self.device.device.destroy_event(self.event, None);
             self.device.device.destroy_semaphore(self.signal, None);
         }
-        self.device.recycle_command(self.command);
+        self.device.recycle_command(self.command, false);
     }
 }
 
-fn abandon(device: Device, pool: Option<vk::CommandPool>) {
+fn abandon(device: Device, pool: Option<vk::CommandPool>, transfer_pool: Option<vk::CommandPool>) {
     unsafe {
         if let Some(pool) = pool {
+            device.destroy_command_pool(pool, None);
+        }
+        if let Some(pool) = transfer_pool {
             device.destroy_command_pool(pool, None);
         }
         device.destroy_device(None);
@@ -1115,24 +1272,56 @@ fn require_extensions(
     }
 }
 
-fn graphics_queue_family(
+/// Pick a distinct transfer queue family when available (`queue_count > 0` and
+/// `index as u32 != graphics_family`): prefer a dedicated `TRANSFER`-only family
+/// (no `GRAPHICS`, no `COMPUTE`), else a `TRANSFER` family without `GRAPHICS`, else `None`
+/// (single-queue fallback using `graphics_queue_family`).
+pub(super) fn select_transfer_queue_family(
+    families: &[vk::QueueFamilyProperties],
+    graphics_family: u32,
+) -> Option<u32> {
+    let mut fallback = None;
+    for (index, family) in families.iter().enumerate() {
+        let family_index = index as u32;
+        if family_index == graphics_family || family.queue_count == 0 {
+            continue;
+        }
+        let flags = family.queue_flags;
+        if !flags.contains(vk::QueueFlags::TRANSFER) || flags.contains(vk::QueueFlags::GRAPHICS) {
+            continue;
+        }
+        if !flags.contains(vk::QueueFlags::COMPUTE) {
+            return Some(family_index);
+        }
+        if fallback.is_none() {
+            fallback = Some(family_index);
+        }
+    }
+    fallback
+}
+
+fn select_queue_families(
     instance: &VulkanInstance,
     physical: vk::PhysicalDevice,
     node_major: u64,
     node_minor: u64,
-) -> Result<u32, String> {
+) -> Result<(u32, Option<u32>), String> {
     let families = unsafe {
         instance
             .instance
             .get_physical_device_queue_family_properties(physical)
     };
-    families
+    let graphics_family = families
         .iter()
-        .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+        .position(|family| {
+            family.queue_count > 0 && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+        })
         .map(|index| index as u32)
         .ok_or_else(|| {
             format!("vulkan device matching drm {node_major}:{node_minor} has no graphics queue")
-        })
+        })?;
+    let transfer_family = select_transfer_queue_family(&families, graphics_family);
+    Ok((graphics_family, transfer_family))
 }
 
 fn require_xrgb8888(formats: &FormatSet) -> Result<(), String> {
@@ -1163,7 +1352,49 @@ fn require_xrgb8888(formats: &FormatSet) -> Result<(), String> {
 mod tests {
     use ash::vk;
 
-    use super::{render_node_dev_from_drm_properties, same_node};
+    use super::{render_node_dev_from_drm_properties, same_node, select_transfer_queue_family};
+
+    fn queue_family(flags: vk::QueueFlags, queue_count: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties::default()
+            .queue_flags(flags)
+            .queue_count(queue_count)
+    }
+
+    #[test]
+    fn select_transfer_queue_family_prefers_dedicated_transfer() {
+        let families = [
+            queue_family(
+                vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                1,
+            ),
+            queue_family(vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER, 1),
+            queue_family(vk::QueueFlags::TRANSFER, 1),
+        ];
+        assert_eq!(select_transfer_queue_family(&families, 0), Some(2));
+    }
+
+    #[test]
+    fn select_transfer_queue_family_falls_back_to_compute_transfer_then_none() {
+        let compute_fallback = [
+            queue_family(
+                vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                1,
+            ),
+            queue_family(vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER, 2),
+            queue_family(vk::QueueFlags::TRANSFER, 0),
+        ];
+        assert_eq!(select_transfer_queue_family(&compute_fallback, 0), Some(1));
+
+        let graphics_only = [
+            queue_family(
+                vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                1,
+            ),
+            queue_family(vk::QueueFlags::GRAPHICS | vk::QueueFlags::TRANSFER, 1),
+            queue_family(vk::QueueFlags::COMPUTE, 1),
+        ];
+        assert_eq!(select_transfer_queue_family(&graphics_only, 0), None);
+    }
 
     #[test]
     fn physical_device_matches_either_drm_node() {
@@ -1189,12 +1420,21 @@ mod tests {
 fn create_device(
     instance: &VulkanInstance,
     physical: vk::PhysicalDevice,
-    queue_family: u32,
+    graphics_family: u32,
+    transfer_family: Option<u32>,
 ) -> Result<Device, String> {
     let priorities = [1.0_f32];
-    let queue_info = vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(queue_family)
-        .queue_priorities(&priorities);
+    let mut queue_infos = vec![vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(graphics_family)
+        .queue_priorities(&priorities)];
+    if let Some(transfer_family) = transfer_family {
+        debug_assert_ne!(transfer_family, graphics_family);
+        queue_infos.push(
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(transfer_family)
+                .queue_priorities(&priorities),
+        );
+    }
     let extensions: Vec<*const c_char> = REQUIRED_EXTENSIONS
         .iter()
         .map(|name| name.as_ptr())
@@ -1210,7 +1450,7 @@ fn create_device(
     let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
         .sampler_ycbcr_conversion(ycbcr_conversion);
     let mut create_info = vk::DeviceCreateInfo::default()
-        .queue_create_infos(std::slice::from_ref(&queue_info))
+        .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions);
     if ycbcr_conversion {
         create_info = create_info.push_next(&mut ycbcr);

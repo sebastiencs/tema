@@ -1,3 +1,4 @@
+mod async_shm;
 pub mod descriptors;
 pub mod device;
 pub mod effects;

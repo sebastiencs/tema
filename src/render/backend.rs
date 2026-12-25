@@ -50,6 +50,70 @@ pub enum ShmUploadDamage<'a> {
     Full,
 }
 
+/// Unique non-zero identifier for one in-flight async SHM upload, assigned by `AsyncShmDriver`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub(crate) struct AsyncShmTransferId(pub(crate) u64);
+
+/// Damage specification for an async SHM upload request (owned, no lifetimes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AsyncShmDamage {
+    Full,
+    Partial(Vec<RectI>),
+}
+
+/// Owned input to [`Renderer::begin_async_shm_upload`].
+#[derive(Debug)]
+pub(crate) struct AsyncShmUploadRequest {
+    pub key: ShmTextureKey,
+    /// Device tag (`drm_cpu_tag(drm_id)`) to attach to any [`ShmCopyJob`] emitted by the backend.
+    pub tag: u64,
+    pub desc: crate::buffer_content::ShmReadDesc,
+    pub fourcc: DrmFourcc,
+    pub damage: AsyncShmDamage,
+    pub udmabuf: Option<crate::buffer_content::ShmUdmabuf>,
+}
+
+/// Wait tokens returned by a backend step. At least one field must be `Some`.
+#[derive(Debug)]
+pub(crate) struct AsyncShmPending {
+    /// A `sync_file` fd for the driver to poll via `IoUringAction::Poll`.
+    pub sync_file: Option<std::os::fd::OwnedFd>,
+    /// A CPU copy/`pread` job for the driver to submit to `CpuWorker`.
+    pub cpu_job: Option<crate::cpu_worker::ShmCopyJob>,
+}
+
+/// Failure category for an async SHM upload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AsyncShmError {
+    /// Client's unsealed SHM file was truncated; caller should disconnect with `wl_shm.invalid_fd`.
+    Truncated,
+    /// GPU device was lost; caller should follow existing device-loss handling.
+    DeviceLost,
+    /// Non-fatal upload/import failure (invalid geometry, allocation failure, I/O error).
+    UploadFailed,
+}
+
+/// Output of [`Renderer::begin_async_shm_upload`] or [`Renderer::advance_async_shm_upload`].
+#[derive(Debug)]
+pub(crate) enum AsyncShmStep {
+    /// Upload completed (or was a no-op / immediate zero-copy).
+    Ready,
+    /// Backend is waiting on one or two newly armed async operations.
+    Pending(AsyncShmPending),
+    /// Backend is still waiting on an already-armed sibling wait (e.g., `SyncFile` finished
+    /// while a parallel `CpuJob` is still running); driver arms no new wait.
+    Waiting,
+    /// Upload failed.
+    Failed(AsyncShmError),
+}
+
+/// Completion event delivered by `AsyncShmDriver` to [`Renderer::advance_async_shm_upload`].
+#[derive(Debug)]
+pub(crate) enum AsyncShmEvent {
+    SyncFileReady { ok: bool },
+    CpuJobDone(crate::cpu_worker::CpuJobOutcome),
+}
+
 /// Small bounded-LRU cache (`HashMap` + monotonic access tick).
 /// O(1) hit/remove, O(capacity) eviction only when full (capacity <= 256).
 #[derive(Debug)]
@@ -421,6 +485,51 @@ pub trait Renderer: Debug {
 
     /// Wait for a fence previously returned by [`Renderer::render`].
     fn wait_fence(&mut self, fence: OwnedFd) -> Result<(), RendererError>;
+
+    /// Whether this renderer supports off-thread / asynchronous SHM uploads.
+    fn supports_async_shm(&self) -> bool {
+        false
+    }
+
+    /// Begin an asynchronous SHM upload for `request.key`.
+    /// Default synchronous-only backends return [`AsyncShmStep::Ready`].
+    fn begin_async_shm_upload(
+        &mut self,
+        _transfer_id: AsyncShmTransferId,
+        _request: AsyncShmUploadRequest,
+    ) -> AsyncShmStep {
+        AsyncShmStep::Ready
+    }
+
+    /// Advance an in-flight asynchronous SHM upload after a wait token completes.
+    fn advance_async_shm_upload(
+        &mut self,
+        _transfer_id: AsyncShmTransferId,
+        _event: AsyncShmEvent,
+    ) -> AsyncShmStep {
+        AsyncShmStep::Ready
+    }
+
+    /// Cancel an in-flight asynchronous SHM upload (surface destroyed / commit dropped).
+    /// Note: if a `CpuJob` is still running on `CpuWorker`, the backend must retain its
+    /// destination BO until either `CpuJobDone` arrives or `cancel_all_async_shm` runs after drain.
+    fn cancel_async_shm_upload(&mut self, _transfer_id: AsyncShmTransferId) {}
+
+    /// Promote the uploaded `back` slot to `front` on commit apply, stamping `revision` on `front`
+    /// and unioning `applied_damage` (or full damage when `full_damage` is true) onto the demoted
+    /// `back` slot so subsequent partial uploads remain coherent.
+    fn commit_async_shm_front(
+        &mut self,
+        _key: ShmTextureKey,
+        _revision: u64,
+        _applied_damage: &[RectI],
+        _full_damage: bool,
+    ) {
+    }
+
+    /// Cancel and clear all async SHM state on DRM device hot-unplug (called only *after*
+    /// `CpuWorker::drain_tag` has confirmed zero worker threads are touching this device's BOs).
+    fn cancel_all_async_shm(&mut self) {}
 }
 
 #[cfg(test)]

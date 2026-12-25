@@ -96,6 +96,12 @@ pub(super) enum Readiness {
     WaitAcquire {
         acquire: crate::sync::AcquireSync,
     },
+    /// Waiting for an async SHM upload to complete.
+    WaitShmUpload,
+    /// Client's unsealed SHM file was truncated; disconnect with `wl_shm.invalid_fd`.
+    ShmTruncated {
+        surface: Resolved<WlSurfaceId>,
+    },
     /// The surface holds a fifo barrier that the update waits for.
     WaitFifo,
     /// The update's target time is later than the time it could apply at.
@@ -134,6 +140,17 @@ pub(super) fn readiness(
                 return Readiness::WaitAcquire { acquire };
             }
         }
+    }
+    match &update.shm_upload {
+        content_update::AsyncShmUploadState::Truncated => {
+            return Readiness::ShmTruncated { surface };
+        }
+        content_update::AsyncShmUploadState::InFlight { .. } => {
+            return Readiness::WaitShmUpload;
+        }
+        content_update::AsyncShmUploadState::Pending
+        | content_update::AsyncShmUploadState::Done
+        | content_update::AsyncShmUploadState::ReadyToCommit { .. } => {}
     }
     #[cfg(test)]
     {
@@ -192,6 +209,133 @@ fn top_level(surface: &WlSurface, now: std::time::Instant) -> TopLevel {
     }
 }
 
+fn prepare_async_shm(
+    surface: Resolved<WlSurfaceId>,
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    update: &mut ContentUpdate,
+) {
+    let Some((applied_seq, active_output)) = surface
+        .try_ref(state)
+        .map(|s| (s.applied_update_seq, s.active_output_id()))
+    else {
+        update.shm_upload = content_update::AsyncShmUploadState::Done;
+        return;
+    };
+    if applied_seq.saturating_add(1) < update.first_seq {
+        return;
+    }
+    match &mut update.shm_upload {
+        content_update::AsyncShmUploadState::Pending => {
+            if let Some(drm_id) = crate::async_shm::target_drm_for_surface(state, active_output) {
+                let prospective = surface.rref(state).prospective_shm_upload(
+                    &update.payload,
+                    crate::async_shm::drm_cpu_tag(drm_id),
+                    &state.udmabuf,
+                );
+                if let Some(prospective) = prospective {
+                    let uploaded_damage = prospective.request.damage.clone();
+                    match crate::async_shm::begin_upload_on_state(
+                        state,
+                        dispatcher,
+                        drm_id,
+                        surface.client_id(),
+                        prospective.request,
+                    ) {
+                        Ok(None) => {
+                            update.shm_upload =
+                                content_update::AsyncShmUploadState::ReadyToCommit {
+                                    drm_id,
+                                    uploaded_damage,
+                                };
+                        }
+                        Ok(Some(transfer_id)) => {
+                            update.shm_upload = content_update::AsyncShmUploadState::InFlight {
+                                drm_id,
+                                transfer_id,
+                                _retained_buffer: prospective.retained_buffer,
+                                uploaded_damage,
+                            };
+                        }
+                        Err(crate::render::AsyncShmError::Truncated) => {
+                            update.shm_upload = content_update::AsyncShmUploadState::Truncated;
+                        }
+                        Err(
+                            crate::render::AsyncShmError::DeviceLost
+                            | crate::render::AsyncShmError::UploadFailed,
+                        ) => {
+                            update.shm_upload = content_update::AsyncShmUploadState::Done;
+                        }
+                    }
+                } else {
+                    update.shm_upload = content_update::AsyncShmUploadState::Done;
+                }
+            } else {
+                update.shm_upload = content_update::AsyncShmUploadState::Done;
+            }
+        }
+        content_update::AsyncShmUploadState::InFlight {
+            drm_id,
+            transfer_id,
+            uploaded_damage,
+            ..
+        } => {
+            if let Some(finished) = state.async_shm.take_finished(*transfer_id) {
+                let drm_id = *drm_id;
+                let uploaded_damage = uploaded_damage.clone();
+                update.shm_upload = match finished.outcome {
+                    crate::async_shm::AsyncShmOutcome::Ready => {
+                        content_update::AsyncShmUploadState::ReadyToCommit {
+                            drm_id,
+                            uploaded_damage,
+                        }
+                    }
+                    crate::async_shm::AsyncShmOutcome::Failed(
+                        crate::render::AsyncShmError::Truncated,
+                    ) => content_update::AsyncShmUploadState::Truncated,
+                    crate::async_shm::AsyncShmOutcome::Cancelled
+                    | crate::async_shm::AsyncShmOutcome::Failed(_) => {
+                        content_update::AsyncShmUploadState::Done
+                    }
+                };
+            }
+        }
+        content_update::AsyncShmUploadState::Done
+        | content_update::AsyncShmUploadState::ReadyToCommit { .. }
+        | content_update::AsyncShmUploadState::Truncated => {}
+    }
+    for child in &mut update.children {
+        if child
+            .surface
+            .try_ref(state)
+            .is_some_and(|c| child.update.last_seq > c.dropped_through_seq)
+        {
+            prepare_async_shm(child.surface, state, dispatcher, &mut child.update);
+        }
+    }
+}
+
+fn disconnect_truncated_shm(
+    surface: Resolved<WlSurfaceId>,
+    err_surface: Resolved<WlSurfaceId>,
+    client: &mut Client,
+    state: &mut State,
+    dispatcher: &mut ClientDispatcher,
+    update: ContentUpdate,
+) {
+    let mut seq = surface.rref(state).applied_update_seq;
+    content_update::discard_update(client, state, dispatcher, &mut seq, update);
+    if let Some(s) = surface.try_ref_mut(state) {
+        s.applied_update_seq = s.applied_update_seq.max(seq);
+    }
+    client.protocol_violation_disconnect(
+        dispatcher,
+        err_surface.wayland_id().into(),
+        crate::protocol_generated::wl_shm::Error::InvalidFd as u32,
+        "error accessing SHM pool",
+    );
+}
+
 /// Applies `update` of `surface` now when it is ready and nothing of the
 /// surface waits; otherwise queues it behind the surface's earlier updates.
 pub(super) fn submit(
@@ -199,26 +343,34 @@ pub(super) fn submit(
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
-    update: ContentUpdate,
+    mut update: ContentUpdate,
     tail: &mut CommitTail,
 ) {
-    let is_ready = {
-        let Some(this) = surface.try_ref(state) else {
+    let Some(queue_empty) = surface.try_ref(state).map(|s| s.queue.is_empty()) else {
+        return;
+    };
+    if queue_empty {
+        prepare_async_shm(surface, state, &mut *dispatcher, &mut update);
+        let Some(next) = surface.try_ref(state).map(|this| {
+            let top = top_level(this, state.commit_gate.now());
+            readiness(state, surface, this.applied_update_seq, &update, false, Some(top))
+        }) else {
             return;
         };
-        let top = top_level(this, state.commit_gate.now());
-        this.queue.is_empty()
-            && matches!(
-                readiness(state, surface, this.applied_update_seq, &update, false, Some(top)),
-                Readiness::Ready
-            )
-    };
-    if is_ready {
-        surface.apply_update(client, state, dispatcher, update, tail);
-        if state.commit_queues.has_queued(client.client_id()) {
-            flush_client_into(client, state, dispatcher, tail);
+        match next {
+            Readiness::ShmTruncated { surface: err_surface } => {
+                disconnect_truncated_shm(surface, err_surface, client, state, dispatcher, update);
+                return;
+            }
+            Readiness::Ready => {
+                surface.apply_update(client, state, dispatcher, update, tail);
+                if state.commit_queues.has_queued(client.client_id()) {
+                    flush_client_into(client, state, dispatcher, tail);
+                }
+                return;
+            }
+            _ => {}
         }
-        return;
     }
     if state.commit_queues.depth(client.client_id()) >= MAX_QUEUED_UPDATES_PER_CLIENT {
         let mut seq = surface.rref(state).applied_update_seq;
@@ -289,18 +441,20 @@ fn try_apply_head(
         state.commit_queues.forget_surface(surface, 0);
         return false;
     }
-    let next = {
-        let Some(wl) = surface.try_ref(state) else {
-            return false;
-        };
-        wl.queue.front().map(|head| {
-            let top = top_level(wl, state.commit_gate.now());
-            readiness(state, surface, wl.applied_update_seq, head, false, Some(top))
-        })
-    };
-    let Some(next) = next else {
+    let Some(mut head) = surface
+        .try_ref_mut(state)
+        .and_then(|wl| wl.queue.pop_front())
+    else {
         state.commit_queues.forget_surface(surface, 0);
         return false;
+    };
+    prepare_async_shm(surface, state, &mut *dispatcher, &mut head);
+    surface.ref_mut(state).queue.push_front(head);
+    let next = {
+        let wl = surface.rref(state);
+        let head = wl.queue.front().unwrap();
+        let top = top_level(wl, state.commit_gate.now());
+        readiness(state, surface, wl.applied_update_seq, head, false, Some(top))
     };
     match next {
         Readiness::Ready => {
@@ -356,6 +510,22 @@ fn try_apply_head(
             }
             false
         }
+        Readiness::ShmTruncated { surface: err_surface } => {
+            let (update, now_empty, waiter) = {
+                let this = surface.ref_mut(state);
+                let update = this.queue.pop_front().unwrap();
+                let now_empty = this.queue.is_empty();
+                let waiter = this.acquire_waiter.take();
+                (update, now_empty, waiter)
+            };
+            if let Some(waiter) = waiter {
+                dispatcher.stop_model(waiter);
+            }
+            state.commit_queues.note_dequeued(surface, now_empty);
+            disconnect_truncated_shm(surface, err_surface, client, state, dispatcher, update);
+            false
+        }
+        Readiness::WaitShmUpload => false,
         _ => false,
     }
 }

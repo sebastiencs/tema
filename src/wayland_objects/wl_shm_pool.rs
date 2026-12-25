@@ -1,7 +1,8 @@
 use std::{
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     ptr::NonNull,
     rc::Rc,
+    sync::Arc,
 };
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
 #[derive(Debug)]
 pub struct WlShmPool {
     id: WlShmPoolId,
-    fd: Rc<OwnedFd>,
+    fd: Arc<OwnedFd>,
     size: usize,
     mem: Rc<SharedMemory>,
     /// `wl_shm` version that created this pool. Pool error codes exist from version 3.
@@ -35,7 +36,8 @@ impl WlShmPool {
         size: usize,
         shm_version: u32,
     ) -> std::io::Result<Self> {
-        let mem = SharedMemory::try_mmap(fd.as_raw_fd(), size)?;
+        let fd = Arc::new(fd.as_fd().try_clone_to_owned()?);
+        let mem = SharedMemory::try_mmap_fd(Arc::clone(&fd), size)?;
         Ok(Self { id, fd, size, mem, shm_version })
     }
 
@@ -206,8 +208,8 @@ impl WaylandObject for WlShmPool {
                     return Ok(());
                 }
 
-                let raw_fd = this.rref(state).fd.as_raw_fd();
-                match SharedMemory::try_mmap(raw_fd, size) {
+                let fd = Arc::clone(&this.rref(state).fd);
+                match SharedMemory::try_mmap_fd(fd, size) {
                     Ok(mem) => {
                         let pool = this.ref_mut(state);
                         pool.mem = mem;
@@ -245,60 +247,29 @@ fn is_shrink_sealed_at_least(fd: RawFd, size: usize) -> bool {
     usize::try_from(stat.st_size).is_ok_and(|file_size| file_size >= size)
 }
 
+/// A read-safe `mmap` of an `F_SEAL_SHRINK` memfd whose file size is at least `length` bytes.
+///
+/// Safe to share across threads (`Send + Sync`) because the file cannot shrink past `length`,
+/// so reads within `0..length` can never raise `SIGBUS`, and `munmap` only runs when the last
+/// `Arc<SealedMapping>` drops.
 #[derive(Debug)]
-pub struct SharedMemory {
+pub(crate) struct SealedMapping {
     ptr: NonNull<u8>,
     length: usize,
-    /// Entry in the `SIGBUS` handler's registry, from `mmap` to `munmap`. `None` for
-    /// `F_SEAL_SHRINK` memfds already at least `length` bytes.
-    ///
-    /// SAFETY invariant: `SharedMemory` is `Rc` (`!Send`) and must remain confined to the
-    /// runner thread so `unregister` + `munmap` cannot race with a concurrent fault on the
-    /// same pool.
-    registration: Option<&'static crate::shm_sigbus::Mapping>,
 }
 
-impl Drop for SharedMemory {
+unsafe impl Send for SealedMapping {}
+unsafe impl Sync for SealedMapping {}
+
+impl Drop for SealedMapping {
     fn drop(&mut self) {
-        if let Some(reg) = self.registration {
-            crate::shm_sigbus::unregister(reg);
-        }
         if let Err(e) = sys::munmap(self.ptr, self.length) {
-            log::error!("Failed to unmap SharedMemory: {:?}", e);
+            log::error!("Failed to unmap SealedMapping: {:?}", e);
         }
     }
 }
 
-impl SharedMemory {
-    pub(crate) fn try_mmap(fd: RawFd, size: usize) -> std::io::Result<Rc<Self>> {
-        let ptr = sys::mmap(fd, size)?;
-        let registration = if is_shrink_sealed_at_least(fd, size) {
-            None
-        } else {
-            Some(crate::shm_sigbus::register(ptr.as_ptr() as usize, size))
-        };
-        Ok(Rc::new(Self { ptr, length: size, registration }))
-    }
-
-    pub(crate) fn faulted(&self) -> bool {
-        self.registration
-            .is_some_and(crate::shm_sigbus::Mapping::faulted)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_registered_for_sigbus(&self) -> bool {
-        self.registration.is_some()
-    }
-
-    pub fn slice(self: Rc<Self>) -> SliceSharedMemory {
-        let length = self.length;
-        self.slice_at(0, length)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.length
-    }
-
+impl SealedMapping {
     pub(crate) fn bytes_at(&self, offset: usize, length: usize) -> &[u8] {
         assert!(offset
             .checked_add(length)
@@ -307,21 +278,159 @@ impl SharedMemory {
             std::ptr::NonNull::slice_from_raw_parts(self.ptr.byte_add(offset), length).as_ref()
         }
     }
+}
+
+/// Thread-safe (`Send + Sync`) handle for reading a `wl_shm` buffer's pixels on `CpuWorker`.
+/// Outlives both `WlShmPool` and `WlBuffer`.
+#[derive(Clone, Debug)]
+pub(crate) enum ShmReadBacking {
+    /// `F_SEAL_SHRINK` memfd >= `offset + length`: safe for direct off-thread `memcpy`.
+    Sealed { mapping: Arc<SealedMapping>, offset: usize, length: usize },
+    /// Any other fd: worker threads must read via `pread`, never dereferencing an unsealed `mmap`.
+    Fd { fd: Arc<OwnedFd>, offset: usize, length: usize },
+}
+
+impl ShmReadBacking {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Sealed { length, .. } | Self::Fd { length, .. } => *length,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SharedMemoryBacking {
+    Sealed {
+        mapping: Arc<SealedMapping>,
+        fd: Arc<OwnedFd>,
+    },
+    Unsealed {
+        ptr: NonNull<u8>,
+        length: usize,
+        /// Entry in the `SIGBUS` handler's registry, from `mmap` to `munmap`.
+        ///
+        /// SAFETY invariant: `SharedMemory` is `Rc` (`!Send`) and must remain confined to the
+        /// runner thread so `unregister` + `munmap` cannot race with a concurrent fault on the
+        /// same pool.
+        registration: &'static crate::shm_sigbus::Mapping,
+        fd: Arc<OwnedFd>,
+    },
+}
+
+#[derive(Debug)]
+pub struct SharedMemory {
+    backing: SharedMemoryBacking,
+}
+
+impl Drop for SharedMemory {
+    fn drop(&mut self) {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { .. } => {}
+            SharedMemoryBacking::Unsealed { ptr, length, registration, .. } => {
+                crate::shm_sigbus::unregister(registration);
+                if let Err(e) = sys::munmap(*ptr, *length) {
+                    log::error!("Failed to unmap SharedMemory: {:?}", e);
+                }
+            }
+        }
+    }
+}
+
+impl SharedMemory {
+    pub(crate) fn try_mmap(fd: RawFd, size: usize) -> std::io::Result<Rc<Self>> {
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        Self::try_mmap_fd(Arc::new(owned), size)
+    }
+
+    pub(crate) fn try_mmap_fd(fd: Arc<OwnedFd>, size: usize) -> std::io::Result<Rc<Self>> {
+        let ptr = sys::mmap(fd.as_raw_fd(), size)?;
+        let backing = if is_shrink_sealed_at_least(fd.as_raw_fd(), size) {
+            SharedMemoryBacking::Sealed {
+                mapping: Arc::new(SealedMapping { ptr, length: size }),
+                fd,
+            }
+        } else {
+            let registration = crate::shm_sigbus::register(ptr.as_ptr() as usize, size);
+            SharedMemoryBacking::Unsealed { ptr, length: size, registration, fd }
+        };
+        Ok(Rc::new(Self { backing }))
+    }
+
+    fn ptr(&self) -> NonNull<u8> {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { mapping, .. } => mapping.ptr,
+            SharedMemoryBacking::Unsealed { ptr, .. } => *ptr,
+        }
+    }
+
+    pub(crate) fn faulted(&self) -> bool {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { .. } => false,
+            SharedMemoryBacking::Unsealed { registration, .. } => registration.faulted(),
+        }
+    }
+
+    pub(crate) fn sealed_fd(&self) -> Option<&Arc<OwnedFd>> {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { fd, .. } => Some(fd),
+            SharedMemoryBacking::Unsealed { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_registered_for_sigbus(&self) -> bool {
+        matches!(self.backing, SharedMemoryBacking::Unsealed { .. })
+    }
+
+    pub fn slice(self: Rc<Self>) -> SliceSharedMemory {
+        let length = self.len();
+        self.slice_at(0, length)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.backing {
+            SharedMemoryBacking::Sealed { mapping, .. } => mapping.length,
+            SharedMemoryBacking::Unsealed { length, .. } => *length,
+        }
+    }
+
+    pub(crate) fn bytes_at(&self, offset: usize, length: usize) -> &[u8] {
+        assert!(offset
+            .checked_add(length)
+            .is_some_and(|end| end <= self.len()));
+        unsafe {
+            std::ptr::NonNull::slice_from_raw_parts(self.ptr().byte_add(offset), length).as_ref()
+        }
+    }
 
     pub(crate) fn bytes_at_mut(&self, offset: usize, length: usize) -> &mut [u8] {
         assert!(offset
             .checked_add(length)
-            .is_some_and(|end| end <= self.length));
+            .is_some_and(|end| end <= self.len()));
         unsafe {
-            std::ptr::NonNull::slice_from_raw_parts(self.ptr.byte_add(offset), length).as_mut()
+            std::ptr::NonNull::slice_from_raw_parts(self.ptr().byte_add(offset), length).as_mut()
         }
     }
 
     pub fn slice_at(self: Rc<Self>, offset: usize, length: usize) -> SliceSharedMemory {
         assert!(offset
             .checked_add(length)
-            .is_some_and(|end| end <= self.length));
+            .is_some_and(|end| end <= self.len()));
         SliceSharedMemory { mem: self.clone(), offset, length }
+    }
+
+    pub(crate) fn read_backing(&self, offset: usize, length: usize) -> ShmReadBacking {
+        assert!(offset
+            .checked_add(length)
+            .is_some_and(|end| end <= self.len()));
+        match &self.backing {
+            SharedMemoryBacking::Sealed { mapping, .. } => {
+                ShmReadBacking::Sealed { mapping: Arc::clone(mapping), offset, length }
+            }
+            SharedMemoryBacking::Unsealed { fd, .. } => {
+                ShmReadBacking::Fd { fd: Arc::clone(fd), offset, length }
+            }
+        }
     }
 }
 
@@ -331,7 +440,7 @@ pub(crate) fn shared_memory_from_bytes(bytes: &[u8]) -> Rc<SharedMemory> {
     let name = std::ffi::CString::new("cursor-test-shm").unwrap();
     let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     assert!(raw_fd >= 0, "memfd_create failed: {:?}", std::io::Error::last_os_error());
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
     let truncate_result = unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) };
     assert_eq!(truncate_result, 0, "ftruncate failed: {:?}", std::io::Error::last_os_error());
     let write_result = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
@@ -352,7 +461,7 @@ impl SliceSharedMemory {
     }
 
     pub fn ptr(&self) -> NonNull<u8> {
-        unsafe { self.mem.ptr.byte_add(self.offset) }
+        unsafe { self.mem.ptr().byte_add(self.offset) }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -390,5 +499,95 @@ pub mod sys {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::{SharedMemory, ShmReadBacking};
+
+    fn create_memfd_with_bytes(bytes: &[u8], flags: libc::c_uint) -> OwnedFd {
+        let name = std::ffi::CString::new("shm-pool-test").unwrap();
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+        assert!(raw_fd >= 0, "memfd_create failed: {:?}", std::io::Error::last_os_error());
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let res = unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) };
+        assert_eq!(res, 0, "ftruncate failed: {:?}", std::io::Error::last_os_error());
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(fd.as_raw_fd(), bytes[written..].as_ptr().cast(), bytes.len() - written)
+            };
+            assert!(n > 0, "write failed: {:?}", std::io::Error::last_os_error());
+            written += n as usize;
+        }
+        fd
+    }
+
+    #[test]
+    fn sealed_memfd_produces_sealed_backing_that_outlives_shared_memory() {
+        let pattern: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let fd = create_memfd_with_bytes(&pattern, libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+        let seal_res =
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+        assert_eq!(seal_res, 0, "F_ADD_SEALS failed: {:?}", std::io::Error::last_os_error());
+
+        let mem = SharedMemory::try_mmap(fd.as_raw_fd(), pattern.len()).unwrap();
+        assert!(!mem.is_registered_for_sigbus());
+        let backing = mem.read_backing(128, 512);
+        assert_eq!(backing.len(), 512);
+        drop(mem);
+        drop(fd);
+
+        let read_bytes = std::thread::spawn(move || match backing {
+            ShmReadBacking::Sealed { mapping, offset, length } => {
+                mapping.bytes_at(offset, length).to_vec()
+            }
+            ShmReadBacking::Fd { .. } => panic!("expected Sealed backing"),
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(read_bytes, pattern[128..128 + 512]);
+    }
+
+    #[test]
+    fn unsealed_memfd_produces_fd_backing_that_outlives_shared_memory() {
+        let pattern: Vec<u8> = (0u8..=255).rev().cycle().take(4096).collect();
+        let fd = create_memfd_with_bytes(&pattern, libc::MFD_CLOEXEC);
+
+        let mem = SharedMemory::try_mmap(fd.as_raw_fd(), pattern.len()).unwrap();
+        assert!(mem.is_registered_for_sigbus());
+        let backing = mem.read_backing(64, 256);
+        assert_eq!(backing.len(), 256);
+        drop(mem);
+        drop(fd);
+
+        let read_bytes = std::thread::spawn(move || match backing {
+            ShmReadBacking::Fd { fd, offset, length } => {
+                let mut buf = vec![0u8; length];
+                let mut read = 0;
+                while read < length {
+                    let n = unsafe {
+                        libc::pread(
+                            fd.as_raw_fd(),
+                            buf[read..].as_mut_ptr().cast(),
+                            length - read,
+                            (offset + read) as libc::off_t,
+                        )
+                    };
+                    assert!(n > 0, "pread failed: {:?}", std::io::Error::last_os_error());
+                    read += n as usize;
+                }
+                buf
+            }
+            ShmReadBacking::Sealed { .. } => panic!("expected Fd backing"),
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(read_bytes, pattern[64..64 + 256]);
     }
 }
