@@ -6,7 +6,7 @@ use taffy::{
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{Rgba, ShellConfig, SwitcherConfig, SwitcherStyle, ThemeConfig},
     render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
         launcher::LauncherIconCache,
@@ -19,6 +19,9 @@ use crate::{
 
 /// Maximum number of cards simultaneously visible in the `strip` switcher layout.
 pub const SWITCHER_MAX_VISIBLE_STRIP_CARDS: usize = 5;
+
+/// Maximum number of app icons simultaneously visible in the `dock` switcher layout.
+pub const SWITCHER_MAX_VISIBLE_DOCK_ICONS: usize = 8;
 
 const MIN_CARD_WIDTH_LOGICAL: u32 = 140;
 const MAX_CARD_WIDTH_LOGICAL: u32 = 360;
@@ -34,6 +37,26 @@ const CARD_META_HEIGHT_LOGICAL: u32 = 34;
 const CARD_PAD_LOGICAL: u32 = 8;
 const META_GAP_LOGICAL: f32 = 6.0;
 const ICON_SLOT_LOGICAL: f32 = 18.0;
+
+const DOCK_TILE_W_LOGICAL: u32 = 76;
+const DOCK_TILE_H_LOGICAL: u32 = 92;
+const DOCK_TILE_GAP_LOGICAL: u32 = 10;
+const DOCK_META_BAR_H_LOGICAL: u32 = 32;
+const DOCK_MIN_WIDTH_LOGICAL: u32 = 320;
+const DOCK_ICON_SIZE_LOGICAL: f32 = 64.0;
+const DOCK_WS_ROW_H_LOGICAL: f32 = 16.0;
+
+const CAROUSEL_TOTAL_W_LOGICAL: u32 = 880;
+const CAROUSEL_TOTAL_H_LOGICAL: u32 = 356;
+const CAROUSEL_HEADER_H_LOGICAL: u32 = 24;
+const CAROUSEL_HERO_W_LOGICAL: u32 = 416;
+const CAROUSEL_HERO_H_LOGICAL: u32 = 234;
+const CAROUSEL_NEIGHBOR_W_LOGICAL: u32 = 200;
+const CAROUSEL_NEIGHBOR_H_LOGICAL: u32 = 112;
+const CAROUSEL_STAGE_GAP_LOGICAL: u32 = 16;
+const CAROUSEL_FOOTER_H_LOGICAL: u32 = 46;
+const CAROUSEL_MAX_DOTS: usize = 12;
+const CAROUSEL_HINT_TEXT: &str = "Tab Next · Esc Cancel · Release Alt";
 
 const THUMB_SENTINEL_BASE: u64 = u64::MAX - 100;
 const ICON_SENTINEL_BASE: u64 = u64::MAX - 200;
@@ -76,12 +99,35 @@ pub fn switcher_strip_logical_size(card_count: usize, card_width: u32) -> (u32, 
     (total_w, total_h)
 }
 
-/// GPU-rendered Alt+Tab window switcher view (`strip` thumbnail filmstrip layout).
+/// Computes the logical `(width, height)` for the active [`SwitcherConfig`].
+pub fn switcher_logical_size(card_count: usize, switcher: &SwitcherConfig) -> (u32, u32) {
+    match switcher.style {
+        SwitcherStyle::Strip => switcher_strip_logical_size(card_count, switcher.card_width),
+        SwitcherStyle::Dock => {
+            let visible = card_count.clamp(1, SWITCHER_MAX_VISIBLE_DOCK_ICONS) as u32;
+            let total_w = (OUTER_PAD_LOGICAL * 2
+                + visible * DOCK_TILE_W_LOGICAL
+                + visible.saturating_sub(1) * DOCK_TILE_GAP_LOGICAL)
+                .max(DOCK_MIN_WIDTH_LOGICAL);
+            let total_h = OUTER_PAD_LOGICAL * 2
+                + DOCK_TILE_H_LOGICAL
+                + SECTION_GAP_LOGICAL
+                + DOCK_META_BAR_H_LOGICAL;
+            (total_w, total_h)
+        }
+        SwitcherStyle::Carousel => (CAROUSEL_TOTAL_W_LOGICAL, CAROUSEL_TOTAL_H_LOGICAL),
+    }
+}
+
+/// GPU-rendered Alt+Tab window switcher view (`strip`, `dock`, and `carousel` layouts).
 pub struct WindowSwitcherView {
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, WindowSwitcherAction>,
     thumb_rects: Vec<(Option<String>, RectF)>,
+    thumb_card_indices: Vec<usize>,
+    thumb_dimmed: Vec<bool>,
     icon_rects: Vec<(Option<String>, RectF)>,
+    icon_card_indices: Vec<usize>,
     scroll_offset: usize,
     hovered_window_id: Option<u64>,
 }
@@ -99,7 +145,10 @@ impl WindowSwitcherView {
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             thumb_rects: Vec::new(),
+            thumb_card_indices: Vec::new(),
+            thumb_dimmed: Vec::new(),
             icon_rects: Vec::new(),
+            icon_card_indices: Vec::new(),
             scroll_offset: 0,
             hovered_window_id: None,
         }
@@ -108,7 +157,36 @@ impl WindowSwitcherView {
     /// Compute the sliding visible card range of up to [`SWITCHER_MAX_VISIBLE_STRIP_CARDS`]
     /// cards containing `selected_index`.
     pub fn visible_range(&self, card_count: usize, selected_index: usize) -> Range<usize> {
-        compute_visible_range(card_count, selected_index, self.scroll_offset)
+        compute_visible_range(
+            card_count,
+            selected_index,
+            self.scroll_offset,
+            SWITCHER_MAX_VISIBLE_STRIP_CARDS,
+        )
+    }
+
+    /// Returns the card indices that require live `ext-image-copy-capture-v1` thumbnails
+    /// for the given `style` (empty for `Dock`, visible slice for `Strip`, at most 3
+    /// `[prev, selected, next]` deduplicated for `Carousel`).
+    pub fn capture_indices(
+        &self,
+        style: SwitcherStyle,
+        card_count: usize,
+        selected_index: usize,
+    ) -> Vec<usize> {
+        if card_count == 0 {
+            return Vec::new();
+        }
+        let sel = selected_index.min(card_count - 1);
+        match style {
+            SwitcherStyle::Dock => Vec::new(),
+            SwitcherStyle::Strip => self.visible_range(card_count, sel).collect(),
+            SwitcherStyle::Carousel => match card_count {
+                1 => vec![0],
+                2 => vec![sel, (sel + 1) % 2],
+                _ => vec![(sel + card_count - 1) % card_count, sel, (sel + 1) % card_count],
+            },
+        }
     }
 
     /// Update hovered card state from physical pointer coordinates, returning `true` if changed.
@@ -165,11 +243,10 @@ impl WindowSwitcherView {
     ) {
         self.hit_actions.clear();
         self.thumb_rects.clear();
+        self.thumb_card_indices.clear();
+        self.thumb_dimmed.clear();
         self.icon_rects.clear();
-
-        let range = compute_visible_range(cards.len(), selected_index, self.scroll_offset);
-        self.scroll_offset = range.start;
-        let visible_cards = &cards[range];
+        self.icon_card_indices.clear();
 
         let s = scale.max(0.5);
         let w = (phys_w as f32).max(1.0);
@@ -179,58 +256,250 @@ impl WindowSwitcherView {
         let outer_pad = (OUTER_PAD_LOGICAL as f32 * s - outer_border_w).max(0.0);
         let inner_w = (w - (outer_pad + outer_border_w) * 2.0).max(40.0 * s);
 
-        let card_w_logical = config
-            .switcher
-            .card_width
-            .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
-        let thumb_h_logical =
-            (card_w_logical * 9 / 16).clamp(MIN_THUMB_HEIGHT_LOGICAL, MAX_THUMB_HEIGHT_LOGICAL);
+        let mut thumb_sentinel_cards: Vec<(HitId, usize, bool)> = Vec::new();
+        let mut icon_sentinel_cards: Vec<(HitId, usize)> = Vec::new();
 
-        let header = build_header(theme, cards.len(), selected_index, s);
+        let (container_radius, children) = match config.switcher.style {
+            SwitcherStyle::Strip => {
+                let range = compute_visible_range(
+                    cards.len(),
+                    selected_index,
+                    self.scroll_offset,
+                    SWITCHER_MAX_VISIBLE_STRIP_CARDS,
+                );
+                self.scroll_offset = range.start;
+                let visible_cards = &cards[range.clone()];
 
-        let strip_row = if visible_cards.is_empty() {
-            build_empty_state(theme, s)
-        } else {
-            let mut card_nodes = Vec::with_capacity(visible_cards.len());
-            for (idx, card) in visible_cards.iter().enumerate() {
-                let hit_id = HitId(idx as u64 + 1);
-                let thumb_sentinel_id = HitId(THUMB_SENTINEL_BASE - idx as u64);
-                let icon_sentinel_id = HitId(ICON_SENTINEL_BASE - idx as u64);
-                self.hit_actions
-                    .insert(hit_id, WindowSwitcherAction::FocusWindow(card.window_id));
-                let is_hovered = !card.selected && self.hovered_window_id == Some(card.window_id);
-                card_nodes.push(build_strip_card(
-                    theme,
-                    card,
-                    card_w_logical,
-                    thumb_h_logical,
-                    hit_id,
-                    thumb_sentinel_id,
-                    icon_sentinel_id,
-                    is_hovered,
-                    s,
-                    text,
-                ));
+                let card_w_logical = config
+                    .switcher
+                    .card_width
+                    .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
+                let thumb_h_logical = (card_w_logical * 9 / 16)
+                    .clamp(MIN_THUMB_HEIGHT_LOGICAL, MAX_THUMB_HEIGHT_LOGICAL);
+
+                let header = build_header(theme, cards.len(), selected_index, s);
+                let strip_row = if visible_cards.is_empty() {
+                    build_empty_state(theme, s)
+                } else {
+                    let mut card_nodes = Vec::with_capacity(visible_cards.len());
+                    for (slot_idx, card) in visible_cards.iter().enumerate() {
+                        let card_idx = range.start + slot_idx;
+                        let hit_id = HitId(slot_idx as u64 + 1);
+                        let thumb_sentinel_id = HitId(THUMB_SENTINEL_BASE - slot_idx as u64);
+                        let icon_sentinel_id = HitId(ICON_SENTINEL_BASE - slot_idx as u64);
+                        thumb_sentinel_cards.push((thumb_sentinel_id, card_idx, false));
+                        icon_sentinel_cards.push((icon_sentinel_id, card_idx));
+                        self.hit_actions
+                            .insert(hit_id, WindowSwitcherAction::FocusWindow(card.window_id));
+                        let is_hovered =
+                            !card.selected && self.hovered_window_id == Some(card.window_id);
+                        card_nodes.push(build_strip_card(
+                            theme,
+                            card,
+                            card_w_logical,
+                            thumb_h_logical,
+                            hit_id,
+                            thumb_sentinel_id,
+                            icon_sentinel_id,
+                            is_hovered,
+                            s,
+                            text,
+                        ));
+                    }
+                    UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::STRETCH,
+                            flex_grow: 1.0,
+                            gap: Size {
+                                width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
+                                height: LengthPercentage::ZERO,
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(card_nodes),
+                    }
+                };
+                let footer = build_footer(theme, inner_w, s, text);
+                (14.0 * s, vec![header, strip_row, footer])
             }
-            UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::STRETCH,
-                    flex_grow: 1.0,
-                    gap: Size {
-                        width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
-                        height: LengthPercentage::ZERO,
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(card_nodes),
+            SwitcherStyle::Dock => {
+                let range = compute_visible_range(
+                    cards.len(),
+                    selected_index,
+                    self.scroll_offset,
+                    SWITCHER_MAX_VISIBLE_DOCK_ICONS,
+                );
+                self.scroll_offset = range.start;
+                let visible_cards = &cards[range.clone()];
+
+                let dock_row = if visible_cards.is_empty() {
+                    UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::CENTER,
+                            align_items: AlignItems::CENTER,
+                            flex_shrink: 0.0,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::length(DOCK_TILE_H_LOGICAL as f32 * s),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(vec![build_empty_state(theme, s)]),
+                    }
+                } else {
+                    let mut tile_nodes = Vec::with_capacity(visible_cards.len());
+                    for (slot_idx, card) in visible_cards.iter().enumerate() {
+                        let card_idx = range.start + slot_idx;
+                        let hit_id = HitId(slot_idx as u64 + 1);
+                        let icon_sentinel_id = HitId(ICON_SENTINEL_BASE - slot_idx as u64);
+                        icon_sentinel_cards.push((icon_sentinel_id, card_idx));
+                        self.hit_actions
+                            .insert(hit_id, WindowSwitcherAction::FocusWindow(card.window_id));
+                        let is_hovered =
+                            !card.selected && self.hovered_window_id == Some(card.window_id);
+                        tile_nodes.push(build_dock_tile(
+                            theme,
+                            card,
+                            hit_id,
+                            icon_sentinel_id,
+                            is_hovered,
+                            s,
+                        ));
+                    }
+                    UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::CENTER,
+                            align_items: AlignItems::CENTER,
+                            flex_shrink: 0.0,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::length(DOCK_TILE_H_LOGICAL as f32 * s),
+                            },
+                            gap: Size {
+                                width: LengthPercentage::length(DOCK_TILE_GAP_LOGICAL as f32 * s),
+                                height: LengthPercentage::ZERO,
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(tile_nodes),
+                    }
+                };
+
+                let meta_bar = build_dock_meta_bar(theme, cards, selected_index, inner_w, s, text);
+                (18.0 * s, vec![dock_row, meta_bar])
+            }
+            SwitcherStyle::Carousel => {
+                self.scroll_offset = 0;
+                let header = if cards.is_empty() {
+                    build_header(theme, 0, 0, s)
+                } else {
+                    let sel = selected_index.min(cards.len() - 1);
+                    let icon_sentinel_id = HitId(ICON_SENTINEL_BASE);
+                    icon_sentinel_cards.push((icon_sentinel_id, sel));
+                    build_carousel_header(
+                        theme,
+                        &cards[sel],
+                        sel,
+                        cards.len(),
+                        icon_sentinel_id,
+                        inner_w,
+                        s,
+                        text,
+                    )
+                };
+
+                let stage = if cards.is_empty() {
+                    UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::CENTER,
+                            align_items: AlignItems::CENTER,
+                            flex_shrink: 0.0,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::length(CAROUSEL_HERO_H_LOGICAL as f32 * s),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(vec![build_empty_state(theme, s)]),
+                    }
+                } else {
+                    let card_count = cards.len();
+                    let sel = selected_index.min(card_count - 1);
+                    let mut stage_slots: Vec<(usize, bool)> = Vec::with_capacity(3);
+                    if card_count >= 2 {
+                        stage_slots.push(((sel + card_count - 1) % card_count, false));
+                    }
+                    stage_slots.push((sel, true));
+                    if card_count >= 3 {
+                        stage_slots.push(((sel + 1) % card_count, false));
+                    }
+
+                    let mut stage_nodes = Vec::with_capacity(stage_slots.len());
+                    for (slot_idx, (card_idx, is_hero)) in stage_slots.into_iter().enumerate() {
+                        let card = &cards[card_idx];
+                        let hit_id = HitId(slot_idx as u64 + 1);
+                        let thumb_sentinel_id = HitId(THUMB_SENTINEL_BASE - slot_idx as u64);
+                        let dimmed = !is_hero;
+                        thumb_sentinel_cards.push((thumb_sentinel_id, card_idx, dimmed));
+                        self.hit_actions
+                            .insert(hit_id, WindowSwitcherAction::FocusWindow(card.window_id));
+                        let is_hovered = !is_hero && self.hovered_window_id == Some(card.window_id);
+                        stage_nodes.push(build_carousel_card(
+                            theme,
+                            is_hero,
+                            is_hovered,
+                            hit_id,
+                            thumb_sentinel_id,
+                            s,
+                        ));
+                    }
+
+                    UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::CENTER,
+                            align_items: AlignItems::CENTER,
+                            flex_shrink: 0.0,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::length(CAROUSEL_HERO_H_LOGICAL as f32 * s),
+                            },
+                            gap: Size {
+                                width: LengthPercentage::length(
+                                    CAROUSEL_STAGE_GAP_LOGICAL as f32 * s,
+                                ),
+                                height: LengthPercentage::ZERO,
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(stage_nodes),
+                    }
+                };
+
+                let footer =
+                    build_carousel_footer(theme, cards.len(), selected_index, inner_w, s, text);
+                (16.0 * s, vec![header, stage, footer])
             }
         };
-
-        let footer = build_footer(theme, inner_w, s, text);
 
         let root = UiNode {
             style: Style {
@@ -248,36 +517,40 @@ impl WindowSwitcherView {
             },
             background: UiBackground::RoundedRect(rounded_style(
                 theme.background,
-                14.0 * s,
+                container_radius,
                 outer_border_w,
                 theme.accent,
             )),
             hit_id: None,
-            content: UiContent::Container(vec![header, strip_row, footer]),
+            content: UiContent::Container(children),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
 
         // Extract sentinel rects and remove them from hit_rects so they never shadow card clicks.
         self.last_layout.hit_rects.retain(|hr| {
-            if hr.id.0 <= THUMB_SENTINEL_BASE
-                && hr.id.0 > THUMB_SENTINEL_BASE - SWITCHER_MAX_VISIBLE_STRIP_CARDS as u64
+            if let Some((_, card_idx, dimmed)) =
+                thumb_sentinel_cards.iter().find(|(id, _, _)| *id == hr.id)
             {
-                let idx = (THUMB_SENTINEL_BASE - hr.id.0) as usize;
-                let ft_id = visible_cards
-                    .get(idx)
+                let ft_id = cards
+                    .get(*card_idx)
                     .and_then(|c| c.foreign_toplevel_id.clone());
                 self.thumb_rects.push((ft_id, hr.rect));
+                self.thumb_card_indices.push(*card_idx);
+                self.thumb_dimmed.push(*dimmed);
                 false
-            } else if hr.id.0 <= ICON_SENTINEL_BASE
-                && hr.id.0 > ICON_SENTINEL_BASE - SWITCHER_MAX_VISIBLE_STRIP_CARDS as u64
+            } else if let Some((_, card_idx)) =
+                icon_sentinel_cards.iter().find(|(id, _)| *id == hr.id)
             {
-                let idx = (ICON_SENTINEL_BASE - hr.id.0) as usize;
-                let icon_key = visible_cards.get(idx).and_then(|c| c.icon_key.clone());
+                let icon_key = cards.get(*card_idx).and_then(|c| c.icon_key.clone());
                 self.icon_rects.push((icon_key, hr.rect));
+                self.icon_card_indices.push(*card_idx);
                 false
             } else {
-                true
+                !((hr.id.0 <= THUMB_SENTINEL_BASE
+                    && hr.id.0 > THUMB_SENTINEL_BASE - SWITCHER_MAX_VISIBLE_DOCK_ICONS as u64)
+                    || (hr.id.0 <= ICON_SENTINEL_BASE
+                        && hr.id.0 > ICON_SENTINEL_BASE - SWITCHER_MAX_VISIBLE_DOCK_ICONS as u64))
             }
         });
     }
@@ -300,24 +573,27 @@ impl WindowSwitcherView {
         self.layout(text, config, cards, selected_index, phys_w, phys_h, scale);
         self.last_layout.paint(renderer, text);
 
-        let range = compute_visible_range(cards.len(), selected_index, self.scroll_offset);
-        let visible_cards = &cards[range];
         let s = scale.max(0.5);
         let thumb_border_w = (1.0 * s).max(1.0);
         let thumb_radius = 8.0 * s;
-        let icon_radius = 4.0 * s;
         let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
+        let dim_tint = Rgba::new(0xFF, 0xFF, 0xFF, 0x99);
         let mut pending_monograms = Vec::new();
 
         for (idx, (ft_id, rect)) in self.thumb_rects.iter().enumerate() {
+            let dimmed = self.thumb_dimmed.get(idx).copied().unwrap_or(false);
+            let tint = if dimmed { dim_tint } else { white };
             let inner = inset_rect(*rect, thumb_border_w);
             if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
                 let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
-                renderer.draw_texture(fitted, (thumb_radius - thumb_border_w).max(0.0), tex, white);
+                renderer.draw_texture(fitted, (thumb_radius - thumb_border_w).max(0.0), tex, tint);
                 continue;
             }
 
-            let card = visible_cards.get(idx);
+            let card = self
+                .thumb_card_indices
+                .get(idx)
+                .and_then(|&card_idx| cards.get(card_idx));
             if let Some(tex) = card
                 .and_then(|c| c.icon_key.as_deref())
                 .and_then(|key| icons.get_or_load(renderer, key))
@@ -329,7 +605,7 @@ impl WindowSwitcherView {
                     width: icon_dim,
                     height: icon_dim,
                 };
-                renderer.draw_texture(icon_rect, 6.0 * s, tex, white);
+                renderer.draw_texture(icon_rect, 6.0 * s, tex, tint);
                 continue;
             }
 
@@ -339,17 +615,27 @@ impl WindowSwitcherView {
                 let shaped = text.shape_line(&letter, &config.theme.font, font_size, true, None);
                 let gx = inner.x + (inner.width - shaped.width) * 0.5;
                 let gy = inner.y + (inner.height - shaped.height) * 0.5;
-                pending_monograms.push((gx, gy, shaped, config.theme.secondary_text));
+                let color = if dimmed {
+                    fade_rgba(config.theme.secondary_text, 0.6)
+                } else {
+                    config.theme.secondary_text
+                };
+                pending_monograms.push((gx, gy, shaped, color));
             }
         }
 
         for (idx, (icon_key, rect)) in self.icon_rects.iter().enumerate() {
+            let icon_radius = (rect.height * 0.16).clamp(4.0 * s, 10.0 * s);
             if let Some(tex) = icon_key
                 .as_deref()
                 .and_then(|key| icons.get_or_load(renderer, key))
             {
                 renderer.draw_texture(*rect, icon_radius, tex, white);
-            } else if let Some(card) = visible_cards.get(idx) {
+            } else if let Some(card) = self
+                .icon_card_indices
+                .get(idx)
+                .and_then(|&card_idx| cards.get(card_idx))
+            {
                 let letter = fallback_monogram(card);
                 let font_size = (rect.height * 0.55).max(8.0);
                 let shaped = text.shape_line(&letter, &config.theme.font, font_size, true, None);
@@ -372,11 +658,12 @@ fn compute_visible_range(
     card_count: usize,
     selected_index: usize,
     scroll_offset: usize,
+    max_visible: usize,
 ) -> Range<usize> {
-    if card_count == 0 {
+    if card_count == 0 || max_visible == 0 {
         return 0..0;
     }
-    let visible_len = card_count.min(SWITCHER_MAX_VISIBLE_STRIP_CARDS);
+    let visible_len = card_count.min(max_visible);
     let sel = selected_index.min(card_count - 1);
     let max_start = card_count - visible_len;
     let mut start = scroll_offset.min(max_start);
@@ -537,13 +824,7 @@ fn build_strip_card(
         trailing_nodes.push(x11_badge_node(theme, s));
     }
 
-    let raw_title = if !card.title.trim().is_empty() {
-        card.title.as_str()
-    } else if !card.app_id.trim().is_empty() {
-        card.app_id.as_str()
-    } else {
-        "Untitled"
-    };
+    let raw_title = card_display_title(card);
     let title_max_w = (inner_card_w - reserved_w).max(20.0 * s);
     let title_text = truncate_single_line_to_width(
         raw_title,
@@ -610,6 +891,451 @@ fn build_strip_card(
         )),
         hit_id: Some(hit_id),
         content: UiContent::Container(vec![thumb_box, meta_row]),
+    }
+}
+
+fn build_dock_tile(
+    theme: &ThemeConfig,
+    card: &SwitcherCardData,
+    hit_id: HitId,
+    icon_sentinel_id: HitId,
+    is_hovered: bool,
+    s: f32,
+) -> UiNode {
+    let border_w = (1.5 * s).max(1.5);
+    let pad_x = (6.0 * s - border_w).max(0.0);
+    let pad_y = (4.0 * s - border_w).max(0.0);
+    let thin_border = (1.0 * s).max(1.0);
+
+    let (tile_fill, tile_border_color) = if card.selected {
+        (theme.surface, theme.highlight)
+    } else if is_hovered {
+        (fade_rgba(theme.surface, 0.72), theme.accent)
+    } else {
+        (fade_rgba(theme.surface, 0.32), fade_rgba(theme.accent, 0.35))
+    };
+
+    let icon_size = DOCK_ICON_SIZE_LOGICAL * s;
+    let icon_slot = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(icon_size),
+                height: Dimension::length(icon_size),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.accent, 0.22),
+            10.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: Some(icon_sentinel_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let ws_children = if let Some(ws) = card.workspace_index {
+        vec![ws_pill_node(&format!("WS {ws}"), theme, s, thin_border)]
+    } else {
+        Vec::new()
+    };
+    let ws_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(DOCK_WS_ROW_H_LOGICAL * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(ws_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(DOCK_TILE_W_LOGICAL as f32 * s),
+                height: Dimension::length(DOCK_TILE_H_LOGICAL as f32 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            tile_fill,
+            12.0 * s,
+            border_w,
+            tile_border_color,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![icon_slot, ws_row]),
+    }
+}
+
+fn build_dock_meta_bar(
+    theme: &ThemeConfig,
+    cards: &[SwitcherCardData],
+    selected_index: usize,
+    inner_w: f32,
+    s: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let gap = 8.0 * s;
+    let thin_border = (1.0 * s).max(1.0);
+
+    let children = if cards.is_empty() {
+        vec![text_node("0 / 0", theme, 11.0 * s, false, theme.secondary_text)]
+    } else {
+        let sel = selected_index.min(cards.len() - 1);
+        let card = &cards[sel];
+        let counter_label = format!("{} / {}", sel + 1, cards.len());
+        let counter_w = text
+            .shape_line(&counter_label, &theme.font, 11.0 * s, false, None)
+            .width;
+
+        let mut reserved_w = counter_w + gap;
+        let ws_node = card.workspace_index.map(|ws| {
+            let ws_label = format!("WS {ws}");
+            let ws_text_w = text
+                .shape_line(&ws_label, &theme.font, 9.5 * s, true, None)
+                .width;
+            reserved_w += ws_text_w + (5.0 * s + thin_border) * 2.0 + gap;
+            ws_pill_node(&ws_label, theme, s, thin_border)
+        });
+
+        let title_max_w = (inner_w - reserved_w).max(40.0 * s);
+        let title_text = truncate_single_line_to_width(
+            card_display_title(card),
+            &theme.font,
+            12.5 * s,
+            true,
+            title_max_w,
+            text,
+        );
+
+        let mut row = Vec::with_capacity(3);
+        row.push(text_node(title_text, theme, 12.5 * s, true, theme.text));
+        if let Some(ws_pill) = ws_node {
+            row.push(ws_pill);
+        }
+        row.push(text_node(counter_label, theme, 11.0 * s, false, theme.secondary_text));
+        row
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(DOCK_META_BAR_H_LOGICAL as f32 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(gap),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_carousel_header(
+    theme: &ThemeConfig,
+    card: &SwitcherCardData,
+    selected_index: usize,
+    total_cards: usize,
+    icon_sentinel_id: HitId,
+    inner_w: f32,
+    s: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let gap = 8.0 * s;
+    let icon_size = ICON_SLOT_LOGICAL * s;
+    let thin_border = (1.0 * s).max(1.0);
+
+    let icon_slot = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(icon_size),
+                height: Dimension::length(icon_size),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.accent, 0.28),
+            4.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: Some(icon_sentinel_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let counter_label = format!("{} / {}", selected_index + 1, total_cards);
+    let counter_w = text
+        .shape_line(&counter_label, &theme.font, 11.0 * s, false, None)
+        .width;
+    let mut reserved_w = icon_size + gap + counter_w + gap;
+
+    let ws_node = card.workspace_index.map(|ws| {
+        let ws_label = format!("WS {ws}");
+        let ws_text_w = text
+            .shape_line(&ws_label, &theme.font, 9.5 * s, true, None)
+            .width;
+        reserved_w += ws_text_w + (5.0 * s + thin_border) * 2.0 + gap;
+        ws_pill_node(&ws_label, theme, s, thin_border)
+    });
+
+    let title_max_w = (inner_w - reserved_w).max(60.0 * s);
+    let title_text = truncate_single_line_to_width(
+        card_display_title(card),
+        &theme.font,
+        12.5 * s,
+        true,
+        title_max_w,
+        text,
+    );
+    let mut title_node = text_node(title_text, theme, 12.5 * s, true, theme.text);
+    title_node.style.flex_grow = 1.0;
+    title_node.style.flex_shrink = 1.0;
+
+    let mut children = Vec::with_capacity(4);
+    children.push(icon_slot);
+    children.push(title_node);
+    if let Some(ws_pill) = ws_node {
+        children.push(ws_pill);
+    }
+    children.push(text_node(counter_label, theme, 11.0 * s, false, theme.secondary_text));
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(CAROUSEL_HEADER_H_LOGICAL as f32 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(gap),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_carousel_card(
+    theme: &ThemeConfig,
+    is_hero: bool,
+    is_hovered: bool,
+    hit_id: HitId,
+    thumb_sentinel_id: HitId,
+    s: f32,
+) -> UiNode {
+    let (w_logical, h_logical, border_w, radius, fill, border_color) = if is_hero {
+        (
+            CAROUSEL_HERO_W_LOGICAL,
+            CAROUSEL_HERO_H_LOGICAL,
+            (2.0 * s).max(2.0),
+            12.0 * s,
+            theme.surface,
+            theme.highlight,
+        )
+    } else if is_hovered {
+        (
+            CAROUSEL_NEIGHBOR_W_LOGICAL,
+            CAROUSEL_NEIGHBOR_H_LOGICAL,
+            (1.0 * s).max(1.0),
+            10.0 * s,
+            fade_rgba(theme.surface, 0.72),
+            theme.accent,
+        )
+    } else {
+        (
+            CAROUSEL_NEIGHBOR_W_LOGICAL,
+            CAROUSEL_NEIGHBOR_H_LOGICAL,
+            (1.0 * s).max(1.0),
+            10.0 * s,
+            fade_rgba(theme.surface, 0.36),
+            fade_rgba(theme.muted, 0.55),
+        )
+    };
+
+    let thumb_slot = UiNode {
+        style: Style {
+            display: Display::Flex,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::percent(1.0),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(thumb_sentinel_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(w_logical as f32 * s),
+                height: Dimension::length(h_logical as f32 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, radius, border_w, border_color)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![thumb_slot]),
+    }
+}
+
+fn build_carousel_footer(
+    theme: &ThemeConfig,
+    total_cards: usize,
+    selected_index: usize,
+    inner_w: f32,
+    s: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let mut dot_nodes = Vec::new();
+    if total_cards > 0 {
+        let sel = selected_index.min(total_cards - 1);
+        let dot_range = compute_visible_range(
+            total_cards,
+            sel,
+            sel.saturating_sub(CAROUSEL_MAX_DOTS / 2),
+            CAROUSEL_MAX_DOTS,
+        );
+        for idx in dot_range {
+            let active = idx == sel;
+            let (dot_w, dot_color) =
+                if active { (16.0 * s, theme.highlight) } else { (6.0 * s, theme.muted) };
+            dot_nodes.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(dot_w),
+                        height: Dimension::length(6.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    dot_color,
+                    3.0 * s,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            });
+        }
+    }
+
+    let dots_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(10.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(dot_nodes),
+    };
+
+    let hint = truncate_single_line_to_width(
+        CAROUSEL_HINT_TEXT,
+        &theme.font,
+        10.5 * s,
+        false,
+        (inner_w - 8.0 * s).max(40.0 * s),
+        text,
+    );
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(CAROUSEL_FOOTER_H_LOGICAL as f32 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            dots_row,
+            text_node(hint, theme, 10.5 * s, false, theme.muted),
+        ]),
+    }
+}
+
+fn card_display_title(card: &SwitcherCardData) -> &str {
+    if !card.title.trim().is_empty() {
+        card.title.as_str()
+    } else if !card.app_id.trim().is_empty() {
+        card.app_id.as_str()
+    } else {
+        "Untitled"
     }
 }
 
@@ -953,5 +1679,162 @@ mod tests {
             .collect();
         // 2 header + 3 titles + 3 WS pills + 1 X11 badge + 1 footer = 10 text ops.
         assert_eq!(texts.len(), 10);
+    }
+
+    #[test]
+    fn capture_indices_respects_per_layout_budgets() {
+        let mut view = WindowSwitcherView::new();
+        let mut config = ShellConfig::default();
+        let mut text = TextEngine::new();
+
+        // Dock never starts capture sessions.
+        assert!(view.capture_indices(SwitcherStyle::Dock, 0, 0).is_empty());
+        assert!(view.capture_indices(SwitcherStyle::Dock, 7, 3).is_empty());
+
+        // Carousel returns at most 3 unique indices [prev, selected, next].
+        assert!(view
+            .capture_indices(SwitcherStyle::Carousel, 0, 0)
+            .is_empty());
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 1, 0), vec![0]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 2, 0), vec![0, 1]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 2, 1), vec![1, 0]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 3, 0), vec![2, 0, 1]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 7, 0), vec![6, 0, 1]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 7, 3), vec![2, 3, 4]);
+        assert_eq!(view.capture_indices(SwitcherStyle::Carousel, 7, 6), vec![5, 6, 0]);
+
+        // Strip matches visible_range.
+        assert!(view.capture_indices(SwitcherStyle::Strip, 0, 0).is_empty());
+        assert_eq!(view.capture_indices(SwitcherStyle::Strip, 9, 6), vec![2, 3, 4, 5, 6]);
+        let cards_7 = sample_cards(9, 7);
+        config.switcher.style = SwitcherStyle::Strip;
+        let (w, h) = switcher_logical_size(cards_7.len(), &config.switcher);
+        view.layout(&mut text, &config, &cards_7, 7, w, h, 1.0);
+        assert_eq!(
+            view.capture_indices(SwitcherStyle::Strip, 9, 7),
+            view.visible_range(9, 7).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn dock_layout_produces_focus_hits_and_no_thumb_rects() {
+        let mut config = ShellConfig::default();
+        config.switcher.style = SwitcherStyle::Dock;
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+
+        // 4 cards fit without scrolling.
+        let cards_4 = sample_cards(4, 1);
+        let (w4, h4) = switcher_logical_size(cards_4.len(), &config.switcher);
+        assert_eq!((w4, h4), (366, 166));
+        assert_eq!(switcher_logical_size(0, &config.switcher), (320, 166));
+        view.layout(&mut text, &config, &cards_4, 1, w4, h4, 1.0);
+
+        assert_eq!(view.last_layout().hit_rects.len(), 4);
+        assert_eq!(view.icon_rects().len(), 4);
+        assert!(view.thumb_rects().is_empty());
+        // Icon slots are 64x64 and all text ops sit strictly below the icon row (non-overlapping WS tags).
+        let icon_bottom = view.icon_rects()[0].1.y + view.icon_rects()[0].1.height;
+        assert!((view.icon_rects()[0].1.width - 64.0).abs() < 0.5);
+        assert!((view.icon_rects()[0].1.height - 64.0).abs() < 0.5);
+        assert!(view.last_layout().draw_ops.iter().all(|op| match op {
+            DrawOp::Text { y, .. } => *y >= icon_bottom,
+            _ => true,
+        }));
+        for (idx, card) in cards_4.iter().enumerate() {
+            let hr = &view.last_layout().hit_rects[idx];
+            assert!(hr.rect.x >= 0.0 && hr.rect.y >= 0.0);
+            assert!(hr.rect.x + hr.rect.width <= w4 as f32 + 0.5);
+            assert!(hr.rect.y + hr.rect.height <= h4 as f32 + 0.5);
+            assert_eq!(
+                view.hit_test(hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5),
+                Some(WindowSwitcherAction::FocusWindow(card.window_id))
+            );
+            let icon_r = view.icon_rects()[idx].1;
+            assert_eq!(
+                view.hit_test(icon_r.x + icon_r.width * 0.5, icon_r.y + icon_r.height * 0.5),
+                Some(WindowSwitcherAction::FocusWindow(card.window_id))
+            );
+        }
+
+        // 10 cards with selected_index = 9 slides to the last 8 tiles (indices 2..10).
+        let cards_10 = sample_cards(10, 9);
+        let (w10, h10) = switcher_logical_size(cards_10.len(), &config.switcher);
+        view.layout(&mut text, &config, &cards_10, 9, w10, h10, 1.0);
+
+        assert_eq!(view.last_layout().hit_rects.len(), SWITCHER_MAX_VISIBLE_DOCK_ICONS);
+        assert_eq!(view.icon_rects().len(), SWITCHER_MAX_VISIBLE_DOCK_ICONS);
+        assert!(view.thumb_rects().is_empty());
+        for (slot_idx, card) in cards_10[2..10].iter().enumerate() {
+            let hr = &view.last_layout().hit_rects[slot_idx];
+            assert!(hr.rect.x >= 0.0 && hr.rect.y >= 0.0);
+            assert!(hr.rect.x + hr.rect.width <= w10 as f32 + 0.5);
+            assert!(hr.rect.y + hr.rect.height <= h10 as f32 + 0.5);
+            assert_eq!(
+                view.hit_test(hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5),
+                Some(WindowSwitcherAction::FocusWindow(card.window_id))
+            );
+            let icon_r = view.icon_rects()[slot_idx].1;
+            assert_eq!(
+                view.hit_test(icon_r.x + icon_r.width * 0.5, icon_r.y + icon_r.height * 0.5),
+                Some(WindowSwitcherAction::FocusWindow(card.window_id))
+            );
+        }
+    }
+
+    #[test]
+    fn carousel_layout_produces_hero_and_neighbor_hits() {
+        let mut config = ShellConfig::default();
+        config.switcher.style = SwitcherStyle::Carousel;
+        let cards = sample_cards(4, 1);
+        let (w, h) = switcher_logical_size(cards.len(), &config.switcher);
+        assert_eq!((w, h), (880, 356));
+
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+        view.layout(&mut text, &config, &cards, 1, w, h, 1.0);
+
+        // Prev (0), Hero (1), Next (2).
+        assert_eq!(view.last_layout().hit_rects.len(), 3);
+        assert_eq!(view.thumb_rects().len(), 3);
+        assert_eq!(view.icon_rects().len(), 1);
+        assert_eq!(view.thumb_card_indices, vec![0, 1, 2]);
+        assert_eq!(view.thumb_dimmed, vec![true, false, true]);
+        assert_eq!(view.icon_card_indices, vec![1]);
+
+        let expected_indices = [0_usize, 1, 2];
+        for (slot_idx, &card_idx) in expected_indices.iter().enumerate() {
+            let hr = &view.last_layout().hit_rects[slot_idx];
+            assert!(hr.rect.x >= 0.0 && hr.rect.y >= 0.0);
+            assert!(hr.rect.x + hr.rect.width <= w as f32 + 0.5);
+            assert!(hr.rect.y + hr.rect.height <= h as f32 + 0.5);
+
+            let thumb_r = view.thumb_rects()[slot_idx].1;
+            assert_eq!(
+                view.hit_test(thumb_r.x + thumb_r.width * 0.5, thumb_r.y + thumb_r.height * 0.5),
+                Some(WindowSwitcherAction::FocusWindow(cards[card_idx].window_id))
+            );
+        }
+
+        // Hero thumbnail is larger than both neighbors.
+        let prev_r = view.thumb_rects()[0].1;
+        let hero_r = view.thumb_rects()[1].1;
+        let next_r = view.thumb_rects()[2].1;
+        assert!(hero_r.width > prev_r.width && hero_r.height > prev_r.height);
+        assert!(hero_r.width > next_r.width && hero_r.height > next_r.height);
+
+        // 1-card carousel renders only the hero; 2-card carousel renders prev + hero.
+        let cards_1 = sample_cards(1, 0);
+        view.layout(&mut text, &config, &cards_1, 0, w, h, 1.0);
+        assert_eq!(view.last_layout().hit_rects.len(), 1);
+        assert_eq!(view.thumb_rects().len(), 1);
+        assert_eq!(view.thumb_dimmed, vec![false]);
+
+        let cards_2 = sample_cards(2, 1);
+        view.layout(&mut text, &config, &cards_2, 1, w, h, 1.0);
+        assert_eq!(view.last_layout().hit_rects.len(), 2);
+        assert_eq!(view.thumb_rects().len(), 2);
+        assert_eq!(view.thumb_card_indices, vec![0, 1]);
+        assert_eq!(view.thumb_dimmed, vec![true, false]);
     }
 }

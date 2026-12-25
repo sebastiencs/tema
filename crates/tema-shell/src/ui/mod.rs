@@ -51,7 +51,7 @@ pub use {
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
     window_switcher::{
-        switcher_strip_logical_size, SwitcherCardData, WindowSwitcherAction, WindowSwitcherView,
-        SWITCHER_MAX_VISIBLE_STRIP_CARDS,
+        switcher_logical_size, switcher_strip_logical_size, SwitcherCardData, WindowSwitcherAction,
+        WindowSwitcherView, SWITCHER_MAX_VISIBLE_DOCK_ICONS, SWITCHER_MAX_VISIBLE_STRIP_CARDS,
     },
 };
