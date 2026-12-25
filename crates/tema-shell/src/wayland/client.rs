@@ -856,6 +856,7 @@ impl WaylandClient {
         buffer_id: u32,
         width: u32,
         height: u32,
+        damage_buffer: bool,
     ) -> u32 {
         let frame_id = self.socket.alloc_id();
         self.objects
@@ -864,14 +865,16 @@ impl WaylandClient {
             .send(ext_image_copy_capture_session_v1::create_frame(session_id, frame_id));
         self.socket
             .send(ext_image_copy_capture_frame_v1::attach_buffer(frame_id, buffer_id));
-        self.socket
-            .send(ext_image_copy_capture_frame_v1::damage_buffer(
-                frame_id,
-                0,
-                0,
-                width as i32,
-                height as i32,
-            ));
+        if damage_buffer {
+            self.socket
+                .send(ext_image_copy_capture_frame_v1::damage_buffer(
+                    frame_id,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                ));
+        }
         self.socket
             .send(ext_image_copy_capture_frame_v1::capture(frame_id));
         frame_id
@@ -3273,7 +3276,7 @@ mod tests {
         let cap_buf = client
             .create_capture_shm_buffer(320, 180, wl_shm::FORMAT_XRGB8888)
             .unwrap();
-        let frame_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        let frame_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180, true);
         client.flush().unwrap();
 
         let msgs = server.read_messages().unwrap();
@@ -3304,9 +3307,25 @@ mod tests {
         client.destroy_capture_frame(frame_id);
         assert!(!client.objects.contains_key(&frame_id));
 
-        let frame2_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        let frame2_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180, false);
         client.flush().unwrap();
-        let _ = server.read_messages().unwrap();
+        let msgs2 = server.read_messages().unwrap();
+        assert!(msgs2.iter().any(|m| {
+            m.object_id == session_id
+                && m.opcode == ext_image_copy_capture_session_v1::req::CREATE_FRAME
+                && MsgReader::new(&m.payload).u32().unwrap() == frame2_id
+        }));
+        assert!(msgs2.iter().any(|m| {
+            m.object_id == frame2_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::ATTACH_BUFFER
+                && MsgReader::new(&m.payload).u32().unwrap() == cap_buf.buffer_id
+        }));
+        assert!(!msgs2.iter().any(|m| {
+            m.object_id == frame2_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::DAMAGE_BUFFER
+        }));
+        assert!(msgs2.iter().any(|m| m.object_id == frame2_id
+            && m.opcode == ext_image_copy_capture_frame_v1::req::CAPTURE));
 
         let mut b = MsgBuilder::new();
         b.u32(ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS);

@@ -2267,6 +2267,7 @@ fn pump_due_capture_jobs(
                         buf.buffer_id,
                         buf.width,
                         buf.height,
+                        false,
                     ));
                 }
                 false
@@ -2312,6 +2313,7 @@ fn apply_preview_capture_constraints(
                     slot0.buffer_id,
                     slot0.width,
                     slot0.height,
+                    true,
                 );
                 job.frame_id = Some(frame_id);
                 job.dmabuf_slots = [Some(slot0), slot1];
@@ -2357,6 +2359,7 @@ fn apply_preview_capture_constraints(
                 buf.buffer_id,
                 constraints.width,
                 constraints.height,
+                true,
             );
             job.frame_id = Some(frame_id);
             job.shm_buf = Some(buf);
@@ -13864,6 +13867,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     buf.buffer_id,
                                     constraints.width,
                                     constraints.height,
+                                    true,
                                 );
                                 if let Some(cap) = active_screenshot_capture.as_mut() {
                                     cap.frame_id = Some(frame_id);
