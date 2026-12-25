@@ -18,7 +18,8 @@ use crate::{
         color_pipeline::{
             color_uniforms, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL, YUV_BT709_LIMITED_10,
         },
-        effective_alpha, BoundedLruCache, FormatSupport, FrameElement, GraphicsApi,
+        effective_alpha, AsyncShmError, AsyncShmEvent, AsyncShmStep, AsyncShmTransferId,
+        AsyncShmUploadRequest, BoundedLruCache, FormatSupport, FrameElement, GraphicsApi,
         OffscreenTarget, OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode,
         RenderTarget, Renderer, RendererCapabilities, RendererError, ShmImage, ShmTextureKey,
         ShmUploadDamage, Texture, TextureMask, MAX_DMABUF_CACHE_ENTRIES, MAX_SHM_CACHE_ENTRIES,
@@ -28,6 +29,7 @@ use crate::{
 };
 
 use super::{
+    async_shm::AmdAsyncShmState,
     descriptors::{
         build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d,
         gfx11_render_modifiers, gfx11_sample_modifiers, CbColorTargetRegs, LinearColorFormat,
@@ -50,7 +52,7 @@ use super::{
     pm4::Pm4Builder,
     regs::BlendMode,
     resources::{
-        attach_implicit_fence, create_offscreen_target, downcast_texture,
+        alloc_linear_shm_texture, attach_implicit_fence, create_offscreen_target, downcast_texture,
         export_implicit_read_waits, import_dmabuf_output_target, import_dmabuf_texture,
         import_shm_texture, resolve_target, update_shm_texture_subrects, upload_rgba_texture,
         AmdGpuTexture, TargetView,
@@ -122,6 +124,7 @@ struct FrameResources {
     foreign_read_bos: Vec<u32>,
     sampled_dmabuf_fds: Vec<Rc<Vec<OwnedFd>>>,
     seen_raw_fds: HashSet<RawFd>,
+    sampled_shm_syncs: Vec<Rc<std::cell::RefCell<Option<Rc<OwnedFd>>>>>,
 }
 
 fn should_record_implicit_dmabuf_fds(explicit_sync: bool) -> bool {
@@ -137,6 +140,7 @@ impl FrameResources {
             foreign_read_bos: Vec::new(),
             sampled_dmabuf_fds: Vec::new(),
             seen_raw_fds: HashSet::new(),
+            sampled_shm_syncs: Vec::new(),
         }
     }
 
@@ -144,6 +148,8 @@ impl FrameResources {
         self.sampled_bos.push(Rc::clone(&tex.bo));
         if tex.bo.is_foreign() {
             self.foreign_read_bos.push(tex.bo.handle());
+        } else {
+            self.sampled_shm_syncs.push(Rc::clone(&tex.last_gfx_use));
         }
         if let Some(ref chroma_bo) = tex.chroma_bo {
             self.sampled_bos.push(Rc::clone(chroma_bo));
@@ -199,6 +205,7 @@ pub struct AmdGpuRenderer {
     pending_acquires: Vec<SyncObj>,
     dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
     shm_textures: BoundedLruCache<ShmTextureKey, CachedAmdShm>,
+    async_shm: AmdAsyncShmState,
     capabilities: RendererCapabilities,
     implicit_sync_supported: bool,
     device_lost: bool,
@@ -229,6 +236,7 @@ impl Drop for AmdGpuRenderer {
         }
         self.dmabuf_textures.clear();
         self.shm_textures.clear();
+        self.async_shm.cancel_all();
         self.ubo_pool.clear();
         self.ib_pool.clear();
         self.blur_scratch_pool.clear();
@@ -302,6 +310,7 @@ impl AmdGpuRenderer {
             pending_acquires: Vec::new(),
             dmabuf_textures: BoundedLruCache::new(MAX_DMABUF_CACHE_ENTRIES),
             shm_textures: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            async_shm: AmdAsyncShmState::new(MAX_SHM_CACHE_ENTRIES),
             capabilities,
             implicit_sync_supported: true,
             device_lost: false,
@@ -324,6 +333,7 @@ impl AmdGpuRenderer {
         self.pending_acquires.clear();
         self.dmabuf_textures.clear();
         self.shm_textures.clear();
+        self.async_shm.on_device_lost();
         self.ubo_pool.clear();
         self.ib_pool.clear();
         self.blur_scratch_pool.clear();
@@ -331,6 +341,32 @@ impl AmdGpuRenderer {
         for frame in self.pending_frames.drain(..) {
             frame.abandon();
         }
+    }
+
+    fn finish_frame_blocking(
+        &mut self,
+        pending: PendingFrame,
+        sampled_shm_syncs: &[Rc<std::cell::RefCell<Option<Rc<OwnedFd>>>>],
+        context: &str,
+    ) -> Result<RenderCompletion, RendererError> {
+        if let Err(err) = pending.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
+            return match err {
+                SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
+                    pending.abandon();
+                    self.mark_device_lost(&msg);
+                    Err(RendererError::DeviceLost)
+                }
+                SyncWaitError::Other(msg) => {
+                    log::warn!("{context}: {msg}");
+                    Err(RendererError::RenderFailed)
+                }
+            };
+        }
+        for cell in sampled_shm_syncs {
+            *cell.borrow_mut() = None;
+        }
+        self.recycle_completed_frame(pending);
+        Ok(RenderCompletion::blocking_fallback())
     }
 
     fn ensure_not_lost(&self) -> Result<(), RendererError> {
@@ -551,6 +587,7 @@ impl Renderer for AmdGpuRenderer {
                             && Rc::strong_count(&entry.texture.bo) == 1
                             && Rc::weak_count(&entry.texture.bo) == 0
                         {
+                            self.async_shm.surfaces.remove(&key);
                             let tex_mut = Rc::get_mut(&mut entry.texture)
                                 .expect("unique AmdGpuTexture checked above");
                             update_shm_texture_subrects(tex_mut, image, rects)?;
@@ -563,6 +600,7 @@ impl Renderer for AmdGpuRenderer {
             }
         }
 
+        self.async_shm.surfaces.remove(&key);
         let width = image.width;
         let height = image.height;
         let fourcc = image.fourcc;
@@ -576,6 +614,7 @@ impl Renderer for AmdGpuRenderer {
 
     fn invalidate_shm(&mut self, key: ShmTextureKey) {
         self.shm_textures.remove(&key);
+        self.async_shm.surfaces.remove(&key);
     }
 
     fn invalidate_dmabuf(&mut self, id: DmaBufId) {
@@ -874,60 +913,65 @@ impl Renderer for AmdGpuRenderer {
         )?;
 
         match sync_mode {
-            RenderSyncMode::BlockingFinishFallback => {
-                if let Err(err) = pending.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
-                    return match err {
-                        SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
-                            pending.abandon();
-                            self.mark_device_lost(&msg);
-                            Err(RendererError::DeviceLost)
-                        }
-                        SyncWaitError::Other(msg) => {
-                            log::warn!("amdgpu blocking finish wait failed: {msg}");
-                            Err(RendererError::RenderFailed)
-                        }
-                    };
-                }
-                self.recycle_completed_frame(pending);
-                Ok(RenderCompletion::blocking_fallback())
-            }
+            RenderSyncMode::BlockingFinishFallback => self.finish_frame_blocking(
+                pending,
+                &resources.sampled_shm_syncs,
+                "amdgpu blocking finish wait failed",
+            ),
             RenderSyncMode::ExplicitInFence => match pending.export_sync_file() {
                 Ok(sync_fd) => {
-                    attach_implicit_fence(
-                        &sampled_fd_refs,
-                        DMA_BUF_SYNC_READ,
-                        &sync_fd,
-                        &mut self.implicit_sync_supported,
-                    );
-                    if let Some(ref target_fds) = target_dmabuf_fds {
-                        let target_fd_refs: Vec<&OwnedFd> = target_fds.iter().collect();
-                        attach_implicit_fence(
-                            &target_fd_refs,
-                            DMA_BUF_SYNC_WRITE,
-                            &sync_fd,
-                            &mut self.implicit_sync_supported,
-                        );
+                    let shm_sync_dup = if resources.sampled_shm_syncs.is_empty() {
+                        Ok(None)
+                    } else {
+                        sync_fd.as_fd().try_clone_to_owned().map(Some)
+                    };
+                    match shm_sync_dup {
+                        Ok(maybe_dup) => {
+                            if let Some(dup) = maybe_dup {
+                                let shared = Rc::new(dup);
+                                for cell in &resources.sampled_shm_syncs {
+                                    *cell.borrow_mut() = Some(Rc::clone(&shared));
+                                }
+                            }
+                            attach_implicit_fence(
+                                &sampled_fd_refs,
+                                DMA_BUF_SYNC_READ,
+                                &sync_fd,
+                                &mut self.implicit_sync_supported,
+                            );
+                            if let Some(ref target_fds) = target_dmabuf_fds {
+                                let target_fd_refs: Vec<&OwnedFd> = target_fds.iter().collect();
+                                attach_implicit_fence(
+                                    &target_fd_refs,
+                                    DMA_BUF_SYNC_WRITE,
+                                    &sync_fd,
+                                    &mut self.implicit_sync_supported,
+                                );
+                            }
+                            self.pending_frames.push(pending);
+                            Ok(RenderCompletion::explicit(sync_fd))
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "amdgpu sync-file dup for SHM last_gfx_use failed ({err}); falling back to blocking wait"
+                            );
+                            self.finish_frame_blocking(
+                                pending,
+                                &resources.sampled_shm_syncs,
+                                "amdgpu explicit fallback wait failed",
+                            )
+                        }
                     }
-                    self.pending_frames.push(pending);
-                    Ok(RenderCompletion::explicit(sync_fd))
                 }
                 Err(err) => {
-                    log::warn!("amdgpu explicit sync-file export failed ({err}); falling back to blocking wait");
-                    if let Err(wait_err) = pending.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
-                        return match wait_err {
-                            SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
-                                pending.abandon();
-                                self.mark_device_lost(&msg);
-                                Err(RendererError::DeviceLost)
-                            }
-                            SyncWaitError::Other(msg) => {
-                                log::warn!("amdgpu explicit fallback wait failed: {msg}");
-                                Err(RendererError::RenderFailed)
-                            }
-                        };
-                    }
-                    self.recycle_completed_frame(pending);
-                    Ok(RenderCompletion::blocking_fallback())
+                    log::warn!(
+                        "amdgpu explicit sync-file export failed ({err}); falling back to blocking wait"
+                    );
+                    self.finish_frame_blocking(
+                        pending,
+                        &resources.sampled_shm_syncs,
+                        "amdgpu explicit fallback wait failed",
+                    )
                 }
             },
         }
@@ -1211,6 +1255,61 @@ impl Renderer for AmdGpuRenderer {
             log::warn!("amdgpu fence wait failed: {error}");
             RendererError::FenceWaitFailed
         })
+    }
+
+    fn supports_async_shm(&self) -> bool {
+        true
+    }
+
+    fn begin_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        request: AsyncShmUploadRequest,
+    ) -> AsyncShmStep {
+        self.reap();
+        if self.device_lost {
+            return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+        }
+        let device = &self.ctx.device;
+        self.async_shm
+            .begin_upload(transfer_id, request, |w, h, f| alloc_linear_shm_texture(device, w, h, f))
+    }
+
+    fn advance_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        event: AsyncShmEvent,
+    ) -> AsyncShmStep {
+        self.reap();
+        self.async_shm
+            .advance_upload(transfer_id, event, self.device_lost)
+    }
+
+    fn cancel_async_shm_upload(&mut self, transfer_id: AsyncShmTransferId) {
+        self.async_shm.cancel_upload(transfer_id);
+    }
+
+    fn commit_async_shm_front(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        applied_damage: &[RectI],
+        full_damage: bool,
+    ) {
+        if self.device_lost {
+            return;
+        }
+        if let Some((texture, width, height, fourcc)) =
+            self.async_shm
+                .commit_front(key, revision, applied_damage, full_damage)
+        {
+            self.shm_textures
+                .insert(key, CachedAmdShm { texture, revision, width, height, fourcc });
+        }
+    }
+
+    fn cancel_all_async_shm(&mut self) {
+        self.async_shm.cancel_all();
     }
 }
 

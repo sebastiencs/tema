@@ -1,13 +1,15 @@
 //! AMDGPU double-buffered SHM slot tracking and async upload state.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::os::fd::OwnedFd;
+use std::{collections::BTreeMap, os::fd::OwnedFd, rc::Rc};
 
 use crate::{
+    cpu_worker::{CpuJobOutcome, RawDstSlice, ShmCopyError, ShmCopyJob},
     kms::DrmFourcc,
     region::{DamageRegion, RectI, MAX_DAMAGE_RECTS},
-    render::AsyncShmDamage,
+    render::{
+        AsyncShmDamage, AsyncShmError, AsyncShmEvent, AsyncShmPending, AsyncShmStep,
+        AsyncShmTransferId, AsyncShmUploadRequest, BoundedLruCache, RendererError, ShmTextureKey,
+    },
 };
 
 use super::resources::AmdGpuTexture;
@@ -56,6 +58,7 @@ impl<T> Default for DoubleBufferedSlot<T> {
 #[derive(Debug)]
 pub(super) struct DoubleBufferedShm<T> {
     pub front: DoubleBufferedSlot<T>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub front_revision: u64,
     pub back: DoubleBufferedSlot<T>,
 }
@@ -154,6 +157,277 @@ impl<T> DoubleBufferedShm<T> {
                 self.back.damage.add_rect_capped(*rect, MAX_DAMAGE_RECTS);
             }
         }
+    }
+}
+
+pub(super) enum AmdTransferStage {
+    /// Waiting on `back` BO's `last_gfx_use` `sync_file` before writing into its mapped memory.
+    WaitingGfxIdle { pending_job: ShmCopyJob },
+    /// `CpuWorker` is actively copying/preading into `back`'s mapped BO.
+    CopyingCpu,
+    /// Transfer was cancelled while `CpuWorker` was active; `back_texture` is retained until
+    /// `CpuJobDone` arrives so `GpuBo` is never unmapped mid-copy.
+    CancelledInFlight,
+}
+
+pub(super) struct AmdAsyncTransfer<T> {
+    pub key: ShmTextureKey,
+    pub back_texture: Rc<T>,
+    pub stage: AmdTransferStage,
+}
+
+pub(super) struct AmdAsyncShmState<T = AmdGpuTexture> {
+    pub surfaces: BoundedLruCache<ShmTextureKey, DoubleBufferedShm<Rc<T>>>,
+    pub transfers: BTreeMap<AsyncShmTransferId, AmdAsyncTransfer<T>>,
+}
+
+impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            surfaces: BoundedLruCache::new(capacity),
+            transfers: BTreeMap::new(),
+        }
+    }
+
+    fn detach_back_if_matching(&mut self, key: &ShmTextureKey, back_texture: &Rc<T>) {
+        if let Some(entry) = self.surfaces.get_mut(key) {
+            if entry
+                .back
+                .texture
+                .as_ref()
+                .is_some_and(|tex| Rc::ptr_eq(tex, back_texture))
+            {
+                entry.back.texture = None;
+                entry.back.full_damage = true;
+                entry.back.damage.clear();
+            }
+        }
+    }
+
+    pub(super) fn begin_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        request: AsyncShmUploadRequest,
+        alloc: impl FnOnce(i32, i32, DrmFourcc) -> Result<T, RendererError>,
+    ) -> AsyncShmStep {
+        let Ok(width) = i32::try_from(request.desc.width) else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        let Ok(height) = i32::try_from(request.desc.height) else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+        if width <= 0 || height <= 0 {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        }
+
+        if self.surfaces.peek(&request.key).is_none() {
+            self.surfaces.insert(request.key, DoubleBufferedShm::new());
+        }
+        let Some(entry) = self.surfaces.get_mut(&request.key) else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+
+        let (needs_alloc, upload_rects) =
+            entry.prepare_back_upload(width, height, request.fourcc, &request.damage);
+        if upload_rects.is_empty() && !needs_alloc {
+            return AsyncShmStep::Ready;
+        }
+
+        let back_tex = if needs_alloc {
+            let tex = match alloc(width, height, request.fourcc) {
+                Ok(tex) => Rc::new(tex),
+                Err(RendererError::DeviceLost) => {
+                    return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+                }
+                Err(_) => {
+                    return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                }
+            };
+            entry.back.texture = Some(Rc::clone(&tex));
+            entry.back.width = width;
+            entry.back.height = height;
+            entry.back.fourcc = Some(request.fourcc);
+            tex
+        } else {
+            let Some(existing) = entry.back.texture.as_ref() else {
+                return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+            };
+            Rc::clone(existing)
+        };
+
+        let Some((dst_ptr, dst_len, dst_stride)) = back_tex.mapped_write_target() else {
+            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+        };
+
+        // Safety: `back_tex` owns the `GpuBo` keeping `dst_ptr..dst_ptr + dst_len` mapped and
+        // writable, and `self.transfers` retains `back_tex` until `CpuJobDone` or `cancel_all`
+        // (after `CpuWorker::drain_tag`).
+        let job = ShmCopyJob {
+            tag: request.tag,
+            backing: request.desc.backing,
+            width: request.desc.width,
+            height: request.desc.height,
+            src_stride: request.desc.stride,
+            bpp: request.desc.bpp,
+            dst: unsafe { RawDstSlice::new(dst_ptr, dst_len, dst_stride) },
+            rects: upload_rects,
+        };
+
+        match back_tex.unsignaled_gfx_use_fd() {
+            Err(_) => AsyncShmStep::Failed(AsyncShmError::UploadFailed),
+            Ok(Some(sync_fd)) => {
+                self.transfers.insert(
+                    transfer_id,
+                    AmdAsyncTransfer {
+                        key: request.key,
+                        back_texture: back_tex,
+                        stage: AmdTransferStage::WaitingGfxIdle { pending_job: job },
+                    },
+                );
+                AsyncShmStep::Pending(AsyncShmPending { sync_file: Some(sync_fd), cpu_job: None })
+            }
+            Ok(None) => {
+                self.transfers.insert(
+                    transfer_id,
+                    AmdAsyncTransfer {
+                        key: request.key,
+                        back_texture: back_tex,
+                        stage: AmdTransferStage::CopyingCpu,
+                    },
+                );
+                AsyncShmStep::Pending(AsyncShmPending { sync_file: None, cpu_job: Some(job) })
+            }
+        }
+    }
+
+    pub(super) fn advance_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        event: AsyncShmEvent,
+        device_lost: bool,
+    ) -> AsyncShmStep {
+        let Some(transfer) = self.transfers.remove(&transfer_id) else {
+            return if device_lost {
+                AsyncShmStep::Failed(AsyncShmError::DeviceLost)
+            } else {
+                AsyncShmStep::Ready
+            };
+        };
+
+        let AmdAsyncTransfer { key, back_texture, stage } = transfer;
+        match (stage, event) {
+            (AmdTransferStage::CancelledInFlight, AsyncShmEvent::CpuJobDone(_)) => {
+                drop(back_texture);
+                AsyncShmStep::Ready
+            }
+            (
+                AmdTransferStage::WaitingGfxIdle { pending_job },
+                AsyncShmEvent::SyncFileReady { ok },
+            ) => {
+                if device_lost {
+                    drop(back_texture);
+                    return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+                }
+                if !ok {
+                    return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
+                }
+                self.transfers.insert(
+                    transfer_id,
+                    AmdAsyncTransfer { key, back_texture, stage: AmdTransferStage::CopyingCpu },
+                );
+                AsyncShmStep::Pending(AsyncShmPending {
+                    sync_file: None,
+                    cpu_job: Some(pending_job),
+                })
+            }
+            (AmdTransferStage::CopyingCpu, AsyncShmEvent::CpuJobDone(outcome)) => {
+                if device_lost {
+                    drop(back_texture);
+                    return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
+                }
+                match outcome {
+                    CpuJobOutcome::Completed => {
+                        if let Some(entry) = self.surfaces.get_mut(&key) {
+                            if entry
+                                .back
+                                .texture
+                                .as_ref()
+                                .is_some_and(|tex| Rc::ptr_eq(tex, &back_texture))
+                            {
+                                entry.back.damage.clear();
+                                entry.back.full_damage = false;
+                            }
+                        }
+                        AsyncShmStep::Ready
+                    }
+                    CpuJobOutcome::Cancelled => {
+                        self.detach_back_if_matching(&key, &back_texture);
+                        AsyncShmStep::Failed(AsyncShmError::UploadFailed)
+                    }
+                    CpuJobOutcome::Failed(ShmCopyError::Truncated) => {
+                        self.detach_back_if_matching(&key, &back_texture);
+                        AsyncShmStep::Failed(AsyncShmError::Truncated)
+                    }
+                    CpuJobOutcome::Failed(_) => {
+                        self.detach_back_if_matching(&key, &back_texture);
+                        AsyncShmStep::Failed(AsyncShmError::UploadFailed)
+                    }
+                }
+            }
+            _ => AsyncShmStep::Failed(AsyncShmError::UploadFailed),
+        }
+    }
+
+    pub(super) fn cancel_upload(&mut self, transfer_id: AsyncShmTransferId) {
+        let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        match transfer.stage {
+            AmdTransferStage::CopyingCpu => {
+                let key = transfer.key;
+                let back_texture = Rc::clone(&transfer.back_texture);
+                transfer.stage = AmdTransferStage::CancelledInFlight;
+                self.detach_back_if_matching(&key, &back_texture);
+            }
+            AmdTransferStage::CancelledInFlight => {}
+            AmdTransferStage::WaitingGfxIdle { .. } => {
+                self.transfers.remove(&transfer_id);
+            }
+        }
+    }
+
+    pub(super) fn on_device_lost(&mut self) {
+        self.surfaces.clear();
+        self.transfers.retain(|_, transfer| match transfer.stage {
+            AmdTransferStage::WaitingGfxIdle { .. } => false,
+            AmdTransferStage::CopyingCpu => {
+                transfer.stage = AmdTransferStage::CancelledInFlight;
+                true
+            }
+            AmdTransferStage::CancelledInFlight => true,
+        });
+    }
+
+    pub(super) fn commit_front(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        applied_damage: &[RectI],
+        full_damage: bool,
+    ) -> Option<(Rc<T>, i32, i32, DrmFourcc)> {
+        let entry = self.surfaces.get_mut(&key)?;
+        if entry.back.texture.is_none() {
+            return None;
+        }
+        entry.commit_front(revision, applied_damage, full_damage);
+        let tex = entry.front.texture.as_ref()?;
+        let fourcc = entry.front.fourcc?;
+        Some((Rc::clone(tex), entry.front.width, entry.front.height, fourcc))
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        self.transfers.clear();
+        self.surfaces.clear();
     }
 }
 
