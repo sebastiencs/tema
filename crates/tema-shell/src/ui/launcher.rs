@@ -589,10 +589,36 @@ fn build_split_left_pane(
         ));
     }
 
-    UiNode {
+    let list_col = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    };
+
+    let mut pane_children = vec![list_col];
+    if let Some(scrollbar) =
+        build_scrollbar(theme, state.items.len(), max_rows, state.scroll_offset, s)
+    {
+        pane_children.push(scrollbar);
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
             box_sizing: BoxSizing::BorderBox,
             flex_shrink: 0.0,
             size: Size {
@@ -606,14 +632,14 @@ fn build_split_left_pane(
                 bottom: LengthPercentage::length(pad_y),
             },
             gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(3.0 * s),
+                width: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::ZERO,
             },
             ..Default::default()
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(children),
+        content: UiContent::Container(pane_children),
     }
 }
 
@@ -1404,18 +1430,13 @@ fn build_bento_grid(
         });
     }
 
-    UiNode {
+    let grid_col = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             box_sizing: BoxSizing::BorderBox,
             flex_grow: 1.0,
-            padding: taffy::Rect {
-                left: LengthPercentage::length(pad_x),
-                right: LengthPercentage::length(pad_x),
-                top: LengthPercentage::length(pad_y),
-                bottom: LengthPercentage::length(pad_y),
-            },
+            flex_shrink: 1.0,
             gap: Size {
                 width: LengthPercentage::ZERO,
                 height: LengthPercentage::length(gap),
@@ -1425,6 +1446,36 @@ fn build_bento_grid(
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(rows),
+    };
+
+    let mut body_children = vec![grid_col];
+    if let Some(scrollbar) =
+        build_scrollbar(theme, state.items.len(), max_tiles, state.scroll_offset, s)
+    {
+        body_children.push(scrollbar);
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(body_children),
     }
 }
 
@@ -1587,18 +1638,13 @@ fn build_minimal_root(
             ));
         }
 
-        UiNode {
+        let rows_col = UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 box_sizing: BoxSizing::BorderBox,
                 flex_grow: 1.0,
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(pad_x),
-                    right: LengthPercentage::length(pad_x),
-                    top: LengthPercentage::length(pad_y),
-                    bottom: LengthPercentage::length(pad_y),
-                },
+                flex_shrink: 1.0,
                 gap: Size {
                     width: LengthPercentage::ZERO,
                     height: LengthPercentage::length(2.0 * s),
@@ -1608,6 +1654,36 @@ fn build_minimal_root(
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(rows),
+        };
+
+        let mut body_children = vec![rows_col];
+        if let Some(scrollbar) =
+            build_scrollbar(theme, state.items.len(), max_rows, state.scroll_offset, s)
+        {
+            body_children.push(scrollbar);
+        }
+
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                box_sizing: BoxSizing::BorderBox,
+                flex_grow: 1.0,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(pad_x),
+                    right: LengthPercentage::length(pad_x),
+                    top: LengthPercentage::length(pad_y),
+                    bottom: LengthPercentage::length(pad_y),
+                },
+                gap: Size {
+                    width: LengthPercentage::length(4.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(body_children),
         }
     };
 
@@ -1673,7 +1749,22 @@ fn build_search_bar(
         0.0
     };
 
-    let avail_text_w = (inner_w - 2.0 * pad_x - icon_w - gap_x - pill_w).max(60.0 * s);
+    let counter_font_size = 11.0 * s;
+    let counter_text = if state.items.is_empty() {
+        None
+    } else {
+        Some(format!("{} / {}", state.selected + 1, state.items.len()))
+    };
+    let counter_w = counter_text
+        .as_deref()
+        .map(|label| {
+            text.shape_line(label, &theme.font, counter_font_size, false, None)
+                .width
+                + gap_x
+        })
+        .unwrap_or(0.0);
+
+    let avail_text_w = (inner_w - 2.0 * pad_x - icon_w - gap_x - pill_w - counter_w).max(60.0 * s);
     let input_font_size = if height_px <= 42.0 { 13.5 * s } else { 14.5 * s };
     let (display_text, display_color) = if state.input.is_empty() {
         (
@@ -1717,6 +1808,9 @@ fn build_search_bar(
             )]),
         },
     ];
+    if let Some(counter) = counter_text {
+        children.push(text_node(counter, theme, counter_font_size, false, theme.muted));
+    }
     if let Some(pill) = mode_pill {
         children.push(pill);
     }
@@ -1927,18 +2021,13 @@ fn build_results_list(
         ));
     }
 
-    UiNode {
+    let rows_col = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             box_sizing: BoxSizing::BorderBox,
             flex_grow: 1.0,
-            padding: taffy::Rect {
-                left: LengthPercentage::length(pad_x),
-                right: LengthPercentage::length(pad_x),
-                top: LengthPercentage::length(pad_y),
-                bottom: LengthPercentage::length(pad_y),
-            },
+            flex_shrink: 1.0,
             gap: Size {
                 width: LengthPercentage::ZERO,
                 height: LengthPercentage::length(2.0 * s),
@@ -1948,7 +2037,117 @@ fn build_results_list(
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(children),
+    };
+
+    let mut body_children = vec![rows_col];
+    if let Some(scrollbar) =
+        build_scrollbar(theme, state.items.len(), max_rows, state.scroll_offset, s)
+    {
+        body_children.push(scrollbar);
     }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(body_children),
+    }
+}
+
+fn build_scrollbar(
+    theme: &ThemeConfig,
+    total: usize,
+    visible: usize,
+    scroll_offset: usize,
+    s: f32,
+) -> Option<UiNode> {
+    if visible == 0 || total <= visible {
+        return None;
+    }
+
+    let thumb_frac = (visible as f32 / total as f32).clamp(0.10, 1.0);
+    let max_scroll = total.saturating_sub(visible).max(1) as f32;
+    let pos_frac = (scroll_offset as f32 / max_scroll).clamp(0.0, 1.0);
+    let free_frac = (1.0 - thumb_frac).max(0.0);
+    let top_grow = pos_frac * free_frac;
+    let bottom_grow = (1.0 - pos_frac) * free_frac;
+
+    let bar_w = (4.0 * s).max(2.0);
+    let radius = bar_w * 0.5;
+
+    let mut track_children = Vec::with_capacity(3);
+    if top_grow > 0.0001 {
+        track_children.push(UiNode {
+            style: Style { flex_grow: top_grow, ..Default::default() },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        });
+    }
+    track_children.push(UiNode {
+        style: Style {
+            flex_grow: thumb_frac,
+            min_size: Size {
+                width: LengthPercentageAuto::percent(1.0),
+                height: LengthPercentageAuto::length(20.0 * s),
+            },
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.highlight, 0.7),
+            radius,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    });
+    if bottom_grow > 0.0001 {
+        track_children.push(UiNode {
+            style: Style { flex_grow: bottom_grow, ..Default::default() },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        });
+    }
+
+    Some(UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(bar_w),
+                height: Dimension::percent(1.0),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.accent, 0.3),
+            radius,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(track_children),
+    })
 }
 
 fn section_title(section: LauncherSection, empty_query: bool) -> &'static str {
@@ -2116,7 +2315,7 @@ fn build_result_row(
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
-            border: uniform_rect(row_border_w),
+            border: uniform_rect(border_w),
             gap: Size {
                 width: LengthPercentage::length(row_gap),
                 height: LengthPercentage::ZERO,
@@ -2259,7 +2458,7 @@ fn build_compact_row(
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
-            border: uniform_rect(row_border_w),
+            border: uniform_rect(border_w),
             gap: Size {
                 width: LengthPercentage::length(row_gap),
                 height: LengthPercentage::ZERO,
