@@ -1623,6 +1623,194 @@ pub mod ext_image_copy_capture_frame_v1 {
     }
 }
 
+pub mod xdg_wm_base {
+    use super::*;
+
+    pub const INTERFACE: &str = "xdg_wm_base";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const CREATE_POSITIONER: u16 = 1;
+        pub const GET_XDG_SURFACE: u16 = 2;
+        pub const PONG: u16 = 3;
+    }
+
+    pub mod evt {
+        pub const PING: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Ping { serial: u32 },
+    }
+
+    pub fn destroy(wm_base_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(wm_base_id, req::DESTROY)
+    }
+
+    pub fn get_xdg_surface(
+        wm_base_id: u32,
+        xdg_surface_id: u32,
+        surface_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(xdg_surface_id).u32(surface_id);
+        b.finish(wm_base_id, req::GET_XDG_SURFACE)
+    }
+
+    pub fn pong(wm_base_id: u32, serial: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial);
+        b.finish(wm_base_id, req::PONG)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::PING => Ok(Some(Event::Ping { serial: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod xdg_surface {
+    use super::*;
+
+    pub const INTERFACE: &str = "xdg_surface";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_TOPLEVEL: u16 = 1;
+        pub const GET_POPUP: u16 = 2;
+        pub const SET_WINDOW_GEOMETRY: u16 = 3;
+        pub const ACK_CONFIGURE: u16 = 4;
+    }
+
+    pub mod evt {
+        pub const CONFIGURE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Configure { serial: u32 },
+    }
+
+    pub fn destroy(xdg_surface_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(xdg_surface_id, req::DESTROY)
+    }
+
+    pub fn get_toplevel(xdg_surface_id: u32, toplevel_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(toplevel_id);
+        b.finish(xdg_surface_id, req::GET_TOPLEVEL)
+    }
+
+    pub fn set_window_geometry(
+        xdg_surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(x).i32(y).i32(width).i32(height);
+        b.finish(xdg_surface_id, req::SET_WINDOW_GEOMETRY)
+    }
+
+    pub fn ack_configure(xdg_surface_id: u32, serial: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial);
+        b.finish(xdg_surface_id, req::ACK_CONFIGURE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CONFIGURE => Ok(Some(Event::Configure { serial: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod xdg_toplevel {
+    use super::*;
+
+    pub const INTERFACE: &str = "xdg_toplevel";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const SET_PARENT: u16 = 1;
+        pub const SET_TITLE: u16 = 2;
+        pub const SET_APP_ID: u16 = 3;
+        pub const SHOW_WINDOW_MENU: u16 = 4;
+        pub const MOVE: u16 = 5;
+        pub const RESIZE: u16 = 6;
+        pub const SET_MAX_SIZE: u16 = 7;
+        pub const SET_MIN_SIZE: u16 = 8;
+        pub const SET_MAXIMIZED: u16 = 9;
+        pub const UNSET_MAXIMIZED: u16 = 10;
+        pub const SET_FULLSCREEN: u16 = 11;
+        pub const UNSET_FULLSCREEN: u16 = 12;
+        pub const SET_MINIMIZED: u16 = 13;
+    }
+
+    pub mod evt {
+        pub const CONFIGURE: u16 = 0;
+        pub const CLOSE: u16 = 1;
+        pub const CONFIGURE_BOUNDS: u16 = 2;
+        pub const WM_CAPABILITIES: u16 = 3;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Configure { width: i32, height: i32 },
+        Close,
+    }
+
+    pub fn destroy(toplevel_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(toplevel_id, req::DESTROY)
+    }
+
+    pub fn set_title(toplevel_id: u32, title: &str) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.str(title);
+        b.finish(toplevel_id, req::SET_TITLE)
+    }
+
+    pub fn set_app_id(toplevel_id: u32, app_id: &str) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.str(app_id);
+        b.finish(toplevel_id, req::SET_APP_ID)
+    }
+
+    pub fn set_min_size(toplevel_id: u32, width: i32, height: i32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.i32(width).i32(height);
+        b.finish(toplevel_id, req::SET_MIN_SIZE)
+    }
+
+    pub fn move_surface(toplevel_id: u32, seat_id: u32, serial: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(seat_id).u32(serial);
+        b.finish(toplevel_id, req::MOVE)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::CONFIGURE => {
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let _ = r.array()?;
+                Ok(Some(Event::Configure { width, height }))
+            }
+            evt::CLOSE => Ok(Some(Event::Close)),
+            evt::CONFIGURE_BOUNDS | evt::WM_CAPABILITIES => Ok(None),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2249,5 +2437,118 @@ mod tests {
             ext_output_image_capture_source_manager_v1::req::DESTROY
         );
         assert_eq!(MsgReader::new(&destroy_msg.bytes[8..]).remaining(), 0);
+    }
+
+    #[test]
+    fn xdg_shell_roundtrip_wire_encoding() {
+        // xdg_wm_base::ping decode & xdg_wm_base::pong encode
+        let mut b = MsgBuilder::new();
+        b.u32(42);
+        let ping_msg = b.finish(10, xdg_wm_base::evt::PING);
+        assert_eq!(
+            xdg_wm_base::decode(xdg_wm_base::evt::PING, &ping_msg.bytes[8..]).unwrap(),
+            Some(xdg_wm_base::Event::Ping { serial: 42 })
+        );
+        assert_eq!(xdg_wm_base::decode(99, &[]).unwrap(), None);
+
+        let pong_msg = xdg_wm_base::pong(10, 42);
+        let word1 = u32::from_ne_bytes(pong_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_wm_base::req::PONG);
+        let mut r = MsgReader::new(&pong_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 42);
+        assert_eq!(r.remaining(), 0);
+
+        let get_surf_msg = xdg_wm_base::get_xdg_surface(10, 11, 12);
+        let word1 = u32::from_ne_bytes(get_surf_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_wm_base::req::GET_XDG_SURFACE);
+        let mut r = MsgReader::new(&get_surf_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 11);
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.remaining(), 0);
+
+        // xdg_surface::configure decode & ack_configure / get_toplevel / set_window_geometry / destroy encode
+        let mut b = MsgBuilder::new();
+        b.u32(77);
+        let surf_cfg = b.finish(11, xdg_surface::evt::CONFIGURE);
+        assert_eq!(
+            xdg_surface::decode(xdg_surface::evt::CONFIGURE, &surf_cfg.bytes[8..]).unwrap(),
+            Some(xdg_surface::Event::Configure { serial: 77 })
+        );
+        assert_eq!(xdg_surface::decode(99, &[]).unwrap(), None);
+
+        let ack_msg = xdg_surface::ack_configure(11, 77);
+        let word1 = u32::from_ne_bytes(ack_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_surface::req::ACK_CONFIGURE);
+        let mut r = MsgReader::new(&ack_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 77);
+        assert_eq!(r.remaining(), 0);
+
+        let get_tl_msg = xdg_surface::get_toplevel(11, 13);
+        let word1 = u32::from_ne_bytes(get_tl_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_surface::req::GET_TOPLEVEL);
+        let mut r = MsgReader::new(&get_tl_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 13);
+        assert_eq!(r.remaining(), 0);
+
+        let geom_msg = xdg_surface::set_window_geometry(11, 10, 20, 920, 640);
+        let word1 = u32::from_ne_bytes(geom_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_surface::req::SET_WINDOW_GEOMETRY);
+        let mut r = MsgReader::new(&geom_msg.bytes[8..]);
+        assert_eq!(r.i32().unwrap(), 10);
+        assert_eq!(r.i32().unwrap(), 20);
+        assert_eq!(r.i32().unwrap(), 920);
+        assert_eq!(r.i32().unwrap(), 640);
+        assert_eq!(r.remaining(), 0);
+
+        // xdg_toplevel::configure (with non-empty states array) & close
+        let mut states = Vec::new();
+        states.extend_from_slice(&4u32.to_ne_bytes()); // activated
+        states.extend_from_slice(&1u32.to_ne_bytes()); // maximized
+        let mut b = MsgBuilder::new();
+        b.i32(920).i32(640).array(&states);
+        let tl_cfg = b.finish(13, xdg_toplevel::evt::CONFIGURE);
+        assert_eq!(
+            xdg_toplevel::decode(xdg_toplevel::evt::CONFIGURE, &tl_cfg.bytes[8..]).unwrap(),
+            Some(xdg_toplevel::Event::Configure { width: 920, height: 640 })
+        );
+
+        let tl_close = MsgBuilder::new().finish(13, xdg_toplevel::evt::CLOSE);
+        assert_eq!(
+            xdg_toplevel::decode(xdg_toplevel::evt::CLOSE, &tl_close.bytes[8..]).unwrap(),
+            Some(xdg_toplevel::Event::Close)
+        );
+        assert_eq!(xdg_toplevel::decode(xdg_toplevel::evt::CONFIGURE_BOUNDS, &[]).unwrap(), None);
+        assert_eq!(xdg_toplevel::decode(xdg_toplevel::evt::WM_CAPABILITIES, &[]).unwrap(), None);
+        assert_eq!(xdg_toplevel::decode(99, &[]).unwrap(), None);
+
+        let title_msg = xdg_toplevel::set_title(13, "Tema Settings");
+        let word1 = u32::from_ne_bytes(title_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_toplevel::req::SET_TITLE);
+        let mut r = MsgReader::new(&title_msg.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "Tema Settings");
+        assert_eq!(r.remaining(), 0);
+
+        let app_msg = xdg_toplevel::set_app_id(13, "tema-settings");
+        let word1 = u32::from_ne_bytes(app_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_toplevel::req::SET_APP_ID);
+        let mut r = MsgReader::new(&app_msg.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "tema-settings");
+        assert_eq!(r.remaining(), 0);
+
+        let min_msg = xdg_toplevel::set_min_size(13, 720, 480);
+        let word1 = u32::from_ne_bytes(min_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_toplevel::req::SET_MIN_SIZE);
+        let mut r = MsgReader::new(&min_msg.bytes[8..]);
+        assert_eq!(r.i32().unwrap(), 720);
+        assert_eq!(r.i32().unwrap(), 480);
+        assert_eq!(r.remaining(), 0);
+
+        let move_msg = xdg_toplevel::move_surface(13, 5, 88);
+        let word1 = u32::from_ne_bytes(move_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_toplevel::req::MOVE);
+        let mut r = MsgReader::new(&move_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 5);
+        assert_eq!(r.u32().unwrap(), 88);
+        assert_eq!(r.remaining(), 0);
     }
 }

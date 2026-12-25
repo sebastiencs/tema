@@ -1368,7 +1368,9 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                 | ShellEvent::CaptureFrameFailed { .. }
                 | ShellEvent::CaptureSessionStopped { .. }
                 | ShellEvent::KeyboardLeave
-                | ShellEvent::KeyboardRepeatInfo { .. } => {}
+                | ShellEvent::KeyboardRepeatInfo { .. }
+                | ShellEvent::XdgToplevelConfigured { .. }
+                | ShellEvent::XdgToplevelClosed { .. } => {}
             }
         }
 
