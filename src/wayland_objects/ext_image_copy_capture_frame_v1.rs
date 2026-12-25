@@ -22,6 +22,7 @@ pub struct ExtImageCopyCaptureFrameV1 {
     buffer: Option<Resolved<WlBufferId>>,
     captured: bool,
     finished: bool,
+    has_buffer_damage: bool,
 }
 
 impl ExtImageCopyCaptureFrameV1 {
@@ -29,7 +30,18 @@ impl ExtImageCopyCaptureFrameV1 {
         id: ExtImageCopyCaptureFrameV1Id,
         session: Resolved<ExtImageCopyCaptureSessionV1Id>,
     ) -> Self {
-        Self { id, session, buffer: None, captured: false, finished: false }
+        Self {
+            id,
+            session,
+            buffer: None,
+            captured: false,
+            finished: false,
+            has_buffer_damage: false,
+        }
+    }
+
+    pub(crate) fn session(&self) -> Resolved<ExtImageCopyCaptureSessionV1Id> {
+        self.session
     }
 
     pub(crate) fn fail_stopped(&mut self, dispatcher: &mut ClientDispatcher) {
@@ -89,9 +101,9 @@ impl ExtImageCopyCaptureFrameV1 {
         dispatcher: &mut ClientDispatcher,
     ) {
         use crate::capture::CaptureTarget;
-        let (session_id, buffer) = {
+        let (session_id, buffer, has_buffer_damage) = {
             let frame = id.rref(state);
-            (frame.session, frame.buffer)
+            (frame.session, frame.buffer, frame.has_buffer_damage)
         };
         let Some(session) = session_id.try_ref(state) else {
             id.ref_mut(state).fail_stopped(dispatcher);
@@ -119,6 +131,9 @@ impl ExtImageCopyCaptureFrameV1 {
                 session.send_constraints(size, dmabuf.clone(), dispatcher);
             }
         }
+        let last_captured_generation = session_id
+            .try_ref(state)
+            .and_then(|s| s.last_captured_generation());
         let Some((width, height)) = size else {
             id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
@@ -186,7 +201,18 @@ impl ExtImageCopyCaptureFrameV1 {
                 state, dispatcher, output_id, buffer, cursor, None, true,
             ),
             CaptureTarget::Toplevel(key) => {
-                capture::submit_toplevel_capture(state, dispatcher, key, buffer, cursor, true)
+                let current_gen = capture::toplevel_generation(&state.capture, key);
+                let wait_for_damage =
+                    !paint && !has_buffer_damage && last_captured_generation == Some(current_gen);
+                capture::submit_toplevel_capture_gated(
+                    state,
+                    dispatcher,
+                    key,
+                    buffer,
+                    cursor,
+                    true,
+                    wait_for_damage,
+                )
             }
         };
         match queued {
@@ -368,6 +394,7 @@ impl WaylandObject for ExtImageCopyCaptureFrameV1 {
                     );
                     return Ok(());
                 }
+                this.ref_mut(state).has_buffer_damage = true;
             }
             Capture => {
                 if this.rref(state).reject_after_capture(client, dispatcher) {

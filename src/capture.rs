@@ -99,6 +99,8 @@ pub struct CaptureJobRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CaptureJobStatus {
+    /// Parked until the target toplevel commits new content.
+    WaitingForDamage,
     Queued,
     /// A dma-buf copy is on the GPU. `CaptureJob::fence` signals when it is done.
     Rendering,
@@ -134,6 +136,8 @@ struct CaptureJob {
     /// The dma-buf could not be used as a render target: ext-image-copy reports
     /// `buffer_constraints`.
     buffer_rejected: bool,
+    /// Toplevel commit generation snapshotted when this job entered `Queued`.
+    captured_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +315,8 @@ pub struct CaptureRegistry {
     damage: BTreeMap<(ClientId, OutputId, CaptureCursor), ConsumerDamage>,
     /// Same accumulator for a toplevel image. Hidden and painted consumers do not share it.
     toplevel_damage: BTreeMap<(ClientId, ToplevelKey, CaptureCursor), ConsumerDamage>,
+    /// Monotonic commit generation per live toplevel, bumped on `WlSurface::commit` when `changed`.
+    toplevel_generations: BTreeMap<ToplevelKey, u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -562,6 +568,11 @@ pub enum CaptureFinish {
     AlreadyFinished,
 }
 
+/// Current commit generation of a toplevel (0 before any tracked commit).
+pub(crate) fn toplevel_generation(capture: &CaptureRegistry, key: ToplevelKey) -> u64 {
+    capture.toplevel_generations.get(&key).copied().unwrap_or(0)
+}
+
 /// Queue one capture, check its destination, and ask the relevant output for a frame.
 ///
 /// Completion writes the supplied top-left pixels once. A missing source, a second completion, or
@@ -571,12 +582,25 @@ pub(crate) fn submit_capture(
     dispatcher: &mut Dispatcher,
     request: CaptureJobRequest,
 ) -> Result<CaptureJobId, CaptureQueueError> {
+    submit_capture_inner(state, dispatcher, request, false)
+}
+
+fn submit_capture_inner(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    request: CaptureJobRequest,
+    wait_for_damage: bool,
+) -> Result<CaptureJobId, CaptureQueueError> {
     if !target_is_live(state, request.target) {
         return Err(CaptureQueueError::SourceGone);
     }
     if state.capture.jobs.values().any(|job| {
-        matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
-            && job.buffer == request.buffer
+        matches!(
+            job.status,
+            CaptureJobStatus::Queued
+                | CaptureJobStatus::Rendering
+                | CaptureJobStatus::WaitingForDamage
+        ) && job.buffer == request.buffer
     }) {
         return Err(CaptureQueueError::BufferBusy);
     }
@@ -613,10 +637,23 @@ pub(crate) fn submit_capture(
                     crate::capture_dmabuf::CaptureDmabufError::NoDevice,
                 ));
             };
-            crate::drm::request_outputs(state, [output_id], dispatcher);
+            if !wait_for_damage {
+                crate::drm::request_outputs(state, [output_id], dispatcher);
+            }
             vec![output_id]
         }
+        (CaptureBufferKind::Shm, CaptureTarget::Toplevel(key)) if wait_for_damage => {
+            outputs_for_toplevel(state, key)
+        }
         _ => schedule_capture(state, dispatcher, request.target),
+    };
+    let status =
+        if wait_for_damage { CaptureJobStatus::WaitingForDamage } else { CaptureJobStatus::Queued };
+    let captured_generation = match request.target {
+        CaptureTarget::Toplevel(key) if !wait_for_damage => {
+            Some(toplevel_generation(&state.capture, key))
+        }
+        _ => None,
     };
     state.capture.next_job = state.capture.next_job.saturating_add(1);
     let id = CaptureJobId(state.capture.next_job);
@@ -629,13 +666,14 @@ pub(crate) fn submit_capture(
             height: request.height,
             cursor: request.cursor,
             outputs,
-            status: CaptureJobStatus::Queued,
+            status,
             pixel_rect: None,
             logical_region: None,
             with_damage: false,
             kind,
             fence: None,
             buffer_rejected: false,
+            captured_generation,
         },
     );
     Ok(id)
@@ -760,7 +798,9 @@ pub(crate) fn start_capture_fence_waiters(state: &mut State, dispatcher: &mut Di
 
 fn fail_queued_jobs(state: &mut State, target: CaptureTarget) {
     for job in state.capture.jobs.values_mut() {
-        if job.status == CaptureJobStatus::Queued && job.target == target {
+        if matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::WaitingForDamage)
+            && job.target == target
+        {
             job.status = CaptureJobStatus::Failed;
         }
     }
@@ -908,7 +948,12 @@ pub(crate) fn publish_screencopy(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
+            if matches!(
+                status,
+                CaptureJobStatus::Queued
+                    | CaptureJobStatus::Rendering
+                    | CaptureJobStatus::WaitingForDamage
+            ) {
                 return None;
             }
             Some((slot.frame, job))
@@ -945,7 +990,12 @@ pub(crate) fn publish_ext_frames(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
+            if matches!(
+                status,
+                CaptureJobStatus::Queued
+                    | CaptureJobStatus::Rendering
+                    | CaptureJobStatus::WaitingForDamage
+            ) {
                 return None;
             }
             Some((slot.frame, job))
@@ -2024,6 +2074,20 @@ pub(crate) fn submit_toplevel_capture(
     cursor: CaptureCursor,
     with_damage: bool,
 ) -> Result<CaptureJobId, CaptureQueueError> {
+    submit_toplevel_capture_gated(state, dispatcher, key, buffer, cursor, with_damage, false)
+}
+
+/// Queue a toplevel copy, optionally parking it in `WaitingForDamage` until the
+/// toplevel next commits (without requesting DRM output renders while parked).
+pub(crate) fn submit_toplevel_capture_gated(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    key: ToplevelKey,
+    buffer: Resolved<WlBufferId>,
+    cursor: CaptureCursor,
+    with_damage: bool,
+    wait_for_damage: bool,
+) -> Result<CaptureJobId, CaptureQueueError> {
     if state.session_lock.input_gated() {
         return Err(CaptureQueueError::Protected);
     }
@@ -2034,7 +2098,7 @@ pub(crate) fn submit_toplevel_capture(
     else {
         return Err(CaptureQueueError::SourceGone);
     };
-    let id = submit_capture(
+    let id = submit_capture_inner(
         state,
         dispatcher,
         CaptureJobRequest {
@@ -2044,12 +2108,90 @@ pub(crate) fn submit_toplevel_capture(
             height,
             cursor,
         },
+        wait_for_damage,
     )?;
     if let Some(job) = state.capture.jobs.get_mut(&id) {
         job.pixel_rect = Some(CapturePixelRect { x: 0, y: 0, width, height });
         job.with_damage = with_damage;
     }
     Ok(id)
+}
+
+/// Bump a toplevel's commit generation and wake any `WaitingForDamage` capture jobs
+/// targeting it (requesting their render outputs).
+pub(crate) fn note_surface_commit(
+    state: &mut State,
+    surface: Resolved<WlSurfaceId>,
+    dispatcher: &mut Dispatcher,
+) {
+    let Some(root) = state.root_surface_for_surface(surface) else {
+        return;
+    };
+    let Some(window) = state.window_for_root(root) else {
+        return;
+    };
+    let Some(key) = state.capture.by_window.get(&window).copied() else {
+        return;
+    };
+    let new_gen = {
+        let entry = state.capture.toplevel_generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    };
+    let waiting: Vec<(CaptureJobId, CaptureBufferKind)> = state
+        .capture
+        .jobs
+        .iter()
+        .filter(|(_, job)| {
+            job.status == CaptureJobStatus::WaitingForDamage
+                && job.target == CaptureTarget::Toplevel(key)
+        })
+        .map(|(id, job)| (*id, job.kind))
+        .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    let mut wake_outputs = BTreeSet::new();
+    let mut needs_active_output = false;
+    let mut any_failed = false;
+    for (job_id, kind) in waiting {
+        match kind {
+            CaptureBufferKind::Dmabuf { device } => {
+                if let Some(out) = toplevel_dmabuf_render_output(state, key, device) {
+                    if let Some(job) = state.capture.jobs.get_mut(&job_id) {
+                        job.outputs = vec![out];
+                        job.status = CaptureJobStatus::Queued;
+                        job.captured_generation = Some(new_gen);
+                    }
+                    wake_outputs.insert(out);
+                } else {
+                    if let Some(job) = state.capture.jobs.get_mut(&job_id) {
+                        job.status = CaptureJobStatus::Failed;
+                    }
+                    any_failed = true;
+                }
+            }
+            CaptureBufferKind::Shm => {
+                let outputs = outputs_for_toplevel(state, key);
+                needs_active_output |= outputs.is_empty();
+                wake_outputs.extend(outputs.iter().copied());
+                if let Some(job) = state.capture.jobs.get_mut(&job_id) {
+                    job.outputs = outputs;
+                    job.status = CaptureJobStatus::Queued;
+                    job.captured_generation = Some(new_gen);
+                }
+            }
+        }
+    }
+    if !wake_outputs.is_empty() {
+        crate::drm::request_outputs(state, wake_outputs, dispatcher);
+    }
+    if needs_active_output {
+        crate::drm::request_active_output(state, dispatcher);
+    }
+    if any_failed {
+        publish_ext_frames(state, dispatcher);
+    }
 }
 
 /// Stop toplevel sessions and fail their frames while the desktop is hidden.
@@ -2060,7 +2202,7 @@ pub(crate) fn stop_protected_toplevel_captures(state: &mut State, dispatcher: &m
         return;
     }
     for job in state.capture.jobs.values_mut() {
-        if job.status == CaptureJobStatus::Queued
+        if matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::WaitingForDamage)
             && matches!(job.target, CaptureTarget::Toplevel(_))
         {
             job.status = CaptureJobStatus::Failed;
@@ -2644,6 +2786,7 @@ pub(crate) fn close_toplevel(state: &mut State, dispatcher: &mut Dispatcher, key
         .capture
         .toplevel_damage
         .retain(|(_, damaged, _), _| *damaged != key);
+    state.capture.toplevel_generations.remove(&key);
 
     let mut clients = BTreeSet::new();
     let handles = state.capture.handles_for(key);
@@ -3029,13 +3172,60 @@ pub fn deliver(client: &mut Client, state: &mut State, dispatcher: &mut ClientDi
             }
             Pending::FinishExtFrame { frame, job } => {
                 let status = state.capture.jobs.get(&job).map(|job| job.status);
+                let captured_gen = state
+                    .capture
+                    .jobs
+                    .get(&job)
+                    .and_then(|job| job.captured_generation);
                 let sample = state.capture.samples.get(&job).cloned();
                 let reason = ext_failure_reason(state, job);
+                let session_id = frame.try_ref(state).map(|f| f.session());
+                if status != Some(CaptureJobStatus::Written)
+                    && reason
+                        == crate::protocol_generated::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints
+                            as u32
+                {
+                    if let Some((target, pointer, advertised, advertised_dmabuf)) =
+                        session_id.and_then(|s| s.try_ref(state)).map(|s| {
+                            (
+                                s.target(),
+                                s.pointer(),
+                                s.advertised_size(),
+                                s.advertised_dmabuf(),
+                            )
+                        })
+                    {
+                        let cursor_seat = pointer.map(|pointer| {
+                            pointer
+                                .try_ref(state)
+                                .map(|pointer| pointer.seat())
+                                .unwrap_or(SeatId::TOMBSTONE)
+                        });
+                        let size = image_copy_buffer_size(state, target, cursor_seat);
+                        let dmabuf = crate::capture_dmabuf::session_dmabuf_constraints(
+                            state,
+                            target,
+                            cursor_seat.is_some(),
+                        );
+                        if advertised != size || advertised_dmabuf != dmabuf {
+                            if let Some(session) = session_id.and_then(|s| s.try_ref_mut(state)) {
+                                session.send_constraints(size, dmabuf, dispatcher);
+                            }
+                        }
+                    }
+                }
+                let mut succeeded = false;
                 if let Some(frame) = frame.try_ref_mut(state) {
                     if let (Some(CaptureJobStatus::Written), Some(sample)) = (status, sample) {
                         frame.ready(&sample, dispatcher);
+                        succeeded = true;
                     } else {
                         frame.fail_reason(reason, dispatcher);
+                    }
+                }
+                if succeeded && captured_gen.is_some() {
+                    if let Some(session) = session_id.and_then(|s| s.try_ref_mut(state)) {
+                        session.set_last_captured_generation(captured_gen);
                     }
                 }
                 state.capture.jobs.remove(&job);
@@ -8138,5 +8328,458 @@ mod tests {
                     if callbacks.len() == 1
             )
         }));
+    }
+
+    #[test]
+    fn gated_toplevel_capture_parks_without_damage_and_wakes_on_surface_commit() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let (surface, key) = mapped_window(&mut client, &mut state, &mut dispatcher);
+        surface
+            .ref_mut(&mut state)
+            .update_output_membership(vec![output_id]);
+        let buffer = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            89,
+            38,
+            40,
+            152,
+            vec![0; 6080],
+            crate::drm::ARGB8888,
+        );
+        let session = client
+            .insert_object(
+                &mut state,
+                ExtImageCopyCaptureSessionV1::new(
+                    ExtImageCopyCaptureSessionV1Id::from(90),
+                    CaptureTarget::Toplevel(key),
+                    false,
+                    None,
+                ),
+            )
+            .0;
+        let frame = client
+            .insert_object(
+                &mut state,
+                ExtImageCopyCaptureFrameV1::new(ExtImageCopyCaptureFrameV1Id::from(91), session),
+            )
+            .0;
+        state
+            .capture
+            .track_ext_frame(frame, CaptureTarget::Toplevel(key), None);
+
+        let gen_before = toplevel_generation(&state.capture, key);
+        let job = submit_toplevel_capture_gated(
+            &mut state,
+            &mut dispatcher,
+            key,
+            buffer,
+            CaptureCursor::Hidden,
+            true,
+            true,
+        )
+        .unwrap();
+        state.capture.bind_ext_frame_job(frame.wayland_id(), job);
+
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::WaitingForDamage);
+        assert!(!toplevel_sample_pending(&state.capture, output_id));
+        assert_eq!(state.capture.jobs[&job].captured_generation, None);
+
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(!test_sent(&dispatcher, 91, 3));
+        assert!(!test_sent(&dispatcher, 91, 4));
+        assert!(state.capture.jobs.contains_key(&job));
+
+        note_surface_commit(&mut state, surface, &mut dispatcher);
+        assert_eq!(toplevel_generation(&state.capture, key), gen_before + 1);
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Queued);
+        assert_eq!(state.capture.jobs[&job].captured_generation, Some(gen_before + 1));
+        assert!(toplevel_sample_pending(&state.capture, output_id));
+    }
+
+    #[test]
+    fn gated_toplevel_capture_fails_when_window_closes_or_session_locks() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let (_surface, key) = mapped_window(&mut client, &mut state, &mut dispatcher);
+        let buffer1 = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            89,
+            38,
+            40,
+            152,
+            vec![0; 6080],
+            crate::drm::ARGB8888,
+        );
+        let job1 = submit_toplevel_capture_gated(
+            &mut state,
+            &mut dispatcher,
+            key,
+            buffer1,
+            CaptureCursor::Hidden,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(state.capture.jobs[&job1].status, CaptureJobStatus::WaitingForDamage);
+        fail_queued_jobs(&mut state, CaptureTarget::Toplevel(key));
+        assert_eq!(state.capture.jobs[&job1].status, CaptureJobStatus::Failed);
+
+        let buffer2 = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            90,
+            38,
+            40,
+            152,
+            vec![0; 6080],
+            crate::drm::ARGB8888,
+        );
+        let job2 = submit_toplevel_capture_gated(
+            &mut state,
+            &mut dispatcher,
+            key,
+            buffer2,
+            CaptureCursor::Hidden,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(state.capture.jobs[&job2].status, CaptureJobStatus::WaitingForDamage);
+        let lock = client
+            .insert_object(
+                &mut state,
+                crate::wayland_objects::ext_session_lock_v1::ExtSessionLockV1::new(
+                    crate::protocol_generated::ExtSessionLockV1Id::from(91),
+                    client.client_id(),
+                ),
+            )
+            .0;
+        state.session_lock.install(
+            client.client_id(),
+            lock,
+            false,
+            crate::session_lock::PreLockFocus::default(),
+            [],
+        );
+        stop_protected_toplevel_captures(&mut state, &mut dispatcher);
+        assert_eq!(state.capture.jobs[&job2].status, CaptureJobStatus::Failed);
+    }
+
+    #[test]
+    fn forget_ext_frame_removes_waiting_for_damage_job() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let (_surface, key) = mapped_window(&mut client, &mut state, &mut dispatcher);
+        let buffer = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            89,
+            38,
+            40,
+            152,
+            vec![0; 6080],
+            crate::drm::ARGB8888,
+        );
+        let session = client
+            .insert_object(
+                &mut state,
+                ExtImageCopyCaptureSessionV1::new(
+                    ExtImageCopyCaptureSessionV1Id::from(90),
+                    CaptureTarget::Toplevel(key),
+                    false,
+                    None,
+                ),
+            )
+            .0;
+        let frame = client
+            .insert_object(
+                &mut state,
+                ExtImageCopyCaptureFrameV1::new(ExtImageCopyCaptureFrameV1Id::from(91), session),
+            )
+            .0;
+        state
+            .capture
+            .track_ext_frame(frame, CaptureTarget::Toplevel(key), None);
+        let job = submit_toplevel_capture_gated(
+            &mut state,
+            &mut dispatcher,
+            key,
+            buffer,
+            CaptureCursor::Hidden,
+            true,
+            true,
+        )
+        .unwrap();
+        state.capture.bind_ext_frame_job(frame.wayland_id(), job);
+        assert!(state.capture.jobs.contains_key(&job));
+
+        state.capture.forget_ext_frame(frame);
+        assert!(!state.capture.jobs.contains_key(&job));
+
+        // Buffer is no longer BufferBusy after forgetting the parked frame.
+        let job2 = submit_toplevel_capture_gated(
+            &mut state,
+            &mut dispatcher,
+            key,
+            buffer,
+            CaptureCursor::Hidden,
+            true,
+            false,
+        );
+        assert!(job2.is_ok());
+    }
+
+    #[test]
+    fn ext_frame_damage_gating_lifecycle_and_resize_resends_constraints() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let (surface, key) = mapped_window(&mut client, &mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        let handle = state.capture.handles_for(key)[0];
+        client.insert_object(
+            &mut state,
+            ExtForeignToplevelImageCaptureSourceManagerV1::new(
+                ExtForeignToplevelImageCaptureSourceManagerV1Id::from(51),
+            ),
+        );
+        let mut source_req = test_request(51, 0, 2);
+        source_req.id(ExtImageCaptureSourceV1Id::from(52));
+        source_req.id(handle.wayland_id());
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtForeignToplevelImageCaptureSourceManagerV1Id::from(51),
+            source_req,
+        );
+        client.insert_object(
+            &mut state,
+            ExtImageCopyCaptureManagerV1::new(ExtImageCopyCaptureManagerV1Id::from(53)),
+        );
+        let session_id = ExtImageCopyCaptureSessionV1Id::from(54);
+        let mut sess_req = test_request(53, 0, 3);
+        sess_req.id(session_id);
+        sess_req.id(ExtImageCaptureSourceV1Id::from(52));
+        sess_req.uint(0);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureManagerV1Id::from(53),
+            sess_req,
+        );
+        let session = client.resolve(session_id, &state).unwrap();
+        let buffer = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            89,
+            38,
+            40,
+            152,
+            vec![0; 6080],
+            crate::drm::ARGB8888,
+        );
+
+        // Frame 1 (no damage_buffer, but last_captured_generation is None -> immediate Queued).
+        let f1_id = ExtImageCopyCaptureFrameV1Id::from(55);
+        let mut f1_create = test_request(54, 0, 1);
+        f1_create.id(f1_id);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, session_id, f1_create);
+        let f1_attach = with_id(test_request(55, 1, 1), buffer.wayland_id());
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f1_id, f1_attach);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f1_id, test_request(55, 3, 0));
+
+        let job1 = state
+            .capture
+            .jobs
+            .iter()
+            .find(|(_, j)| j.status == CaptureJobStatus::Queued)
+            .map(|(id, _)| *id)
+            .expect("frame 1 queued");
+        let expected_gen1 = toplevel_generation(&state.capture, key);
+        assert_eq!(state.capture.jobs[&job1].captured_generation, Some(expected_gen1));
+
+        apply_rendered_toplevel(
+            &mut state.capture,
+            &state.objects,
+            key,
+            38,
+            40,
+            &[],
+            RenderedOutputCopy {
+                job_id: job1,
+                bytes: vec![0x11; 6080],
+                stride: 152,
+                read_ok: true,
+            },
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 55, 3));
+        assert_eq!(session.rref(&state).last_captured_generation(), Some(expected_gen1));
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f1_id, test_request(55, 0, 0));
+
+        // Frame 2 without damage_buffer -> parks in WaitingForDamage, then wakes on commit.
+        let f2_id = ExtImageCopyCaptureFrameV1Id::from(56);
+        let mut f2_create = test_request(54, 0, 1);
+        f2_create.id(f2_id);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, session_id, f2_create);
+        let f2_attach = with_id(test_request(56, 1, 1), buffer.wayland_id());
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f2_id, f2_attach);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f2_id, test_request(56, 3, 0));
+
+        let job2 = state
+            .capture
+            .jobs
+            .iter()
+            .find(|(_, j)| j.status == CaptureJobStatus::WaitingForDamage)
+            .map(|(id, _)| *id)
+            .expect("frame 2 parked in WaitingForDamage");
+
+        note_surface_commit(&mut state, surface, &mut dispatcher);
+        assert_eq!(state.capture.jobs[&job2].status, CaptureJobStatus::Queued);
+        let expected_gen2 = toplevel_generation(&state.capture, key);
+        assert_eq!(expected_gen2, expected_gen1 + 1);
+        assert_eq!(state.capture.jobs[&job2].captured_generation, Some(expected_gen2));
+
+        apply_rendered_toplevel(
+            &mut state.capture,
+            &state.objects,
+            key,
+            38,
+            40,
+            &[],
+            RenderedOutputCopy {
+                job_id: job2,
+                bytes: vec![0x22; 6080],
+                stride: 152,
+                read_ok: true,
+            },
+            CaptureTimestamp { sec: 2, nsec: 0 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 56, 3));
+        assert_eq!(session.rref(&state).last_captured_generation(), Some(expected_gen2));
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f2_id, test_request(56, 0, 0));
+
+        // Frame 3 *with* damage_buffer -> does not park even though generation has not changed.
+        let f3_id = ExtImageCopyCaptureFrameV1Id::from(57);
+        let mut f3_create = test_request(54, 0, 1);
+        f3_create.id(f3_id);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, session_id, f3_create);
+        let f3_attach = with_id(test_request(57, 1, 1), buffer.wayland_id());
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f3_id, f3_attach);
+        let mut f3_damage = test_request(57, 2, 4);
+        f3_damage.int(0);
+        f3_damage.int(0);
+        f3_damage.int(38);
+        f3_damage.int(40);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f3_id, f3_damage);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f3_id, test_request(57, 3, 0));
+
+        let job3 = state
+            .capture
+            .jobs
+            .iter()
+            .find(|(_, j)| j.status == CaptureJobStatus::Queued)
+            .map(|(id, _)| *id)
+            .expect("frame 3 queued immediately");
+
+        apply_rendered_toplevel(
+            &mut state.capture,
+            &state.objects,
+            key,
+            38,
+            40,
+            &[],
+            RenderedOutputCopy {
+                job_id: job3,
+                bytes: vec![0x33; 6080],
+                stride: 152,
+                read_ok: true,
+            },
+            CaptureTimestamp { sec: 3, nsec: 0 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 57, 3));
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f3_id, test_request(57, 0, 0));
+
+        // Frame 4 parks in WaitingForDamage, then the toplevel resizes before waking/rendering.
+        let f4_id = ExtImageCopyCaptureFrameV1Id::from(58);
+        let mut f4_create = test_request(54, 0, 1);
+        f4_create.id(f4_id);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, session_id, f4_create);
+        let f4_attach = with_id(test_request(58, 1, 1), buffer.wayland_id());
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f4_id, f4_attach);
+        test_dispatch(&mut client, &mut state, &mut dispatcher, f4_id, test_request(58, 3, 0));
+
+        let job4 = state
+            .capture
+            .jobs
+            .iter()
+            .find(|(_, j)| j.status == CaptureJobStatus::WaitingForDamage)
+            .map(|(id, _)| *id)
+            .expect("frame 4 parked");
+
+        // Resize the toplevel from 38x40 to 50x60 on commit and wake the parked job.
+        surface
+            .ref_mut(&mut state)
+            .test_map(crate::state::ObjectId::from(1usize), 10, 20, 50, 60);
+        note_surface_commit(&mut state, surface, &mut dispatcher);
+        assert_eq!(state.capture.jobs[&job4].status, CaptureJobStatus::Queued);
+
+        let mut events_before = 0usize;
+        dispatcher.test_for_each_sent_event(|_| events_before += 1);
+
+        // Renderer sees new bounds (50x60) mismatching job4's 38x40 buffer -> marks job Failed.
+        apply_rendered_toplevel(
+            &mut state.capture,
+            &state.objects,
+            key,
+            50,
+            60,
+            &[],
+            RenderedOutputCopy { job_id: job4, bytes: vec![], stride: 0, read_ok: false },
+            CaptureTimestamp { sec: 4, nsec: 0 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+
+        let mut new_events = Vec::new();
+        let mut idx = 0usize;
+        dispatcher.test_for_each_sent_event(|event| {
+            if idx >= events_before {
+                let buf = &event.buffer;
+                let obj = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
+                let opcode = u32::from_ne_bytes(buf[4..8].try_into().unwrap()) & 0xffff;
+                let arg0 =
+                    (buf.len() >= 12).then(|| u32::from_ne_bytes(buf[8..12].try_into().unwrap()));
+                let arg1 =
+                    (buf.len() >= 16).then(|| u32::from_ne_bytes(buf[12..16].try_into().unwrap()));
+                new_events.push((obj, opcode, arg0, arg1));
+            }
+            idx += 1;
+        });
+
+        let buffer_size_pos = new_events
+            .iter()
+            .position(|&(obj, op, w, h)| obj == 54 && op == 0 && w == Some(50) && h == Some(60))
+            .expect("BufferSize(50, 60) sent on session");
+        let done_pos = new_events
+            .iter()
+            .position(|&(obj, op, _, _)| obj == 54 && op == 4)
+            .expect("Done sent on session");
+        let failed_pos = new_events
+            .iter()
+            .position(|&(obj, op, reason, _)| obj == 58 && op == 4 && reason == Some(1))
+            .expect("Failed(BufferConstraints) sent on frame");
+        assert!(buffer_size_pos < done_pos);
+        assert!(done_pos < failed_pos);
+        assert_eq!(session.rref(&state).advertised_size(), Some((50, 60)));
+        assert_eq!(session.rref(&state).last_captured_generation(), None);
     }
 }
