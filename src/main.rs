@@ -168,6 +168,7 @@ use crate::{
 };
 
 mod animation_config;
+mod async_shm;
 mod buffer_content;
 mod capture;
 mod capture_dmabuf;

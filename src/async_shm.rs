@@ -1,0 +1,1148 @@
+use std::{
+    collections::BTreeMap,
+    os::fd::{AsRawFd, OwnedFd},
+};
+
+use crate::{
+    cpu_worker::{CpuJobCompletion, CpuJobHandle, CpuJobId, CpuWorker},
+    io_uring::{
+        model::IoUringAction,
+        ring::{PollCompleted, RingId},
+    },
+    render::{
+        AsyncShmError, AsyncShmEvent, AsyncShmStep, AsyncShmTransferId, AsyncShmUploadRequest,
+        Renderer, ShmTextureKey,
+    },
+    runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
+    state::{DrmId, State},
+};
+
+/// Stable 64-bit tag identifying a [`DrmId`] across index generations, used for
+/// [`CpuWorker::drain_tag`].
+pub(crate) fn drm_cpu_tag(drm_id: DrmId) -> u64 {
+    drm_id.as_u64()
+}
+
+/// Terminal outcome of one async SHM upload, consumed by M2b's commit queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AsyncShmOutcome {
+    Ready,
+    Cancelled,
+    Failed(AsyncShmError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AsyncShmFinished {
+    pub transfer_id: AsyncShmTransferId,
+    pub drm_id: DrmId,
+    pub key: ShmTextureKey,
+    pub outcome: AsyncShmOutcome,
+}
+
+#[derive(Debug)]
+pub(crate) enum AsyncShmAction {
+    SyncFileReady { transfer_id: AsyncShmTransferId, ring_id: RingId, ok: bool },
+    Stop,
+}
+
+impl ModelAction for AsyncShmAction {}
+
+pub(crate) struct AsyncShmModel {
+    stopped: bool,
+}
+
+impl AsyncShmModel {
+    pub(crate) fn new() -> Self {
+        Self { stopped: false }
+    }
+}
+
+impl Model for AsyncShmModel {
+    type Action = AsyncShmAction;
+    const STOP: Option<Self::Action> = Some(AsyncShmAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut State,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher,
+    ) -> Result<(), ModelFailure> {
+        let _ = (state, dispatcher);
+        match action {
+            AsyncShmAction::SyncFileReady { .. } => {}
+            AsyncShmAction::Stop => {
+                self.stopped = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ActiveTransfer {
+    drm_id: DrmId,
+    key: ShmTextureKey,
+    /// Holds the `sync_file` fd alive until the `IoUringAction::Poll` completes or is cancelled.
+    sync_poll: Option<(RingId, OwnedFd)>,
+    cpu_job: Option<CpuJobHandle>,
+    /// Tombstone flag: retained while `cpu_job` is still running so its completion still reaches
+    /// `renderer.advance_async_shm_upload` to release the destination BO safely.
+    cancelled: bool,
+}
+
+pub(crate) struct AsyncShmDriver {
+    transfers: BTreeMap<AsyncShmTransferId, ActiveTransfer>,
+    by_cpu_job: BTreeMap<CpuJobId, AsyncShmTransferId>,
+    next_id: u64,
+}
+
+impl Default for AsyncShmDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncShmDriver {
+    pub(crate) fn new() -> Self {
+        Self {
+            transfers: BTreeMap::new(),
+            by_cpu_job: BTreeMap::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Start an async SHM upload on `renderer`.
+    /// Returns `Ok(None)` when the upload completed synchronously (`AsyncShmStep::Ready`),
+    /// `Ok(Some(transfer_id))` when it is now in flight, or `Err(err)` on immediate failure.
+    pub(crate) fn begin_upload(
+        &mut self,
+        drm_id: DrmId,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+        request: AsyncShmUploadRequest,
+    ) -> Result<Option<AsyncShmTransferId>, AsyncShmError> {
+        self.next_id += 1;
+        let transfer_id = AsyncShmTransferId(self.next_id);
+        let key = request.key;
+        let step = renderer.begin_async_shm_upload(transfer_id, request);
+        self.transfers.insert(
+            transfer_id,
+            ActiveTransfer {
+                drm_id,
+                key,
+                sync_poll: None,
+                cpu_job: None,
+                cancelled: false,
+            },
+        );
+        match self.apply_step(transfer_id, step, renderer, worker, dispatcher) {
+            None => Ok(Some(transfer_id)),
+            Some(finished) => match finished.outcome {
+                AsyncShmOutcome::Ready => Ok(None),
+                AsyncShmOutcome::Failed(err) => Err(err),
+                AsyncShmOutcome::Cancelled => Err(AsyncShmError::UploadFailed),
+            },
+        }
+    }
+
+    /// Handle an `io_uring` `Poll` completion for `(transfer_id, ring_id)`.
+    /// Ignores stale multishot completions whose `ring_id` does not match the currently armed poll.
+    /// Returns `Some(AsyncShmFinished)` if the transfer reached a terminal state.
+    pub(crate) fn handle_sync_file_ready(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        ring_id: RingId,
+        ok: bool,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+    ) -> Option<AsyncShmFinished> {
+        let transfer = self.transfers.get_mut(&transfer_id)?;
+        if transfer.cancelled {
+            return None;
+        }
+        if transfer.sync_poll.as_ref().map(|(id, _)| *id) != Some(ring_id) {
+            return None;
+        }
+        let (ring_id, _fd) = transfer.sync_poll.take()?;
+        // `IoUringAction::Poll` is multishot (`IORING_POLL_ADD_MULTI`); remove it once it fires
+        // successfully. On error (`ok == false`), `IoUringState` already retired the operation.
+        if ok {
+            dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
+        }
+        let step =
+            renderer.advance_async_shm_upload(transfer_id, AsyncShmEvent::SyncFileReady { ok });
+        self.apply_step(transfer_id, step, renderer, worker, dispatcher)
+    }
+
+    /// Route one `CpuJobCompletion` to its owning transfer and advance `renderer`.
+    /// Returns `Some(AsyncShmFinished)` if the transfer reached a terminal state.
+    pub(crate) fn handle_cpu_completion(
+        &mut self,
+        completion: CpuJobCompletion,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+    ) -> Option<AsyncShmFinished> {
+        let transfer_id = self.by_cpu_job.remove(&completion.id)?;
+        let transfer = self.transfers.get_mut(&transfer_id)?;
+        transfer.cpu_job = None;
+        if transfer.cancelled {
+            let _ = renderer.advance_async_shm_upload(
+                transfer_id,
+                AsyncShmEvent::CpuJobDone(completion.outcome),
+            );
+            self.transfers.remove(&transfer_id);
+            return None;
+        }
+        let step = renderer
+            .advance_async_shm_upload(transfer_id, AsyncShmEvent::CpuJobDone(completion.outcome));
+        self.apply_step(transfer_id, step, renderer, worker, dispatcher)
+    }
+
+    /// Look up the owning `DrmId` of a pending transfer.
+    pub(crate) fn drm_id_for_transfer(&self, transfer_id: AsyncShmTransferId) -> Option<DrmId> {
+        self.transfers.get(&transfer_id).map(|t| t.drm_id)
+    }
+
+    /// Look up the owning `DrmId` of a pending `CpuJobId`.
+    pub(crate) fn drm_id_for_cpu_job(&self, job_id: CpuJobId) -> Option<DrmId> {
+        self.by_cpu_job
+            .get(&job_id)
+            .and_then(|id| self.transfers.get(id))
+            .map(|t| t.drm_id)
+    }
+
+    /// Cancel one in-flight transfer (surface destroyed / commit dropped).
+    /// Cancels any armed `io_uring` `Poll` and `CpuJobHandle`, notifies `renderer.cancel_async_shm_upload`,
+    /// and retains a tombstone while a `CpuJob` is still in flight so its late completion is still
+    /// delivered to `renderer.advance_async_shm_upload(id, CpuJobDone(...))` for safe BO cleanup.
+    pub(crate) fn cancel_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        renderer: &mut dyn Renderer,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        if transfer.cancelled {
+            return;
+        }
+        if let Some((ring_id, _fd)) = transfer.sync_poll.take() {
+            dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
+        }
+        renderer.cancel_async_shm_upload(transfer_id);
+        if let Some(handle) = &transfer.cpu_job {
+            handle.cancel();
+            transfer.cancelled = true;
+        } else {
+            self.transfers.remove(&transfer_id);
+        }
+    }
+
+    /// Cancel all in-flight transfers for `drm_id` on DRM hot-unplug:
+    /// 1. Cancels every armed `io_uring` `Poll` for `drm_id`.
+    /// 2. Cancels every active `CpuJobHandle` for `drm_id`.
+    /// 3. Synchronously calls `worker.drain_tag(drm_cpu_tag(drm_id))` so zero worker threads
+    ///    are touching `drm_id`'s BOs.
+    /// 4. Calls `renderer.cancel_all_async_shm()`.
+    /// 5. Removes all transfers/tombstones for `drm_id` and returns `AsyncShmFinished` (`Cancelled`)
+    ///    for every active (non-tombstone) transfer so waiting commit queues can wake.
+    pub(crate) fn cancel_drm_device(
+        &mut self,
+        drm_id: DrmId,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+    ) -> Vec<AsyncShmFinished> {
+        let ids: Vec<AsyncShmTransferId> = self
+            .transfers
+            .iter()
+            .filter(|(_, transfer)| transfer.drm_id == drm_id)
+            .map(|(&id, _)| id)
+            .collect();
+
+        let mut finished = Vec::new();
+        for &id in &ids {
+            let transfer = self.transfers.get_mut(&id).expect("collected transfer id");
+            if let Some((ring_id, _fd)) = transfer.sync_poll.take() {
+                dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
+            }
+            if let Some(handle) = &transfer.cpu_job {
+                handle.cancel();
+                self.by_cpu_job.remove(&handle.id());
+            }
+            if !transfer.cancelled {
+                finished.push(AsyncShmFinished {
+                    transfer_id: id,
+                    drm_id,
+                    key: transfer.key,
+                    outcome: AsyncShmOutcome::Cancelled,
+                });
+            }
+        }
+
+        if let Some(worker) = worker {
+            let _ = worker.drain_tag(drm_cpu_tag(drm_id));
+        }
+        renderer.cancel_all_async_shm();
+
+        for id in ids {
+            self.transfers.remove(&id);
+        }
+        finished
+    }
+
+    /// Cancel all armed `io_uring` `Poll` operations on compositor shutdown (`AsyncShmModel::Stop`).
+    pub(crate) fn cancel_all_polls(&mut self, dispatcher: &mut Dispatcher) {
+        for transfer in self.transfers.values_mut() {
+            if let Some((ring_id, _fd)) = transfer.sync_poll.take() {
+                dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
+            }
+        }
+    }
+
+    /// Number of active (non-tombstone) transfers currently tracked.
+    pub(crate) fn active_count(&self) -> usize {
+        self.transfers.values().filter(|t| !t.cancelled).count()
+    }
+
+    fn apply_step(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        step: AsyncShmStep,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+    ) -> Option<AsyncShmFinished> {
+        match step {
+            AsyncShmStep::Ready => {
+                Some(self.finish_transfer(transfer_id, AsyncShmOutcome::Ready, dispatcher))
+            }
+            AsyncShmStep::Failed(err) => {
+                Some(self.finish_transfer(transfer_id, AsyncShmOutcome::Failed(err), dispatcher))
+            }
+            AsyncShmStep::Waiting => {
+                let has_wait = {
+                    let transfer = self
+                        .transfers
+                        .get(&transfer_id)
+                        .expect("transfer must exist on Waiting");
+                    transfer.sync_poll.is_some() || transfer.cpu_job.is_some()
+                };
+                if !has_wait {
+                    renderer.cancel_async_shm_upload(transfer_id);
+                    return Some(self.finish_transfer(
+                        transfer_id,
+                        AsyncShmOutcome::Failed(AsyncShmError::UploadFailed),
+                        dispatcher,
+                    ));
+                }
+                None
+            }
+            AsyncShmStep::Pending(pending) => {
+                let invalid = {
+                    let transfer = self
+                        .transfers
+                        .get(&transfer_id)
+                        .expect("transfer must exist on Pending");
+                    (pending.sync_file.is_none() && pending.cpu_job.is_none())
+                        || (pending.cpu_job.is_some() && worker.is_none())
+                        || (pending.sync_file.is_some() && transfer.sync_poll.is_some())
+                        || (pending.cpu_job.is_some() && transfer.cpu_job.is_some())
+                };
+                if invalid {
+                    renderer.cancel_async_shm_upload(transfer_id);
+                    return Some(self.finish_transfer(
+                        transfer_id,
+                        AsyncShmOutcome::Failed(AsyncShmError::UploadFailed),
+                        dispatcher,
+                    ));
+                }
+
+                let transfer = self
+                    .transfers
+                    .get_mut(&transfer_id)
+                    .expect("transfer must exist when arming waits");
+                let drm_id = transfer.drm_id;
+
+                if let Some(fd) = pending.sync_file {
+                    let ring_id = RingId::fresh();
+                    let raw_fd = fd.as_raw_fd();
+                    dispatcher.dispatch(IoUringAction::Poll {
+                        id: Some(ring_id),
+                        fd: raw_fd,
+                        dispatch_to: Redispatcher::to::<AsyncShmModel>(
+                            move |res: std::io::Result<PollCompleted>| {
+                                AsyncShmAction::SyncFileReady {
+                                    transfer_id,
+                                    ring_id,
+                                    ok: res.is_ok(),
+                                }
+                            },
+                        ),
+                    });
+                    transfer.sync_poll = Some((ring_id, fd));
+                }
+
+                if let Some(mut job) = pending.cpu_job {
+                    job.tag = drm_cpu_tag(drm_id);
+                    let handle = worker.expect("validated worker.is_some()").submit(job);
+                    let job_id = handle.id();
+                    self.by_cpu_job.insert(job_id, transfer_id);
+                    transfer.cpu_job = Some(handle);
+                }
+
+                None
+            }
+        }
+    }
+
+    fn finish_transfer(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        outcome: AsyncShmOutcome,
+        dispatcher: &mut Dispatcher,
+    ) -> AsyncShmFinished {
+        let transfer = self
+            .transfers
+            .get_mut(&transfer_id)
+            .expect("transfer must exist when finishing");
+        let drm_id = transfer.drm_id;
+        let key = transfer.key;
+        if let Some((ring_id, _fd)) = transfer.sync_poll.take() {
+            dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
+        }
+        if let Some(handle) = &transfer.cpu_job {
+            handle.cancel();
+            transfer.cancelled = true;
+        } else {
+            self.transfers.remove(&transfer_id);
+        }
+        AsyncShmFinished { transfer_id, drm_id, key, outcome }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::CString,
+        fs::File,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        rc::Rc,
+        sync::Arc,
+    };
+
+    use {
+        super::*,
+        crate::{
+            buffer_content::ShmReadDesc,
+            cpu_worker::{RawDstSlice, ShmCopyError, ShmCopyJob},
+            kms::DrmFourcc,
+            region::RectI,
+            render::{mock::MockRenderer, AsyncShmDamage, AsyncShmPending},
+            wayland_objects::wl_shm_pool::{SharedMemory, ShmReadBacking},
+        },
+    };
+
+    fn dummy_fd() -> OwnedFd {
+        OwnedFd::from(File::open("/dev/null").expect("open /dev/null"))
+    }
+
+    fn dummy_request(key: ShmTextureKey) -> AsyncShmUploadRequest {
+        AsyncShmUploadRequest {
+            key,
+            tag: 0,
+            desc: ShmReadDesc {
+                backing: ShmReadBacking::Fd { fd: Arc::new(dummy_fd()), offset: 0, length: 4 },
+                width: 1,
+                height: 1,
+                stride: 4,
+                bpp: 4,
+            },
+            fourcc: DrmFourcc::Argb8888,
+            damage: AsyncShmDamage::Full,
+        }
+    }
+
+    fn create_memfd(bytes: &[u8], seal_shrink: bool) -> (OwnedFd, Rc<SharedMemory>) {
+        let name = CString::new("async-shm-test").unwrap();
+        let flags = if seal_shrink {
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING
+        } else {
+            libc::MFD_CLOEXEC
+        };
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) }, 0);
+
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    bytes[written..].as_ptr().cast(),
+                    bytes.len() - written,
+                    written as libc::off_t,
+                )
+            };
+            assert!(n > 0);
+            written += n as usize;
+        }
+
+        if seal_shrink {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+                0
+            );
+        }
+
+        let shm = SharedMemory::try_mmap(fd.as_raw_fd(), bytes.len()).unwrap();
+        (fd, shm)
+    }
+
+    fn wait_for_eventfd(fd: RawFd) {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll failed: {err}");
+            }
+            assert_eq!(rc, 1, "timed out waiting for eventfd");
+            assert_ne!(pfd.revents & libc::POLLIN, 0);
+            break;
+        }
+
+        let mut buf = [0u8; 8];
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("read(eventfd) failed: {err}");
+            }
+            assert_eq!(n as usize, 8);
+            return;
+        }
+    }
+
+    fn wait_for_completions(worker: &CpuWorker, expected: usize) -> Vec<CpuJobCompletion> {
+        let mut collected = Vec::with_capacity(expected);
+        while collected.len() < expected {
+            wait_for_eventfd(worker.eventfd_raw());
+            collected.extend(worker.drain_completions());
+        }
+        collected
+    }
+
+    fn make_copy_job(
+        tag: u64,
+        backing: ShmReadBacking,
+        width: usize,
+        height: usize,
+        stride: usize,
+        dst: &mut [u8],
+    ) -> ShmCopyJob {
+        ShmCopyJob {
+            tag,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp: 4,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+        }
+    }
+
+    fn take_poll_id(dispatcher: &mut Dispatcher) -> RingId {
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            IoUringAction::Poll { id: Some(ring_id), .. } => *ring_id,
+            other => panic!("expected IoUringAction::Poll, got {other:?}"),
+        }
+    }
+
+    fn assert_poll_remove(dispatcher: &mut Dispatcher, expected_ring_id: RingId) {
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            IoUringAction::PollRemove { target } => assert_eq!(*target, expected_ring_id),
+            other => panic!("expected IoUringAction::PollRemove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn immediate_ready_returns_none_and_tracks_nothing() {
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(0, 1);
+        let key = ShmTextureKey::next();
+
+        let res =
+            driver.begin_upload(drm_id, &mut renderer, None, &mut dispatcher, dummy_request(key));
+        assert_eq!(res, Ok(None));
+        assert_eq!(driver.active_count(), 0);
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+        assert_eq!(renderer.async_shm_events(), &[(AsyncShmTransferId(1), "begin".to_string())]);
+    }
+
+    #[test]
+    fn single_sync_file_step_polls_removes_poll_and_completes() {
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(1, 2);
+
+        // Case 1: ok == true dispatches PollRemove and completes with Ready.
+        let key1 = ShmTextureKey::next();
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+        let tid1 = driver
+            .begin_upload(drm_id, &mut renderer, None, &mut dispatcher, dummy_request(key1))
+            .unwrap()
+            .expect("transfer in flight");
+        assert_eq!(driver.active_count(), 1);
+        assert_eq!(driver.drm_id_for_transfer(tid1), Some(drm_id));
+        let ring1 = take_poll_id(&mut dispatcher);
+
+        let finished = driver
+            .handle_sync_file_ready(tid1, ring1, true, &mut renderer, None, &mut dispatcher)
+            .expect("should finish");
+        assert_eq!(
+            finished,
+            AsyncShmFinished {
+                transfer_id: tid1,
+                drm_id,
+                key: key1,
+                outcome: AsyncShmOutcome::Ready,
+            }
+        );
+        assert_poll_remove(&mut dispatcher, ring1);
+        assert_eq!(driver.active_count(), 0);
+        assert_eq!(driver.drm_id_for_transfer(tid1), None);
+
+        // Case 2: ok == false does NOT dispatch PollRemove.
+        let key2 = ShmTextureKey::next();
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Failed(AsyncShmError::UploadFailed));
+
+        let tid2 = driver
+            .begin_upload(drm_id, &mut renderer, None, &mut dispatcher, dummy_request(key2))
+            .unwrap()
+            .expect("transfer in flight");
+        let ring2 = take_poll_id(&mut dispatcher);
+
+        let finished2 = driver
+            .handle_sync_file_ready(tid2, ring2, false, &mut renderer, None, &mut dispatcher)
+            .expect("should fail");
+        assert_eq!(
+            finished2,
+            AsyncShmFinished {
+                transfer_id: tid2,
+                drm_id,
+                key: key2,
+                outcome: AsyncShmOutcome::Failed(AsyncShmError::UploadFailed),
+            }
+        );
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+        assert_eq!(driver.active_count(), 0);
+        assert_eq!(
+            renderer.async_shm_events(),
+            &[
+                (tid1, "begin".to_string()),
+                (tid1, "sync_file_ok".to_string()),
+                (tid2, "begin".to_string()),
+                (tid2, "sync_file_err".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_multishot_poll_ring_id_does_not_complete_second_sync_file() {
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(0, 1);
+        let key = ShmTextureKey::next();
+
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+        let tid = driver
+            .begin_upload(drm_id, &mut renderer, None, &mut dispatcher, dummy_request(key))
+            .unwrap()
+            .unwrap();
+        let r1 = take_poll_id(&mut dispatcher);
+
+        // Complete R1, which removes R1 and arms R2.
+        assert!(driver
+            .handle_sync_file_ready(tid, r1, true, &mut renderer, None, &mut dispatcher)
+            .is_none());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(actions.len(), 2);
+        match &actions[0] {
+            IoUringAction::PollRemove { target } => assert_eq!(*target, r1),
+            other => panic!("expected PollRemove(r1), got {other:?}"),
+        }
+        let r2 = match &actions[1] {
+            IoUringAction::Poll { id: Some(ring_id), .. } => *ring_id,
+            other => panic!("expected Poll(r2), got {other:?}"),
+        };
+        assert_ne!(r1, r2);
+
+        // Stale multishot completion for R1 must be ignored and keep R2 armed.
+        assert!(driver
+            .handle_sync_file_ready(tid, r1, true, &mut renderer, None, &mut dispatcher)
+            .is_none());
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+        assert_eq!(driver.active_count(), 1);
+
+        // Now R2 fires and completes the transfer.
+        let finished = driver
+            .handle_sync_file_ready(tid, r2, true, &mut renderer, None, &mut dispatcher)
+            .expect("R2 should finish transfer");
+        assert_eq!(finished.outcome, AsyncShmOutcome::Ready);
+        assert_poll_remove(&mut dispatcher, r2);
+        assert_eq!(driver.active_count(), 0);
+    }
+
+    #[test]
+    fn single_cpu_job_step_submits_copies_and_completes() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+        let worker = CpuWorker::new(1).unwrap();
+
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(2, 5);
+        let key = ShmTextureKey::next();
+
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(job),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+        let tid = driver
+            .begin_upload(drm_id, &mut renderer, Some(&worker), &mut dispatcher, dummy_request(key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(driver.active_count(), 1);
+
+        let mut completions = wait_for_completions(&worker, 1);
+        let completion = completions.pop().unwrap();
+        let job_id = completion.id;
+        assert_eq!(completion.tag, drm_cpu_tag(drm_id));
+        assert_eq!(driver.drm_id_for_cpu_job(job_id), Some(drm_id));
+
+        let finished = driver
+            .handle_cpu_completion(completion, &mut renderer, Some(&worker), &mut dispatcher)
+            .expect("should finish");
+        assert_eq!(
+            finished,
+            AsyncShmFinished {
+                transfer_id: tid,
+                drm_id,
+                key,
+                outcome: AsyncShmOutcome::Ready,
+            }
+        );
+        assert_eq!(dst, src_bytes);
+        assert_eq!(driver.active_count(), 0);
+        assert_eq!(driver.drm_id_for_cpu_job(job_id), None);
+    }
+
+    #[test]
+    fn parallel_sync_file_and_cpu_job_completes_in_either_order() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+        let worker = CpuWorker::new(1).unwrap();
+        let drm_id = DrmId::from_parts(0, 3);
+
+        // Order A: SyncFile finishes first -> Waiting -> CpuJob finishes second -> Ready.
+        {
+            let mut dst = vec![0u8; 64];
+            let mut driver = AsyncShmDriver::new();
+            let mut renderer = MockRenderer::default();
+            renderer.set_async_shm_enabled(true);
+            let mut dispatcher = Dispatcher::default();
+            let key = ShmTextureKey::next();
+
+            renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+                sync_file: Some(dummy_fd()),
+                cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst)),
+            }));
+            renderer.push_async_shm_step(AsyncShmStep::Waiting);
+            renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+            let tid = driver
+                .begin_upload(
+                    drm_id,
+                    &mut renderer,
+                    Some(&worker),
+                    &mut dispatcher,
+                    dummy_request(key),
+                )
+                .unwrap()
+                .unwrap();
+            let ring = take_poll_id(&mut dispatcher);
+            let completion = wait_for_completions(&worker, 1).pop().unwrap();
+
+            assert!(driver
+                .handle_sync_file_ready(
+                    tid,
+                    ring,
+                    true,
+                    &mut renderer,
+                    Some(&worker),
+                    &mut dispatcher,
+                )
+                .is_none());
+            assert_poll_remove(&mut dispatcher, ring);
+            assert_eq!(driver.active_count(), 1);
+
+            let finished = driver
+                .handle_cpu_completion(completion, &mut renderer, Some(&worker), &mut dispatcher)
+                .expect("should finish after sibling");
+            assert_eq!(finished.outcome, AsyncShmOutcome::Ready);
+            assert_eq!(driver.active_count(), 0);
+            assert_eq!(dst, src_bytes);
+        }
+
+        // Order B: CpuJob finishes first -> Waiting -> SyncFile finishes second -> Ready.
+        {
+            let mut dst = vec![0u8; 64];
+            let mut driver = AsyncShmDriver::new();
+            let mut renderer = MockRenderer::default();
+            renderer.set_async_shm_enabled(true);
+            let mut dispatcher = Dispatcher::default();
+            let key = ShmTextureKey::next();
+
+            renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+                sync_file: Some(dummy_fd()),
+                cpu_job: Some(make_copy_job(0, backing, 4, 4, 16, &mut dst)),
+            }));
+            renderer.push_async_shm_step(AsyncShmStep::Waiting);
+            renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+            let tid = driver
+                .begin_upload(
+                    drm_id,
+                    &mut renderer,
+                    Some(&worker),
+                    &mut dispatcher,
+                    dummy_request(key),
+                )
+                .unwrap()
+                .unwrap();
+            let ring = take_poll_id(&mut dispatcher);
+            let completion = wait_for_completions(&worker, 1).pop().unwrap();
+
+            assert!(driver
+                .handle_cpu_completion(completion, &mut renderer, Some(&worker), &mut dispatcher)
+                .is_none());
+            assert_eq!(driver.active_count(), 1);
+
+            let finished = driver
+                .handle_sync_file_ready(
+                    tid,
+                    ring,
+                    true,
+                    &mut renderer,
+                    Some(&worker),
+                    &mut dispatcher,
+                )
+                .expect("should finish after sibling");
+            assert_eq!(finished.outcome, AsyncShmOutcome::Ready);
+            assert_poll_remove(&mut dispatcher, ring);
+            assert_eq!(driver.active_count(), 0);
+            assert_eq!(dst, src_bytes);
+        }
+    }
+
+    #[test]
+    fn truncated_cpu_job_propagates_truncated_error() {
+        let src_bytes = vec![0x5Au8; 64];
+        let (fd, shm) = create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(0, 64);
+        drop(shm);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 8) }, 0);
+
+        let worker = CpuWorker::new(1).unwrap();
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(0, 1);
+        let key = ShmTextureKey::next();
+
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(job),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Failed(AsyncShmError::Truncated));
+
+        let tid = driver
+            .begin_upload(drm_id, &mut renderer, Some(&worker), &mut dispatcher, dummy_request(key))
+            .unwrap()
+            .unwrap();
+
+        let completion = wait_for_completions(&worker, 1).pop().unwrap();
+        assert_eq!(
+            completion.outcome,
+            crate::cpu_worker::CpuJobOutcome::Failed(ShmCopyError::Truncated)
+        );
+
+        let finished = driver
+            .handle_cpu_completion(completion, &mut renderer, Some(&worker), &mut dispatcher)
+            .expect("should report Truncated");
+        assert_eq!(
+            finished,
+            AsyncShmFinished {
+                transfer_id: tid,
+                drm_id,
+                key,
+                outcome: AsyncShmOutcome::Failed(AsyncShmError::Truncated),
+            }
+        );
+        assert_eq!(driver.active_count(), 0);
+    }
+
+    #[test]
+    fn cancel_upload_removes_poll_and_retains_tombstone_until_cpu_done() {
+        let src_bytes = vec![0x33u8; 64];
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+        let worker = CpuWorker::new(1).unwrap();
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(3, 1);
+        let key = ShmTextureKey::next();
+
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(job),
+        }));
+        // Even if renderer returns Pending/Ready on late CpuJobDone, tombstone ignores it.
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+
+        let tid = driver
+            .begin_upload(drm_id, &mut renderer, Some(&worker), &mut dispatcher, dummy_request(key))
+            .unwrap()
+            .unwrap();
+        let ring = take_poll_id(&mut dispatcher);
+
+        driver.cancel_upload(tid, &mut renderer, &mut dispatcher);
+        assert_poll_remove(&mut dispatcher, ring);
+        assert_eq!(driver.active_count(), 0);
+        // Stale sync_file completion for cancelled tombstone must be ignored.
+        assert!(driver
+            .handle_sync_file_ready(tid, ring, true, &mut renderer, Some(&worker), &mut dispatcher)
+            .is_none());
+
+        let completion = wait_for_completions(&worker, 1).pop().unwrap();
+        let job_id = completion.id;
+        assert_eq!(driver.drm_id_for_cpu_job(job_id), Some(drm_id));
+
+        let res =
+            driver.handle_cpu_completion(completion, &mut renderer, Some(&worker), &mut dispatcher);
+        assert_eq!(res, None);
+        assert_eq!(driver.drm_id_for_transfer(tid), None);
+        assert_eq!(driver.drm_id_for_cpu_job(job_id), None);
+
+        let events = renderer.async_shm_events();
+        assert_eq!(events[0], (tid, "begin".to_string()));
+        assert_eq!(events[1], (tid, "cancel".to_string()));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].0, tid);
+        assert!(events[2].1 == "cpu_cancelled" || events[2].1 == "cpu_completed");
+    }
+
+    #[test]
+    fn pending_cpu_job_without_worker_fails_cleanly_without_leaking_poll() {
+        let (_fd, shm) = create_memfd(&[0u8; 64], true);
+        let backing = shm.read_backing(0, 64);
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+        let drm_id = DrmId::from_parts(0, 1);
+        let key = ShmTextureKey::next();
+
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(job),
+        }));
+
+        let res =
+            driver.begin_upload(drm_id, &mut renderer, None, &mut dispatcher, dummy_request(key));
+        assert_eq!(res, Err(AsyncShmError::UploadFailed));
+        assert_eq!(driver.active_count(), 0);
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+        assert_eq!(
+            renderer.async_shm_events(),
+            &[
+                (AsyncShmTransferId(1), "begin".to_string()),
+                (AsyncShmTransferId(1), "cancel".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_drm_device_drains_worker_tag_and_cancels_all_device_transfers() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+        let worker = CpuWorker::new(1).unwrap();
+
+        let drm1 = DrmId::from_parts(1, 1);
+        let drm2 = DrmId::from_parts(2, 1);
+
+        let mut dst1 = vec![0u8; 64];
+        let mut dst2 = vec![0u8; 64];
+        let mut dst_other = vec![0u8; 64];
+
+        let mut driver = AsyncShmDriver::new();
+        let mut renderer1 = MockRenderer::default();
+        renderer1.set_async_shm_enabled(true);
+        let mut renderer2 = MockRenderer::default();
+        renderer2.set_async_shm_enabled(true);
+        let mut dispatcher = Dispatcher::default();
+
+        // Transfer 1 on drm1: sync_file + cpu_job (active).
+        let key1 = ShmTextureKey::next();
+        renderer1.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst1)),
+        }));
+        let tid1 = driver
+            .begin_upload(drm1, &mut renderer1, Some(&worker), &mut dispatcher, dummy_request(key1))
+            .unwrap()
+            .unwrap();
+        let ring1 = take_poll_id(&mut dispatcher);
+
+        // Transfer 2 on drm1: cpu_job already turned into a tombstone via cancel_upload.
+        let key2 = ShmTextureKey::next();
+        renderer1.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst2)),
+        }));
+        let tid2 = driver
+            .begin_upload(drm1, &mut renderer1, Some(&worker), &mut dispatcher, dummy_request(key2))
+            .unwrap()
+            .unwrap();
+        driver.cancel_upload(tid2, &mut renderer1, &mut dispatcher);
+
+        // Transfer 3 on drm2: must remain untouched.
+        let key3 = ShmTextureKey::next();
+        renderer2.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(make_copy_job(0, backing, 4, 4, 16, &mut dst_other)),
+        }));
+        renderer2.push_async_shm_step(AsyncShmStep::Ready);
+        let tid3 = driver
+            .begin_upload(drm2, &mut renderer2, Some(&worker), &mut dispatcher, dummy_request(key3))
+            .unwrap()
+            .unwrap();
+
+        let finished =
+            driver.cancel_drm_device(drm1, &mut renderer1, Some(&worker), &mut dispatcher);
+
+        // Only the active (non-tombstone) drm1 transfer is reported as Cancelled.
+        assert_eq!(
+            finished,
+            vec![AsyncShmFinished {
+                transfer_id: tid1,
+                drm_id: drm1,
+                key: key1,
+                outcome: AsyncShmOutcome::Cancelled,
+            }]
+        );
+        assert_poll_remove(&mut dispatcher, ring1);
+        assert_eq!(driver.active_count(), 1);
+        assert_eq!(driver.drm_id_for_transfer(tid1), None);
+        assert_eq!(driver.drm_id_for_transfer(tid2), None);
+        assert_eq!(driver.drm_id_for_transfer(tid3), Some(drm2));
+        assert!(renderer1
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(0), "cancel_all".to_string())));
+
+        // drm2's job was not drained and completes normally.
+        let completions = wait_for_completions(&worker, 1);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].tag, drm_cpu_tag(drm2));
+        let done3 = driver
+            .handle_cpu_completion(
+                completions.into_iter().next().unwrap(),
+                &mut renderer2,
+                Some(&worker),
+                &mut dispatcher,
+            )
+            .expect("drm2 transfer should complete");
+        assert_eq!(
+            done3,
+            AsyncShmFinished {
+                transfer_id: tid3,
+                drm_id: drm2,
+                key: key3,
+                outcome: AsyncShmOutcome::Ready,
+            }
+        );
+        assert_eq!(dst_other, src_bytes);
+        assert_eq!(driver.active_count(), 0);
+    }
+}
