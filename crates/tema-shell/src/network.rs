@@ -90,6 +90,7 @@ pub struct WifiState {
     pub active_ssid: Option<String>,
     pub saved_ssids: Vec<String>,
     pub access_points: Vec<WifiAccessPoint>,
+    pub scanning: bool,
     pub last_error: Option<String>,
     pub active_details: Option<ActiveNetworkDetails>,
     pub wired: WiredState,

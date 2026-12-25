@@ -74,6 +74,7 @@ enum LoopEvent {
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
+    WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
@@ -457,7 +458,17 @@ async fn run_dbus_loop(
 
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
-    network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref(), true).await;
+    let mut wifi_dev_stream = match (
+        system_conn.as_ref(),
+        snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.wifi.device_path.clone()),
+    ) {
+        (Some(conn), Some(dev_path)) => network::setup_wifi_device_stream(conn, &dev_path).await,
+        _ => None,
+    };
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
 
     'main: loop {
@@ -591,19 +602,28 @@ async fn run_dbus_loop(
                                     async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
                                     future::or(
                                         async {
-                                            LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await)
+                                            LoopEvent::WifiDevice(
+                                                next_opt(&mut wifi_dev_stream).await,
+                                            )
                                         },
                                         future::or(
                                             async {
-                                                LoopEvent::BtRemoved(
-                                                    next_opt(&mut bt_removed_stream).await,
+                                                LoopEvent::BtAdded(
+                                                    next_opt(&mut bt_added_stream).await,
                                                 )
                                             },
-                                            async {
-                                                LoopEvent::PowerProfiles(
-                                                    next_opt(&mut ppd_stream).await,
-                                                )
-                                            },
+                                            future::or(
+                                                async {
+                                                    LoopEvent::BtRemoved(
+                                                        next_opt(&mut bt_removed_stream).await,
+                                                    )
+                                                },
+                                                async {
+                                                    LoopEvent::PowerProfiles(
+                                                        next_opt(&mut ppd_stream).await,
+                                                    )
+                                                },
+                                            ),
                                         ),
                                     ),
                                 ),
@@ -861,8 +881,36 @@ async fn run_dbus_loop(
                 nm_stream = None;
             }
             LoopEvent::Network(Some(_)) => {
-                network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref())
-                    .await;
+                network::refresh_wifi(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    false,
+                )
+                .await;
+                if wifi_dev_stream.is_none() {
+                    if let (Some(conn), Some(dev_path)) = (
+                        system_conn.as_ref(),
+                        snapshot
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.wifi.device_path.clone()),
+                    ) {
+                        wifi_dev_stream = network::setup_wifi_device_stream(conn, &dev_path).await;
+                    }
+                }
+            }
+            LoopEvent::WifiDevice(None) => {
+                wifi_dev_stream = None;
+            }
+            LoopEvent::WifiDevice(Some(_)) => {
+                network::refresh_wifi(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    true,
+                )
+                .await;
             }
             LoopEvent::BtAdded(None) => {
                 bt_added_stream = None;

@@ -1483,6 +1483,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         default_apps: default_apps::read_default_apps(),
     };
 
+    let mut last_scroll_tick = Instant::now();
+    let mut last_spinner_tick = Instant::now();
+    let mut spinner_frame: u8 = 0;
+    let mut wifi_scan_deadline: Option<Instant> = None;
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
@@ -1532,9 +1536,19 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
 
         let now = Instant::now();
-        let timeout_ms: u16 = tema_ipc
-            .ms_until_reconnect(now)
-            .map_or(100u16, |ms| ms.min(100) as u16);
+        let scanning_active = (window.view.active_page() == SettingsPage::Wifi
+            && dbus_snap.wifi.scanning)
+            || (window.view.active_page() == SettingsPage::Bluetooth
+                && dbus_snap.bluetooth.discovering);
+        let timeout_ms: u16 = if window.view.is_scroll_animating() {
+            8
+        } else if scanning_active {
+            90
+        } else {
+            tema_ipc
+                .ms_until_reconnect(now)
+                .map_or(100u16, |ms| ms.min(100) as u16)
+        };
 
         match poll(&mut pollfds, PollTimeout::from(timeout_ms)) {
             Ok(_) => {}
@@ -1547,6 +1561,27 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        let scroll_dt = now
+            .saturating_duration_since(last_scroll_tick)
+            .as_secs_f32();
+        last_scroll_tick = now;
+        if window.view.tick_scroll_animation(scroll_dt) {
+            window.dirty = true;
+        }
+        if scanning_active
+            && now.saturating_duration_since(last_spinner_tick) >= Duration::from_millis(90)
+        {
+            spinner_frame = spinner_frame.wrapping_add(1);
+            window.view.set_spinner_frame(spinner_frame);
+            last_spinner_tick = now;
+            window.dirty = true;
+        }
+        if let Some(deadline) = wifi_scan_deadline {
+            if now >= deadline {
+                wifi_scan_deadline = None;
+                dbus.send_network(NetworkCommand::Refresh);
+            }
+        }
         let ipc_changed = tema_ipc.try_connect(now) | tema_ipc.drain_events(now);
         if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
             sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
@@ -1557,6 +1592,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             let next_snap = dbus.snapshot();
             if next_snap != dbus_snap {
                 dbus_snap = next_snap;
+                if !dbus_snap.wifi.scanning {
+                    wifi_scan_deadline = None;
+                }
                 if window
                     .view
                     .sync_bluetooth_pairing_modal(dbus_snap.bluetooth.pending_pairing.as_ref())
@@ -1691,6 +1729,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 ShellEvent::PointerLeave { surface_id } if surface_id == ids.surface_id => {
                     window.pointer_pos = None;
                     window.dragging_slider = None;
+                    window.dirty |= window.view.end_scrollbar_drag();
                     window.dirty |= window.view.clear_hover();
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } if surface_id == ids.surface_id => {
@@ -1698,7 +1737,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
                     let phys_x = x as f32 * scale;
                     let phys_y = y as f32 * scale;
-                    if let Some(slider) = window.dragging_slider {
+                    if window.view.is_dragging_scrollbar() {
+                        window.dirty |= window.view.drag_scrollbar_to(phys_y);
+                    } else if let Some(slider) = window.dragging_slider {
                         if let Some(act) = window.view.slider_value_for_x(slider, phys_x) {
                             let changed = match act {
                                 act @ (SettingsAction::SetOutputVolume(_)
@@ -1727,6 +1768,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
                     if !pressed {
                         window.dragging_slider = None;
+                        window.dirty |= window.view.end_scrollbar_drag();
                     } else if surface_id == ids.surface_id && button == wl_pointer::BTN_LEFT {
                         let Some((x, y)) = window.pointer_pos else {
                             continue;
@@ -1734,7 +1776,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
                         let phys_x = x as f32 * scale;
                         let phys_y = y as f32 * scale;
-                        if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
+                        if window.view.begin_scrollbar_drag(phys_x, phys_y) {
+                            window.dragging_slider = None;
+                            window.dirty = true;
+                        } else if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
                             window.dragging_slider = Some(slider);
                             let changed = match act {
                                 act @ (SettingsAction::SetOutputVolume(_)
@@ -1790,6 +1835,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {
+                                    if matches!(act, SettingsAction::ScanWifi) {
+                                        wifi_scan_deadline =
+                                            Some(Instant::now() + Duration::from_secs(4));
+                                    }
                                     handle_wifi_action(act, &dbus, &mut window);
                                     window.dirty = true;
                                 }
@@ -1973,7 +2022,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     if surface_id == ids.surface_id && axis == wl_pointer::AXIS_VERTICAL_SCROLL =>
                 {
                     let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
-                    window.dirty |= window.view.scroll_by(value as f32 * scale);
+                    let pointer_phys = window
+                        .pointer_pos
+                        .map(|(px, py)| (px as f32 * scale, py as f32 * scale));
+                    last_scroll_tick = Instant::now();
+                    window.dirty |= window.view.scroll_axis_smooth(value, scale, pointer_phys);
                 }
                 ShellEvent::OutputReady(_)
                 | ShellEvent::OutputRemoved { .. }

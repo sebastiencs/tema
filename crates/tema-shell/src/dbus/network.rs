@@ -366,6 +366,7 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
             active_ssid: None,
             saved_ssids,
             access_points: Vec::new(),
+            scanning: false,
             last_error: None,
             active_details: None,
             wired,
@@ -381,6 +382,7 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
             active_ssid: None,
             saved_ssids,
             access_points: Vec::new(),
+            scanning: false,
             last_error: None,
             active_details: None,
             wired,
@@ -484,6 +486,7 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         active_ssid,
         saved_ssids,
         access_points: dedup_and_sort_aps(raw_aps),
+        scanning: false,
         last_error: None,
         active_details,
         wired,
@@ -501,16 +504,36 @@ pub(super) async fn setup_network_stream(conn: &Connection) -> Option<Properties
     proxy.receive_properties_changed().await.ok()
 }
 
+pub(super) async fn setup_wifi_device_stream(
+    conn: &Connection,
+    device_path: &str,
+) -> Option<PropertiesChangedStream> {
+    let path = ObjectPath::try_from(device_path).ok()?;
+    let proxy = PropertiesProxy::builder(conn)
+        .destination(NM_DEST)
+        .path(path)
+        .build()
+        .await
+        .ok()?;
+    proxy.receive_properties_changed().await.ok()
+}
+
 pub(super) async fn refresh_wifi(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    clear_scanning: bool,
 ) {
     let mut next = match system_conn {
         Some(conn) => fetch_wifi_state(conn).await,
         None => WifiState::default(),
     };
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        next.scanning = if clear_scanning || !next.available || !next.enabled {
+            false
+        } else {
+            snap.wifi.scanning
+        };
         next.last_error = if (next.active_ssid.is_some()
             && next.active_ssid != snap.wifi.active_ssid)
             || (next.available && next.enabled) != (snap.wifi.available && snap.wifi.enabled)
@@ -618,8 +641,16 @@ pub(super) async fn handle_network_command(
                 .map(|s| s.wifi.device_path.clone())
                 .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
             if let (Some(conn), Some(dev_path)) = (system_conn, device_path.as_deref()) {
+                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                    if !snap.wifi.scanning {
+                        snap.wifi.scanning = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 let options: HashMap<&str, Variant<'_>> = HashMap::new();
-                if let Err(err) = conn
+                match conn
                     .call_method(
                         Some(NM_DEST),
                         dev_path,
@@ -629,7 +660,10 @@ pub(super) async fn handle_network_command(
                     )
                     .await
                 {
-                    log::debug!("networkmanager RequestScan on {dev_path} failed: {err}");
+                    Ok(_) => return,
+                    Err(err) => {
+                        log::debug!("networkmanager RequestScan on {dev_path} failed: {err}");
+                    }
                 }
             }
         }

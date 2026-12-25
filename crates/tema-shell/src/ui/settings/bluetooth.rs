@@ -38,6 +38,7 @@ pub(super) fn build_bluetooth_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    spinner_frame: u8,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -139,19 +140,24 @@ pub(super) fn build_bluetooth_page(
             next_hit_id,
             hits,
         );
+        let header_trailing = if bt.discovering {
+            super::wifi::controls_row(
+                vec![super::wifi::scanning_indicator(theme, spinner_frame, s, border_w), scan_btn],
+                s,
+            )
+        } else {
+            scan_btn
+        };
         let mut dev_rows = Vec::new();
 
         if bt.devices.is_empty() {
-            dev_rows.push(card_row(
-                vec![text_node(
-                    "No devices found — click Scan to discover",
-                    theme,
-                    12.0 * s,
-                    false,
-                    theme.muted,
-                )],
-                s,
-            ));
+            let empty_msg = if bt.discovering {
+                "Scanning for nearby Bluetooth devices…"
+            } else {
+                "No devices found — click Scan to discover"
+            };
+            dev_rows
+                .push(card_row(vec![text_node(empty_msg, theme, 12.0 * s, false, theme.muted)], s));
         } else {
             for dev in &bt.devices {
                 let display_name = if dev.name.is_empty() { &dev.address } else { &dev.name };
@@ -286,7 +292,7 @@ pub(super) fn build_bluetooth_page(
         }
 
         cards.push(section_group(
-            section_header_row(theme, "Devices", Some(scan_btn), s),
+            section_header_row(theme, "Devices", Some(header_trailing), s),
             grouped_card(theme, dev_rows, s, border_w),
             s,
         ));

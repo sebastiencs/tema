@@ -13,12 +13,172 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading, kv_row,
-        pill_button, rounded_style, section_group, section_header_row, setting_header, status_pill,
-        text_node, toggle_switch, uniform_padding,
+        card_row, ghost_button, grouped_card, growing_column, hairline_divider, icon_badge,
+        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, section_group,
+        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
     },
-    HoverTarget, SettingsAction,
+    HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
+
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub(super) fn scanning_indicator(
+    theme: &ThemeConfig,
+    spinner_frame: u8,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let glyph = SPINNER_FRAMES[(spinner_frame as usize) % SPINNER_FRAMES.len()];
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(9.0 * s),
+                right: LengthPercentage::length(9.0 * s),
+                top: LengthPercentage::length(3.0 * s),
+                bottom: LengthPercentage::length(3.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.highlight, 0.14),
+            999.0 * s,
+            border_w,
+            fade_rgba(theme.highlight, 0.35),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![
+            mono_text_node(glyph, theme, 11.5 * s, true, theme.highlight),
+            text_node("Scanning…", theme, 11.0 * s, true, theme.highlight),
+        ]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_wifi_ap_rows(
+    theme: &ThemeConfig,
+    wifi: &WifiState,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
+    let mut net_rows = Vec::new();
+    for ap in &wifi.access_points {
+        let security_label = if ap.secured { "Secured" } else { "Open" };
+        let saved_suffix = if ap.saved { " · Saved" } else { "" };
+        let subtitle = format!("{}% · {security_label}{saved_suffix}", ap.strength);
+
+        let left_col = icon_leading(
+            icon_badge("\u{f05a9}", theme, ap.active, s, border_w),
+            growing_column(
+                vec![
+                    text_node(&ap.ssid, theme, 13.0 * s, ap.active, theme.text),
+                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                ],
+                3.0 * s,
+            ),
+            s,
+        );
+
+        let mut controls = Vec::new();
+        if ap.active {
+            controls.push(status_pill(
+                theme,
+                "Connected",
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.18),
+                theme.highlight,
+                s,
+                border_w,
+            ));
+            controls.push(pill_button(
+                theme,
+                "Disconnect",
+                false,
+                Some(SettingsAction::DisconnectWifi),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
+        } else {
+            controls.push(pill_button(
+                theme,
+                "Connect",
+                false,
+                Some(SettingsAction::ConnectWifi {
+                    ssid: ap.ssid.clone(),
+                    secured: ap.secured,
+                    saved: ap.saved,
+                }),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
+        }
+
+        if ap.saved {
+            controls.push(ghost_button(
+                theme,
+                "Forget",
+                true,
+                Some(SettingsAction::ForgetWifi(ap.ssid.clone())),
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
+        }
+
+        net_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
+    }
+    net_rows
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_wifi_ap_list_node(
+    theme: &ThemeConfig,
+    wifi: &WifiState,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let rows = build_wifi_ap_rows(theme, wifi, hovered, s, border_w, next_hit_id, hits);
+    let mut children = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            children.push(hairline_divider(theme, s));
+        }
+        children.push(row);
+    }
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_wifi_page(
@@ -27,6 +187,8 @@ pub(super) fn build_wifi_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    wifi_list_height_px: Option<f32>,
+    spinner_frame: u8,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -116,106 +278,49 @@ pub(super) fn build_wifi_page(
     }
 
     if wifi.available && wifi.enabled {
-        let scan_ghost_btn = ghost_button(
-            theme,
-            "Scan",
-            false,
-            Some(SettingsAction::ScanWifi),
-            hovered,
-            s,
-            next_hit_id,
-            hits,
-        );
+        let header_trailing = if wifi.scanning {
+            scanning_indicator(theme, spinner_frame, s, border_w)
+        } else {
+            ghost_button(
+                theme,
+                "Scan",
+                false,
+                Some(SettingsAction::ScanWifi),
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            )
+        };
         let mut net_rows = Vec::new();
 
         if wifi.access_points.is_empty() {
-            net_rows.push(card_row(
-                vec![text_node(
-                    "No networks found — click Scan to refresh",
-                    theme,
-                    12.0 * s,
-                    false,
-                    theme.muted,
-                )],
-                s,
-            ));
+            let empty_msg = if wifi.scanning {
+                "Scanning for nearby Wi-Fi networks…"
+            } else {
+                "No networks found — click Scan to refresh"
+            };
+            net_rows
+                .push(card_row(vec![text_node(empty_msg, theme, 12.0 * s, false, theme.muted)], s));
+        } else if let Some(slot_h) = wifi_list_height_px {
+            net_rows.push(UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(slot_h),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: Some(HIT_WIFI_LIST_SLOT),
+                content: UiContent::Container(Vec::new()),
+            });
         } else {
-            for ap in &wifi.access_points {
-                let security_label = if ap.secured { "Secured" } else { "Open" };
-                let saved_suffix = if ap.saved { " · Saved" } else { "" };
-                let subtitle = format!("{}% · {security_label}{saved_suffix}", ap.strength);
-
-                let left_col = icon_leading(
-                    icon_badge("\u{f05a9}", theme, ap.active, s, border_w),
-                    growing_column(
-                        vec![
-                            text_node(&ap.ssid, theme, 13.0 * s, ap.active, theme.text),
-                            text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                        ],
-                        3.0 * s,
-                    ),
-                    s,
-                );
-
-                let mut controls = Vec::new();
-                if ap.active {
-                    controls.push(status_pill(
-                        theme,
-                        "Connected",
-                        theme.highlight,
-                        fade_rgba(theme.highlight, 0.18),
-                        theme.highlight,
-                        s,
-                        border_w,
-                    ));
-                    controls.push(pill_button(
-                        theme,
-                        "Disconnect",
-                        false,
-                        Some(SettingsAction::DisconnectWifi),
-                        hovered,
-                        s,
-                        border_w,
-                        next_hit_id,
-                        hits,
-                    ));
-                } else {
-                    controls.push(pill_button(
-                        theme,
-                        "Connect",
-                        false,
-                        Some(SettingsAction::ConnectWifi {
-                            ssid: ap.ssid.clone(),
-                            secured: ap.secured,
-                            saved: ap.saved,
-                        }),
-                        hovered,
-                        s,
-                        border_w,
-                        next_hit_id,
-                        hits,
-                    ));
-                }
-
-                if ap.saved {
-                    controls.push(ghost_button(
-                        theme,
-                        "Forget",
-                        true,
-                        Some(SettingsAction::ForgetWifi(ap.ssid.clone())),
-                        hovered,
-                        s,
-                        next_hit_id,
-                        hits,
-                    ));
-                }
-
-                net_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
-            }
+            net_rows = build_wifi_ap_rows(theme, wifi, hovered, s, border_w, next_hit_id, hits);
         }
 
         cards.push(section_group(
-            section_header_row(theme, "Available Networks", Some(scan_ghost_btn), s),
+            section_header_row(theme, "Available Networks", Some(header_trailing), s),
             grouped_card(theme, net_rows, s, border_w),
             s,
         ));
@@ -367,7 +472,7 @@ pub(super) fn build_wifi_page(
     cards
 }
 
-fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
+pub(super) fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,

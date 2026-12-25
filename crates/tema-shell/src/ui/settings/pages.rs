@@ -28,6 +28,7 @@ use super::{
 };
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn build_page_content(
     page: SettingsPage,
     config: &ShellConfig,
@@ -41,6 +42,27 @@ pub(super) fn build_page_content(
     border_w: f32,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
+    build_page_content_with_options(
+        page, config, compositor, dbus, audio, about, desktop, hovered, s, border_w, None, 0, hits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_page_content_with_options(
+    page: SettingsPage,
+    config: &ShellConfig,
+    compositor: &CompositorUiData,
+    dbus: &DbusSnapshot,
+    audio: &AudioState,
+    about: &SystemAboutInfo,
+    desktop: &DesktopUiData,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    wifi_list_height_px: Option<f32>,
+    spinner_frame: u8,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
     let theme = &config.theme;
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
@@ -51,6 +73,8 @@ pub(super) fn build_page_content(
             hovered,
             s,
             border_w,
+            wifi_list_height_px,
+            spinner_frame,
             &mut next_hit_id,
             hits,
         ),
@@ -60,6 +84,7 @@ pub(super) fn build_page_content(
             hovered,
             s,
             border_w,
+            spinner_frame,
             &mut next_hit_id,
             hits,
         ),

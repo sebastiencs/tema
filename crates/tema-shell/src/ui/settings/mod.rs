@@ -69,7 +69,10 @@ const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
 const HIT_MODAL_CARD: HitId = HitId(91);
+const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
 const FIRST_MODAL_HIT_ID: u64 = 5000;
+const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
+const WIFI_LIST_MAX_HEIGHT_LOGICAL: f32 = 260.0;
 
 const BAR_HEIGHT_MIN: u32 = 24;
 const BAR_HEIGHT_MAX: u32 = 96;
@@ -334,15 +337,28 @@ pub struct SettingsStatus {
 enum HoverTarget {
     Action(SettingsAction),
     Slider(SettingsSlider),
+    Scrollbar,
+    WifiListScrollbar,
 }
 
 /// Sidebar Studio settings view laid out with `taffy` and painted via [`GlesRenderer`].
 pub struct SettingsView {
     active_page: SettingsPage,
     scroll_offset: f32,
+    scroll_target: f32,
     max_scroll: f32,
     content_height: f32,
     content_rect: RectF,
+    last_scale: f32,
+    scrollbar_drag_grab_y: Option<f32>,
+    spinner_frame: u8,
+    wifi_list_scroll: f32,
+    wifi_list_max_scroll: f32,
+    wifi_list_content_height: f32,
+    wifi_list_rect: Option<RectF>,
+    wifi_list_drag_grab_y: Option<f32>,
+    wifi_list_layout: LayoutOutput,
+    wifi_list_hits: HashMap<HitId, SettingsAction>,
     hovered: Option<HoverTarget>,
     chrome_layout: LayoutOutput,
     content_layout: LayoutOutput,
@@ -366,9 +382,20 @@ impl SettingsView {
         Self {
             active_page: SettingsPage::default(),
             scroll_offset: 0.0,
+            scroll_target: 0.0,
             max_scroll: 0.0,
             content_height: 0.0,
             content_rect: RectF { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
+            last_scale: 1.0,
+            scrollbar_drag_grab_y: None,
+            spinner_frame: 0,
+            wifi_list_scroll: 0.0,
+            wifi_list_max_scroll: 0.0,
+            wifi_list_content_height: 0.0,
+            wifi_list_rect: None,
+            wifi_list_drag_grab_y: None,
+            wifi_list_layout: LayoutOutput::default(),
+            wifi_list_hits: HashMap::new(),
             hovered: None,
             chrome_layout: LayoutOutput::default(),
             content_layout: LayoutOutput::default(),
@@ -596,14 +623,23 @@ impl SettingsView {
         self.active_page
     }
 
+    /// Update the animated spinner frame used while Wi-Fi or Bluetooth is scanning.
+    pub fn set_spinner_frame(&mut self, frame: u8) {
+        self.spinner_frame = frame;
+    }
+
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
     pub fn set_active_page(&mut self, page: SettingsPage) {
         self.active_page = page;
         self.scroll_offset = 0.0;
+        self.scroll_target = 0.0;
+        self.scrollbar_drag_grab_y = None;
+        self.wifi_list_scroll = 0.0;
+        self.wifi_list_drag_grab_y = None;
         self.hovered = None;
     }
 
-    /// Scrolls the content pane by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
+    /// Scrolls the content pane immediately by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
     pub fn scroll_by(&mut self, delta_phys_px: f32) -> bool {
         if self.modal.is_some() {
             return false;
@@ -612,11 +648,224 @@ impl SettingsView {
             return false;
         }
         let next = (self.scroll_offset + delta_phys_px).clamp(0.0, self.max_scroll);
+        self.scroll_target = next;
         if (next - self.scroll_offset).abs() < 1e-3 {
             return false;
         }
         self.scroll_offset = next;
         true
+    }
+
+    fn wifi_list_visible_clip(&self) -> Option<RectF> {
+        let wr = self.wifi_list_rect?;
+        let x0 = wr.x.max(self.content_rect.x);
+        let y0 = wr.y.max(self.content_rect.y);
+        let x1 = (wr.x + wr.width).min(self.content_rect.x + self.content_rect.width);
+        let y1 = (wr.y + wr.height).min(self.content_rect.y + self.content_rect.height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(RectF { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+    }
+
+    /// Queue an adaptive, smooth-gliding scroll delta from a Wayland vertical pointer axis event.
+    /// Small continuous deltas (touchpad two-finger scroll) use a 1.5× multiplier, while discrete
+    /// mouse-wheel notches (`|value| >= 8.0`) use a 4.0× multiplier.
+    /// When the pointer hovers the inner scrollable Wi-Fi network list and it can scroll in the
+    /// requested direction, scrolls that list first.
+    pub fn scroll_axis_smooth(
+        &mut self,
+        logical_delta: f64,
+        scale: f32,
+        pointer_phys: Option<(f32, f32)>,
+    ) -> bool {
+        if self.modal.is_some() || !logical_delta.is_finite() {
+            return false;
+        }
+        let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
+        let mult = if logical_delta.abs() < 8.0 { 1.5 } else { 4.0 };
+        let delta_phys = logical_delta as f32 * mult * s;
+
+        if self.wifi_list_max_scroll > 0.0 {
+            if let (Some((px, py)), Some(clip)) = (pointer_phys, self.wifi_list_visible_clip()) {
+                if rect_contains(clip, px, py) {
+                    let next =
+                        (self.wifi_list_scroll + delta_phys).clamp(0.0, self.wifi_list_max_scroll);
+                    if (next - self.wifi_list_scroll).abs() >= 1e-3 {
+                        self.wifi_list_scroll = next;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if self.max_scroll <= 0.0 {
+            return false;
+        }
+        let next_target = (self.scroll_target + delta_phys).clamp(0.0, self.max_scroll);
+        if (next_target - self.scroll_target).abs() < 1e-3
+            && (next_target - self.scroll_offset).abs() < 1e-3
+        {
+            return false;
+        }
+        self.scroll_target = next_target;
+        true
+    }
+
+    /// Advance the smooth scroll glide animation by `dt_secs`, returning `true` if `scroll_offset` changed.
+    pub fn tick_scroll_animation(&mut self, dt_secs: f32) -> bool {
+        if self.scrollbar_drag_grab_y.is_some() {
+            return false;
+        }
+        let diff = self.scroll_target - self.scroll_offset;
+        if diff.abs() < 0.5 {
+            self.scroll_offset = self.scroll_target;
+            return diff.abs() > 1e-4;
+        }
+        let dt = if dt_secs.is_finite() { dt_secs.clamp(0.001, 0.05) } else { 0.016 };
+        let alpha = 1.0 - (-dt * 22.0).exp();
+        self.scroll_offset = (self.scroll_offset + diff * alpha).clamp(0.0, self.max_scroll);
+        true
+    }
+
+    /// Return `true` while a smooth scroll glide is still converging to `scroll_target`.
+    pub fn is_scroll_animating(&self) -> bool {
+        self.scrollbar_drag_grab_y.is_none()
+            && (self.scroll_target - self.scroll_offset).abs() >= 0.5
+    }
+
+    fn scrollbar_geometry(&self) -> Option<(RectF, RectF, f32, f32)> {
+        if self.max_scroll <= 0.0 || self.content_height <= 0.0 {
+            return None;
+        }
+        let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+        let track_pad = 6.0 * s;
+        let track_h = (self.content_rect.height - 2.0 * track_pad).max(16.0 * s);
+        let visible_frac = (self.content_rect.height / self.content_height).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible_frac).clamp((24.0 * s).min(track_h), track_h);
+        let scroll_frac = (self.scroll_offset / self.max_scroll).clamp(0.0, 1.0);
+        let thumb_y = self.content_rect.y + track_pad + (track_h - thumb_h) * scroll_frac;
+        let active = self.scrollbar_drag_grab_y.is_some()
+            || matches!(self.hovered, Some(HoverTarget::Scrollbar));
+        let thumb_w = if active { 7.0 * s } else { 4.0 * s };
+        let thumb_x = self.content_rect.x + self.content_rect.width - thumb_w - 4.0 * s;
+        let hit_w = 14.0 * s;
+        let hit_rect = RectF {
+            x: self.content_rect.x + self.content_rect.width - hit_w,
+            y: self.content_rect.y,
+            width: hit_w,
+            height: self.content_rect.height,
+        };
+        let thumb_rect = RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+        Some((hit_rect, thumb_rect, track_pad, track_h))
+    }
+
+    fn wifi_list_scrollbar_geometry(&self) -> Option<(RectF, RectF, f32, f32)> {
+        if self.wifi_list_max_scroll <= 0.0 || self.wifi_list_content_height <= 0.0 {
+            return None;
+        }
+        let wr = self.wifi_list_rect?;
+        let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+        let pad = 4.0 * s;
+        let track_h = (wr.height - 2.0 * pad).max(12.0 * s);
+        let visible_frac = (wr.height / self.wifi_list_content_height).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+        let frac = (self.wifi_list_scroll / self.wifi_list_max_scroll).clamp(0.0, 1.0);
+        let thumb_y = wr.y + pad + (track_h - thumb_h) * frac;
+        let active = self.wifi_list_drag_grab_y.is_some()
+            || matches!(self.hovered, Some(HoverTarget::WifiListScrollbar));
+        let thumb_w = if active { 6.5 * s } else { 4.0 * s };
+        let thumb_x = wr.x + wr.width - thumb_w - 3.0 * s;
+        let hit_w = 12.0 * s;
+        let hit_rect = RectF {
+            x: wr.x + wr.width - hit_w,
+            y: wr.y,
+            width: hit_w,
+            height: wr.height,
+        };
+        let thumb_rect = RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+        Some((hit_rect, thumb_rect, pad, track_h))
+    }
+
+    /// Begin dragging either the inner Wi-Fi list scrollbar or the main content scrollbar
+    /// if `(phys_x, phys_y)` hits its right-edge track strip.
+    /// Clicking the thumb preserves the grab offset; clicking the track jumps the thumb there.
+    pub fn begin_scrollbar_drag(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        if self.modal.is_some() {
+            return false;
+        }
+        if let (Some(clip), Some((hit_rect, thumb_rect, _, _))) =
+            (self.wifi_list_visible_clip(), self.wifi_list_scrollbar_geometry())
+        {
+            if rect_contains(clip, phys_x, phys_y) && rect_contains(hit_rect, phys_x, phys_y) {
+                if phys_y >= thumb_rect.y && phys_y <= thumb_rect.y + thumb_rect.height {
+                    self.wifi_list_drag_grab_y = Some(phys_y - thumb_rect.y);
+                } else {
+                    self.wifi_list_drag_grab_y = Some(thumb_rect.height * 0.5);
+                    self.drag_scrollbar_to(phys_y);
+                }
+                return true;
+            }
+        }
+        let Some((hit_rect, thumb_rect, _, _)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        if !rect_contains(hit_rect, phys_x, phys_y) {
+            return false;
+        }
+        self.scroll_target = self.scroll_offset;
+        if phys_y >= thumb_rect.y && phys_y <= thumb_rect.y + thumb_rect.height {
+            self.scrollbar_drag_grab_y = Some(phys_y - thumb_rect.y);
+        } else {
+            self.scrollbar_drag_grab_y = Some(thumb_rect.height * 0.5);
+            self.drag_scrollbar_to(phys_y);
+        }
+        true
+    }
+
+    /// Update scroll position while dragging an active scrollbar thumb.
+    pub fn drag_scrollbar_to(&mut self, phys_y: f32) -> bool {
+        if let Some(grab_y) = self.wifi_list_drag_grab_y {
+            let Some((_, thumb_rect, pad, track_h)) = self.wifi_list_scrollbar_geometry() else {
+                return false;
+            };
+            let Some(wr) = self.wifi_list_rect else {
+                return false;
+            };
+            let travel = (track_h - thumb_rect.height).max(1.0);
+            let track_top = wr.y + pad;
+            let frac = ((phys_y - grab_y - track_top) / travel).clamp(0.0, 1.0);
+            let next = frac * self.wifi_list_max_scroll;
+            let changed = (next - self.wifi_list_scroll).abs() >= 1e-3;
+            self.wifi_list_scroll = next;
+            return changed;
+        }
+        let Some(grab_y) = self.scrollbar_drag_grab_y else {
+            return false;
+        };
+        let Some((_, thumb_rect, track_pad, track_h)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        let travel = (track_h - thumb_rect.height).max(1.0);
+        let track_top = self.content_rect.y + track_pad;
+        let frac = ((phys_y - grab_y - track_top) / travel).clamp(0.0, 1.0);
+        let next = frac * self.max_scroll;
+        let changed = (next - self.scroll_offset).abs() >= 1e-3;
+        self.scroll_offset = next;
+        self.scroll_target = next;
+        changed
+    }
+
+    /// Finish an active scrollbar drag, returning `true` if a drag was active.
+    pub fn end_scrollbar_drag(&mut self) -> bool {
+        let outer = self.scrollbar_drag_grab_y.take().is_some();
+        let inner = self.wifi_list_drag_grab_y.take().is_some();
+        outer || inner
+    }
+
+    /// Return `true` while the user is actively dragging a scrollbar thumb.
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.scrollbar_drag_grab_y.is_some() || self.wifi_list_drag_grab_y.is_some()
     }
 
     /// Update the hovered control from physical coordinates `(phys_x, phys_y)`,
@@ -644,6 +893,12 @@ impl SettingsView {
         if self.modal.is_some() {
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             return self.modal_hits.get(&id).cloned();
+        }
+        if let Some(clip) = self.wifi_list_visible_clip() {
+            if rect_contains(clip, phys_x, phys_y) {
+                let id = self.wifi_list_layout.hit_test(phys_x, phys_y)?;
+                return self.wifi_list_hits.get(&id).cloned();
+            }
         }
         if rect_contains(self.content_rect, phys_x, phys_y) {
             let id = self.content_layout.hit_test(phys_x, phys_y)?;
@@ -711,6 +966,11 @@ impl SettingsView {
         self.slider_rects.clear();
         self.modal_hits.clear();
         self.modal_layout = LayoutOutput::default();
+        self.wifi_list_rect = None;
+        self.wifi_list_max_scroll = 0.0;
+        self.wifi_list_content_height = 0.0;
+        self.wifi_list_layout = LayoutOutput::default();
+        self.wifi_list_hits.clear();
 
         let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
         let w = (phys_w as f32).max(1.0);
@@ -742,7 +1002,39 @@ impl SettingsView {
         self.chrome_layout = compute_layout(&chrome_root, w, h, text);
 
         let pad = CONTENT_PADDING_LOGICAL * s;
-        let content_children = pages::build_page_content(
+        let mut pending_wifi_layout: Option<(LayoutOutput, f32)> = None;
+        let wifi_list_height_px = if self.active_page == SettingsPage::Wifi
+            && dbus.wifi.available
+            && dbus.wifi.enabled
+            && !dbus.wifi.access_points.is_empty()
+        {
+            let inner_w =
+                ((content_rect.width - 2.0 * pad).min(700.0 * s) - 2.0 * border_w).max(64.0 * s);
+            let mut next_wifi_hit = FIRST_WIFI_LIST_HIT_ID;
+            let wifi_list_node = wifi::build_wifi_ap_list_node(
+                &config.theme,
+                &dbus.wifi,
+                self.hovered.as_ref(),
+                s,
+                border_w,
+                &mut next_wifi_hit,
+                &mut self.wifi_list_hits,
+            );
+            let layout = compute_layout(
+                &wifi_list_node,
+                inner_w,
+                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                text,
+            );
+            let natural_h = measure_layout_bottom(&layout).max(1.0);
+            let slot_h = natural_h.min(WIFI_LIST_MAX_HEIGHT_LOGICAL * s);
+            pending_wifi_layout = Some((layout, natural_h));
+            Some(slot_h)
+        } else {
+            None
+        };
+
+        let content_children = pages::build_page_content_with_options(
             self.active_page,
             config,
             compositor,
@@ -753,6 +1045,8 @@ impl SettingsView {
             self.hovered.as_ref(),
             s,
             border_w,
+            wifi_list_height_px,
+            self.spinner_frame,
             &mut self.content_hits,
         );
         let content_column = UiNode {
@@ -801,11 +1095,31 @@ impl SettingsView {
 
         let max_bottom = measure_layout_bottom(&content_layout);
         let content_h = (max_bottom + pad).max(content_rect.height);
+        self.last_scale = s;
         self.content_height = content_h;
         self.max_scroll = (content_h - content_rect.height).max(0.0);
         self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
+        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
+        if self.max_scroll <= 0.0 {
+            self.scrollbar_drag_grab_y = None;
+        }
 
         offset_layout(&mut content_layout, content_rect.x, content_rect.y - self.scroll_offset);
+        if let Some((mut wifi_layout, natural_h)) = pending_wifi_layout {
+            if let Some(pos) = content_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_WIFI_LIST_SLOT)
+            {
+                let slot_rect = content_layout.hit_rects.remove(pos).rect;
+                self.wifi_list_rect = Some(slot_rect);
+                self.wifi_list_content_height = natural_h;
+                self.wifi_list_max_scroll = (natural_h - slot_rect.height).max(0.0);
+                self.wifi_list_scroll = self.wifi_list_scroll.clamp(0.0, self.wifi_list_max_scroll);
+                offset_layout(&mut wifi_layout, slot_rect.x, slot_rect.y - self.wifi_list_scroll);
+                self.wifi_list_layout = wifi_layout;
+            }
+        }
         for hr in &content_layout.hit_rects {
             if let Some(slider) = SettingsSlider::from_hit_id(hr.id) {
                 self.slider_rects.push((slider, hr.rect));
@@ -890,24 +1204,36 @@ impl SettingsView {
         self.content_layout.paint(renderer, text);
         renderer.set_clip(None);
 
-        if self.max_scroll > 0.0 && self.content_height > 0.0 {
-            let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
-            let track_pad = 6.0 * s;
-            let thumb_w = 4.0 * s;
-            let track_h = (self.content_rect.height - 2.0 * track_pad).max(16.0 * s);
-            let visible_frac = (self.content_rect.height / self.content_height).clamp(0.0, 1.0);
-            let thumb_h = (track_h * visible_frac).clamp((24.0 * s).min(track_h), track_h);
-            let scroll_frac = (self.scroll_offset / self.max_scroll).clamp(0.0, 1.0);
-            let thumb_y = self.content_rect.y + track_pad + (track_h - thumb_h) * scroll_frac;
-            let thumb_x = self.content_rect.x + self.content_rect.width - thumb_w - 4.0 * s;
+        if let Some(clip) = self.wifi_list_visible_clip() {
+            renderer.set_clip(Some(clip));
+            self.wifi_list_layout.paint(renderer, text);
+            if let Some((_, thumb_rect, _, _)) = self.wifi_list_scrollbar_geometry() {
+                let thumb_color = if self.wifi_list_drag_grab_y.is_some() {
+                    fade_rgba(config.theme.highlight, 0.85)
+                } else if matches!(self.hovered, Some(HoverTarget::WifiListScrollbar)) {
+                    fade_rgba(config.theme.secondary_text, 0.78)
+                } else {
+                    fade_rgba(config.theme.muted, 0.55)
+                };
+                renderer.draw_rounded_rect(
+                    thumb_rect,
+                    rounded_style(thumb_color, thumb_rect.width * 0.5, 0.0, Rgba::new(0, 0, 0, 0)),
+                );
+            }
+            renderer.set_clip(None);
+        }
+
+        if let Some((_, thumb_rect, _, _)) = self.scrollbar_geometry() {
+            let thumb_color = if self.scrollbar_drag_grab_y.is_some() {
+                fade_rgba(config.theme.highlight, 0.85)
+            } else if matches!(self.hovered, Some(HoverTarget::Scrollbar)) {
+                fade_rgba(config.theme.secondary_text, 0.78)
+            } else {
+                fade_rgba(config.theme.muted, 0.55)
+            };
             renderer.draw_rounded_rect(
-                RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h },
-                rounded_style(
-                    fade_rgba(config.theme.muted, 0.55),
-                    thumb_w * 0.5,
-                    0.0,
-                    Rgba::new(0, 0, 0, 0),
-                ),
+                thumb_rect,
+                rounded_style(thumb_color, thumb_rect.width * 0.5, 0.0, Rgba::new(0, 0, 0, 0)),
             );
         }
 
@@ -923,6 +1249,26 @@ impl SettingsView {
                 return None;
             }
             return self.modal_hits.get(&id).cloned().map(HoverTarget::Action);
+        }
+        if let Some((hit_rect, _, _, _)) = self.scrollbar_geometry() {
+            if rect_contains(hit_rect, phys_x, phys_y) {
+                return Some(HoverTarget::Scrollbar);
+            }
+        }
+        if let Some(clip) = self.wifi_list_visible_clip() {
+            if rect_contains(clip, phys_x, phys_y) {
+                if let Some((hit_rect, _, _, _)) = self.wifi_list_scrollbar_geometry() {
+                    if rect_contains(hit_rect, phys_x, phys_y) {
+                        return Some(HoverTarget::WifiListScrollbar);
+                    }
+                }
+                let id = self.wifi_list_layout.hit_test(phys_x, phys_y)?;
+                return self
+                    .wifi_list_hits
+                    .get(&id)
+                    .cloned()
+                    .map(HoverTarget::Action);
+            }
         }
         if rect_contains(self.content_rect, phys_x, phys_y) {
             let id = self.content_layout.hit_test(phys_x, phys_y)?;
@@ -1132,12 +1478,14 @@ mod tests {
             .chrome_hits
             .iter()
             .chain(view.content_hits.iter())
+            .chain(view.wifi_list_hits.iter())
             .find_map(|(id, act)| (act == target).then_some(*id))?;
         let hr = view
             .chrome_layout
             .hit_rects
             .iter()
             .chain(view.content_layout.hit_rects.iter())
+            .chain(view.wifi_list_layout.hit_rects.iter())
             .find(|hr| hr.id == hit_id)?;
         Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
     }
@@ -2003,6 +2351,8 @@ mod tests {
             None,
             1.0,
             1.0,
+            None,
+            0,
             &mut next_hit_id,
             &mut direct_hits,
         );
@@ -3663,5 +4013,118 @@ mod tests {
         }
         assert!(low_texts.iter().any(|t| t == "800x600"), "active >6th res should appear");
         assert!(!low_texts.iter().any(|t| t == "1024x768"), "inactive >6th res stays capped");
+    }
+
+    #[test]
+    fn scrollbar_drag_and_adaptive_smooth_scroll_work() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bar);
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            260,
+            1.0,
+        );
+        assert!(view.max_scroll > 20.0, "Bar page at 260px height must overflow");
+
+        // Adaptive wheel notch (>= 8.0) targets 4.0x, smooth glide converges via tick_scroll_animation.
+        assert!(view.scroll_axis_smooth(15.0, 1.0, None));
+        assert!(view.is_scroll_animating());
+        let target = view.scroll_target;
+        assert!((target - (60.0_f32).min(view.max_scroll)).abs() < 1e-2);
+        for _ in 0..40 {
+            view.tick_scroll_animation(0.016);
+        }
+        assert!(!view.is_scroll_animating());
+        assert!((view.scroll_offset - target).abs() < 0.5);
+
+        // Hover & drag scrollbar thumb to bottom.
+        let (hit_rect, thumb_rect, _, _) = view.scrollbar_geometry().expect("scrollbar geometry");
+        let mid_x = hit_rect.x + hit_rect.width * 0.5;
+        assert!(view.set_hovered(mid_x, thumb_rect.y + 4.0));
+        assert!(view.begin_scrollbar_drag(mid_x, thumb_rect.y + 4.0));
+        assert!(view.is_dragging_scrollbar());
+        assert!(view.drag_scrollbar_to(view.content_rect.y + view.content_rect.height));
+        assert!((view.scroll_offset - view.max_scroll).abs() < 1e-2);
+        assert!(view.end_scrollbar_drag());
+        assert!(!view.is_dragging_scrollbar());
+
+        // Clicking top of track jumps back toward 0.
+        assert!(view.begin_scrollbar_drag(mid_x, view.content_rect.y + 2.0));
+        assert!(view.scroll_offset < 1.0);
+        assert!(view.end_scrollbar_drag());
+    }
+
+    #[test]
+    fn wifi_list_caps_height_and_scrolls_independently_when_hovered() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.wifi.available = true;
+        dbus.wifi.enabled = true;
+        dbus.wifi.access_points = (0..18)
+            .map(|i| crate::network::WifiAccessPoint {
+                ssid: format!("Network_{i:02}"),
+                strength: (95 - i * 3) as u8,
+                secured: true,
+                active: i == 0,
+                saved: i == 0,
+            })
+            .collect();
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+
+        let wr = view.wifi_list_rect.expect("wifi list slot rect");
+        assert!(
+            wr.height <= WIFI_LIST_MAX_HEIGHT_LOGICAL + 1.0,
+            "wifi list should cap at ~260px, got {}",
+            wr.height
+        );
+        assert!(view.wifi_list_max_scroll > 100.0, "18 APs must overflow inner 260px box");
+
+        let center = (wr.x + wr.width * 0.5, wr.y + wr.height * 0.5);
+        assert!(view.scroll_axis_smooth(15.0, 1.0, Some(center)));
+        assert!(view.wifi_list_scroll > 0.0, "scrolling over wifi box scrolls inner list");
+        assert_eq!(
+            view.scroll_offset, 0.0,
+            "outer page should stay stationary while inner scrolls"
+        );
+
+        let (sb_hit, sb_thumb, _, _) = view
+            .wifi_list_scrollbar_geometry()
+            .expect("wifi list scrollbar geometry");
+        let sb_x = sb_hit.x + sb_hit.width * 0.5;
+        assert!(view.set_hovered(sb_x, sb_thumb.y + 4.0));
+        assert!(view.begin_scrollbar_drag(sb_x, sb_thumb.y + 4.0));
+        assert!(view.is_dragging_scrollbar());
+        assert!(view.drag_scrollbar_to(wr.y + wr.height));
+        assert!((view.wifi_list_scroll - view.wifi_list_max_scroll).abs() < 1e-2);
+        assert!(view.end_scrollbar_drag());
+        assert!(view.begin_scrollbar_drag(sb_x, wr.y + 2.0));
+        assert!(view.wifi_list_scroll < 1.0);
+        assert!(view.end_scrollbar_drag());
     }
 }
