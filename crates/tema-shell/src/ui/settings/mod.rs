@@ -1648,6 +1648,7 @@ mod tests {
                 },
             ],
             last_error: Some("Previous auth warning".to_string()),
+            ..Default::default()
         };
         let dbus = DbusSnapshot { wifi, ..Default::default() };
         let audio = AudioState::default();

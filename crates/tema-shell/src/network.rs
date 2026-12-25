@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, net::Ipv4Addr};
 
 /// NetworkManager well-known D-Bus service name.
 pub const NM_DEST: &str = "org.freedesktop.NetworkManager";
@@ -27,8 +27,49 @@ pub const NM_SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 /// NetworkManager Settings Connection D-Bus interface name.
 pub const NM_SETTINGS_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 
+/// NetworkManager `DeviceType` value for Ethernet devices (`NM_DEVICE_TYPE_ETHERNET`).
+pub const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
+
 /// NetworkManager `DeviceType` value for Wi-Fi devices (`NM_DEVICE_TYPE_WIFI`).
 pub const NM_DEVICE_TYPE_WIFI: u32 = 2;
+
+/// NetworkManager `DeviceState` value for activated devices (`NM_DEVICE_STATE_ACTIVATED`).
+pub const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
+
+/// NetworkManager IP4Config D-Bus interface name.
+pub const NM_IP4CONFIG_IFACE: &str = "org.freedesktop.NetworkManager.IP4Config";
+
+/// NetworkManager Active Connection D-Bus interface name.
+pub const NM_ACTIVE_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+
+/// Active IPv4 network details for the current connection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActiveNetworkDetails {
+    pub ipv4: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
+    pub mac: Option<String>,
+}
+
+/// Summary of the primary wired Ethernet interface reported by NetworkManager.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WiredState {
+    pub available: bool,
+    pub connected: bool,
+    pub device_name: Option<String>,
+    pub ipv4: Option<String>,
+    pub mac: Option<String>,
+}
+
+/// Saved or active NetworkManager VPN / WireGuard profile.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VpnConnection {
+    pub name: String,
+    pub uuid: String,
+    pub active: bool,
+    pub connection_path: String,
+    pub active_path: Option<String>,
+}
 
 /// Summary of a visible Wi-Fi access point reported by NetworkManager.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -50,6 +91,9 @@ pub struct WifiState {
     pub saved_ssids: Vec<String>,
     pub access_points: Vec<WifiAccessPoint>,
     pub last_error: Option<String>,
+    pub active_details: Option<ActiveNetworkDetails>,
+    pub wired: WiredState,
+    pub vpns: Vec<VpnConnection>,
 }
 
 /// Wi-Fi command dispatched to the background D-Bus runtime.
@@ -62,6 +106,14 @@ pub enum NetworkCommand {
     ConnectWithPassword { ssid: String, password: String },
     ForgetSsid(String),
     Disconnect,
+    ConnectVpn(String),
+    DisconnectVpn(String),
+}
+
+/// Format a NetworkManager IPv4 `Nameservers` `u32` (network byte order stored in host-endian
+/// `u32`) as a dotted-quad string.
+pub fn format_ipv4_nm_u32(addr: u32) -> String {
+    Ipv4Addr::from(addr.to_ne_bytes()).to_string()
 }
 
 /// Decode raw NetworkManager SSID bytes as lossy UTF-8, trimming NULs and rejecting blank SSIDs.
@@ -262,6 +314,41 @@ mod tests {
                     saved: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn network_formats_ipv4_and_defaults_wired_vpn() {
+        assert_eq!(format_ipv4_nm_u32(u32::from_ne_bytes([192, 168, 1, 1])), "192.168.1.1");
+        assert_eq!(format_ipv4_nm_u32(u32::from_ne_bytes([1, 0, 0, 1])), "1.0.0.1");
+        assert_eq!(format_ipv4_nm_u32(0x0808_0808), "8.8.8.8");
+
+        let state = WifiState::default();
+        assert_eq!(state.active_details, None);
+        assert_eq!(
+            state.wired,
+            WiredState {
+                available: false,
+                connected: false,
+                device_name: None,
+                ipv4: None,
+                mac: None,
+            }
+        );
+        assert!(state.vpns.is_empty());
+        assert_eq!(
+            ActiveNetworkDetails::default(),
+            ActiveNetworkDetails { ipv4: None, gateway: None, dns: Vec::new(), mac: None }
+        );
+        assert_eq!(
+            VpnConnection::default(),
+            VpnConnection {
+                name: String::new(),
+                uuid: String::new(),
+                active: false,
+                connection_path: String::new(),
+                active_path: None,
+            }
         );
     }
 }

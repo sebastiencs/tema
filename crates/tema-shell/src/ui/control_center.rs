@@ -2595,6 +2595,7 @@ mod tests {
                     },
                 ],
                 last_error: None,
+                ..Default::default()
             },
             bluetooth: BluetoothState {
                 available: true,

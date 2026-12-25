@@ -11,10 +11,12 @@ use zbus::{
 };
 
 use {
-    super::{extract_bytes, extract_str, update_snapshot, DbusSnapshot},
+    super::{extract_bytes, extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::network::{
-        ap_is_secured, decode_ssid, dedup_and_sort_aps, NetworkCommand, WifiAccessPoint, WifiState,
-        NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_PATH,
+        ap_is_secured, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32, ActiveNetworkDetails,
+        NetworkCommand, VpnConnection, WifiAccessPoint, WifiState, WiredState,
+        NM_ACTIVE_CONN_IFACE, NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_STATE_ACTIVATED,
+        NM_DEVICE_TYPE_ETHERNET, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_IP4CONFIG_IFACE, NM_PATH,
         NM_SETTINGS_CONN_IFACE, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NM_WIRELESS_IFACE,
     },
 };
@@ -26,8 +28,14 @@ const NM_WIRELESS_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_WIRELESS_IFACE);
 const NM_AP_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_AP_IFACE);
+const NM_IP4CONFIG_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(NM_IP4CONFIG_IFACE);
+const NM_ACTIVE_CONN_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(NM_ACTIVE_CONN_IFACE);
 
-async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath, String)> {
+async fn list_saved_connections(
+    conn: &Connection,
+) -> (Vec<(OwnedObjectPath, String)>, Vec<(OwnedObjectPath, String, String)>) {
     let list_reply = match conn
         .call_method(
             Some(NM_DEST),
@@ -41,7 +49,7 @@ async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath,
         Ok(r) => r,
         Err(err) => {
             log::warn!("networkmanager ListConnections failed: {err}");
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
 
@@ -49,11 +57,12 @@ async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath,
         Ok(paths) => paths,
         Err(err) => {
             log::warn!("networkmanager ListConnections deserialize failed: {err}");
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
 
-    let mut saved = Vec::new();
+    let mut wifi = Vec::new();
+    let mut vpns = Vec::new();
     for conn_path in conn_paths {
         let Ok(reply) = conn
             .call_method(
@@ -73,18 +82,161 @@ async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath,
         else {
             continue;
         };
-        let Some(ssid_bytes) = settings
+        if let Some(ssid_bytes) = settings
             .get("802-11-wireless")
             .and_then(|wireless| wireless.get("ssid"))
             .and_then(|v| extract_bytes(v))
+        {
+            if let Some(ssid) = decode_ssid(&ssid_bytes) {
+                wifi.push((conn_path, ssid));
+            }
+            continue;
+        }
+        if let Some(conn_section) = settings.get("connection") {
+            let conn_type = conn_section.get("type").and_then(|v| extract_str(v));
+            if matches!(conn_type.as_deref(), Some("vpn" | "wireguard")) {
+                let uuid = conn_section
+                    .get("uuid")
+                    .and_then(|v| extract_str(v))
+                    .unwrap_or_default();
+                let name = conn_section
+                    .get("id")
+                    .and_then(|v| extract_str(v))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| if !uuid.is_empty() { Some(uuid.clone()) } else { None });
+                if let Some(name) = name {
+                    vpns.push((conn_path, name, uuid));
+                }
+            }
+        }
+    }
+    (wifi, vpns)
+}
+
+async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath, String)> {
+    list_saved_connections(conn).await.0
+}
+
+async fn fetch_ip4_config(
+    conn: &Connection,
+    ip4_path: &str,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    if ip4_path.is_empty() || ip4_path == "/" {
+        return (None, None, Vec::new());
+    }
+    let Ok(proxy) = PropertiesProxy::builder(conn)
+        .destination(NM_DEST)
+        .path(ip4_path)
+        .build()
+        .await
+    else {
+        return (None, None, Vec::new());
+    };
+    let Ok(props) = proxy.get_all(NM_IP4CONFIG_IFACE_NAME).await else {
+        return (None, None, Vec::new());
+    };
+
+    let ipv4 = props
+        .get("AddressData")
+        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
+        .and_then(|ov| Vec::<HashMap<String, OwnedVariant>>::try_from(ov).ok())
+        .and_then(|entries| {
+            entries.into_iter().find_map(|entry| {
+                let addr = entry
+                    .get("address")
+                    .and_then(|v| extract_str(v))
+                    .filter(|s| !s.is_empty())?;
+                let prefix = entry
+                    .get("prefix")
+                    .and_then(|v| u32::try_from(unwrap_variant(v)).ok());
+                Some(match prefix {
+                    Some(p) => format!("{addr}/{p}"),
+                    None => addr,
+                })
+            })
+        });
+
+    let gateway = props
+        .get("Gateway")
+        .and_then(|v| extract_str(v))
+        .filter(|s| !s.is_empty());
+
+    let mut dns: Vec<String> = props
+        .get("NameserverData")
+        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
+        .and_then(|ov| Vec::<HashMap<String, OwnedVariant>>::try_from(ov).ok())
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("address")
+                        .and_then(|v| extract_str(v))
+                        .filter(|s| !s.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if dns.is_empty() {
+        if let Some(raw_ns) = props
+            .get("Nameservers")
+            .and_then(|v| unwrap_variant(v).try_to_owned().ok())
+            .and_then(|ov| Vec::<u32>::try_from(ov).ok())
+        {
+            dns = raw_ns.into_iter().map(format_ipv4_nm_u32).collect();
+        }
+    }
+
+    (ipv4, gateway, dns)
+}
+
+async fn fetch_active_vpn_map(
+    conn: &Connection,
+    nm_props: &PropertiesProxy<'_>,
+) -> HashMap<String, String> {
+    let mut active_vpns = HashMap::new();
+    let active_paths: Vec<OwnedObjectPath> = nm_props
+        .get(NM_IFACE_NAME, "ActiveConnections")
+        .await
+        .ok()
+        .and_then(|v| unwrap_variant(&v).try_to_owned().ok())
+        .and_then(|ov| Vec::<OwnedObjectPath>::try_from(ov).ok())
+        .unwrap_or_default();
+
+    for active_path in active_paths {
+        let Ok(active_props) = PropertiesProxy::builder(conn)
+            .destination(NM_DEST)
+            .path(active_path.as_str())
+            .build()
+            .await
         else {
             continue;
         };
-        if let Some(ssid) = decode_ssid(&ssid_bytes) {
-            saved.push((conn_path, ssid));
+        let Ok(props) = active_props.get_all(NM_ACTIVE_CONN_IFACE_NAME).await else {
+            continue;
+        };
+        let is_vpn = props
+            .get("Vpn")
+            .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
+            .unwrap_or(false)
+            || matches!(
+                props.get("Type").and_then(|v| extract_str(v)).as_deref(),
+                Some("vpn" | "wireguard")
+            );
+        if !is_vpn {
+            continue;
+        }
+        if let Some(conn_path) = props
+            .get("Connection")
+            .and_then(|v| extract_str(v))
+            .filter(|s| !s.is_empty())
+        {
+            active_vpns.insert(conn_path, active_path.to_string());
         }
     }
-    saved
+
+    active_vpns
 }
 
 async fn fetch_wifi_state(conn: &Connection) -> WifiState {
@@ -102,10 +254,10 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
     };
 
     let enabled = match nm_props.get(NM_IFACE_NAME, "WirelessEnabled").await {
-        Ok(val) => bool::try_from(&*val).unwrap_or(false),
+        Ok(val) => bool::try_from(unwrap_variant(&val)).unwrap_or(false),
         Err(err) => {
             log::debug!("networkmanager WirelessEnabled unavailable: {err}");
-            return WifiState::default();
+            false
         }
     };
 
@@ -129,6 +281,10 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
     };
 
     let mut wifi_device_path: Option<OwnedObjectPath> = None;
+    let mut wifi_hw_address: Option<String> = None;
+    let mut wifi_ip4_path: Option<String> = None;
+    let mut wired = WiredState::default();
+
     for dev_path in device_paths {
         let Ok(dev_props) = PropertiesProxy::builder(conn)
             .destination(NM_DEST)
@@ -138,26 +294,84 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         else {
             continue;
         };
-        let Ok(dev_type) = dev_props.get(NM_DEVICE_IFACE_NAME, "DeviceType").await else {
+        let Ok(props) = dev_props.get_all(NM_DEVICE_IFACE_NAME).await else {
             continue;
         };
-        if u32::try_from(&*dev_type).ok() == Some(NM_DEVICE_TYPE_WIFI) {
+        let dev_type = props
+            .get("DeviceType")
+            .and_then(|v| u32::try_from(unwrap_variant(v)).ok());
+        if dev_type == Some(NM_DEVICE_TYPE_WIFI) && wifi_device_path.is_none() {
+            wifi_hw_address = props
+                .get("HwAddress")
+                .and_then(|v| extract_str(v))
+                .filter(|s| !s.is_empty());
+            wifi_ip4_path = props.get("Ip4Config").and_then(|v| extract_str(v));
             wifi_device_path = Some(dev_path);
+        } else if dev_type == Some(NM_DEVICE_TYPE_ETHERNET) && !wired.available {
+            let device_name = props
+                .get("Interface")
+                .and_then(|v| extract_str(v))
+                .filter(|s| !s.is_empty());
+            let connected = props
+                .get("State")
+                .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
+                == Some(NM_DEVICE_STATE_ACTIVATED);
+            let mac = props
+                .get("HwAddress")
+                .and_then(|v| extract_str(v))
+                .filter(|s| !s.is_empty());
+            let ipv4 = if connected {
+                match props.get("Ip4Config").and_then(|v| extract_str(v)) {
+                    Some(ip4_path) => fetch_ip4_config(conn, &ip4_path).await.0,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            wired = WiredState { available: true, connected, device_name, ipv4, mac };
+        }
+        if wifi_device_path.is_some() && wired.available {
             break;
         }
     }
 
-    let Some(dev_path) = wifi_device_path else {
-        return WifiState::default();
-    };
-
-    let mut saved_ssids: Vec<String> = list_saved_wifi_connections(conn)
-        .await
-        .into_iter()
-        .map(|(_, ssid)| ssid)
-        .collect();
+    let (saved_wifi, saved_vpns) = list_saved_connections(conn).await;
+    let mut saved_ssids: Vec<String> = saved_wifi.into_iter().map(|(_, ssid)| ssid).collect();
     saved_ssids.sort();
     saved_ssids.dedup();
+
+    let mut active_vpns = fetch_active_vpn_map(conn, &nm_props).await;
+    let mut vpns: Vec<VpnConnection> = saved_vpns
+        .into_iter()
+        .map(|(conn_path, name, uuid)| {
+            let conn_path_str = conn_path.to_string();
+            let active_path = active_vpns.remove(&conn_path_str);
+            let active = active_path.is_some();
+            VpnConnection {
+                name,
+                uuid,
+                active,
+                connection_path: conn_path_str,
+                active_path,
+            }
+        })
+        .collect();
+    vpns.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+
+    let Some(dev_path) = wifi_device_path else {
+        return WifiState {
+            available: false,
+            enabled: false,
+            device_path: None,
+            active_ssid: None,
+            saved_ssids,
+            access_points: Vec::new(),
+            last_error: None,
+            active_details: None,
+            wired,
+            vpns,
+        };
+    };
 
     if !enabled {
         return WifiState {
@@ -168,6 +382,9 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
             saved_ssids,
             access_points: Vec::new(),
             last_error: None,
+            active_details: None,
+            wired,
+            vpns,
         };
     }
 
@@ -250,6 +467,16 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         raw_aps.push(WifiAccessPoint { ssid, strength, secured, active, saved });
     }
 
+    let active_details = if active_ssid.is_some() {
+        let (ipv4, gateway, dns) = match wifi_ip4_path.as_deref() {
+            Some(path) => fetch_ip4_config(conn, path).await,
+            None => (None, None, Vec::new()),
+        };
+        Some(ActiveNetworkDetails { ipv4, gateway, dns, mac: wifi_hw_address })
+    } else {
+        None
+    };
+
     WifiState {
         available: true,
         enabled: true,
@@ -258,6 +485,9 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         saved_ssids,
         access_points: dedup_and_sort_aps(raw_aps),
         last_error: None,
+        active_details,
+        wired,
+        vpns,
     }
 }
 
@@ -283,7 +513,7 @@ pub(super) async fn refresh_wifi(
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         next.last_error = if (next.active_ssid.is_some()
             && next.active_ssid != snap.wifi.active_ssid)
-            || !next.enabled
+            || (next.available && next.enabled) != (snap.wifi.available && snap.wifi.enabled)
         {
             None
         } else {
@@ -524,6 +754,65 @@ pub(super) async fn handle_network_command(
                 {
                     log::warn!("networkmanager Device.Disconnect on {dev_path} failed: {err}");
                 }
+            }
+        }
+        NetworkCommand::ConnectVpn(conn_path) => {
+            if let Some(conn) = system_conn {
+                match ObjectPath::try_from(conn_path.as_str()) {
+                    Ok(path) => {
+                        let root = ObjectPath::from_static_str_unchecked("/");
+                        if let Err(err) = conn
+                            .call_method(
+                                Some(NM_DEST),
+                                NM_PATH,
+                                Some(NM_IFACE),
+                                "ActivateConnection",
+                                &(&path, &root, &root),
+                            )
+                            .await
+                        {
+                            log::warn!(
+                                "networkmanager ActivateConnection for VPN {conn_path:?} failed: {err}"
+                            );
+                            cmd_error = Some(format!("Failed to connect VPN: {err}"));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("invalid VPN connection path {conn_path:?}: {err}");
+                        cmd_error = Some(format!("Invalid VPN connection path: {err}"));
+                    }
+                }
+            } else {
+                cmd_error = Some("System D-Bus unavailable".to_string());
+            }
+        }
+        NetworkCommand::DisconnectVpn(active_path) => {
+            if let Some(conn) = system_conn {
+                match ObjectPath::try_from(active_path.as_str()) {
+                    Ok(path) => {
+                        if let Err(err) = conn
+                            .call_method(
+                                Some(NM_DEST),
+                                NM_PATH,
+                                Some(NM_IFACE),
+                                "DeactivateConnection",
+                                &(&path,),
+                            )
+                            .await
+                        {
+                            log::warn!(
+                                "networkmanager DeactivateConnection for VPN {active_path:?} failed: {err}"
+                            );
+                            cmd_error = Some(format!("Failed to disconnect VPN: {err}"));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("invalid active VPN path {active_path:?}: {err}");
+                        cmd_error = Some(format!("Invalid active VPN path: {err}"));
+                    }
+                }
+            } else {
+                cmd_error = Some("System D-Bus unavailable".to_string());
             }
         }
     }
