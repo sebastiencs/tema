@@ -4709,6 +4709,9 @@ impl Resolved<WlSurfaceId> {
                 request_active_output(state, dispatcher);
             }
         }
+        if changed {
+            crate::capture::note_surface_commit(state, self, dispatcher);
+        }
 
         let (role, shell_surface) = {
             let s = self.rref(state);

@@ -27,6 +27,7 @@ pub struct ExtImageCopyCaptureSessionV1 {
     stopped: bool,
     advertised: Option<(i32, i32)>,
     advertised_dmabuf: Option<CaptureDmabufConstraints>,
+    last_captured_generation: Option<u64>,
 }
 
 impl ExtImageCopyCaptureSessionV1 {
@@ -46,6 +47,7 @@ impl ExtImageCopyCaptureSessionV1 {
             stopped: false,
             advertised: None,
             advertised_dmabuf: None,
+            last_captured_generation: None,
         }
     }
 
@@ -78,6 +80,14 @@ impl ExtImageCopyCaptureSessionV1 {
 
     pub(crate) fn advertised_dmabuf(&self) -> Option<CaptureDmabufConstraints> {
         self.advertised_dmabuf.clone()
+    }
+
+    pub(crate) fn last_captured_generation(&self) -> Option<u64> {
+        self.last_captured_generation
+    }
+
+    pub(crate) fn set_last_captured_generation(&mut self, generation: Option<u64>) {
+        self.last_captured_generation = generation;
     }
 
     /// SHM formats, then the dma-buf device and formats when a device can draw this source,
@@ -132,6 +142,7 @@ impl ExtImageCopyCaptureSessionV1 {
         self.send_event(ext_image_copy_capture_session_v1::Event::Done, dispatcher);
         self.advertised = Some((width as i32, height as i32));
         self.advertised_dmabuf = dmabuf;
+        self.last_captured_generation = None;
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
