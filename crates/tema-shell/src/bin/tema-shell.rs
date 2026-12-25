@@ -59,11 +59,11 @@ use tema_shell::{
         PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
         PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
         ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
-        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
-        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
-        POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
+        WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W,
+        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -852,6 +852,24 @@ struct ScreenshotOverlaySurface {
     dirty: bool,
 }
 
+struct WindowInspectorSurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: WindowInspectorView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    dirty: bool,
+}
+
 struct ScreenshotCountdownSurface {
     ids: LayerSurfaceIds,
     output_id: Option<u32>,
@@ -1456,6 +1474,170 @@ fn open_screenshot_overlay(
     Ok(())
 }
 
+fn cleanup_window_inspector_surface(ov: &mut WindowInspectorSurface, client: &mut WaylandClient) {
+    ov.targets.clear();
+    ov.swapchain.clear(client);
+    for buf in ov.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&ov.ids);
+}
+
+fn cleanup_window_inspector(
+    inspector: &mut Option<WindowInspectorSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut ov) = inspector.take() {
+        cleanup_window_inspector_surface(&mut ov, client);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_window_inspector(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    inspector: &mut WindowInspectorSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    now: Instant,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&inspector.ids, inspector.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            inspector.ids.surface_id,
+            &mut inspector.swapchain,
+            &mut inspector.swapchain_generation,
+            &mut inspector.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            inspector.dirty = true;
+            return Ok(());
+        };
+
+        inspector.dirty = false;
+        let target = inspector.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        inspector.view.render(
+            config,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            now,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if !inspector.frame_pending {
+            client.request_frame(inspector.ids.surface_id);
+            inspector.frame_pending = true;
+        }
+
+        let wl_buffer_id = inspector.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &inspector.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        inspector.dirty = false;
+        let buf = client
+            .ack_and_present_solid(
+                &inspector.ids,
+                serial,
+                logical_w,
+                logical_h,
+                inspector.scale_120,
+                Rgba::new(10, 14, 22, 115),
+            )
+            .map_err(|e| format!("present solid window inspector: {e}"))?;
+        inspector.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn open_window_inspector(
+    window_inspector: &mut Option<WindowInspectorSurface>,
+    client: &mut WaylandClient,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    output_id: Option<u32>,
+) -> Result<(), String> {
+    cleanup_window_inspector(window_inspector, client);
+
+    let resolved_output_id = resolve_screenshot_output_id(output_id, bars, client);
+
+    let ids = client
+        .create_layer_surface(
+            resolved_output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-window-inspector",
+            0,
+            0,
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            -1,
+            zwlr_layer_surface_v1::KB_EXCLUSIVE,
+        )
+        .map_err(|e| format!("create_layer_surface window inspector: {e}"))?;
+
+    let output_name = resolved_output_name(resolved_output_id, bars, client);
+    let initial_scale_120 =
+        resolved_output_scale_120(resolved_output_id, output_name.as_deref(), bars, tema, client);
+    let scale = effective_scale(&ids, initial_scale_120);
+    let targets = collect_window_inspect_targets(tema, output_name.as_deref(), scale);
+    let view = WindowInspectorView::new(targets);
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *window_inspector = Some(WindowInspectorSurface {
+        ids,
+        output_id: resolved_output_id,
+        scale_120: initial_scale_120,
+        configured: None,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        dirty: false,
+    });
+    Ok(())
+}
+
+fn window_inspector_cursor_shape(view: &WindowInspectorView, phys_x: f32, phys_y: f32) -> u32 {
+    if view.is_picking() {
+        wp_cursor_shape_device_v1::SHAPE_CROSSHAIR
+    } else if view.is_hovering_interactive(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
 fn cleanup_screenshot_countdown(
     countdown: &mut Option<ScreenshotCountdownSurface>,
     client: &mut WaylandClient,
@@ -1860,11 +2042,11 @@ fn resolved_output_scale_120(
         .unwrap_or(120)
 }
 
-fn collect_window_pick_targets(
-    tema: &TemaState,
+fn collect_active_workspace_windows<'a>(
+    tema: &'a TemaState,
     output_name: Option<&str>,
     scale: f32,
-) -> Vec<WindowPickTarget> {
+) -> Vec<(&'a tema_ipc::Window, RectF)> {
     let active_ws_id = output_name
         .and_then(|name| tema.outputs.iter().find(|o| o.name == name))
         .and_then(|o| o.active_workspace.as_deref())
@@ -1894,20 +2076,47 @@ fn collect_window_pick_targets(
             if r.width == 0 || r.height == 0 {
                 return None;
             }
-            let title = if !w.title.is_empty() { w.title.clone() } else { w.app_id.clone() };
-            Some(WindowPickTarget {
-                window_id: w.id,
-                title,
-                foreign_toplevel_id: w.foreign_toplevel_id.clone(),
-                rect: RectF {
+            Some((
+                w,
+                RectF {
                     x: r.x as f32 * s,
                     y: r.y as f32 * s,
                     width: r.width as f32 * s,
                     height: r.height as f32 * s,
                 },
-                floating: w.floating,
-            })
+            ))
         })
+        .collect()
+}
+
+fn collect_window_pick_targets(
+    tema: &TemaState,
+    output_name: Option<&str>,
+    scale: f32,
+) -> Vec<WindowPickTarget> {
+    collect_active_workspace_windows(tema, output_name, scale)
+        .into_iter()
+        .map(|(w, rect)| {
+            let title = if !w.title.is_empty() { w.title.clone() } else { w.app_id.clone() };
+            WindowPickTarget {
+                window_id: w.id,
+                title,
+                foreign_toplevel_id: w.foreign_toplevel_id.clone(),
+                rect,
+                floating: w.floating,
+            }
+        })
+        .collect()
+}
+
+fn collect_window_inspect_targets(
+    tema: &TemaState,
+    output_name: Option<&str>,
+    scale: f32,
+) -> Vec<WindowInspectTarget> {
+    collect_active_workspace_windows(tema, output_name, scale)
+        .into_iter()
+        .map(|(w, rect)| WindowInspectTarget { window: w.clone(), rect })
         .collect()
 }
 
@@ -1948,6 +2157,7 @@ fn start_screenshot_capture(
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
     screenshot_feedback: &mut Option<ScreenshotFeedbackSurface>,
+    window_inspector: &mut Option<WindowInspectorSurface>,
     client: &mut WaylandClient,
     bars: &[BarSurface],
     tema_ipc: &TemaIpcClient,
@@ -1956,6 +2166,7 @@ fn start_screenshot_capture(
     cleanup_screenshot_overlay(screenshot_overlay, client);
     cleanup_screenshot_countdown(screenshot_countdown, client);
     cleanup_screenshot_feedback(screenshot_feedback, client);
+    cleanup_window_inspector(window_inspector, client);
 
     let output_id = resolve_screenshot_output_id(pending.output_id, bars, client);
 
@@ -4345,6 +4556,7 @@ fn open_pinentry_modal(
     launcher_popup: &mut Option<LauncherSurface>,
     key_repeat: &mut KeyRepeatState,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    window_inspector: &mut Option<WindowInspectorSurface>,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
@@ -4393,6 +4605,9 @@ fn open_pinentry_modal(
     );
     if screenshot_overlay.is_some() {
         cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+    if window_inspector.is_some() {
+        cleanup_window_inspector(window_inspector, client);
     }
 
     if let Err(err) = backdrop.open(client, None) {
@@ -7151,6 +7366,7 @@ fn open_launcher(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    window_inspector: &mut Option<WindowInspectorSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -7193,6 +7409,9 @@ fn open_launcher(
     }
     if screenshot_overlay.is_some() {
         cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+    if window_inspector.is_some() {
+        cleanup_window_inspector(window_inspector, client);
     }
     close_control_center(
         control_center,
@@ -7923,6 +8142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut screenshot_overlay: Option<ScreenshotOverlaySurface> = None;
     let mut screenshot_countdown: Option<ScreenshotCountdownSurface> = None;
     let mut screenshot_feedback: Option<ScreenshotFeedbackSurface> = None;
+    let mut window_inspector: Option<WindowInspectorSurface> = None;
     let mut config_error_banner: Option<ConfigErrorBannerSurface> = None;
     let mut dismissed_config_errors: Option<Vec<String>> = None;
 
@@ -8112,6 +8332,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
+        if let Some(deadline) = window_inspector
+            .as_ref()
+            .and_then(|ov| ov.view.feedback_deadline())
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         if let Some(deadline) = control_center.as_ref().and_then(|cc| {
             next_brightness_flush_deadline(cc.brightness_last_sent, cc.brightness_pending_pct)
         }) {
@@ -8229,6 +8455,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut launcher_popup,
                         &mut key_repeat,
                         &mut screenshot_overlay,
+                        &mut window_inspector,
                         &mut backdrop,
                         &mut collector,
                         &mut client,
@@ -8564,6 +8791,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|o| o.output_id == Some(wl_output_id))
                     {
                         cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                    }
+                    if window_inspector
+                        .as_ref()
+                        .is_some_and(|o| o.output_id == Some(wl_output_id))
+                    {
+                        cleanup_window_inspector(&mut window_inspector, &mut client);
                     }
                     if screenshot_countdown
                         .as_ref()
@@ -9052,6 +9285,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             w,
                             h,
                         )?;
+                    } else if let Some(ov) = window_inspector
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        let fallback = ov
+                            .output_id
+                            .and_then(|id| client.outputs().iter().find(|o| o.wl_output_id == id))
+                            .map(|o| (o.width.max(1) as u32, o.height.max(1) as u32))
+                            .unwrap_or((1280, 720));
+                        let w = if width == 0 { fallback.0 } else { width };
+                        let h = if height == 0 { fallback.1 } else { height };
+                        ov.configured = Some((w, h));
+                        present_window_inspector(
+                            &mut client,
+                            gpu.as_mut(),
+                            ov,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            Instant::now(),
+                        )?;
                     } else if let Some(cd) = screenshot_countdown
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -9277,6 +9532,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|o| o.ids.surface_id == surface_id)
                     {
                         cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                        continue;
+                    }
+                    if window_inspector
+                        .as_ref()
+                        .is_some_and(|o| o.ids.surface_id == surface_id)
+                    {
+                        cleanup_window_inspector(&mut window_inspector, &mut client);
                         continue;
                     }
                     if screenshot_countdown
@@ -9563,6 +9825,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 h,
                             )?;
                         }
+                    } else if let Some(ov) = window_inspector
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        let old_scale = effective_scale(&ov.ids, ov.scale_120);
+                        ov.scale_120 = scale_120;
+                        let new_scale = effective_scale(&ov.ids, ov.scale_120);
+                        if (new_scale - old_scale).abs() > 0.001 {
+                            ov.view.rescale_targets(new_scale / old_scale);
+                        }
+                        if let Some((w, h)) = ov.configured {
+                            present_window_inspector(
+                                &mut client,
+                                gpu.as_mut(),
+                                ov,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                Instant::now(),
+                            )?;
+                        }
                     } else if let Some(cd) = screenshot_countdown
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -9650,6 +9934,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_pinentry = false;
                     let mut released_launcher = false;
                     let mut released_screenshot_overlay = false;
+                    let mut released_window_inspector = false;
                     let mut released_screenshot_countdown = false;
                     let mut released_screenshot_feedback = false;
                     let mut released_config_error_banner = false;
@@ -9754,6 +10039,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if ov.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_screenshot_overlay = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(ov) = window_inspector.as_mut() {
+                                if ov.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_window_inspector = true;
                                 }
                             }
                         }
@@ -9960,7 +10253,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 ov.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
                                 released_screenshot_overlay = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(ov) = window_inspector.as_mut() {
+                            if let Some(pos) = ov
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                ov.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                released_window_inspector = true;
                             }
                         }
                     }
@@ -10335,6 +10642,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         None,
                                         w,
                                         h,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if released_window_inspector {
+                        if let Some(ov) = window_inspector.as_mut() {
+                            if ov.dirty && !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_window_inspector(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        Instant::now(),
                                     )?;
                                 }
                             }
@@ -10814,6 +11139,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(ov) = window_inspector
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_enter_serial = Some(serial);
+                        ov.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = window_inspector_cursor_shape(&ov.view, phys_x, phys_y);
+                        client.set_cursor_shape(serial, shape);
+                        ov.last_cursor_shape = Some(shape);
+                        if ov.view.on_motion(phys_x, phys_y) {
+                            ov.dirty = true;
+                            if !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_window_inspector(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        Instant::now(),
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(fb) = screenshot_feedback
                         .as_mut()
                         .filter(|f| f.ids.surface_id == surface_id)
@@ -11039,6 +11393,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     } else if let Some(ov) = screenshot_overlay
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_enter_serial = None;
+                        ov.last_cursor_shape = None;
+                        ov.pointer_pos = None;
+                    } else if let Some(ov) = window_inspector
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
                     {
@@ -11530,6 +11891,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(ov) = window_inspector
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if let Some(serial) = ov.pointer_enter_serial {
+                            let shape = window_inspector_cursor_shape(&ov.view, phys_x, phys_y);
+                            if ov.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                ov.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if ov.view.on_motion(phys_x, phys_y) {
+                            ov.dirty = true;
+                            if !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_window_inspector(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        Instant::now(),
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(fb) = screenshot_feedback
                         .as_mut()
                         .filter(|f| f.ids.surface_id == surface_id)
@@ -11576,6 +11969,124 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if let Some(cc) = control_center.as_mut() {
                             finish_control_center_slider_drag(cc, &dbus, Instant::now());
                         }
+                    }
+                    if window_inspector
+                        .as_ref()
+                        .is_some_and(|ov| ov.ids.surface_id == surface_id)
+                    {
+                        if pressed {
+                            if button == wl_pointer::BTN_RIGHT {
+                                cleanup_window_inspector(&mut window_inspector, &mut client);
+                            } else if button == wl_pointer::BTN_LEFT {
+                                let action_result = window_inspector.as_mut().and_then(|ov| {
+                                    let (x, y) = ov.pointer_pos?;
+                                    let scale = effective_scale(&ov.ids, ov.scale_120);
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    Some((ov.view.on_click(phys_x, phys_y), phys_x, phys_y, scale))
+                                });
+                                if let Some((outcome, phys_x, phys_y, scale)) = action_result {
+                                    let click_now = Instant::now();
+                                    match outcome {
+                                        None => {
+                                            if let Some(ov) = window_inspector.as_mut() {
+                                                ov.dirty = true;
+                                                if !ov.frame_pending {
+                                                    if let Some((w, h)) = ov.configured {
+                                                        present_window_inspector(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            ov,
+                                                            &config,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            click_now,
+                                                        )?;
+                                                    }
+                                                }
+                                                if let Some(serial) = ov.pointer_enter_serial {
+                                                    let shape = window_inspector_cursor_shape(
+                                                        &ov.view, phys_x, phys_y,
+                                                    );
+                                                    if ov.last_cursor_shape != Some(shape) {
+                                                        client.set_cursor_shape(serial, shape);
+                                                        ov.last_cursor_shape = Some(shape);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(WindowInspectorAction::Copy { label, value }) => {
+                                            calc::copy_text_to_clipboard(&value);
+                                            if let Some(ov) = window_inspector.as_mut() {
+                                                ov.view.note_copied(label, click_now);
+                                                ov.dirty = true;
+                                                if !ov.frame_pending {
+                                                    if let Some((w, h)) = ov.configured {
+                                                        present_window_inspector(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            ov,
+                                                            &config,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            click_now,
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(WindowInspectorAction::PickAnother) => {
+                                            if let Some(ov) = window_inspector.as_mut() {
+                                                let output_name = resolved_output_name(
+                                                    ov.output_id,
+                                                    &bars,
+                                                    &client,
+                                                );
+                                                let fresh_targets = collect_window_inspect_targets(
+                                                    tema_ipc.state(),
+                                                    output_name.as_deref(),
+                                                    scale,
+                                                );
+                                                ov.view.start_picking(fresh_targets);
+                                                ov.view.on_motion(phys_x, phys_y);
+                                                if let Some(serial) = ov.pointer_enter_serial {
+                                                    let shape =
+                                                        wp_cursor_shape_device_v1::SHAPE_CROSSHAIR;
+                                                    if ov.last_cursor_shape != Some(shape) {
+                                                        client.set_cursor_shape(serial, shape);
+                                                        ov.last_cursor_shape = Some(shape);
+                                                    }
+                                                }
+                                                ov.dirty = true;
+                                                if !ov.frame_pending {
+                                                    if let Some((w, h)) = ov.configured {
+                                                        present_window_inspector(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            ov,
+                                                            &config,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            click_now,
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(WindowInspectorAction::Close) => {
+                                            cleanup_window_inspector(
+                                                &mut window_inspector,
+                                                &mut client,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
                     }
                     if screenshot_overlay
                         .as_ref()
@@ -12597,6 +13108,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     click_now,
                                                 )?;
                                             }
+                                            ControlCenterAction::InspectWindow => {
+                                                let output_id = control_center
+                                                    .as_ref()
+                                                    .and_then(|cc| cc.output_id)
+                                                    .or_else(|| bars.first().map(|b| b.output_id))
+                                                    .or_else(|| {
+                                                        client
+                                                            .outputs()
+                                                            .first()
+                                                            .map(|o| o.wl_output_id)
+                                                    });
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &mut client,
+                                                    &dbus,
+                                                );
+                                                if screenshot_overlay.is_some() {
+                                                    cleanup_screenshot_overlay(
+                                                        &mut screenshot_overlay,
+                                                        &mut client,
+                                                    );
+                                                }
+                                                let _ = client.flush();
+                                                open_window_inspector(
+                                                    &mut window_inspector,
+                                                    &mut client,
+                                                    &bars,
+                                                    tema_ipc.state(),
+                                                    output_id,
+                                                )?;
+                                            }
                                             ControlCenterAction::OpenSettings => {
                                                 close_control_center(
                                                     &mut control_center,
@@ -13268,6 +13815,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
+                        if window_inspector.is_some() {
+                            cleanup_window_inspector(&mut window_inspector, &mut client);
+                            continue;
+                        }
                         if screenshot_overlay.is_some() {
                             cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             continue;
@@ -13680,6 +14231,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
+                                )?;
+                            }
+                        }
+                    } else if let Some(ov) = window_inspector
+                        .as_mut()
+                        .filter(|o| o.ids.surface_id == surface_id)
+                    {
+                        ov.frame_pending = false;
+                        if ov.dirty {
+                            if let Some((w, h)) = ov.configured {
+                                present_window_inspector(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    ov,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    Instant::now(),
                                 )?;
                             }
                         }
@@ -14330,6 +14900,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut screenshot_overlay,
                     &mut screenshot_countdown,
                     &mut screenshot_feedback,
+                    &mut window_inspector,
                     &mut client,
                     &bars,
                     &tema_ipc,
@@ -14369,6 +14940,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             w,
                             h,
                             fb_now,
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(ov) = window_inspector.as_mut() {
+            let tick_now = Instant::now();
+            if ov.view.tick(tick_now) {
+                ov.dirty = true;
+                if !ov.frame_pending {
+                    if let Some((w, h)) = ov.configured {
+                        present_window_inspector(
+                            &mut client,
+                            gpu.as_mut(),
+                            ov,
+                            &config,
+                            None,
+                            w,
+                            h,
+                            tick_now,
                         )?;
                     }
                 }
@@ -14975,6 +15566,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut tray_menu_popup,
                                 &mut pending_tray_menu_anchor,
                                 &mut screenshot_overlay,
+                                &mut window_inspector,
                                 &mut backdrop,
                                 &polkit_modal,
                                 &pinentry_modal,
@@ -15061,6 +15653,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         || preview_popup.is_some()
                         || launcher_popup.is_some()
                         || screenshot_overlay.is_some()
+                        || window_inspector.is_some()
                         || screenshot_countdown.is_some()
                         || screenshot_feedback.is_some();
                     if had_open_popup {
@@ -15121,6 +15714,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             let _ = client.flush();
                         }
+                        if window_inspector.is_some() {
+                            cleanup_window_inspector(&mut window_inspector, &mut client);
+                            let _ = client.flush();
+                        }
                         if screenshot_countdown.is_some() {
                             cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
                             let _ = client.flush();
@@ -15165,6 +15762,91 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &bars,
                         tema_ipc.state(),
                         ctl_now,
+                    )?;
+                }
+                CtlRequest::Inspect => {
+                    if polkit_modal.is_some() || pinentry_modal.is_some() {
+                        log::debug!("ignoring ctl inspect while auth modal is open");
+                        continue;
+                    }
+                    close_preview_popup(
+                        &mut preview_popup,
+                        &mut preview_texture_cache,
+                        &mut client,
+                    );
+                    close_window_switcher(&mut switcher_popup, &mut client);
+                    close_control_center(
+                        &mut control_center,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &tray_menu_popup,
+                        &launcher_popup,
+                        &mut client,
+                        &dbus,
+                    );
+                    if monitor_popup.is_some() {
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut collector,
+                            &mut client,
+                        );
+                    }
+                    if media_popup.is_some() {
+                        close_media_popup(&mut media_popup, &mut media_hover, &mut client);
+                    }
+                    close_tray_menu_popup(
+                        &mut tray_menu_popup,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &control_center,
+                        &launcher_popup,
+                        &mut client,
+                        &dbus,
+                        &mut pending_tray_menu_anchor,
+                        true,
+                    );
+                    close_launcher(
+                        &mut launcher_popup,
+                        &mut key_repeat,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &control_center,
+                        &tray_menu_popup,
+                        &mut client,
+                    );
+                    if screenshot_overlay.is_some() {
+                        cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                    }
+                    pending_screenshot = None;
+                    if screenshot_countdown.is_some() {
+                        cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+                    }
+                    if screenshot_feedback.is_some() {
+                        cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
+                    }
+                    let _ = client.flush();
+                    let focused_output_id = tema_ipc
+                        .state()
+                        .focused_window
+                        .as_ref()
+                        .and_then(|w| w.output.as_deref())
+                        .and_then(|name| {
+                            client
+                                .outputs()
+                                .iter()
+                                .find(|o| o.name.as_deref() == Some(name))
+                                .map(|o| o.wl_output_id)
+                        });
+                    open_window_inspector(
+                        &mut window_inspector,
+                        &mut client,
+                        &bars,
+                        tema_ipc.state(),
+                        focused_output_id,
                     )?;
                 }
                 CtlRequest::Quit => {
@@ -15271,6 +15953,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     close_notification_surface(&mut notif_surface, &mut client);
     cleanup_active_screenshot_capture(&mut active_screenshot_capture, &mut client);
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+    cleanup_window_inspector(&mut window_inspector, &mut client);
     cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
     cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
     cleanup_config_error_banner(&mut config_error_banner, &mut client);
@@ -15292,6 +15975,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(media_art_tex);
     drop(launcher_popup);
     drop(screenshot_overlay);
+    drop(window_inspector);
     drop(screenshot_countdown);
     drop(screenshot_feedback);
     drop(config_error_banner);
@@ -15580,6 +16264,32 @@ mod tests {
         assert!(targets[1].floating);
         assert_eq!(targets[1].rect.x, 150.0);
         assert_eq!(targets[1].rect.y, 180.0);
+
+        let inspect_targets = collect_window_inspect_targets(&state, Some("DP-1"), 1.5);
+        assert_eq!(inspect_targets.len(), 2);
+        assert_eq!(inspect_targets[0].window.id, 1);
+        assert_eq!(inspect_targets[0].window.app_id, "app-1");
+        assert_eq!(inspect_targets[0].window.title, "Editor");
+        assert_eq!(
+            (
+                inspect_targets[0].rect.x,
+                inspect_targets[0].rect.y,
+                inspect_targets[0].rect.width,
+                inspect_targets[0].rect.height,
+            ),
+            (targets[0].rect.x, targets[0].rect.y, targets[0].rect.width, targets[0].rect.height,)
+        );
+        assert_eq!(inspect_targets[1].window.id, 2);
+        assert!(inspect_targets[1].window.floating);
+        assert_eq!(
+            (
+                inspect_targets[1].rect.x,
+                inspect_targets[1].rect.y,
+                inspect_targets[1].rect.width,
+                inspect_targets[1].rect.height,
+            ),
+            (targets[1].rect.x, targets[1].rect.y, targets[1].rect.width, targets[1].rect.height,)
+        );
     }
 
     #[test]
