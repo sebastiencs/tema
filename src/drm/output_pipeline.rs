@@ -47,6 +47,8 @@ pub(super) struct OutputPipelineCore {
     in_flight_frame: Option<SubmittedFrame>,
     displayed_external_fb: Option<ExternalScanoutFb>,
     retiring_external_fb: Option<ExternalScanoutFb>,
+    displayed_overlay_fbs: Vec<ExternalScanoutFb>,
+    retiring_overlay_fbs: Vec<ExternalScanoutFb>,
     displayed_cursor_slot: Option<usize>,
     retiring_cursor_slot: Option<usize>,
     next_submission_id: u64,
@@ -281,6 +283,8 @@ impl OutputPipelineCore {
             in_flight_frame: None,
             displayed_external_fb: None,
             retiring_external_fb: None,
+            displayed_overlay_fbs: Vec::new(),
+            retiring_overlay_fbs: Vec::new(),
             displayed_cursor_slot: None,
             retiring_cursor_slot: None,
             next_submission_id: 1,
@@ -339,16 +343,24 @@ impl OutputPipelineCore {
 
     fn mark_render_failed(&mut self) {
         match self.in_flight_frame.take() {
-            Some(SubmittedFrame::DirectScanout { scanout, cursor_slot, .. }) => {
-                self.displayed_external_fb = Some(scanout);
+            Some(SubmittedFrame::Composited { cursor_slot, overlay_fbs, .. }) => {
+                if self.displayed_external_fb.is_none() {
+                    self.displayed_external_fb = self.retiring_external_fb.take();
+                }
+                if !overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = overlay_fbs;
+                } else if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
+                }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
             }
-            Some(SubmittedFrame::Composited { cursor_slot, .. }) => {
-                if self.displayed_external_fb.is_none() {
-                    self.displayed_external_fb = self.retiring_external_fb.take();
+            Some(SubmittedFrame::DirectScanout { scanout, cursor_slot, .. }) => {
+                self.displayed_external_fb = Some(scanout);
+                if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
                 }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
@@ -358,6 +370,9 @@ impl OutputPipelineCore {
             None => {
                 if self.displayed_external_fb.is_none() {
                     self.displayed_external_fb = self.retiring_external_fb.take();
+                }
+                if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
                 }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot = self.retiring_cursor_slot.take();
@@ -481,6 +496,8 @@ impl OutputPipelineCore {
     fn clear_external_scanout_fbs(&mut self) {
         self.displayed_external_fb = None;
         self.retiring_external_fb = None;
+        self.displayed_overlay_fbs.clear();
+        self.retiring_overlay_fbs.clear();
     }
 
     pub(super) fn is_waiting_for_flip(&self) -> bool {
@@ -516,6 +533,7 @@ impl OutputPipelineCore {
                 .unwrap_or(self.force_full_redraw_generation),
         );
         self.retiring_external_fb = self.displayed_external_fb.take();
+        self.retiring_overlay_fbs = std::mem::take(&mut self.displayed_overlay_fbs);
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
 
@@ -538,6 +556,7 @@ impl OutputPipelineCore {
                 damage_blob,
                 cursor_slot,
                 release_tokens: _,
+                overlay_fbs,
             }) => {
                 self.displayed_buffer_index = buffer_index;
                 self.render_buffer_index = if buffer_index == 0 { 1 } else { 0 };
@@ -551,6 +570,7 @@ impl OutputPipelineCore {
                     submission.surface_revisions.iter().copied().collect();
                 self.last_effects = submission.effects.clone();
                 self.displayed_external_fb = None;
+                self.displayed_overlay_fbs = overlay_fbs;
                 self.displayed_cursor_slot = cursor_slot;
                 let submitted_gen = self.submitted_full_redraw_generation.take();
                 if let Some(generation) = submitted_gen {
@@ -581,6 +601,7 @@ impl OutputPipelineCore {
                     submission.surface_revisions.iter().copied().collect();
                 self.last_effects.clear();
                 self.displayed_external_fb = Some(scanout);
+                self.displayed_overlay_fbs.clear();
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
@@ -589,6 +610,7 @@ impl OutputPipelineCore {
             None => None,
         };
         self.retiring_external_fb = None;
+        self.retiring_overlay_fbs.clear();
         self.retiring_cursor_slot = None;
         completed_submission
     }
@@ -603,15 +625,29 @@ impl OutputPipelineCore {
             if self.displayed_external_fb.is_none() {
                 self.displayed_external_fb = self.retiring_external_fb.take();
             }
+            if self.displayed_overlay_fbs.is_empty() {
+                self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
+            }
             if self.displayed_cursor_slot.is_none() {
                 self.displayed_cursor_slot = self.retiring_cursor_slot.take();
             }
             return (Vec::new(), None);
         };
         match in_flight {
-            SubmittedFrame::Composited { submission, damage_blob, cursor_slot, .. } => {
+            SubmittedFrame::Composited {
+                submission,
+                damage_blob,
+                cursor_slot,
+                overlay_fbs,
+                ..
+            } => {
                 if self.displayed_external_fb.is_none() {
                     self.displayed_external_fb = self.retiring_external_fb.take();
+                }
+                if !overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = overlay_fbs;
+                } else if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
                 }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
@@ -623,6 +659,9 @@ impl OutputPipelineCore {
                 // Park the in-flight scanout fb so we never RMFB a framebuffer KMS may
                 // still be scanning out across VT quiesce or resume.
                 self.displayed_external_fb = Some(scanout);
+                if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
+                }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
@@ -674,6 +713,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
         assert!(!core.begin_render());
@@ -723,6 +763,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
     }
 
@@ -854,6 +895,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(6).is_none());
         assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
@@ -882,6 +924,7 @@ mod tests {
             damage_blob: Some(99),
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert_eq!(with_in_flight_slot.displayed_cursor_slot, None);
         assert_eq!(with_in_flight_slot.retiring_cursor_slot, Some(0));
@@ -899,6 +942,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert_eq!(with_retiring_slot.displayed_cursor_slot, None);
         assert_eq!(with_retiring_slot.retiring_cursor_slot, Some(0));
@@ -939,6 +983,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: vec![comp_token],
+            overlay_fbs: Vec::new(),
         });
         assert!(queue.is_empty());
         assert!(core.finish_page_flip(1).is_some());
@@ -980,6 +1025,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(queue.is_empty());
         assert!(core.finish_page_flip(3).is_some());
@@ -1033,6 +1079,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         submitted.mark_render_failed();
         assert_eq!(submitted.displayed_cursor_slot, Some(1));
@@ -1061,6 +1108,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
 
         // A new full-redraw request arrives while flip 1 is in flight.
@@ -1078,6 +1126,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(id2).is_some());
         assert!(!core.force_full_redraw());
@@ -1121,6 +1170,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(id1).is_some());
         assert!(!core.force_full_redraw());
@@ -1145,6 +1195,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: None,
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(id2).is_some());
         assert!(core.force_full_redraw());
@@ -1158,5 +1209,124 @@ mod tests {
         assert!(core.last_surface_revisions.is_empty());
         assert!(core.last_effects().is_empty());
         assert!(core.force_full_redraw());
+    }
+
+    #[test]
+    fn output_pipeline_retains_overlay_fbs_across_flip_and_render_failure() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::default();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // 1. Composited frame with an overlay FB pins it across its own flip and
+        // through the next composited submit (retiring_overlay_fbs), releasing only
+        // once the next flip finishes.
+        let (ov_buf1, ov_token1) = make_token(30);
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(1),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token1))],
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(1).is_some());
+        assert!(queue.is_empty());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+
+        // Next composited submit without overlays moves ov_token1 to retiring_overlay_fbs.
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(2),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(queue.is_empty());
+        assert!(core.displayed_overlay_fbs.is_empty());
+        assert_eq!(core.retiring_overlay_fbs.len(), 1);
+        assert!(core.finish_page_flip(2).is_some());
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == ov_buf1
+        ));
+
+        // 2. Render failure on an in-flight Composited frame with overlays parks them
+        // into displayed_overlay_fbs so KMS never RMFBs an active overlay.
+        let (ov_buf2, ov_token2) = make_token(31);
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(3),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token2))],
+        });
+        core.mark_render_failed();
+        assert!(queue.is_empty());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+
+        // 3. Subsequent failed frame without overlays (and DirectScanout discard) restores
+        // retiring_overlay_fbs when displayed_overlay_fbs is empty.
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(4),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.displayed_overlay_fbs.is_empty());
+        assert_eq!(core.retiring_overlay_fbs.len(), 1);
+        core.mark_render_failed();
+        assert!(queue.is_empty());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+
+        let (_, scanout_token) = make_token(32);
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(5),
+            scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert_eq!(core.retiring_overlay_fbs.len(), 1);
+        let _ = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(queue.is_empty());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+
+        // 4. clear_external_scanout_fbs drops all retained overlay FBs immediately.
+        core.clear_external_scanout_fbs();
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == ov_buf2
+        )));
     }
 }

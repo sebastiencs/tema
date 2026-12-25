@@ -461,6 +461,25 @@ impl Drm {
         changes: &mut AtomicReq,
         cursor: Option<&CursorPlaneCandidate>,
     ) {
+        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, false);
+    }
+
+    pub(super) fn append_cursor_plane_changes_for_test(
+        &self,
+        drm_crtc_id: u32,
+        changes: &mut AtomicReq,
+        cursor: Option<&CursorPlaneCandidate>,
+    ) {
+        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, true);
+    }
+
+    fn append_cursor_plane_changes_inner(
+        &self,
+        drm_crtc_id: u32,
+        changes: &mut AtomicReq,
+        cursor: Option<&CursorPlaneCandidate>,
+        for_test_only: bool,
+    ) {
         let Some(output) = self.output(drm_crtc_id) else {
             return;
         };
@@ -507,11 +526,15 @@ impl Drm {
                 },
             ),
         };
-        let in_fence_fd = Some(
-            cursor
-                .map(|cursor| cursor_in_fence_value(&cursor.completion))
-                .unwrap_or(-1),
-        );
+        let in_fence_fd = if for_test_only {
+            None
+        } else {
+            Some(
+                cursor
+                    .map(|cursor| cursor_in_fence_value(&cursor.completion))
+                    .unwrap_or(-1),
+            )
+        };
         let hotspot = Some(cursor.map(|c| (c.hotspot_x, c.hotspot_y)).unwrap_or((0, 0)));
         stage_plane_commit(
             changes,
@@ -812,6 +835,7 @@ impl Drm {
                                 damage_blob,
                                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                                 release_tokens,
+                                overlay_fbs: Vec::new(),
                             },
                         );
                         return Ok(SubmittedFrameRegistration {
@@ -1093,6 +1117,7 @@ impl Drm {
                             damage_blob,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                             release_tokens,
+                            overlay_fbs: Vec::new(),
                         },
                     );
                     return Ok(SubmittedFrameRegistration {

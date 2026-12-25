@@ -69,6 +69,7 @@ use kms_submit::*;
 pub(crate) mod lease;
 pub(crate) mod node;
 mod output_pipeline;
+mod overlay_alloc;
 mod render_planner;
 
 /// How a format is stored.
@@ -1216,6 +1217,7 @@ struct SceneItem {
     opaque: bool,
     sync: crate::sync::SurfaceSyncState,
     scanout_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
+    overlay_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
     /// `None` keeps the identity shader, including an untagged surface on the
     /// default output. `Some` is the surface-to-output color transform.
     color: Option<Rc<ColorTransform>>,
@@ -2168,6 +2170,7 @@ enum SubmittedFrame {
         damage_blob: Option<u64>,
         cursor_slot: Option<usize>,
         release_tokens: Vec<BufferReleaseToken>,
+        overlay_fbs: Vec<ExternalScanoutFb>,
     },
     DirectScanout {
         submission: OutputSubmission,
@@ -8922,7 +8925,7 @@ fn render_prepared_toplevels(
             translate_recorded_frame_elements(&mut elements, -bounds.x, -bounds.y);
             scale_scene_items(&mut items, item.scale);
             scale_recorded_frame_elements(&mut elements, item.scale);
-            let recipe = build_output_frame_recipe(&items, &elements, None);
+            let recipe = build_output_frame_recipe(&items, &elements, None, &[]);
             wait_scene_acquires(drm, &items);
             let (reference_width, reference_height) = drm
                 .output(drm_crtc_id)
@@ -9540,7 +9543,7 @@ impl DrmOutputModel {
                 (false, false)
             } else {
                 wait_scene_acquires(drm, &items);
-                let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
+                let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
                 let render_started_at = Instant::now();
                 let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
                     let tf = output.color_description.transfer_function();
@@ -9735,6 +9738,7 @@ impl DrmOutputModel {
                                 &fallback_plan.items,
                                 &fallback_plan.frame_elements,
                                 effect_color,
+                                &[],
                             );
                             let fallback_render_completion = match drm.render_output(
                                 drm_crtc_id,
@@ -10891,6 +10895,7 @@ fn lock_blank_item(
         opaque: true,
         sync: crate::sync::SurfaceSyncState::default(),
         scanout_buffer: None,
+        overlay_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -11317,7 +11322,7 @@ pub(crate) fn render_virtual_output_capture(
 
     let capture_cursor = if protected { None } else { capture_cursor_overlay(state, output_id) };
     let effect_color = effect_color_transform(state, output_id);
-    let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
+    let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
     let drm = state.drm.get_mut(drm_id);
     drm.bind_context();
     wait_scene_acquires(drm, &items);
@@ -11468,6 +11473,7 @@ fn named_cursor_scene_item(
         opaque: false,
         sync: crate::sync::SurfaceSyncState::default(),
         scanout_buffer: None,
+        overlay_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -12190,6 +12196,21 @@ fn push_scene_items_from_snapshots_with(
         } else {
             None
         };
+        let overlay_buffer = if color_result.is_identity()
+            && allow_direct_scanout
+            && !buffer.format().has_alpha
+            && surface_state
+                .representation
+                .allows_direct_scanout(buffer.format().has_alpha)
+            && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
+            && !buffer.y_inverted()
+            && tex_transform == transform::Mat3::identity()
+            && buffer.dmabuf().is_some()
+        {
+            Some(Rc::clone(buffer))
+        } else {
+            None
+        };
         let surface_key = surface;
         let (mask, opaque_region, opaque) = if surface_state.inherit_root_clip {
             if let Some(window_clip) = root_clip {
@@ -12242,6 +12263,7 @@ fn push_scene_items_from_snapshots_with(
             opaque,
             sync: surface_state.sync,
             scanout_buffer,
+            overlay_buffer,
             color,
             scanout_candidate,
             content_revision: surface_state.content_revision,
@@ -13464,6 +13486,7 @@ fn append_closing_snapshots(
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color,
             scanout_candidate: false,
             content_revision: 0,
@@ -13916,10 +13939,16 @@ fn build_output_frame_recipe(
     items: &[SceneItem],
     frame_elements: &[RecordedFrameElement],
     effect_color: Option<ColorTransform>,
+    skipped_items: &[usize],
 ) -> OutputFrameRecipe {
     #[cfg(debug_assertions)]
     {
         let mut painted = vec![false; items.len()];
+        for (idx, slot) in painted.iter_mut().enumerate() {
+            if skipped_items.contains(&idx) {
+                *slot = true;
+            }
+        }
         for element in frame_elements {
             if let RecordedFrameElement::Texture { item_index, .. } = element {
                 debug_assert!(
@@ -13945,10 +13974,14 @@ fn build_output_frame_recipe(
             .iter()
             .filter_map(|element| match element {
                 RecordedFrameElement::Texture { phase, item_index } => {
-                    items.get(*item_index).map(|item| FrameElement::Texture {
-                        phase: *phase,
-                        element: scene_item_to_texture_element(item),
-                    })
+                    if skipped_items.contains(item_index) {
+                        None
+                    } else {
+                        items.get(*item_index).map(|item| FrameElement::Texture {
+                            phase: *phase,
+                            element: scene_item_to_texture_element(item),
+                        })
+                    }
                 }
                 RecordedFrameElement::Effect { phase, element } => Some(FrameElement::Effect {
                     phase: *phase,
@@ -15747,6 +15780,7 @@ mod window_animation_tests {
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17382,6 +17416,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17438,6 +17473,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17545,6 +17581,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17705,6 +17742,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17719,7 +17757,7 @@ mod render_recipe_tests {
             &client_blur,
             None,
         );
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
         match &recipe.elements[0] {
             crate::render::FrameElement::Effect {
                 phase: FramePhase::UnderWindow,
@@ -17742,7 +17780,7 @@ mod render_recipe_tests {
         assert!(disabled.is_empty());
         let mut bare = Vec::new();
         super::push_scene_items_with_client_blur(&mut bare, &items, 0..1, &disabled, None);
-        let bare = build_output_frame_recipe(&items, &bare, None);
+        let bare = build_output_frame_recipe(&items, &bare, None, &[]);
         assert_eq!(bare.elements.len(), 1);
         assert!(matches!(
             bare.elements[0],
@@ -17778,6 +17816,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -17864,8 +17903,8 @@ mod render_recipe_tests {
                 element: EffectElement::DimOverlay { clip, alpha: 40 },
             },
         ];
-        let identity = build_output_frame_recipe(&items, &frame_elements, None);
-        let converted = build_output_frame_recipe(&items, &frame_elements, Some(transform));
+        let identity = build_output_frame_recipe(&items, &frame_elements, None, &[]);
+        let converted = build_output_frame_recipe(&items, &frame_elements, Some(transform), &[]);
         let expected_border = map_effect_color(border, transform);
         let expected_shadow = map_effect_color(shadow, transform);
         assert_ne!(expected_border, border);
@@ -17947,7 +17986,7 @@ mod render_recipe_tests {
                 alpha: u8::MAX,
             },
         }];
-        let hdr_converted = build_output_frame_recipe(&[], &hdr_elements, Some(hdr_transform));
+        let hdr_converted = build_output_frame_recipe(&[], &hdr_elements, Some(hdr_transform), &[]);
         let crate::render::FrameElement::Effect {
             element: EffectElement::WindowBorder { gradient, .. },
             ..
@@ -18541,6 +18580,7 @@ mod render_recipe_tests {
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
                 scanout_buffer: None,
+                overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -18578,6 +18618,7 @@ mod render_recipe_tests {
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
                 scanout_buffer: None,
+                overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -18622,7 +18663,7 @@ mod render_recipe_tests {
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
         ];
 
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
 
         assert!(matches!(
             recipe.elements[0],
@@ -18766,6 +18807,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18813,7 +18855,7 @@ mod render_recipe_tests {
         ];
 
         translate_recorded_frame_elements(&mut frame_elements, -300, -200);
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
 
         assert!(matches!(
             recipe.elements[0],
@@ -18945,6 +18987,7 @@ mod presentation_timing_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -20441,6 +20484,7 @@ mod presentation_timing_tests {
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -23174,6 +23218,7 @@ mod overlay_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -23206,7 +23251,7 @@ mod overlay_tests {
         items: &[SceneItem],
         frame_elements: &[RecordedFrameElement],
     ) -> Vec<SceneItemKey> {
-        let recipe = super::build_output_frame_recipe(items, frame_elements, None);
+        let recipe = super::build_output_frame_recipe(items, frame_elements, None, &[]);
         let textures: Vec<_> = recipe
             .elements
             .iter()
@@ -23550,7 +23595,7 @@ mod overlay_tests {
         let items = vec![scene_item(1), scene_item(2)];
         let frame_elements =
             vec![RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 }];
-        let _ = super::build_output_frame_recipe(&items, &frame_elements, None);
+        let _ = super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
     }
 
     #[test]
@@ -23560,8 +23605,33 @@ mod overlay_tests {
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
         ];
-        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert_eq!(recipe.elements.len(), 2);
+    }
+
+    #[test]
+    fn build_output_frame_recipe_skips_promoted_overlay_items_cleanly() {
+        let items = vec![
+            place(scene_item(1), RectI::new(0, 0, 100, 100).unwrap()),
+            place(scene_item(2), RectI::new(10, 10, 20, 20).unwrap()),
+            place(scene_item(3), RectI::new(40, 10, 30, 30).unwrap()),
+        ];
+        let frame_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 2 },
+        ];
+        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None, &[1]);
+        assert_eq!(recipe.elements.len(), 2);
+        let widths: Vec<i32> = recipe
+            .elements
+            .iter()
+            .map(|element| match element {
+                crate::render::FrameElement::Texture { element, .. } => element.width,
+                crate::render::FrameElement::Effect { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(widths, vec![100, 30]);
     }
 }
 

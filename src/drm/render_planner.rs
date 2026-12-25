@@ -544,7 +544,7 @@ fn collect_recorded_effects(
     effects
 }
 
-fn effect_damage_bounds(element: &crate::render::EffectElement) -> Option<RectI> {
+pub(super) fn effect_damage_bounds(element: &crate::render::EffectElement) -> Option<RectI> {
     match element {
         crate::render::EffectElement::WindowBorder { ring, .. } => Some(ring.outer.outer_rect),
         crate::render::EffectElement::WindowShadow { clip, style, .. } => {
@@ -810,6 +810,7 @@ mod tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -1067,7 +1068,7 @@ mod tests {
             })
             .count();
         assert_eq!(overlay_textures, 1);
-        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert!(matches!(
             recipe.elements.last(),
             Some(crate::render::FrameElement::Texture {
@@ -1102,7 +1103,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(software_cursor_items.len(), 1);
         assert_eq!(frame_elements, original_elements);
-        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert!(recipe.elements.iter().all(|element| {
             !matches!(
                 element,
@@ -1384,7 +1385,7 @@ mod tests {
                 alpha: 200,
             },
         }];
-        let recipe = super::super::build_output_frame_recipe(&[], &elements, None);
+        let recipe = super::super::build_output_frame_recipe(&[], &elements, None, &[]);
         assert!(recipe.has_effects());
 
         super::super::scale_recorded_frame_elements(
@@ -1511,6 +1512,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: plan.cursor_plane.map(|cursor| cursor.slot),
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(id).is_some());
     }
