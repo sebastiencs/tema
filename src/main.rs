@@ -176,6 +176,7 @@ mod color;
 mod commit_gate;
 mod config;
 mod content_type_timer;
+mod cpu_worker;
 mod cursor;
 mod dbus;
 mod dbus_wire;
