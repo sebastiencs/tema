@@ -623,7 +623,6 @@ struct LauncherSurface {
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
     frame_pending: bool,
-    last_frame_at: Instant,
     state: LauncherState,
     view: LauncherView,
 }
@@ -649,8 +648,12 @@ impl Default for KeyRepeatState {
     }
 }
 
+fn is_modifier_keysym(keysym: u32) -> bool {
+    matches!(keysym, 0xffe1..=0xffee | 0xfe03)
+}
+
 fn is_repeatable_keysym(keysym: u32) -> bool {
-    !matches!(keysym, 0xffe1..=0xffee | 0xfe03 | 0xff1b | 0xff09 | 0xff0d | 0xff8d)
+    !is_modifier_keysym(keysym) && !matches!(keysym, 0xff1b | 0xff09 | 0xff0d | 0xff8d)
 }
 
 impl KeyRepeatState {
@@ -663,7 +666,13 @@ impl KeyRepeatState {
     }
 
     fn on_press(&mut self, keysym: u32, utf8: &str, modifiers: KeyModifiers, now: Instant) {
-        if self.rate_hz > 0 && is_repeatable_keysym(keysym) {
+        if !is_repeatable_keysym(keysym) {
+            if !is_modifier_keysym(keysym) {
+                self.active = None;
+            }
+            return;
+        }
+        if self.rate_hz > 0 {
             let delay = Duration::from_millis(self.delay_ms.max(0) as u64);
             self.active = Some(ActiveRepeatKey {
                 keysym,
@@ -675,11 +684,7 @@ impl KeyRepeatState {
     }
 
     fn on_release(&mut self, keysym: u32) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.keysym == keysym)
-        {
+        if !is_modifier_keysym(keysym) {
             self.active = None;
         }
     }
@@ -705,7 +710,7 @@ impl KeyRepeatState {
             return None;
         }
         let interval = Duration::from_millis((1000 / self.rate_hz.max(1)).max(1) as u64);
-        active.next_fire += interval;
+        active.next_fire = now + interval;
         Some((active.keysym, active.utf8.clone(), active.modifiers))
     }
 }
@@ -2622,7 +2627,6 @@ fn present_launcher(
         if request_frame && !launcher.frame_pending {
             client.request_frame(launcher.ids.surface_id);
             launcher.frame_pending = true;
-            launcher.last_frame_at = Instant::now();
         }
 
         let wl_buffer_id = launcher.swapchain.slot(slot_idx).wl_buffer_id;
@@ -2639,7 +2643,6 @@ fn present_launcher(
         if request_frame && !launcher.frame_pending {
             client.request_frame(launcher.ids.surface_id);
             launcher.frame_pending = true;
-            launcher.last_frame_at = Instant::now();
         }
         let buf = client
             .ack_and_present_solid(
@@ -6081,7 +6084,6 @@ fn open_launcher(
         last_cursor_shape: None,
         pointer_pos: None,
         frame_pending: false,
-        last_frame_at: now,
         state,
         view,
     });
@@ -9909,13 +9911,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         let mut selection_changed = false;
                                         let activation = match ui_action {
                                             LauncherUiAction::SelectAndActivate(idx) => {
-                                                selection_changed =
-                                                    launcher.state.select_index(idx);
-                                                launcher
-                                                    .state
-                                                    .selected_item()
-                                                    .cloned()
-                                                    .map(|item| (item, None))
+                                                if let Some(item) =
+                                                    launcher.state.items.get(idx).cloned()
+                                                {
+                                                    selection_changed =
+                                                        launcher.state.select_index(idx);
+                                                    Some((item, None))
+                                                } else {
+                                                    None
+                                                }
                                             }
                                             LauncherUiAction::ActivateDesktopAction(action_idx) => {
                                                 if action_idx
@@ -13366,7 +13370,7 @@ mod tests {
         );
         assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(440)));
 
-        // Releasing an unrelated keysym (e.g. Super) does not cancel the active repeat.
+        // Releasing a modifier (e.g. Super) does not cancel the active repeat.
         repeat.on_release(0xffeb);
         assert!(repeat.next_deadline().is_some());
 
@@ -13374,7 +13378,23 @@ mod tests {
         repeat.on_release(0x0061);
         assert_eq!(repeat.next_deadline(), None);
 
-        // RepeatInfo updates rate/delay and disables repeat when rate <= 0.
+        // Shift+A -> release Shift (stays armed) -> release 'a' (cancels despite keysym change).
+        let shift_mods = KeyModifiers { shift: true, ..no_mods };
+        repeat.on_press(0xffe1, "", shift_mods, t0);
+        repeat.on_press(0x0041, "A", shift_mods, t0);
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(400)));
+        repeat.on_release(0xffe1);
+        assert!(repeat.next_deadline().is_some());
+        repeat.on_release(0x0061);
+        assert_eq!(repeat.next_deadline(), None);
+
+        // Pressing a non-repeatable non-modifier key (e.g. Tab) cancels any active repeat.
+        repeat.on_press(0x0061, "a", no_mods, t0);
+        assert!(repeat.next_deadline().is_some());
+        repeat.on_press(0xff09, "", no_mods, t0);
+        assert_eq!(repeat.next_deadline(), None);
+
+        // RepeatInfo updates rate/delay, avoids stall bursts, and disables repeat when rate <= 0.
         repeat.update_info(50, 250);
         repeat.on_press(0xff08, "", no_mods, t0);
         assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(250)));
@@ -13383,6 +13403,11 @@ mod tests {
             Some((0xff08, String::new(), no_mods))
         );
         assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(270)));
+        assert_eq!(
+            repeat.poll_due(t0 + Duration::from_millis(500)),
+            Some((0xff08, String::new(), no_mods))
+        );
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(520)));
 
         repeat.clear();
         assert_eq!(repeat.next_deadline(), None);

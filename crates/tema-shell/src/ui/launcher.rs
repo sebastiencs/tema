@@ -114,6 +114,7 @@ pub struct LauncherView {
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, LauncherUiAction>,
     icon_slots: Vec<(HitId, Option<String>, String)>,
+    popover_hit_id: Option<HitId>,
     hover_item: Option<usize>,
     open_anim: MotionFloat,
     closing: bool,
@@ -132,6 +133,7 @@ impl LauncherView {
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             icon_slots: Vec::new(),
+            popover_hit_id: None,
             hover_item: None,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             closing: false,
@@ -187,19 +189,25 @@ impl LauncherView {
         self.hover_item.take().is_some()
     }
 
-    /// Hit-test interactive targets at `(phys_x, phys_y)`, skipping unmapped icon-slot rects.
+    /// Hit-test interactive targets at `(phys_x, phys_y)`, skipping unmapped icon-slot rects
+    /// and blocking fallthrough behind an open actions popover.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<LauncherUiAction> {
-        self.last_layout.hit_rects.iter().rev().find_map(|hr| {
+        for hr in self.last_layout.hit_rects.iter().rev() {
             let inside = phys_x >= hr.rect.x
                 && phys_x < hr.rect.x + hr.rect.width
                 && phys_y >= hr.rect.y
                 && phys_y < hr.rect.y + hr.rect.height;
-            if inside {
-                self.hit_actions.get(&hr.id).copied()
-            } else {
-                None
+            if !inside {
+                continue;
             }
-        })
+            if Some(hr.id) == self.popover_hit_id {
+                return None;
+            }
+            if let Some(action) = self.hit_actions.get(&hr.id).copied() {
+                return Some(action);
+            }
+        }
+        None
     }
 
     /// Access the most recently computed [`LayoutOutput`].
@@ -219,6 +227,7 @@ impl LauncherView {
     ) {
         self.hit_actions.clear();
         self.icon_slots.clear();
+        self.popover_hit_id = None;
 
         let theme = &config.theme;
         let s = scale.max(0.5);
@@ -246,11 +255,14 @@ impl LauncherView {
 
         let mut root_children = vec![search_bar, divider, results, footer];
         if state.actions_popover_open && !state.selected_app_actions().is_empty() {
+            let popover_hit_id = HitId(900_000);
+            self.popover_hit_id = Some(popover_hit_id);
             root_children.push(build_actions_popover(
                 theme,
                 state,
                 s,
                 border_w,
+                popover_hit_id,
                 &mut next_hit_id,
                 &mut self.hit_actions,
                 text,
@@ -907,11 +919,13 @@ fn build_footer(theme: &ThemeConfig, state: &LauncherState, s: f32) -> UiNode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_actions_popover(
     theme: &ThemeConfig,
     state: &LauncherState,
     s: f32,
     border_w: f32,
+    popover_hit_id: HitId,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, LauncherUiAction>,
     text: &mut TextEngine,
@@ -1033,7 +1047,7 @@ fn build_actions_popover(
             shadow_offset_y: 3.0 * s,
             shadow_color: Rgba::new(0, 0, 0, 120),
         }),
-        hit_id: None,
+        hit_id: Some(popover_hit_id),
         content: UiContent::Container(children),
     }
 }
@@ -1463,6 +1477,26 @@ mod tests {
                 Some(LauncherUiAction::ActivateDesktopAction(action_idx))
             );
         }
+
+        // Clicking the popover header/padding blocks underlying result rows instead of falling through.
+        let popover_id = view.popover_hit_id.expect("popover hit id");
+        let popover_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == popover_id)
+            .map(|hr| hr.rect)
+            .expect("popover container rect");
+        let header_x = popover_rect.x + popover_rect.width * 0.5;
+        let header_y = popover_rect.y + 4.0;
+        assert!(view.last_layout().hit_rects.iter().any(|hr| {
+            matches!(view.hit_actions.get(&hr.id), Some(LauncherUiAction::SelectAndActivate(_)))
+                && header_x >= hr.rect.x
+                && header_x < hr.rect.x + hr.rect.width
+                && header_y >= hr.rect.y
+                && header_y < hr.rect.y + hr.rect.height
+        }));
+        assert_eq!(view.hit_test(header_x, header_y), None);
 
         // Empty query result renders "No matches" and emits no interactive hit targets.
         state.input.set_text("zzzznonexistentapp12345");
