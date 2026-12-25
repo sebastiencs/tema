@@ -829,6 +829,16 @@ pub(super) fn build_page_content(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::DateTime => super::datetime::build_datetime_page(
+            theme,
+            &config.bar,
+            &dbus.datetime,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::UsersAbout => super::about::build_about_page(theme, about, s, border_w),
     }
 }

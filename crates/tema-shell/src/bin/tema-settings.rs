@@ -39,8 +39,9 @@ use tema_shell::{
     },
     system::SystemCommand,
     ui::{
-        settings::DesktopUiData, CompositorUiData, SettingsAction, SettingsKeyOutcome,
-        SettingsPage, SettingsSlider, SettingsStatus, SettingsView,
+        settings::{find_bar_clock_format, DesktopUiData},
+        CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
+        SettingsStatus, SettingsView,
     },
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
@@ -364,6 +365,12 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { bar_radius: Some(radius), ..Default::default() }
         }
+        SettingsAction::SetBarClockFormat(fmt) => {
+            if find_bar_clock_format(&config.bar).unwrap_or("%H:%M") == fmt {
+                return false;
+            }
+            ShellSettingsPatch { bar_clock_format: Some(fmt), ..Default::default() }
+        }
         SettingsAction::SetLauncherLayout(layout) => {
             if config.launcher.layout == layout {
                 return false;
@@ -458,7 +465,9 @@ fn apply_shell_action(
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetDnd(_)
-        | SettingsAction::SetDefaultApp { .. } => return false,
+        | SettingsAction::SetDefaultApp { .. }
+        | SettingsAction::SetNtp(_)
+        | SettingsAction::SetTimezone(_) => return false,
     };
 
     let edit_res = if unified {
@@ -666,7 +675,10 @@ fn apply_compositor_action(
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetDnd(_)
-        | SettingsAction::SetDefaultApp { .. } => return false,
+        | SettingsAction::SetDefaultApp { .. }
+        | SettingsAction::SetNtp(_)
+        | SettingsAction::SetTimezone(_)
+        | SettingsAction::SetBarClockFormat(_) => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -1393,6 +1405,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     } else if page == SettingsPage::Power {
                                         dbus.send_system(SystemCommand::RefreshBrightness);
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
+                                    } else if page == SettingsPage::DateTime {
+                                        dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::NotificationsApps {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.default_apps = default_apps::read_default_apps();
@@ -1437,6 +1451,18 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 act @ (SettingsAction::SetBrightnessPct(_)
                                 | SettingsAction::SetPowerProfile(_)) => {
                                     window.dirty |= handle_power_action(&dbus, &dbus_snap, act);
+                                }
+                                SettingsAction::SetNtp(enabled) => {
+                                    if dbus_snap.datetime.ntp != enabled {
+                                        dbus.send_system(SystemCommand::SetNtp(enabled));
+                                        window.dirty = true;
+                                    }
+                                }
+                                SettingsAction::SetTimezone(tz) => {
+                                    if dbus_snap.datetime.timezone != tz {
+                                        dbus.send_system(SystemCommand::SetTimezone(tz));
+                                        window.dirty = true;
+                                    }
                                 }
                                 SettingsAction::SetDnd(enabled) => {
                                     match send_ctl_request(
@@ -1686,6 +1712,41 @@ mod tests {
         assert_eq!(reloaded, config);
         assert_eq!(reloaded.theme.preset, ThemePreset::TokyoNight);
         assert_eq!(reloaded.bar.height, 48);
+    }
+
+    #[test]
+    fn apply_shell_action_updates_bar_clock_format_with_noop_guard() {
+        let dir = TempDir::new("apply-clock-format");
+        let config_path = dir.path().join("config.kdl");
+        fs::write(&config_path, "bar {\n    right {\n        clock format=\"%H:%M\"\n    }\n}\n")
+            .expect("seed config.kdl");
+
+        let mut config = config::load_from_path(&config_path).expect("load seeded config");
+        let mut status = SettingsStatus::default();
+
+        // No-op when clock format matches current format.
+        assert!(!apply_shell_action(
+            SettingsAction::SetBarClockFormat("%H:%M".to_string()),
+            &mut config,
+            &config_path,
+            false,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        assert!(apply_shell_action(
+            SettingsAction::SetBarClockFormat("%I:%M %p".to_string()),
+            &mut config,
+            &config_path,
+            false,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+        assert_eq!(find_bar_clock_format(&config.bar), Some("%I:%M %p"));
+
+        let reloaded = config::load_from_path(&config_path).expect("reload config.kdl");
+        assert_eq!(find_bar_clock_format(&reloaded.bar), Some("%I:%M %p"));
     }
 
     #[test]

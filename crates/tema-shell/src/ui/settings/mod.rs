@@ -32,7 +32,9 @@ use crate::{
 mod about;
 mod bluetooth;
 mod chrome;
+mod datetime;
 mod desktop;
+pub use datetime::find_bar_clock_format;
 mod input;
 mod pages;
 mod power;
@@ -96,6 +98,7 @@ pub enum SettingsPage {
     NightLightInput,
     MouseTouchpad,
     NotificationsApps,
+    DateTime,
     UsersAbout,
 }
 
@@ -114,6 +117,7 @@ impl SettingsPage {
             Self::NightLightInput => "Night Light",
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::NotificationsApps => "Notifications & Apps",
+            Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
         }
     }
@@ -269,6 +273,9 @@ pub enum SettingsAction {
     SetPowerProfile(String),
     SetDnd(bool),
     SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
+    SetNtp(bool),
+    SetTimezone(String),
+    SetBarClockFormat(String),
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -836,9 +843,10 @@ mod tests {
         audio::AudioDevice,
         battery::{BatteryState, BatteryStatus},
         bluetooth::{BluetoothDevice, BluetoothState},
+        config::{BarConfig, BarModule},
         network::{WifiAccessPoint, WifiState},
         settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
-        system::{BrightnessState, PowerProfileState},
+        system::{BrightnessState, DateTimeState, PowerProfileState},
     };
 
     fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
@@ -1467,6 +1475,10 @@ mod tests {
             "missing Notifications & Apps nav pill: {labels:?}"
         );
         assert!(
+            labels.iter().any(|t| t == "Date & Time"),
+            "missing Date & Time nav pill: {labels:?}"
+        );
+        assert!(
             labels.iter().any(|t| t == "Users & About"),
             "missing Users & About nav pill: {labels:?}"
         );
@@ -1480,6 +1492,7 @@ mod tests {
             SettingsPage::NightLightInput,
             SettingsPage::MouseTouchpad,
             SettingsPage::NotificationsApps,
+            SettingsPage::DateTime,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
             SettingsPage::Bar,
@@ -1489,6 +1502,10 @@ mod tests {
             let target = SettingsAction::SelectPage(page);
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
+            assert!(
+                (0.0..640.0).contains(&cy),
+                "nav pill {page:?} overflows 640px height: cy={cy}"
+            );
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
     }
@@ -2226,6 +2243,157 @@ mod tests {
                 category: DefaultAppCategory::TextEditor,
                 desktop_id: "helix.desktop".to_string(),
             },
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn datetime_page_emits_ntp_timezone_and_clock_format_actions() {
+        // Recursive clock format lookup handles left/center/right and nested pills.
+        let empty_bar = BarConfig {
+            left: vec![],
+            center: vec![],
+            right: vec![],
+            ..Default::default()
+        };
+        assert_eq!(find_bar_clock_format(&empty_bar), None);
+
+        let nested_bar = BarConfig {
+            left: vec![BarModule::Tray],
+            center: vec![BarModule::Pill {
+                spacing: 8,
+                children: vec![BarModule::Clock { format: "%a %H:%M".to_string() }],
+            }],
+            right: vec![BarModule::Clock { format: "%I:%M %p".to_string() }],
+            ..Default::default()
+        };
+        assert_eq!(find_bar_clock_format(&nested_bar), Some("%a %H:%M"));
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::DateTime);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        // Unavailable timedate1 renders gracefully without NTP or timezone hits, while clock format remains available.
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetNtp(true)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetNtp(false)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetTimezone("UTC".to_string())).is_none());
+        for fmt in ["%H:%M", "%I:%M %p"] {
+            let target = SettingsAction::SetBarClockFormat(fmt.to_string());
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing clock format hit rect for {fmt}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Custom clock format renders a muted Custom subtitle.
+        config.bar = nested_bar;
+        let mut custom_hits = HashMap::new();
+        let custom_nodes = pages::build_page_content(
+            SettingsPage::DateTime,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut custom_hits,
+        );
+        let mut custom_texts = Vec::new();
+        for node in &custom_nodes {
+            collect_texts(node, &mut custom_texts);
+        }
+        assert!(
+            custom_texts.iter().any(|t| t == "Custom: %a %H:%M"),
+            "missing custom clock subtitle in {custom_texts:?}"
+        );
+
+        // Available timedate1 exposes NTP toggle, error banner, clock formats, and timezone pills (including non-common active tz).
+        config.bar = BarConfig::default();
+        let dbus = DbusSnapshot {
+            datetime: DateTimeState {
+                available: true,
+                ntp: false,
+                timezone: "Australia/Sydney".to_string(),
+                last_error: Some("Polkit authorization dismissed".to_string()),
+            },
+            ..Default::default()
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let mut available_texts = Vec::new();
+        let mut available_hits = HashMap::new();
+        for node in &pages::build_page_content(
+            SettingsPage::DateTime,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut available_hits,
+        ) {
+            collect_texts(node, &mut available_texts);
+        }
+        assert!(
+            available_texts
+                .iter()
+                .any(|t| t == "Polkit authorization dismissed"),
+            "missing datetime error text in {available_texts:?}"
+        );
+        assert!(
+            available_texts.iter().any(|t| t == "Australia/Sydney"),
+            "missing current timezone text in {available_texts:?}"
+        );
+
+        for target in [
+            SettingsAction::SetNtp(true),
+            SettingsAction::SetBarClockFormat("%H:%M".to_string()),
+            SettingsAction::SetBarClockFormat("%I:%M %p".to_string()),
+            SettingsAction::SetTimezone("UTC".to_string()),
+            SettingsAction::SetTimezone("Europe/Paris".to_string()),
+            SettingsAction::SetTimezone("Europe/London".to_string()),
+            SettingsAction::SetTimezone("America/New_York".to_string()),
+            SettingsAction::SetTimezone("America/Los_Angeles".to_string()),
+            SettingsAction::SetTimezone("Asia/Tokyo".to_string()),
+            SettingsAction::SetTimezone("Australia/Sydney".to_string()),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
