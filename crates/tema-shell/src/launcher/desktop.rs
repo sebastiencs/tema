@@ -457,10 +457,100 @@ fn tokenize_command(input: &str, expand_fields: Option<(&str, Option<&str>)>) ->
     out
 }
 
+const TERMINAL_CANDIDATES: &[(&str, &[&str])] = &[
+    ("xdg-terminal-exec", &[]),
+    ("alacritty", &["-e"]),
+    ("ghostty", &["-e"]),
+    ("foot", &[]),
+    ("kitty", &[]),
+    ("wezterm", &["start", "--"]),
+    ("rio", &["-e"]),
+    ("ptyxis", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("xterm", &["-e"]),
+];
+
+fn default_exec_args_for_terminal(program: &str) -> &'static [&'static str] {
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    for (name, args) in TERMINAL_CANDIDATES {
+        if bin.eq_ignore_ascii_case(name) {
+            return args;
+        }
+    }
+    &["-e"]
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+fn find_in_path(bin: &str, path_env: Option<&OsStr>) -> bool {
+    let Some(path_env) = path_env.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    std::env::split_paths(path_env)
+        .any(|dir| !dir.as_os_str().is_empty() && is_executable_file(&dir.join(bin)))
+}
+
+fn resolve_terminal_argv_with(
+    configured: Option<&str>,
+    env_terminal: Option<&str>,
+    path_env: Option<&OsStr>,
+) -> Result<Vec<String>, String> {
+    if let Some(cmd) = configured {
+        let argv = tokenize_plain_argv(cmd);
+        if argv.is_empty() {
+            return Err("empty terminal command".to_string());
+        }
+        return Ok(argv);
+    }
+
+    if let Some(env_cmd) = env_terminal.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut argv = tokenize_plain_argv(env_cmd);
+        if !argv.is_empty() {
+            if argv.len() == 1 {
+                for &flag in default_exec_args_for_terminal(&argv[0]) {
+                    argv.push(flag.to_string());
+                }
+            }
+            return Ok(argv);
+        }
+    }
+
+    for (bin, args) in TERMINAL_CANDIDATES {
+        if find_in_path(bin, path_env) {
+            let mut argv = Vec::with_capacity(1 + args.len());
+            argv.push((*bin).to_string());
+            argv.extend(args.iter().map(|a| (*a).to_string()));
+            return Ok(argv);
+        }
+    }
+
+    Err("no terminal emulator found (set launcher terminal=\"...\" in config.kdl or $TERMINAL)"
+        .to_string())
+}
+
+/// Resolve the terminal command prefix used to wrap `Terminal=true` desktop entries.
+///
+/// Precedence: explicit `config.kdl` `launcher.terminal` -> `$TERMINAL` -> `xdg-terminal-exec` ->
+/// first installed terminal found in `$PATH`.
+pub fn resolve_terminal_argv(configured: Option<&str>) -> Result<Vec<String>, String> {
+    let env_term = std::env::var("TERMINAL").ok();
+    let path_env = std::env::var_os("PATH");
+    resolve_terminal_argv_with(configured, env_term.as_deref(), path_env.as_deref())
+}
+
 fn build_desktop_argv(
     entry: &DesktopEntry,
     action_exec: Option<&str>,
-    terminal_cmd: &str,
+    terminal_cmd: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let exec_str = action_exec.unwrap_or(&entry.exec);
     let argv = parse_exec_argv(exec_str, &entry.name, entry.icon.as_deref());
@@ -469,10 +559,7 @@ fn build_desktop_argv(
     }
 
     if entry.terminal && action_exec.is_none() {
-        let mut term_argv = tokenize_plain_argv(terminal_cmd);
-        if term_argv.is_empty() {
-            return Err("empty terminal command".to_string());
-        }
+        let mut term_argv = resolve_terminal_argv(terminal_cmd)?;
         term_argv.extend(argv);
         return Ok(term_argv);
     }
@@ -483,7 +570,7 @@ fn build_desktop_argv(
 pub fn spawn_desktop_entry(
     entry: &DesktopEntry,
     action_exec: Option<&str>,
-    terminal_cmd: &str,
+    terminal_cmd: Option<&str>,
 ) -> Result<(), String> {
     let argv = build_desktop_argv(entry, action_exec, terminal_cmd)?;
     let (program, args) = argv
@@ -832,21 +919,73 @@ Name=Broken Without Exec
         };
 
         assert_eq!(
-            build_desktop_argv(&entry, None, r#"ghostty --title="Term App" -e"#).unwrap(),
+            build_desktop_argv(&entry, None, Some(r#"ghostty --title="Term App" -e"#)).unwrap(),
             vec!["ghostty", "--title=Term App", "-e", "htop", "-d", "10"]
         );
 
         // Action exec does not prepend terminal_cmd per plan contract.
         assert_eq!(
-            build_desktop_argv(&entry, Some("htop --readonly"), "ghostty -e").unwrap(),
+            build_desktop_argv(&entry, Some("htop --readonly"), Some("ghostty -e")).unwrap(),
             vec!["htop", "--readonly"]
         );
 
-        assert!(build_desktop_argv(&entry, None, "   ").is_err());
+        assert!(build_desktop_argv(&entry, None, Some("   ")).is_err());
 
         entry.exec = "%U".to_string();
-        assert!(build_desktop_argv(&entry, None, "ghostty -e").is_err());
+        assert!(build_desktop_argv(&entry, None, Some("ghostty -e")).is_err());
         assert!(spawn_shell_command("   ").is_err());
+    }
+
+    #[test]
+    fn resolve_terminal_argv_prefers_config_then_env_then_xdg_then_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = temp_dir("term-bin");
+        let make_exec = |name: &str| {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. Explicit config wins over everything.
+        assert_eq!(
+            resolve_terminal_argv_with(
+                Some("kitty -e"),
+                Some("alacritty"),
+                Some(bin_dir.as_os_str())
+            )
+            .unwrap(),
+            vec!["kitty", "-e"]
+        );
+
+        // 2. $TERMINAL bare binary appends known exec flag; explicit args kept as-is.
+        assert_eq!(
+            resolve_terminal_argv_with(None, Some("alacritty"), Some(bin_dir.as_os_str())).unwrap(),
+            vec!["alacritty", "-e"]
+        );
+        assert_eq!(
+            resolve_terminal_argv_with(None, Some("wezterm"), Some(bin_dir.as_os_str())).unwrap(),
+            vec!["wezterm", "start", "--"]
+        );
+        assert_eq!(
+            resolve_terminal_argv_with(None, Some("alacritty --class float -e"), None).unwrap(),
+            vec!["alacritty", "--class", "float", "-e"]
+        );
+
+        // 3. $PATH probe picks alacritty when installed, and xdg-terminal-exec takes priority when present.
+        assert!(resolve_terminal_argv_with(None, None, Some(bin_dir.as_os_str())).is_err());
+        make_exec("alacritty");
+        assert_eq!(
+            resolve_terminal_argv_with(None, None, Some(bin_dir.as_os_str())).unwrap(),
+            vec!["alacritty", "-e"]
+        );
+        make_exec("xdg-terminal-exec");
+        assert_eq!(
+            resolve_terminal_argv_with(None, None, Some(bin_dir.as_os_str())).unwrap(),
+            vec!["xdg-terminal-exec"]
+        );
+
+        let _ = fs::remove_dir_all(&bin_dir);
     }
 
     #[test]

@@ -6353,9 +6353,11 @@ fn execute_launcher_activation(
                     }
                     None => None,
                 };
-                if let Err(err) =
-                    desktop::spawn_desktop_entry(entry, action_exec, &config.launcher.terminal)
-                {
+                if let Err(err) = desktop::spawn_desktop_entry(
+                    entry,
+                    action_exec,
+                    config.launcher.terminal.as_deref(),
+                ) {
                     log::warn!("failed to launch desktop entry {desktop_id}: {err}");
                 }
             } else {

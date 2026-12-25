@@ -222,7 +222,7 @@ pub enum LauncherLayout {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LauncherConfig {
     pub layout: LauncherLayout,
-    pub terminal: String,
+    pub terminal: Option<String>,
     pub max_results: u32,
     pub show_actions: bool,
 }
@@ -231,7 +231,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             layout: LauncherLayout::Palette,
-            terminal: "ghostty -e".to_string(),
+            terminal: None,
             max_results: 8,
             show_actions: true,
         }
@@ -1127,7 +1127,7 @@ fn parse_launcher_node(node: &KdlNode, launcher: &mut LauncherConfig) -> Result<
                 if trimmed.is_empty() {
                     return Err(invalid("launcher.terminal", "terminal command must not be empty"));
                 }
-                launcher.terminal = trimmed.to_string();
+                launcher.terminal = Some(trimmed.to_string());
             }
             "max_results" => {
                 let v = expect_u32("launcher.max_results", entry.value())?;
@@ -1452,7 +1452,7 @@ mod tests {
             cfg.launcher,
             LauncherConfig {
                 layout: LauncherLayout::Palette,
-                terminal: "ghostty -e".to_string(),
+                terminal: None,
                 max_results: 8,
                 show_actions: true,
             }
@@ -1480,7 +1480,7 @@ mod tests {
         "#;
         let cfg = parse_kdl(kdl).expect("valid launcher config");
         assert_eq!(cfg.launcher.layout, LauncherLayout::Bento);
-        assert_eq!(cfg.launcher.terminal, "alacritty -e");
+        assert_eq!(cfg.launcher.terminal.as_deref(), Some("alacritty -e"));
         assert_eq!(cfg.launcher.max_results, 12);
         assert!(!cfg.launcher.show_actions);
 
