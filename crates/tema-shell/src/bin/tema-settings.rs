@@ -7,6 +7,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 use nix::{
@@ -17,12 +18,17 @@ use nix::{
 
 use tema_shell::{
     config::{self, ConfigWatcher, ShellConfig},
+    ipc::TemaIpcClient,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
     },
-    settings::kdl_edit::{edit_shell_config_file, ShellSettingsPatch},
-    ui::{SettingsAction, SettingsSlider, SettingsStatus, SettingsView},
+    settings::kdl_edit::{
+        default_tema_config_path, edit_compositor_config_file, edit_shell_config_file,
+        read_compositor_settings, CompositorSettings, CompositorSettingsPatch, OutputScaleSetting,
+        ShellSettingsPatch,
+    },
+    ui::{CompositorUiData, SettingsAction, SettingsSlider, SettingsStatus, SettingsView},
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
@@ -90,6 +96,7 @@ fn init_logger() {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CliOptions {
     config_path: PathBuf,
+    tema_config_path: PathBuf,
     show_help: bool,
 }
 
@@ -98,6 +105,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut config_path = None;
+    let mut tema_config_path = None;
     let mut show_help = false;
 
     let mut iter = args.into_iter();
@@ -107,6 +115,11 @@ where
                 .next()
                 .ok_or_else(|| "missing path after --config".to_string())?;
             config_path = Some(PathBuf::from(path));
+        } else if arg == "--tema-config" {
+            let path = iter
+                .next()
+                .ok_or_else(|| "missing path after --tema-config".to_string())?;
+            tema_config_path = Some(PathBuf::from(path));
         } else if arg == "--help" || arg == "-h" {
             show_help = true;
         } else {
@@ -116,17 +129,19 @@ where
 
     Ok(CliOptions {
         config_path: config_path.unwrap_or_else(config::default_config_path),
+        tema_config_path: tema_config_path.unwrap_or_else(default_tema_config_path),
         show_help,
     })
 }
 
 fn print_usage() {
     println!(
-        "Usage: tema-settings [--config <path>] [-h|--help]\n\
+        "Usage: tema-settings [--config <path>] [--tema-config <path>] [-h|--help]\n\
          \n\
          Options:\n\
-               --config <path>  Path to tema-shell KDL config file\n\
-           -h, --help           Show this help message"
+               --config <path>       Path to tema-shell KDL config file\n\
+               --tema-config <path>  Path to tema compositor KDL config file\n\
+           -h, --help                Show this help message"
     );
 }
 
@@ -364,7 +379,15 @@ fn apply_shell_action(
         }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
-        | SettingsAction::DragWindow => return false,
+        | SettingsAction::DragWindow
+        | SettingsAction::SetOuterGap(_)
+        | SettingsAction::SetInnerGap(_)
+        | SettingsAction::SetVrr(_)
+        | SettingsAction::SetOutputScale(_, _)
+        | SettingsAction::SetNightLightEnabled(_)
+        | SettingsAction::SetNightLightTemperature(_)
+        | SettingsAction::SetNightLightBrightness(_)
+        | SettingsAction::SetTouchpadNaturalScroll(_) => return false,
     };
 
     match edit_shell_config_file(config_path, &patch) {
@@ -387,12 +410,182 @@ fn apply_shell_action(
     true
 }
 
+fn output_scale_equal(current: Option<&OutputScaleSetting>, target: OutputScaleSetting) -> bool {
+    match (current, target) {
+        (None | Some(OutputScaleSetting::Auto), OutputScaleSetting::Auto) => true,
+        (Some(OutputScaleSetting::Factor(a)), OutputScaleSetting::Factor(b)) => {
+            (a - b).abs() < 1e-3
+        }
+        _ => false,
+    }
+}
+
+fn apply_compositor_action(
+    action: SettingsAction,
+    compositor: &mut CompositorUiData,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+    status: &mut SettingsStatus,
+) -> bool {
+    let mut patch = CompositorSettingsPatch::default();
+    match action {
+        SettingsAction::SetOuterGap(gap) => {
+            if compositor.settings.outer_gap == gap {
+                return false;
+            }
+            patch.outer_gap = Some(gap);
+        }
+        SettingsAction::SetInnerGap(gap) => {
+            if compositor.settings.inner_gap == gap {
+                return false;
+            }
+            patch.inner_gap = Some(gap);
+        }
+        SettingsAction::SetVrr(vrr) => {
+            if compositor.settings.vrr == vrr {
+                return false;
+            }
+            patch.vrr = Some(vrr);
+        }
+        SettingsAction::SetOutputScale(conn, scale) => {
+            if output_scale_equal(compositor.settings.output_scales.get(&conn), scale) {
+                return false;
+            }
+            patch.output_scales.insert(conn, scale);
+        }
+        SettingsAction::SetNightLightEnabled(enabled) => {
+            if compositor.settings.night_light_enabled == enabled {
+                return false;
+            }
+            patch.night_light_enabled = Some(enabled);
+        }
+        SettingsAction::SetNightLightTemperature(temp) => {
+            if compositor.settings.night_light_temperature == temp {
+                return false;
+            }
+            patch.night_light_temperature = Some(temp);
+        }
+        SettingsAction::SetNightLightBrightness(brightness) => {
+            if (compositor.settings.night_light_brightness - brightness).abs() < 1e-3 {
+                return false;
+            }
+            patch.night_light_brightness = Some(brightness);
+        }
+        SettingsAction::SetTouchpadNaturalScroll(natural_scroll) => {
+            if compositor.settings.touchpad_natural_scroll == natural_scroll {
+                return false;
+            }
+            patch.touchpad_natural_scroll = Some(natural_scroll);
+        }
+        SettingsAction::SelectPage(_)
+        | SettingsAction::CloseWindow
+        | SettingsAction::DragWindow
+        | SettingsAction::SetThemePreset(_)
+        | SettingsAction::SetAnimationStyle(_)
+        | SettingsAction::SetBarPosition(_)
+        | SettingsAction::SetBarHeight(_)
+        | SettingsAction::SetBarRadius(_)
+        | SettingsAction::SetLauncherLayout(_)
+        | SettingsAction::SetLauncherMaxResults(_)
+        | SettingsAction::SetLauncherShowActions(_)
+        | SettingsAction::SetLauncherTerminal(_) => return false,
+    }
+
+    if patch.night_light_enabled.is_some()
+        || patch.night_light_temperature.is_some()
+        || patch.night_light_brightness.is_some()
+    {
+        if let Some(ipc) = tema_ipc.filter(|ipc| ipc.is_connected()) {
+            let _ = ipc.set_night_light(
+                patch.night_light_enabled,
+                patch.night_light_temperature,
+                patch.night_light_brightness,
+            );
+        }
+    }
+
+    match edit_compositor_config_file(tema_config_path, &patch) {
+        Ok(_) => {
+            if let Some(v) = patch.outer_gap {
+                compositor.settings.outer_gap = v;
+            }
+            if let Some(v) = patch.inner_gap {
+                compositor.settings.inner_gap = v;
+            }
+            if let Some(v) = patch.vrr {
+                compositor.settings.vrr = v;
+            }
+            if let Some(v) = patch.night_light_enabled {
+                compositor.settings.night_light_enabled = v;
+            }
+            if let Some(v) = patch.night_light_temperature {
+                compositor.settings.night_light_temperature = v;
+            }
+            if let Some(v) = patch.night_light_brightness {
+                compositor.settings.night_light_brightness = v;
+            }
+            if let Some(v) = patch.touchpad_natural_scroll {
+                compositor.settings.touchpad_natural_scroll = v;
+            }
+            for (conn, scale) in patch.output_scales {
+                compositor.settings.output_scales.insert(conn, scale);
+            }
+            *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
+        }
+        Err(err) => {
+            log::warn!("failed to update compositor config {}: {err}", tema_config_path.display());
+            *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
+        }
+    }
+
+    true
+}
+
+fn apply_setting_action(
+    action: SettingsAction,
+    config: &mut ShellConfig,
+    config_path: &Path,
+    compositor: &mut CompositorUiData,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+    status: &mut SettingsStatus,
+) -> bool {
+    match &action {
+        SettingsAction::SetOuterGap(_)
+        | SettingsAction::SetInnerGap(_)
+        | SettingsAction::SetVrr(_)
+        | SettingsAction::SetOutputScale(_, _)
+        | SettingsAction::SetNightLightEnabled(_)
+        | SettingsAction::SetNightLightTemperature(_)
+        | SettingsAction::SetNightLightBrightness(_)
+        | SettingsAction::SetTouchpadNaturalScroll(_) => {
+            apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
+        }
+        _ => apply_shell_action(action, config, config_path, status),
+    }
+}
+
+fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
+    let connected = tema_ipc.is_connected();
+    compositor.ipc_connected = connected;
+    if connected {
+        let state = tema_ipc.state();
+        compositor.outputs = state.outputs.clone();
+        compositor.settings.night_light_enabled = state.night_light.enabled;
+        compositor.settings.night_light_temperature = state.night_light.temperature;
+        compositor.settings.night_light_brightness = state.night_light.brightness;
+    } else {
+        compositor.outputs.clear();
+    }
+}
+
 fn present_window(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     ids: &XdgToplevelIds,
     window: &mut WindowState,
     config: &ShellConfig,
+    compositor: &CompositorUiData,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -425,6 +618,7 @@ fn present_window(
             &mut gpu.renderer,
             &mut gpu.text,
             config,
+            compositor,
             &window.status,
             phys_w,
             phys_h,
@@ -476,12 +670,41 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             ShellConfig::default()
         }
     };
-    let mut watcher = match ConfigWatcher::new(opts.config_path.clone()) {
+    let mut shell_watcher = match ConfigWatcher::new(opts.config_path.clone()) {
         Ok(watcher) => Some(watcher),
         Err(err) => {
             log::warn!(
                 "failed to initialize config watcher for {}: {err}; continuing without hot-reload",
                 opts.config_path.display()
+            );
+            None
+        }
+    };
+
+    let compositor_settings = match read_compositor_settings(&opts.tema_config_path) {
+        Ok(settings) => settings,
+        Err(err) => {
+            log::warn!(
+                "failed to load compositor config {}: {err}; falling back to defaults",
+                opts.tema_config_path.display()
+            );
+            CompositorSettings::default()
+        }
+    };
+    let mut tema_ipc = TemaIpcClient::connect_default();
+    let mut compositor_ui = CompositorUiData {
+        settings: compositor_settings,
+        outputs: Vec::new(),
+        ipc_connected: false,
+    };
+    sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
+
+    let mut tema_watcher = match ConfigWatcher::new(opts.tema_config_path.clone()) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            log::warn!(
+                "failed to initialize compositor config watcher for {}: {err}; continuing without hot-reload",
+                opts.tema_config_path.display()
             );
             None
         }
@@ -511,16 +734,33 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             PollFlags::POLLIN
         };
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
-        let watcher_fd = watcher
+        let shell_watcher_fd = shell_watcher
             .as_ref()
             .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
-        let mut pollfds = Vec::with_capacity(2);
+        let tema_watcher_fd = tema_watcher
+            .as_ref()
+            .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
+        let ipc_fd = tema_ipc
+            .as_raw_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(4);
         pollfds.push(PollFd::new(wl_fd, wl_events));
-        if let Some(fd) = watcher_fd {
+        if let Some(fd) = shell_watcher_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = tema_watcher_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = ipc_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
-        match poll(&mut pollfds, PollTimeout::from(100u16)) {
+        let now = Instant::now();
+        let timeout_ms: u16 = tema_ipc
+            .ms_until_reconnect(now)
+            .map_or(100u16, |ms| ms.min(100) as u16);
+
+        match poll(&mut pollfds, PollTimeout::from(timeout_ms)) {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
@@ -530,7 +770,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             break 'main_loop Ok(());
         }
 
-        if let Some(watcher) = watcher.as_mut() {
+        let now = Instant::now();
+        let ipc_changed = tema_ipc.try_connect(now) | tema_ipc.drain_events(now);
+        if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
+            sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
+            window.dirty = true;
+        }
+
+        if let Some(watcher) = shell_watcher.as_mut() {
             if watcher.drain_changed() {
                 match config::load_from_path(&opts.config_path) {
                     Ok(new_cfg) => {
@@ -541,6 +788,25 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     }
                     Err(err) => {
                         log::warn!("failed to reload config {}: {err}", opts.config_path.display());
+                    }
+                }
+            }
+        }
+
+        if let Some(watcher) = tema_watcher.as_mut() {
+            if watcher.drain_changed() {
+                match read_compositor_settings(&opts.tema_config_path) {
+                    Ok(new_settings) => {
+                        if new_settings != compositor_ui.settings {
+                            compositor_ui.settings = new_settings;
+                            window.dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "failed to reload compositor config {}: {err}",
+                            opts.tema_config_path.display()
+                        );
                     }
                 }
             }
@@ -612,10 +878,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     let phys_y = y as f32 * scale;
                     if let Some(slider) = window.dragging_slider {
                         if let Some(act) = window.view.slider_value_for_x(slider, phys_x) {
-                            window.dirty |= apply_shell_action(
+                            window.dirty |= apply_setting_action(
                                 act,
                                 &mut config,
                                 &opts.config_path,
+                                &mut compositor_ui,
+                                &opts.tema_config_path,
+                                Some(&tema_ipc),
                                 &mut window.status,
                             );
                         }
@@ -635,10 +904,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         let phys_y = y as f32 * scale;
                         if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
                             window.dragging_slider = Some(slider);
-                            window.dirty |= apply_shell_action(
+                            window.dirty |= apply_setting_action(
                                 act,
                                 &mut config,
                                 &opts.config_path,
+                                &mut compositor_ui,
+                                &opts.tema_config_path,
+                                Some(&tema_ipc),
                                 &mut window.status,
                             );
                         } else if let Some(action) = window.view.hit_test(phys_x, phys_y) {
@@ -654,10 +926,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                 }
                                 other => {
-                                    window.dirty |= apply_shell_action(
+                                    window.dirty |= apply_setting_action(
                                         other,
                                         &mut config,
                                         &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
                                         &mut window.status,
                                     );
                                 }
@@ -699,8 +974,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
 
         if window.configured && window.dirty {
-            if let Err(err) = present_window(&mut client, gpu.as_mut(), &ids, &mut window, &config)
-            {
+            if let Err(err) = present_window(
+                &mut client,
+                gpu.as_mut(),
+                &ids,
+                &mut window,
+                &config,
+                &compositor_ui,
+            ) {
                 break 'main_loop Err(err);
             }
         }
@@ -749,7 +1030,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use tema_shell::config::ThemePreset;
+    use tema_shell::{config::ThemePreset, settings::kdl_edit::VrrMode};
 
     use super::*;
 
@@ -829,12 +1110,14 @@ mod tests {
     fn cli_parses_default_config_and_help() {
         let defaults = parse_cli_args_from(std::iter::empty()).unwrap();
         assert_eq!(defaults.config_path, config::default_config_path());
+        assert_eq!(defaults.tema_config_path, default_tema_config_path());
         assert!(!defaults.show_help);
 
         let custom =
             parse_cli_args_from([OsString::from("--config"), OsString::from("/tmp/foo.kdl")])
                 .unwrap();
         assert_eq!(custom.config_path, PathBuf::from("/tmp/foo.kdl"));
+        assert_eq!(custom.tema_config_path, default_tema_config_path());
         assert!(!custom.show_help);
 
         let help_long = parse_cli_args_from([OsString::from("--help")]).unwrap();
@@ -844,7 +1127,109 @@ mod tests {
         assert!(help_short.show_help);
 
         assert!(parse_cli_args_from([OsString::from("--config")]).is_err());
+        assert!(parse_cli_args_from([OsString::from("--tema-config")]).is_err());
         assert!(parse_cli_args_from([OsString::from("--unknown")]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_tema_config_override() {
+        let parsed =
+            parse_cli_args_from([OsString::from("--tema-config"), OsString::from("/tmp/tema.kdl")])
+                .unwrap();
+        assert_eq!(parsed.tema_config_path, PathBuf::from("/tmp/tema.kdl"));
+        assert_eq!(parsed.config_path, config::default_config_path());
+        assert!(!parsed.show_help);
+    }
+
+    #[test]
+    fn apply_compositor_action_writes_tema_kdl_and_updates_state() {
+        let dir = TempDir::new("apply-compositor");
+        let tema_config_path = dir.path().join("config.kdl");
+        fs::write(&tema_config_path, "general {\n    outer-gap 4\n}\n")
+            .expect("seed tema config.kdl");
+
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load seeded tema config"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+        };
+        let mut status = SettingsStatus::default();
+
+        // No-op writes should short-circuit without touching status.
+        assert!(!apply_compositor_action(
+            SettingsAction::SetOuterGap(4),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!apply_compositor_action(
+            SettingsAction::SetOutputScale("eDP-1".into(), OutputScaleSetting::Auto),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetOuterGap(12),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetVrr(VrrMode::Auto),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetNightLightEnabled(true),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetTouchpadNaturalScroll(true),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetOutputScale("eDP-1".into(), OutputScaleSetting::Factor(1.5)),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+
+        assert_eq!(compositor.settings.outer_gap, 12);
+        assert_eq!(compositor.settings.vrr, VrrMode::Auto);
+        assert!(compositor.settings.night_light_enabled);
+        assert!(compositor.settings.touchpad_natural_scroll);
+        assert_eq!(
+            compositor.settings.output_scales.get("eDP-1"),
+            Some(&OutputScaleSetting::Factor(1.5))
+        );
+
+        let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config.kdl");
+        assert_eq!(reloaded, compositor.settings);
     }
 
     #[test]

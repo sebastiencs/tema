@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tema Settings
+Comment=Configure Tema compositor and shell settings
+Exec=tema-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=false
