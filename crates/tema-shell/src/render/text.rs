@@ -9,6 +9,7 @@ const ATLAS_GUTTER_PX: u32 = 1;
 const DEFAULT_ATLAS_WIDTH: u32 = 1024;
 const DEFAULT_ATLAS_HEIGHT: u32 = 1024;
 const LINE_HEIGHT_FACTOR: f32 = 1.25;
+const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const FALLBACK_FONT_FAMILIES: &[&str] = &[
     "JetBrainsMono Nerd Font",
     "JetBrains Mono",
@@ -417,12 +418,23 @@ fn family_from_name(name: &str) -> Family<'_> {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ShapeCacheKey {
+    text: String,
+    family: String,
+    font_size_bits: u32,
+    bold: bool,
+    max_width_bits: Option<u32>,
+}
+
 /// Fontconfig-backed text shaper and glyph rasterizer backed by `cosmic-text 0.19.0`.
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     atlas: GlyphAtlas,
     resolved_families: HashMap<String, String>,
+    shape_cache: HashMap<ShapeCacheKey, ShapedText>,
+    shape_cache_generation: u64,
 }
 
 impl TextEngine {
@@ -453,6 +465,8 @@ impl TextEngine {
             swash_cache: SwashCache::new(),
             atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
             resolved_families: HashMap::new(),
+            shape_cache: HashMap::new(),
+            shape_cache_generation: 0,
         }
     }
 
@@ -490,6 +504,21 @@ impl TextEngine {
         }
 
         let resolved_family = self.resolve_family(font_family);
+        if self.shape_cache_generation != self.atlas.generation() {
+            self.shape_cache.clear();
+            self.shape_cache_generation = self.atlas.generation();
+        }
+        let key = ShapeCacheKey {
+            text: text.to_string(),
+            family: resolved_family.clone(),
+            font_size_bits: font_size_px.to_bits(),
+            bold,
+            max_width_bits: max_width.map(f32::to_bits),
+        };
+        if let Some(cached) = self.shape_cache.get(&key) {
+            return cached.clone();
+        }
+
         let metrics = Metrics::new(font_size_px, font_size_px * LINE_HEIGHT_FACTOR);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(max_width, None);
@@ -569,7 +598,16 @@ impl TextEngine {
             break (max_line_width, total_height, quads);
         };
 
-        ShapedText { width, height, quads }
+        let shaped = ShapedText { width, height, quads };
+        if self.shape_cache_generation != self.atlas.generation() {
+            self.shape_cache.clear();
+            self.shape_cache_generation = self.atlas.generation();
+        }
+        if self.shape_cache.len() >= MAX_SHAPE_CACHE_ENTRIES {
+            self.shape_cache.clear();
+        }
+        self.shape_cache.insert(key, shaped.clone());
+        shaped
     }
 
     /// Borrow the underlying glyph atlas.
@@ -763,5 +801,42 @@ mod tests {
             Some("Inter".to_string())
         );
         assert_eq!(select_best_sans_fallback_family(["JetBrainsMono Nerd Font"].into_iter()), None);
+    }
+
+    #[test]
+    fn shape_line_cache_returns_identical_quads_and_invalidates_on_atlas_reset() {
+        let mut engine = TextEngine::new();
+        let first = engine.shape_line("Cached line", "sans-serif", 16.0, false, None);
+        assert!(first.width > 0.0);
+        assert!(first.height > 0.0);
+        assert!(!first.quads.is_empty());
+        assert_eq!(engine.shape_cache.len(), 1);
+        assert_eq!(engine.shape_cache_generation, 1);
+        assert!(engine.atlas_mut().take_dirty().is_some());
+
+        // Second call with identical parameters hits the cache without touching the atlas.
+        let second = engine.shape_line("Cached line", "sans-serif", 16.0, false, None);
+        assert_eq!(second.width, first.width);
+        assert_eq!(second.height, first.height);
+        assert_eq!(second.quads, first.quads);
+        assert_eq!(engine.atlas_mut().take_dirty(), None);
+        assert_eq!(engine.shape_cache.len(), 1);
+
+        // Populate a second entry so we can verify stale entries are cleared on atlas reset.
+        let _other = engine.shape_line("Other line", "sans-serif", 16.0, true, Some(200.0));
+        assert_eq!(engine.shape_cache.len(), 2);
+        let _ = engine.atlas_mut().take_dirty();
+
+        // Resetting the atlas bumps its generation and invalidates cached entries.
+        engine.atlas_mut().reset();
+        assert_eq!(engine.atlas().generation(), 2);
+
+        let reshapen = engine.shape_line("Cached line", "sans-serif", 16.0, false, None);
+        assert_eq!(engine.shape_cache_generation, 2);
+        assert_eq!(engine.shape_cache.len(), 1);
+        assert_eq!(reshapen.width, first.width);
+        assert_eq!(reshapen.height, first.height);
+        assert_eq!(reshapen.quads, first.quads);
+        assert!(engine.atlas_mut().take_dirty().is_some());
     }
 }
