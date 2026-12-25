@@ -5,6 +5,7 @@ use taffy::{
 };
 
 use crate::{
+    about::SystemAboutInfo,
     audio::AudioState,
     bluetooth::BluetoothState,
     config::{
@@ -26,6 +27,7 @@ use crate::{
     wayland::xkb::KeyModifiers,
 };
 
+mod about;
 mod bluetooth;
 mod chrome;
 mod input;
@@ -87,6 +89,7 @@ pub enum SettingsPage {
     DisplaysGaps,
     NightLightInput,
     MouseTouchpad,
+    UsersAbout,
 }
 
 impl SettingsPage {
@@ -102,6 +105,7 @@ impl SettingsPage {
             Self::DisplaysGaps => "Displays & Gaps",
             Self::NightLightInput => "Night Light",
             Self::MouseTouchpad => "Mouse & Touchpad",
+            Self::UsersAbout => "Users & About",
         }
     }
 }
@@ -492,6 +496,7 @@ impl SettingsView {
         wifi: &WifiState,
         bt: &BluetoothState,
         audio: &AudioState,
+        about: &SystemAboutInfo,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -540,6 +545,7 @@ impl SettingsView {
             wifi,
             bt,
             audio,
+            about,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -620,12 +626,15 @@ impl SettingsView {
         wifi: &WifiState,
         bt: &BluetoothState,
         audio: &AudioState,
+        about: &SystemAboutInfo,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, compositor, wifi, bt, audio, status, phys_w, phys_h, scale);
+        self.layout(
+            text, config, compositor, wifi, bt, audio, about, status, phys_w, phys_h, scale,
+        );
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -798,6 +807,17 @@ mod tests {
 
     use crate::{audio::AudioDevice, bluetooth::BluetoothDevice, network::WifiAccessPoint};
 
+    fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
+        match &node.content {
+            UiContent::Text(spec) => out.push(spec.text.clone()),
+            UiContent::Container(children) => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+        }
+    }
+
     fn hit_center(view: &SettingsView, target: &SettingsAction) -> Option<(f32, f32)> {
         let hit_id = view
             .chrome_hits
@@ -830,6 +850,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -869,6 +890,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -932,6 +954,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -973,6 +996,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             260,
@@ -987,6 +1011,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             260,
@@ -1040,6 +1065,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1107,6 +1133,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1182,6 +1209,7 @@ mod tests {
             &WifiState::default(),
             &BluetoothState::default(),
             &AudioState::default(),
+            &SystemAboutInfo::default(),
             &status,
             920,
             1200,
@@ -1254,6 +1282,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1351,22 +1380,13 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
             1.0,
         );
 
-        fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
-            match &node.content {
-                UiContent::Text(spec) => out.push(spec.text.clone()),
-                UiContent::Container(children) => {
-                    for child in children {
-                        collect_texts(child, out);
-                    }
-                }
-            }
-        }
         let mut chrome_hits = HashMap::new();
         let chrome_tree = chrome::build_chrome_tree(
             &config,
@@ -1388,6 +1408,7 @@ mod tests {
             labels.iter().any(|t| t == "HARDWARE"),
             "missing HARDWARE section label: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "DESKTOP"), "missing DESKTOP section label: {labels:?}");
         assert!(labels.iter().any(|t| t == "TEMA"), "missing TEMA section label: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Wi-Fi & Network"),
@@ -1403,6 +1424,10 @@ mod tests {
             labels.iter().any(|t| t == "Mouse & Touchpad"),
             "missing Mouse & Touchpad nav pill: {labels:?}"
         );
+        assert!(
+            labels.iter().any(|t| t == "Users & About"),
+            "missing Users & About nav pill: {labels:?}"
+        );
 
         for page in [
             SettingsPage::Wifi,
@@ -1411,6 +1436,7 @@ mod tests {
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
             SettingsPage::MouseTouchpad,
+            SettingsPage::UsersAbout,
             SettingsPage::Appearance,
             SettingsPage::Bar,
             SettingsPage::Launcher,
@@ -1471,6 +1497,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1517,6 +1544,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             260,
@@ -1548,6 +1576,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1663,6 +1692,7 @@ mod tests {
             &wifi,
             &bt,
             &AudioState::default(),
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1715,6 +1745,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &unavailable,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1773,6 +1804,7 @@ mod tests {
             &wifi,
             &BluetoothState::default(),
             &audio,
+            &SystemAboutInfo::default(),
             &status,
             920,
             640,
@@ -1833,6 +1865,7 @@ mod tests {
                 &wifi,
                 &BluetoothState::default(),
                 &audio,
+                &SystemAboutInfo::default(),
                 &status,
                 920,
                 640,
@@ -1851,5 +1884,108 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn users_about_page_renders_user_and_system_info() {
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
+        let bt = BluetoothState::default();
+        let audio = AudioState::default();
+        let about = SystemAboutInfo {
+            username: "alice".to_string(),
+            display_name: "Alice Example".to_string(),
+            hostname: "tema-workstation".to_string(),
+            os_name: "Arch Linux".to_string(),
+            kernel: "6.12.4-arch1-1".to_string(),
+            cpu_model: "AMD Ryzen 7 7840U".to_string(),
+            memory_total: "31.2 GiB".to_string(),
+            shell_version: "0.1.0".to_string(),
+        };
+
+        let mut hits = HashMap::new();
+        let nodes = pages::build_page_content(
+            SettingsPage::UsersAbout,
+            &config,
+            &compositor,
+            &wifi,
+            &bt,
+            &audio,
+            &about,
+            None,
+            1.0,
+            1.0,
+            &mut hits,
+        );
+        assert!(hits.is_empty());
+
+        let mut texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut texts);
+        }
+        for expected in [
+            "A",
+            "Alice Example",
+            "@alice",
+            "Hostname",
+            "tema-workstation",
+            "Operating System",
+            "Arch Linux",
+            "Kernel",
+            "6.12.4-arch1-1",
+            "Processor",
+            "AMD Ryzen 7 7840U",
+            "Memory",
+            "31.2 GiB",
+            "Tema Shell",
+            "0.1.0",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "missing {expected:?} in {texts:?}");
+        }
+
+        // Verify fallback monogram when display_name is blank and when both names are empty.
+        let blank_display = SystemAboutInfo {
+            username: "bob".to_string(),
+            display_name: "   ".to_string(),
+            ..Default::default()
+        };
+        let mut fallback_texts = Vec::new();
+        for node in &about::build_about_page(&config.theme, &blank_display, 1.0, 1.0) {
+            collect_texts(node, &mut fallback_texts);
+        }
+        assert!(
+            fallback_texts.iter().any(|t| t == "B"),
+            "missing fallback B in {fallback_texts:?}"
+        );
+
+        let mut empty_texts = Vec::new();
+        for node in &about::build_about_page(&config.theme, &SystemAboutInfo::default(), 1.0, 1.0) {
+            collect_texts(node, &mut empty_texts);
+        }
+        assert!(empty_texts.iter().any(|t| t == "?"), "missing fallback ? in {empty_texts:?}");
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::UsersAbout);
+        let mut text = TextEngine::new();
+        let status = SettingsStatus::default();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &bt,
+            &audio,
+            &about,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view
+            .content_layout
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { .. })));
     }
 }

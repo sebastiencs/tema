@@ -163,6 +163,17 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
+            nav_section_label("DESKTOP", theme, 12.0 * s, s),
+            nav_pill(
+                "Users & About",
+                SettingsPage::UsersAbout,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
             nav_section_label("TEMA", theme, 12.0 * s, s),
             nav_pill(
                 "Appearance",

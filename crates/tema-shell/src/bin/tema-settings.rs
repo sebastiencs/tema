@@ -17,6 +17,7 @@ use nix::{
 };
 
 use tema_shell::{
+    about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::{BluetoothCommand, BluetoothState},
     config::{self, ConfigWatcher, ShellConfig},
@@ -915,6 +916,7 @@ fn present_window(
     wifi: &WifiState,
     bt: &BluetoothState,
     audio: &AudioState,
+    about: &SystemAboutInfo,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -951,6 +953,7 @@ fn present_window(
             wifi,
             bt,
             audio,
+            about,
             &window.status,
             phys_w,
             phys_h,
@@ -1079,6 +1082,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
     let audio = AudioBackend::start();
     let mut audio_snap: AudioState = audio.state();
+    let about_info = SystemAboutInfo::collect();
 
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
@@ -1428,6 +1432,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &dbus_snap.wifi,
                 &dbus_snap.bluetooth,
                 &audio_snap,
+                &about_info,
             ) {
                 break 'main_loop Err(err);
             }

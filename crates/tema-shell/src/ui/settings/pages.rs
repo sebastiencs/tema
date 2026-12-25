@@ -6,6 +6,7 @@ use taffy::{
 };
 
 use crate::{
+    about::SystemAboutInfo,
     audio::AudioState,
     bluetooth::BluetoothState,
     config::{
@@ -37,6 +38,7 @@ pub(super) fn build_page_content(
     wifi: &WifiState,
     bt: &BluetoothState,
     audio: &AudioState,
+    about: &SystemAboutInfo,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -802,6 +804,7 @@ pub(super) fn build_page_content(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::UsersAbout => super::about::build_about_page(theme, about, s, border_w),
     }
 }
 
