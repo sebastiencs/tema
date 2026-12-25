@@ -13,9 +13,12 @@ use crate::{
     },
     dbus::DbusSnapshot,
     render::{GlesRenderer, RectF, TextEngine},
-    settings::kdl_edit::{
-        AccelProfile, CompositorSettings, OutputScaleSetting, ScrollMethod, VrrMode,
-        MAX_NIGHT_BRIGHTNESS, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+    settings::{
+        default_apps::{DefaultAppCategory, DefaultAppsState},
+        kdl_edit::{
+            AccelProfile, CompositorSettings, OutputScaleSetting, ScrollMethod, VrrMode,
+            MAX_NIGHT_BRIGHTNESS, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+        },
     },
     ui::{
         layout::{
@@ -29,6 +32,7 @@ use crate::{
 mod about;
 mod bluetooth;
 mod chrome;
+mod desktop;
 mod input;
 mod pages;
 mod power;
@@ -91,6 +95,7 @@ pub enum SettingsPage {
     DisplaysGaps,
     NightLightInput,
     MouseTouchpad,
+    NotificationsApps,
     UsersAbout,
 }
 
@@ -108,6 +113,7 @@ impl SettingsPage {
             Self::DisplaysGaps => "Displays & Gaps",
             Self::NightLightInput => "Night Light",
             Self::MouseTouchpad => "Mouse & Touchpad",
+            Self::NotificationsApps => "Notifications & Apps",
             Self::UsersAbout => "Users & About",
         }
     }
@@ -136,6 +142,13 @@ pub struct CompositorUiData {
     pub settings: CompositorSettings,
     pub outputs: Vec<tema_ipc::Output>,
     pub ipc_connected: bool,
+}
+
+/// Desktop notifications and default-applications state shown in [`SettingsView`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DesktopUiData {
+    pub dnd: Option<bool>,
+    pub default_apps: DefaultAppsState,
 }
 
 /// Interactive horizontal slider in [`SettingsView`].
@@ -254,6 +267,8 @@ pub enum SettingsAction {
     SetAudioNodeMute { node_id: u32, muted: bool },
     SetBrightnessPct(u8),
     SetPowerProfile(String),
+    SetDnd(bool),
+    SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -504,6 +519,7 @@ impl SettingsView {
         dbus: &DbusSnapshot,
         audio: &AudioState,
         about: &SystemAboutInfo,
+        desktop: &DesktopUiData,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -552,6 +568,7 @@ impl SettingsView {
             dbus,
             audio,
             about,
+            desktop,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -632,12 +649,15 @@ impl SettingsView {
         dbus: &DbusSnapshot,
         audio: &AudioState,
         about: &SystemAboutInfo,
+        desktop: &DesktopUiData,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, compositor, dbus, audio, about, status, phys_w, phys_h, scale);
+        self.layout(
+            text, config, compositor, dbus, audio, about, desktop, status, phys_w, phys_h, scale,
+        );
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -817,6 +837,7 @@ mod tests {
         battery::{BatteryState, BatteryStatus},
         bluetooth::{BluetoothDevice, BluetoothState},
         network::{WifiAccessPoint, WifiState},
+        settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
         system::{BrightnessState, PowerProfileState},
     };
 
@@ -863,6 +884,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -902,6 +924,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -965,6 +988,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1006,6 +1030,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             260,
@@ -1020,6 +1045,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             260,
@@ -1073,6 +1099,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1140,6 +1167,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1215,6 +1243,7 @@ mod tests {
             &DbusSnapshot::default(),
             &AudioState::default(),
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             1200,
@@ -1287,6 +1316,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1384,6 +1414,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1432,6 +1463,10 @@ mod tests {
             "missing Mouse & Touchpad nav pill: {labels:?}"
         );
         assert!(
+            labels.iter().any(|t| t == "Notifications & Apps"),
+            "missing Notifications & Apps nav pill: {labels:?}"
+        );
+        assert!(
             labels.iter().any(|t| t == "Users & About"),
             "missing Users & About nav pill: {labels:?}"
         );
@@ -1444,6 +1479,7 @@ mod tests {
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
             SettingsPage::MouseTouchpad,
+            SettingsPage::NotificationsApps,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
             SettingsPage::Bar,
@@ -1506,6 +1542,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1552,6 +1589,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             260,
@@ -1583,6 +1621,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1698,6 +1737,7 @@ mod tests {
             &dbus,
             &AudioState::default(),
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1750,6 +1790,7 @@ mod tests {
             &dbus,
             &unavailable,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1808,6 +1849,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -1868,6 +1910,7 @@ mod tests {
                 &dbus,
                 &audio,
                 &SystemAboutInfo::default(),
+                &DesktopUiData::default(),
                 &status,
                 920,
                 640,
@@ -1904,6 +1947,7 @@ mod tests {
             memory_total: "31.2 GiB".to_string(),
             shell_version: "0.1.0".to_string(),
         };
+        let desktop = DesktopUiData::default();
 
         let mut hits = HashMap::new();
         let nodes = pages::build_page_content(
@@ -1913,6 +1957,7 @@ mod tests {
             &dbus,
             &audio,
             &about,
+            &desktop,
             None,
             1.0,
             1.0,
@@ -1969,7 +2014,19 @@ mod tests {
         view.set_active_page(SettingsPage::UsersAbout);
         let mut text = TextEngine::new();
         let status = SettingsStatus::default();
-        view.layout(&mut text, &config, &compositor, &dbus, &audio, &about, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            640,
+            1.0,
+        );
         assert!(view
             .content_layout
             .draw_ops
@@ -1995,6 +2052,7 @@ mod tests {
             &DbusSnapshot::default(),
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -2035,6 +2093,7 @@ mod tests {
             &dbus,
             &audio,
             &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
             &status,
             920,
             640,
@@ -2067,6 +2126,106 @@ mod tests {
             SettingsAction::SetPowerProfile("power-saver".to_string()),
             SettingsAction::SetPowerProfile("balanced".to_string()),
             SettingsAction::SetPowerProfile("performance".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn notifications_apps_page_emits_dnd_and_default_app_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::NotificationsApps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        // Offline DND + empty candidate list renders gracefully without SetDnd hits.
+        let offline = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState {
+                categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
+            },
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &offline,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetDnd(true)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetDnd(false)).is_none());
+
+        let desktop = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState {
+                categories: vec![
+                    (
+                        DefaultAppCategory::WebBrowser,
+                        Some("firefox.desktop".to_string()),
+                        vec![
+                            DefaultAppCandidate {
+                                desktop_id: "chromium.desktop".to_string(),
+                                name: "Chromium".to_string(),
+                            },
+                            DefaultAppCandidate {
+                                desktop_id: "firefox.desktop".to_string(),
+                                name: "Firefox".to_string(),
+                            },
+                        ],
+                    ),
+                    (
+                        DefaultAppCategory::TextEditor,
+                        None,
+                        vec![DefaultAppCandidate {
+                            desktop_id: "helix.desktop".to_string(),
+                            name: "Helix".to_string(),
+                        }],
+                    ),
+                ],
+            },
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetDnd(true),
+            SettingsAction::SetDefaultApp {
+                category: DefaultAppCategory::WebBrowser,
+                desktop_id: "chromium.desktop".to_string(),
+            },
+            SettingsAction::SetDefaultApp {
+                category: DefaultAppCategory::WebBrowser,
+                desktop_id: "firefox.desktop".to_string(),
+            },
+            SettingsAction::SetDefaultApp {
+                category: DefaultAppCategory::TextEditor,
+                desktop_id: "helix.desktop".to_string(),
+            },
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));

@@ -23,10 +23,10 @@ use super::{
         setting_header, setting_row_card, slider_block, slider_card, text_node, theme_swatch_card,
         toggle_switch, uniform_padding,
     },
-    CompositorUiData, HoverTarget, SettingsAction, SettingsPage, SettingsSlider, BAR_HEIGHT_MAX,
-    BAR_HEIGHT_MIN, BAR_RADIUS_MAX, FIRST_CONTENT_HIT_ID, GAP_MAX, LAUNCHER_MAX_RESULTS_MAX,
-    LAUNCHER_MAX_RESULTS_MIN, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN, SWITCHER_CARD_WIDTH_MAX,
-    SWITCHER_CARD_WIDTH_MIN, TERMINAL_PRESETS,
+    CompositorUiData, DesktopUiData, HoverTarget, SettingsAction, SettingsPage, SettingsSlider,
+    BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX, FIRST_CONTENT_HIT_ID, GAP_MAX,
+    LAUNCHER_MAX_RESULTS_MAX, LAUNCHER_MAX_RESULTS_MIN, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
+    SWITCHER_CARD_WIDTH_MAX, SWITCHER_CARD_WIDTH_MIN, TERMINAL_PRESETS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +37,7 @@ pub(super) fn build_page_content(
     dbus: &DbusSnapshot,
     audio: &AudioState,
     about: &SystemAboutInfo,
+    desktop: &DesktopUiData,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -813,6 +814,15 @@ pub(super) fn build_page_content(
         SettingsPage::MouseTouchpad => super::input::build_input_page(
             theme,
             compositor,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
+        SettingsPage::NotificationsApps => super::desktop::build_notifications_apps_page(
+            theme,
+            desktop,
             hovered,
             s,
             border_w,

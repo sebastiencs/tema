@@ -21,6 +21,7 @@ use tema_shell::{
     audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::BluetoothCommand,
     config::{self, ConfigWatcher, ShellConfig},
+    ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
     network::NetworkCommand,
@@ -28,15 +29,18 @@ use tema_shell::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
     },
-    settings::kdl_edit::{
-        default_tema_config_path, edit_compositor_config_file, edit_shell_config_file,
-        edit_unified_shell_config_file, read_compositor_settings, CompositorSettings,
-        CompositorSettingsPatch, OutputScaleSetting, ShellSettingsPatch,
+    settings::{
+        default_apps,
+        kdl_edit::{
+            default_tema_config_path, edit_compositor_config_file, edit_shell_config_file,
+            edit_unified_shell_config_file, read_compositor_settings, CompositorSettings,
+            CompositorSettingsPatch, OutputScaleSetting, ShellSettingsPatch,
+        },
     },
     system::SystemCommand,
     ui::{
-        CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
-        SettingsStatus, SettingsView,
+        settings::DesktopUiData, CompositorUiData, SettingsAction, SettingsKeyOutcome,
+        SettingsPage, SettingsSlider, SettingsStatus, SettingsView,
     },
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
@@ -452,7 +456,9 @@ fn apply_shell_action(
         | SettingsAction::SetAudioNodeVolume { .. }
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
-        | SettingsAction::SetPowerProfile(_) => return false,
+        | SettingsAction::SetPowerProfile(_)
+        | SettingsAction::SetDnd(_)
+        | SettingsAction::SetDefaultApp { .. } => return false,
     };
 
     let edit_res = if unified {
@@ -658,7 +664,9 @@ fn apply_compositor_action(
         | SettingsAction::SetAudioNodeVolume { .. }
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
-        | SettingsAction::SetPowerProfile(_) => return false,
+        | SettingsAction::SetPowerProfile(_)
+        | SettingsAction::SetDnd(_)
+        | SettingsAction::SetDefaultApp { .. } => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -934,6 +942,13 @@ fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIp
     }
 }
 
+fn query_shell_dnd() -> Option<bool> {
+    match send_ctl_request(&default_ctl_socket_path(), &CtlRequest::GetDnd) {
+        Ok(CtlReply::Dnd { enabled }) => Some(enabled),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_window(
     client: &mut WaylandClient,
@@ -945,6 +960,7 @@ fn present_window(
     dbus: &DbusSnapshot,
     audio: &AudioState,
     about: &SystemAboutInfo,
+    desktop: &DesktopUiData,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -981,6 +997,7 @@ fn present_window(
             dbus,
             audio,
             about,
+            desktop,
             &window.status,
             phys_w,
             phys_h,
@@ -1110,6 +1127,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let audio = AudioBackend::start();
     let mut audio_snap: AudioState = audio.state();
     let about_info = SystemAboutInfo::collect();
+
+    let mut desktop_ui = DesktopUiData {
+        dnd: query_shell_dnd(),
+        default_apps: default_apps::read_default_apps(),
+    };
 
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
@@ -1371,6 +1393,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     } else if page == SettingsPage::Power {
                                         dbus.send_system(SystemCommand::RefreshBrightness);
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
+                                    } else if page == SettingsPage::NotificationsApps {
+                                        desktop_ui.dnd = query_shell_dnd();
+                                        desktop_ui.default_apps = default_apps::read_default_apps();
                                     }
                                     window.dirty = true;
                                 }
@@ -1412,6 +1437,63 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 act @ (SettingsAction::SetBrightnessPct(_)
                                 | SettingsAction::SetPowerProfile(_)) => {
                                     window.dirty |= handle_power_action(&dbus, &dbus_snap, act);
+                                }
+                                SettingsAction::SetDnd(enabled) => {
+                                    match send_ctl_request(
+                                        &default_ctl_socket_path(),
+                                        &CtlRequest::SetDnd { enabled },
+                                    ) {
+                                        Ok(CtlReply::Dnd { enabled }) => {
+                                            desktop_ui.dnd = Some(enabled);
+                                            window.status = SettingsStatus {
+                                                message: Some("Saved".into()),
+                                                is_error: false,
+                                            };
+                                        }
+                                        Ok(CtlReply::Error { message }) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(message),
+                                                is_error: true,
+                                            };
+                                        }
+                                        Ok(_) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(
+                                                    "unexpected reply from tema-shell".into(),
+                                                ),
+                                                is_error: true,
+                                            };
+                                        }
+                                        Err(err) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(err),
+                                                is_error: true,
+                                            };
+                                        }
+                                    }
+                                    window.dirty = true;
+                                }
+                                SettingsAction::SetDefaultApp { category, desktop_id } => {
+                                    match default_apps::set_default_app(category, &desktop_id) {
+                                        Ok(()) => {
+                                            desktop_ui.default_apps =
+                                                default_apps::read_default_apps();
+                                            window.status = SettingsStatus {
+                                                message: Some("Saved".into()),
+                                                is_error: false,
+                                            };
+                                        }
+                                        Err(err) => {
+                                            window.status = SettingsStatus {
+                                                message: Some(err),
+                                                is_error: true,
+                                            };
+                                        }
+                                    }
+                                    window.dirty = true;
                                 }
                                 other => {
                                     window.dirty |= apply_setting_action(
@@ -1472,6 +1554,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &dbus_snap,
                 &audio_snap,
                 &about_info,
+                &desktop_ui,
             ) {
                 break 'main_loop Err(err);
             }

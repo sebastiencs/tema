@@ -175,6 +175,16 @@ pub(super) fn build_chrome_tree(
             ),
             nav_section_label("DESKTOP", theme, 12.0 * s, s),
             nav_pill(
+                "Notifications & Apps",
+                SettingsPage::NotificationsApps,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
                 "Users & About",
                 SettingsPage::UsersAbout,
                 active_page,
