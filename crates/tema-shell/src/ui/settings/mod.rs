@@ -368,6 +368,11 @@ pub struct SettingsView {
     modal: Option<SettingsModal>,
     modal_layout: LayoutOutput,
     modal_hits: HashMap<HitId, SettingsAction>,
+    layout_valid: bool,
+    laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
+    laid_out_atlas_gen: u64,
+    laid_out_scroll_offset: f32,
+    laid_out_wifi_scroll: f32,
 }
 
 impl Default for SettingsView {
@@ -405,6 +410,11 @@ impl SettingsView {
             modal: None,
             modal_layout: LayoutOutput::default(),
             modal_hits: HashMap::new(),
+            layout_valid: false,
+            laid_out_size: (0, 0, 0),
+            laid_out_atlas_gen: 0,
+            laid_out_scroll_offset: 0.0,
+            laid_out_wifi_scroll: 0.0,
         }
     }
 
@@ -422,6 +432,7 @@ impl SettingsView {
             error: None,
         });
         self.hovered = None;
+        self.layout_valid = false;
     }
 
     /// Open the live keyboard shortcut capture modal for `old_combo`.
@@ -433,12 +444,14 @@ impl SettingsView {
             error: None,
         });
         self.hovered = None;
+        self.layout_valid = false;
     }
 
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
         self.hovered = None;
+        self.layout_valid = false;
     }
 
     /// Toggle passphrase visibility when the Wi-Fi password modal is open.
@@ -446,6 +459,7 @@ impl SettingsView {
         if let Some(SettingsModal::WifiPassword { show_password, .. }) = &mut self.modal {
             *show_password = !*show_password;
         }
+        self.layout_valid = false;
     }
 
     /// Update the validation or connection error shown in the active modal.
@@ -457,6 +471,7 @@ impl SettingsView {
             }
             _ => {}
         }
+        self.layout_valid = false;
     }
 
     /// Return `(ssid, passphrase)` when the Wi-Fi password modal is open.
@@ -487,11 +502,13 @@ impl SettingsView {
                     error: None,
                 });
                 self.hovered = None;
+                self.layout_valid = false;
                 true
             }
             (None, Some(SettingsModal::BluetoothPairing { .. })) => {
                 self.modal = None;
                 self.hovered = None;
+                self.layout_valid = false;
                 true
             }
             (None, _) => false,
@@ -509,6 +526,7 @@ impl SettingsView {
         let Some(modal) = &mut self.modal else {
             return SettingsKeyOutcome::Unhandled;
         };
+        self.layout_valid = false;
 
         let is_escape = keysym == xkbcommon::xkb::keysyms::KEY_Escape;
         let is_enter = keysym == xkbcommon::xkb::keysyms::KEY_Return
@@ -626,6 +644,7 @@ impl SettingsView {
     /// Update the animated spinner frame used while Wi-Fi or Bluetooth is scanning.
     pub fn set_spinner_frame(&mut self, frame: u8) {
         self.spinner_frame = frame;
+        self.layout_valid = false;
     }
 
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
@@ -637,6 +656,7 @@ impl SettingsView {
         self.wifi_list_scroll = 0.0;
         self.wifi_list_drag_grab_y = None;
         self.hovered = None;
+        self.layout_valid = false;
     }
 
     /// Scrolls the content pane immediately by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
@@ -653,6 +673,9 @@ impl SettingsView {
             return false;
         }
         self.scroll_offset = next;
+        if self.layout_valid {
+            self.sync_cached_scroll_offsets();
+        }
         true
     }
 
@@ -693,6 +716,9 @@ impl SettingsView {
                         (self.wifi_list_scroll + delta_phys).clamp(0.0, self.wifi_list_max_scroll);
                     if (next - self.wifi_list_scroll).abs() >= 1e-3 {
                         self.wifi_list_scroll = next;
+                        if self.layout_valid {
+                            self.sync_cached_scroll_offsets();
+                        }
                         return true;
                     }
                 }
@@ -720,11 +746,18 @@ impl SettingsView {
         let diff = self.scroll_target - self.scroll_offset;
         if diff.abs() < 0.5 {
             self.scroll_offset = self.scroll_target;
-            return diff.abs() > 1e-4;
+            let changed = diff.abs() > 1e-4;
+            if changed && self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return changed;
         }
         let dt = if dt_secs.is_finite() { dt_secs.clamp(0.001, 0.05) } else { 0.016 };
         let alpha = 1.0 - (-dt * 22.0).exp();
         self.scroll_offset = (self.scroll_offset + diff * alpha).clamp(0.0, self.max_scroll);
+        if self.layout_valid {
+            self.sync_cached_scroll_offsets();
+        }
         true
     }
 
@@ -838,6 +871,9 @@ impl SettingsView {
             let next = frac * self.wifi_list_max_scroll;
             let changed = (next - self.wifi_list_scroll).abs() >= 1e-3;
             self.wifi_list_scroll = next;
+            if changed && self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
             return changed;
         }
         let Some(grab_y) = self.scrollbar_drag_grab_y else {
@@ -853,6 +889,9 @@ impl SettingsView {
         let changed = (next - self.scroll_offset).abs() >= 1e-3;
         self.scroll_offset = next;
         self.scroll_target = next;
+        if changed && self.layout_valid {
+            self.sync_cached_scroll_offsets();
+        }
         changed
     }
 
@@ -876,6 +915,7 @@ impl SettingsView {
             return false;
         }
         self.hovered = next;
+        self.layout_valid = false;
         true
     }
 
@@ -885,6 +925,7 @@ impl SettingsView {
             return false;
         }
         self.hovered = None;
+        self.layout_valid = false;
         true
     }
 
@@ -1026,7 +1067,7 @@ impl SettingsView {
                 CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
                 text,
             );
-            let natural_h = measure_layout_bottom(&layout).max(1.0);
+            let natural_h = (measure_layout_bottom(&layout) + 11.0 * s).max(1.0);
             let slot_h = natural_h.min(WIFI_LIST_MAX_HEIGHT_LOGICAL * s);
             pending_wifi_layout = Some((layout, natural_h));
             Some(slot_h)
@@ -1176,6 +1217,32 @@ impl SettingsView {
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
         }
+
+        self.layout_valid = true;
+        self.laid_out_size = (phys_w, phys_h, scale.to_bits());
+        self.laid_out_atlas_gen = text.atlas().generation();
+        self.laid_out_scroll_offset = self.scroll_offset;
+        self.laid_out_wifi_scroll = self.wifi_list_scroll;
+    }
+
+    fn sync_cached_scroll_offsets(&mut self) {
+        let dy_outer = -(self.scroll_offset - self.laid_out_scroll_offset);
+        if dy_outer.abs() > 1e-4 {
+            offset_layout(&mut self.content_layout, 0.0, dy_outer);
+            for (_, r) in &mut self.slider_rects {
+                r.y += dy_outer;
+            }
+            if let Some(wr) = &mut self.wifi_list_rect {
+                wr.y += dy_outer;
+            }
+            offset_layout(&mut self.wifi_list_layout, 0.0, dy_outer);
+            self.laid_out_scroll_offset = self.scroll_offset;
+        }
+        let dy_wifi = -(self.wifi_list_scroll - self.laid_out_wifi_scroll);
+        if dy_wifi.abs() > 1e-4 {
+            offset_layout(&mut self.wifi_list_layout, 0.0, dy_wifi);
+            self.laid_out_wifi_scroll = self.wifi_list_scroll;
+        }
     }
 
     /// Recompute layout and paint chrome, clipped scrollable content, and scrollbar thumb.
@@ -1198,6 +1265,39 @@ impl SettingsView {
         self.layout(
             text, config, compositor, dbus, audio, about, desktop, status, phys_w, phys_h, scale,
         );
+        self.paint_laid_out(renderer, text, config);
+    }
+
+    /// Paint using the cached layout if valid for `(phys_w, phys_h, scale)` and the current
+    /// glyph atlas generation, shifting `content_layout`, `slider_rects`, `wifi_list_rect`,
+    /// and `wifi_list_layout` in place to match `scroll_offset` and `wifi_list_scroll`.
+    /// Returns `true` if painted from cache, or `false` if the caller must run full `paint(...)`.
+    pub fn paint_scroll_only(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+        config: &ShellConfig,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f32,
+    ) -> bool {
+        if !self.layout_valid
+            || self.laid_out_size != (phys_w, phys_h, scale.to_bits())
+            || self.laid_out_atlas_gen != text.atlas().generation()
+        {
+            return false;
+        }
+        self.sync_cached_scroll_offsets();
+        self.paint_laid_out(renderer, text, config);
+        true
+    }
+
+    fn paint_laid_out(
+        &self,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+        config: &ShellConfig,
+    ) {
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -4126,5 +4226,239 @@ mod tests {
         assert!(view.begin_scrollbar_drag(sb_x, wr.y + 2.0));
         assert!(view.wifi_list_scroll < 1.0);
         assert!(view.end_scrollbar_drag());
+    }
+
+    #[test]
+    fn scroll_only_sync_updates_content_and_wifi_rects_without_relayout() {
+        fn assert_rect_close(a: RectF, b: RectF, ctx: &str) {
+            assert!(
+                (a.x - b.x).abs() < 1e-3
+                    && (a.y - b.y).abs() < 1e-3
+                    && (a.width - b.width).abs() < 1e-3
+                    && (a.height - b.height).abs() < 1e-3,
+                "{ctx}: rect mismatch: left={a:?}, right={b:?}"
+            );
+        }
+
+        fn assert_layouts_match(actual: &LayoutOutput, expected: &LayoutOutput, label: &str) {
+            assert_eq!(actual.draw_ops.len(), expected.draw_ops.len(), "{label}: draw_ops len");
+            for (i, (a, e)) in actual
+                .draw_ops
+                .iter()
+                .zip(expected.draw_ops.iter())
+                .enumerate()
+            {
+                match (a, e) {
+                    (
+                        DrawOp::RoundedRect { rect: ra, .. },
+                        DrawOp::RoundedRect { rect: re, .. },
+                    )
+                    | (DrawOp::Gradient { rect: ra, .. }, DrawOp::Gradient { rect: re, .. }) => {
+                        assert_rect_close(*ra, *re, &format!("{label} draw_op[{i}]"));
+                    }
+                    (DrawOp::Text { x: xa, y: ya, .. }, DrawOp::Text { x: xe, y: ye, .. }) => {
+                        assert!(
+                            (*xa - *xe).abs() < 1e-3 && (*ya - *ye).abs() < 1e-3,
+                            "{label} draw_op[{i}] text pos mismatch: ({xa}, {ya}) vs ({xe}, {ye})"
+                        );
+                    }
+                    _ => panic!("{label} draw_op[{i}] variant mismatch"),
+                }
+            }
+            assert_eq!(actual.hit_rects.len(), expected.hit_rects.len(), "{label}: hit_rects len");
+            for (i, (a, e)) in actual
+                .hit_rects
+                .iter()
+                .zip(expected.hit_rects.iter())
+                .enumerate()
+            {
+                assert_eq!(a.id, e.id, "{label} hit_rect[{i}] id mismatch");
+                assert_rect_close(a.rect, e.rect, &format!("{label} hit_rect[{i}]"));
+            }
+        }
+
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        // 1. Bar page at 920x260: verify sync_cached_scroll_offsets shifts content_layout & slider_rects identically to full relayout.
+        let mut cached = SettingsView::new();
+        cached.set_active_page(SettingsPage::Bar);
+        cached.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            260,
+            1.0,
+        );
+        assert!(cached.layout_valid);
+        assert!(cached.max_scroll > 20.0);
+        assert!(!cached.slider_rects.is_empty());
+        assert!(cached.scroll_by(37.5));
+
+        let mut relaid = SettingsView::new();
+        relaid.set_active_page(SettingsPage::Bar);
+        assert!(relaid.scroll_by(0.0) == false);
+        relaid.scroll_offset = cached.scroll_offset;
+        relaid.scroll_target = cached.scroll_target;
+        relaid.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            260,
+            1.0,
+        );
+        assert_layouts_match(&cached.content_layout, &relaid.content_layout, "Bar scroll_by");
+        assert_eq!(cached.slider_rects.len(), relaid.slider_rects.len());
+        for (i, ((sa, ra), (se, re))) in cached
+            .slider_rects
+            .iter()
+            .zip(relaid.slider_rects.iter())
+            .enumerate()
+        {
+            assert_eq!(sa, se, "Bar slider[{i}] id");
+            assert_rect_close(*ra, *re, &format!("Bar slider[{i}]"));
+        }
+
+        // Hover change invalidates layout_valid (defense-in-depth).
+        let (sb_hit, sb_thumb, _, _) = cached.scrollbar_geometry().expect("Bar scrollbar");
+        assert!(cached.set_hovered(sb_hit.x + sb_hit.width * 0.5, sb_thumb.y + 4.0));
+        assert!(!cached.layout_valid);
+
+        // 2. Wifi page with 1 AP: verify wifi_list_rect.height includes symmetric 11px bottom padding.
+        let mut dbus_one = DbusSnapshot::default();
+        dbus_one.wifi.available = true;
+        dbus_one.wifi.enabled = true;
+        dbus_one.wifi.access_points = vec![WifiAccessPoint {
+            ssid: "S21".into(),
+            strength: 92,
+            secured: true,
+            active: false,
+            saved: false,
+        }];
+        let mut wifi_one = SettingsView::new();
+        wifi_one.set_active_page(SettingsPage::Wifi);
+        wifi_one.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus_one,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+        let one_wr = wifi_one.wifi_list_rect.expect("1-AP wifi_list_rect");
+        let inner_w = ((wifi_one.content_rect.width - 2.0 * CONTENT_PADDING_LOGICAL).min(700.0)
+            - 2.0)
+            .max(64.0);
+        let mut one_hits = HashMap::new();
+        let mut next_hit = FIRST_WIFI_LIST_HIT_ID;
+        let one_node = wifi::build_wifi_ap_list_node(
+            &config.theme,
+            &dbus_one.wifi,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit,
+            &mut one_hits,
+        );
+        let one_raw_layout =
+            compute_layout(&one_node, inner_w, CONTENT_UNBOUNDED_HEIGHT_LOGICAL, &mut text);
+        let expected_one_h = (measure_layout_bottom(&one_raw_layout) + 11.0).max(1.0);
+        assert!(
+            (wifi_one.wifi_list_content_height - expected_one_h).abs() < 1e-3,
+            "1-AP wifi_list_content_height={} expected={expected_one_h}",
+            wifi_one.wifi_list_content_height
+        );
+        assert!(
+            (one_wr.height - expected_one_h.round()).abs() < 1e-3,
+            "1-AP wifi_list_rect.height={} expected={}",
+            one_wr.height,
+            expected_one_h.round()
+        );
+
+        // 3. Wifi page with 18 APs: verify outer scroll and inner Wi-Fi scroll shift wifi_list_rect & wifi_list_layout identically to full relayout.
+        let mut dbus_many = DbusSnapshot::default();
+        dbus_many.wifi.available = true;
+        dbus_many.wifi.enabled = true;
+        dbus_many.wifi.access_points = (0..18)
+            .map(|i| WifiAccessPoint {
+                ssid: format!("Network_{i:02}"),
+                strength: (95 - i * 3) as u8,
+                secured: true,
+                active: i == 0,
+                saved: i == 0,
+            })
+            .collect();
+
+        let mut wifi_cached = SettingsView::new();
+        wifi_cached.set_active_page(SettingsPage::Wifi);
+        wifi_cached.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus_many,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            400,
+            1.0,
+        );
+        assert!(wifi_cached.max_scroll > 20.0);
+        assert!(wifi_cached.wifi_list_max_scroll > 100.0);
+
+        // Outer scroll first, then inner Wi-Fi scroll over the shifted wifi_list_rect.
+        assert!(wifi_cached.scroll_by(24.0));
+        let shifted_wr = wifi_cached.wifi_list_rect.expect("shifted wifi_list_rect");
+        let center =
+            (shifted_wr.x + shifted_wr.width * 0.5, shifted_wr.y + shifted_wr.height * 0.5);
+        assert!(wifi_cached.scroll_axis_smooth(15.0, 1.0, Some(center)));
+        assert!(wifi_cached.wifi_list_scroll > 0.0);
+
+        let mut wifi_relaid = SettingsView::new();
+        wifi_relaid.set_active_page(SettingsPage::Wifi);
+        wifi_relaid.scroll_offset = wifi_cached.scroll_offset;
+        wifi_relaid.scroll_target = wifi_cached.scroll_target;
+        wifi_relaid.wifi_list_scroll = wifi_cached.wifi_list_scroll;
+        wifi_relaid.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus_many,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            400,
+            1.0,
+        );
+        assert_rect_close(
+            wifi_cached.wifi_list_rect.expect("cached wifi_list_rect"),
+            wifi_relaid.wifi_list_rect.expect("relaid wifi_list_rect"),
+            "18-AP wifi_list_rect after outer + inner scroll",
+        );
+        assert_layouts_match(
+            &wifi_cached.wifi_list_layout,
+            &wifi_relaid.wifi_list_layout,
+            "18-AP wifi_list_layout after outer + inner scroll",
+        );
     }
 }
