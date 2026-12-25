@@ -94,6 +94,7 @@ pub(crate) struct MockRenderer {
     async_shm_enabled: bool,
     async_shm_script: VecDeque<AsyncShmStep>,
     async_shm_events: Vec<(AsyncShmTransferId, String)>,
+    committed_async_shm_fronts: Vec<(ShmTextureKey, u64, Vec<RectI>, bool)>,
 }
 
 impl Default for MockRenderer {
@@ -120,6 +121,7 @@ impl Default for MockRenderer {
             async_shm_enabled: false,
             async_shm_script: VecDeque::new(),
             async_shm_events: Vec::new(),
+            committed_async_shm_fronts: Vec::new(),
         }
     }
 }
@@ -212,6 +214,10 @@ impl MockRenderer {
 
     pub(crate) fn async_shm_events(&self) -> &[(AsyncShmTransferId, String)] {
         &self.async_shm_events
+    }
+
+    pub(crate) fn committed_async_shm_fronts(&self) -> &[(ShmTextureKey, u64, Vec<RectI>, bool)] {
+        &self.committed_async_shm_fronts
     }
 }
 
@@ -418,11 +424,13 @@ impl Renderer for MockRenderer {
 
     fn commit_async_shm_front(
         &mut self,
-        _key: ShmTextureKey,
-        _revision: u64,
-        _applied_damage: &[RectI],
-        _full_damage: bool,
+        key: ShmTextureKey,
+        revision: u64,
+        applied_damage: &[RectI],
+        full_damage: bool,
     ) {
+        self.committed_async_shm_fronts
+            .push((key, revision, applied_damage.to_vec(), full_damage));
         self.async_shm_events
             .push((AsyncShmTransferId(0), "commit_front".to_string()));
     }

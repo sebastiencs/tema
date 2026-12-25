@@ -1,20 +1,21 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     os::fd::{AsRawFd, OwnedFd},
 };
 
 use crate::{
+    clients::{ClientAction, ClientId},
     cpu_worker::{CpuJobCompletion, CpuJobHandle, CpuJobId, CpuWorker},
     io_uring::{
         model::IoUringAction,
         ring::{PollCompleted, RingId},
     },
     render::{
-        AsyncShmError, AsyncShmEvent, AsyncShmStep, AsyncShmTransferId, AsyncShmUploadRequest,
-        Renderer, ShmTextureKey,
+        AsyncShmDamage, AsyncShmError, AsyncShmEvent, AsyncShmStep, AsyncShmTransferId,
+        AsyncShmUploadRequest, Renderer, ShmTextureKey,
     },
     runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
-    state::{DrmId, State},
+    state::{DrmId, OutputId, State},
 };
 
 /// Stable 64-bit tag identifying a [`DrmId`] across index generations, used for
@@ -35,6 +36,7 @@ pub(crate) enum AsyncShmOutcome {
 pub(crate) struct AsyncShmFinished {
     pub transfer_id: AsyncShmTransferId,
     pub drm_id: DrmId,
+    pub client_id: Option<ClientId>,
     pub key: ShmTextureKey,
     pub outcome: AsyncShmOutcome,
 }
@@ -107,6 +109,121 @@ macro_rules! resolve_renderer_mut {
     }};
 }
 
+fn record_finished(state: &mut State, finished: AsyncShmFinished) -> Option<ClientId> {
+    let client_id = finished.client_id?;
+    state
+        .async_shm
+        .finished
+        .insert(finished.transfer_id, finished);
+    Some(client_id)
+}
+
+fn record_and_wake_finished(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    finished: AsyncShmFinished,
+) {
+    if let Some(client_id) = record_finished(state, finished) {
+        dispatcher.dispatch_to(client_id, ClientAction::FlushCommitQueues);
+    }
+}
+
+fn drm_supports_async_shm(state: &State, drm_id: DrmId) -> bool {
+    if let Some(device) = state.drm.try_get(drm_id) {
+        return device.renderer().supports_async_shm();
+    }
+    #[cfg(test)]
+    if let Some(renderer) = state.test_async_shm_renderers.get(&drm_id) {
+        return renderer.supports_async_shm();
+    }
+    false
+}
+
+/// Pick the async-SHM-capable `DrmId` for `surface` (the DRM device of `surface`'s active
+/// output if its renderer supports async SHM, otherwise the first async-SHM-capable DRM device
+/// in `state.drm` / `#[cfg(test)] state.test_async_shm_renderers`). Returns `None` if no
+/// async-capable renderer exists.
+pub(crate) fn target_drm_for_surface(
+    state: &State,
+    active_output: Option<OutputId>,
+) -> Option<DrmId> {
+    if let Some(out_id) = active_output {
+        if let Some(drm_id) = state.outputs.try_get(out_id).map(|o| o.backend.drm_id) {
+            if drm_supports_async_shm(state, drm_id) {
+                return Some(drm_id);
+            }
+        }
+    }
+    if let Some((drm_id, _)) = state
+        .drm
+        .iter()
+        .find(|(_, drm)| drm.renderer().supports_async_shm())
+    {
+        return Some(drm_id);
+    }
+    #[cfg(test)]
+    if let Some((&drm_id, _)) = state
+        .test_async_shm_renderers
+        .iter()
+        .find(|(_, r)| r.supports_async_shm())
+    {
+        return Some(drm_id);
+    }
+    None
+}
+
+pub(crate) fn begin_upload_on_state(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    drm_id: DrmId,
+    client_id: ClientId,
+    request: AsyncShmUploadRequest,
+) -> Result<Option<AsyncShmTransferId>, AsyncShmError> {
+    let Some(renderer) = resolve_renderer_mut!(state, drm_id) else {
+        return Ok(None);
+    };
+    state.async_shm.begin_upload_for_client(
+        drm_id,
+        client_id,
+        renderer,
+        state.cpu_worker.as_ref(),
+        dispatcher,
+        request,
+    )
+}
+
+pub(crate) fn cancel_upload_on_state(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    drm_id: DrmId,
+    transfer_id: AsyncShmTransferId,
+) {
+    state.async_shm.discard_finished(transfer_id);
+    if let Some(renderer) = resolve_renderer_mut!(state, drm_id) {
+        state
+            .async_shm
+            .cancel_upload(transfer_id, renderer, dispatcher);
+    }
+}
+
+pub(crate) fn commit_front_on_state(
+    state: &mut State,
+    drm_id: DrmId,
+    key: ShmTextureKey,
+    revision: u64,
+    damage: &AsyncShmDamage,
+) {
+    let Some(renderer) = resolve_renderer_mut!(state, drm_id) else {
+        return;
+    };
+    match damage {
+        AsyncShmDamage::Full => renderer.commit_async_shm_front(key, revision, &[], true),
+        AsyncShmDamage::Partial(rects) => {
+            renderer.commit_async_shm_front(key, revision, rects, false);
+        }
+    }
+}
+
 pub(crate) fn on_sync_file_ready(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -116,14 +233,16 @@ pub(crate) fn on_sync_file_ready(
 ) -> Option<AsyncShmFinished> {
     let drm_id = state.async_shm.drm_id_for_transfer(transfer_id)?;
     let renderer = resolve_renderer_mut!(state, drm_id)?;
-    state.async_shm.handle_sync_file_ready(
+    let finished = state.async_shm.handle_sync_file_ready(
         transfer_id,
         ring_id,
         ok,
         renderer,
         state.cpu_worker.as_ref(),
         dispatcher,
-    )
+    )?;
+    record_and_wake_finished(state, dispatcher, finished);
+    Some(finished)
 }
 
 pub(crate) fn on_cpu_completions(
@@ -132,6 +251,7 @@ pub(crate) fn on_cpu_completions(
     completions: Vec<CpuJobCompletion>,
 ) -> Vec<AsyncShmFinished> {
     let mut finished = Vec::new();
+    let mut woken_clients = BTreeSet::new();
     for completion in completions {
         let Some(drm_id) = state.async_shm.drm_id_for_cpu_job(completion.id) else {
             continue;
@@ -145,8 +265,14 @@ pub(crate) fn on_cpu_completions(
             state.cpu_worker.as_ref(),
             dispatcher,
         ) {
+            if let Some(client_id) = record_finished(state, done) {
+                woken_clients.insert(client_id);
+            }
             finished.push(done);
         }
+    }
+    for client_id in woken_clients {
+        dispatcher.dispatch_to(client_id, ClientAction::FlushCommitQueues);
     }
     finished
 }
@@ -159,13 +285,25 @@ pub(crate) fn cancel_drm_device(
     let Some(renderer) = resolve_renderer_mut!(state, drm_id) else {
         return Vec::new();
     };
-    state
-        .async_shm
-        .cancel_drm_device(drm_id, renderer, state.cpu_worker.as_ref(), dispatcher)
+    let finished =
+        state
+            .async_shm
+            .cancel_drm_device(drm_id, renderer, state.cpu_worker.as_ref(), dispatcher);
+    let mut woken_clients = BTreeSet::new();
+    for &done in &finished {
+        if let Some(client_id) = record_finished(state, done) {
+            woken_clients.insert(client_id);
+        }
+    }
+    for client_id in woken_clients {
+        dispatcher.dispatch_to(client_id, ClientAction::FlushCommitQueues);
+    }
+    finished
 }
 
 struct ActiveTransfer {
     drm_id: DrmId,
+    client_id: Option<ClientId>,
     key: ShmTextureKey,
     /// Holds the `sync_file` fd alive until the `IoUringAction::Poll` completes or is cancelled.
     sync_poll: Option<(RingId, OwnedFd)>,
@@ -178,6 +316,7 @@ struct ActiveTransfer {
 pub(crate) struct AsyncShmDriver {
     transfers: BTreeMap<AsyncShmTransferId, ActiveTransfer>,
     by_cpu_job: BTreeMap<CpuJobId, AsyncShmTransferId>,
+    finished: BTreeMap<AsyncShmTransferId, AsyncShmFinished>,
     next_id: u64,
 }
 
@@ -192,6 +331,7 @@ impl AsyncShmDriver {
         Self {
             transfers: BTreeMap::new(),
             by_cpu_job: BTreeMap::new(),
+            finished: BTreeMap::new(),
             next_id: 0,
         }
     }
@@ -207,6 +347,34 @@ impl AsyncShmDriver {
         dispatcher: &mut Dispatcher,
         request: AsyncShmUploadRequest,
     ) -> Result<Option<AsyncShmTransferId>, AsyncShmError> {
+        self.begin_upload_inner(drm_id, None, renderer, worker, dispatcher, request)
+    }
+
+    /// Start an async SHM upload on `renderer` owned by `client_id`.
+    /// Stamps `request.tag = drm_cpu_tag(drm_id)` and stores `client_id` so terminal completions
+    /// wake the client via `ClientAction::FlushCommitQueues`.
+    pub(crate) fn begin_upload_for_client(
+        &mut self,
+        drm_id: DrmId,
+        client_id: ClientId,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+        mut request: AsyncShmUploadRequest,
+    ) -> Result<Option<AsyncShmTransferId>, AsyncShmError> {
+        request.tag = drm_cpu_tag(drm_id);
+        self.begin_upload_inner(drm_id, Some(client_id), renderer, worker, dispatcher, request)
+    }
+
+    fn begin_upload_inner(
+        &mut self,
+        drm_id: DrmId,
+        client_id: Option<ClientId>,
+        renderer: &mut dyn Renderer,
+        worker: Option<&CpuWorker>,
+        dispatcher: &mut Dispatcher,
+        request: AsyncShmUploadRequest,
+    ) -> Result<Option<AsyncShmTransferId>, AsyncShmError> {
         self.next_id += 1;
         let transfer_id = AsyncShmTransferId(self.next_id);
         let key = request.key;
@@ -215,6 +383,7 @@ impl AsyncShmDriver {
             transfer_id,
             ActiveTransfer {
                 drm_id,
+                client_id,
                 key,
                 sync_poll: None,
                 cpu_job: None,
@@ -229,6 +398,19 @@ impl AsyncShmDriver {
                 AsyncShmOutcome::Cancelled => Err(AsyncShmError::UploadFailed),
             },
         }
+    }
+
+    /// Take and remove the stored terminal outcome of a previously finished transfer.
+    pub(crate) fn take_finished(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+    ) -> Option<AsyncShmFinished> {
+        self.finished.remove(&transfer_id)
+    }
+
+    /// Remove any stored finished outcome for `transfer_id` without consuming it (used on cancel).
+    pub(crate) fn discard_finished(&mut self, transfer_id: AsyncShmTransferId) {
+        self.finished.remove(&transfer_id);
     }
 
     /// Handle an `io_uring` `Poll` completion for `(transfer_id, ring_id)`.
@@ -309,6 +491,7 @@ impl AsyncShmDriver {
         renderer: &mut dyn Renderer,
         dispatcher: &mut Dispatcher,
     ) {
+        self.finished.remove(&transfer_id);
         let Some(transfer) = self.transfers.get_mut(&transfer_id) else {
             return;
         };
@@ -363,6 +546,7 @@ impl AsyncShmDriver {
                 finished.push(AsyncShmFinished {
                     transfer_id: id,
                     drm_id,
+                    client_id: transfer.client_id,
                     key: transfer.key,
                     outcome: AsyncShmOutcome::Cancelled,
                 });
@@ -496,6 +680,7 @@ impl AsyncShmDriver {
             .get_mut(&transfer_id)
             .expect("transfer must exist when finishing");
         let drm_id = transfer.drm_id;
+        let client_id = transfer.client_id;
         let key = transfer.key;
         if let Some((ring_id, _fd)) = transfer.sync_poll.take() {
             dispatcher.dispatch(IoUringAction::PollRemove { target: ring_id });
@@ -506,7 +691,7 @@ impl AsyncShmDriver {
         } else {
             self.transfers.remove(&transfer_id);
         }
-        AsyncShmFinished { transfer_id, drm_id, key, outcome }
+        AsyncShmFinished { transfer_id, drm_id, client_id, key, outcome }
     }
 }
 
@@ -718,6 +903,7 @@ mod tests {
             AsyncShmFinished {
                 transfer_id: tid1,
                 drm_id,
+                client_id: None,
                 key: key1,
                 outcome: AsyncShmOutcome::Ready,
             }
@@ -748,6 +934,7 @@ mod tests {
             AsyncShmFinished {
                 transfer_id: tid2,
                 drm_id,
+                client_id: None,
                 key: key2,
                 outcome: AsyncShmOutcome::Failed(AsyncShmError::UploadFailed),
             }
@@ -869,6 +1056,7 @@ mod tests {
             AsyncShmFinished {
                 transfer_id: tid,
                 drm_id,
+                client_id: None,
                 key,
                 outcome: AsyncShmOutcome::Ready,
             }
@@ -1031,6 +1219,7 @@ mod tests {
             AsyncShmFinished {
                 transfer_id: tid,
                 drm_id,
+                client_id: None,
                 key,
                 outcome: AsyncShmOutcome::Failed(AsyncShmError::Truncated),
             }
@@ -1194,6 +1383,7 @@ mod tests {
             vec![AsyncShmFinished {
                 transfer_id: tid1,
                 drm_id: drm1,
+                client_id: None,
                 key: key1,
                 outcome: AsyncShmOutcome::Cancelled,
             }]
@@ -1224,6 +1414,7 @@ mod tests {
             AsyncShmFinished {
                 transfer_id: tid3,
                 drm_id: drm2,
+                client_id: None,
                 key: key3,
                 outcome: AsyncShmOutcome::Ready,
             }
@@ -1414,5 +1605,302 @@ mod tests {
         assert!(state.test_async_shm_renderers[&drm_id]
             .async_shm_events()
             .contains(&(AsyncShmTransferId(0), "cancel_all".to_string())));
+    }
+
+    #[test]
+    fn sync_file_and_cpu_completions_store_finished_and_wake_client() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+
+        let mut state = crate::test_support::state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let drm_id = DrmId::from_parts(1, 0);
+        let client_id = ClientId::from_raw(7);
+
+        let mut dst1 = vec![0u8; 64];
+        let mut dst2 = vec![0u8; 64];
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        // Transfer 1: sync_file -> Ready.
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        // Transfer 2 & 3: cpu_job -> Ready (both for same client to verify batch wakeup dedup).
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst1)),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(make_copy_job(0, backing, 4, 4, 16, &mut dst2)),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let key1 = ShmTextureKey::next();
+        let mut upload_dispatcher = Dispatcher::default();
+        let tid1 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client_id,
+            dummy_request(key1),
+        )
+        .unwrap()
+        .expect("tid1 should be in flight");
+        let ring1 = take_poll_id(&mut upload_dispatcher);
+
+        let mut sync_dispatcher = Dispatcher::default();
+        let fin1 = on_sync_file_ready(&mut state, &mut sync_dispatcher, tid1, ring1, true)
+            .expect("sync_file should finish tid1");
+        assert_eq!(
+            fin1,
+            AsyncShmFinished {
+                transfer_id: tid1,
+                drm_id,
+                client_id: Some(client_id),
+                key: key1,
+                outcome: AsyncShmOutcome::Ready,
+            }
+        );
+        let sync_wakes = sync_dispatcher.test_take_actions_for::<ClientAction, _>(client_id);
+        assert_eq!(sync_wakes.len(), 1);
+        assert!(matches!(sync_wakes[0], ClientAction::FlushCommitQueues));
+        assert_eq!(state.async_shm.take_finished(tid1), Some(fin1));
+        assert_eq!(state.async_shm.take_finished(tid1), None);
+
+        let key2 = ShmTextureKey::next();
+        let key3 = ShmTextureKey::next();
+        let tid2 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client_id,
+            dummy_request(key2),
+        )
+        .unwrap()
+        .expect("tid2 should be in flight");
+        let tid3 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client_id,
+            dummy_request(key3),
+        )
+        .unwrap()
+        .expect("tid3 should be in flight");
+
+        let completions = wait_for_completions(state.cpu_worker.as_ref().unwrap(), 2);
+        assert!(completions.iter().all(|c| c.tag == drm_cpu_tag(drm_id)));
+
+        let mut cpu_dispatcher = Dispatcher::default();
+        let finished_batch = on_cpu_completions(&mut state, &mut cpu_dispatcher, completions);
+        assert_eq!(finished_batch.len(), 2);
+        let cpu_wakes = cpu_dispatcher.test_take_actions_for::<ClientAction, _>(client_id);
+        assert_eq!(cpu_wakes.len(), 1);
+        assert!(matches!(cpu_wakes[0], ClientAction::FlushCommitQueues));
+
+        assert_eq!(
+            state
+                .async_shm
+                .take_finished(tid2)
+                .map(|f| (f.client_id, f.key, f.outcome)),
+            Some((Some(client_id), key2, AsyncShmOutcome::Ready))
+        );
+        // cancel_upload_on_state discards any unconsumed finished entry too.
+        cancel_upload_on_state(&mut state, &mut cpu_dispatcher, drm_id, tid3);
+        assert_eq!(state.async_shm.take_finished(tid3), None);
+    }
+
+    #[test]
+    fn cancel_drm_device_stores_cancelled_and_wakes_client() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+
+        let mut state = crate::test_support::state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let drm_id = DrmId::from_parts(2, 0);
+        let client1 = ClientId::from_raw(11);
+        let client2 = ClientId::from_raw(12);
+
+        let mut dst1 = vec![0u8; 64];
+        let mut dst2 = vec![0u8; 64];
+        let mut dst3 = vec![0u8; 64];
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst1)),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(make_copy_job(0, backing.clone(), 4, 4, 16, &mut dst2)),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(make_copy_job(0, backing, 4, 4, 16, &mut dst3)),
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let mut upload_dispatcher = Dispatcher::default();
+        let key1 = ShmTextureKey::next();
+        let key2 = ShmTextureKey::next();
+        let key3 = ShmTextureKey::next();
+        let t1 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client1,
+            dummy_request(key1),
+        )
+        .unwrap()
+        .unwrap();
+        let t2 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client1,
+            dummy_request(key2),
+        )
+        .unwrap()
+        .unwrap();
+        let t3 = begin_upload_on_state(
+            &mut state,
+            &mut upload_dispatcher,
+            drm_id,
+            client2,
+            dummy_request(key3),
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut cancel_dispatcher = Dispatcher::default();
+        let cancelled = cancel_drm_device(&mut state, &mut cancel_dispatcher, drm_id);
+        assert_eq!(cancelled.len(), 3);
+
+        let wakes1 = cancel_dispatcher.test_take_actions_for::<ClientAction, _>(client1);
+        assert_eq!(wakes1.len(), 1);
+        assert!(matches!(wakes1[0], ClientAction::FlushCommitQueues));
+
+        let wakes2 = cancel_dispatcher.test_take_actions_for::<ClientAction, _>(client2);
+        assert_eq!(wakes2.len(), 1);
+        assert!(matches!(wakes2[0], ClientAction::FlushCommitQueues));
+
+        assert_eq!(
+            state.async_shm.take_finished(t1),
+            Some(AsyncShmFinished {
+                transfer_id: t1,
+                drm_id,
+                client_id: Some(client1),
+                key: key1,
+                outcome: AsyncShmOutcome::Cancelled,
+            })
+        );
+        assert_eq!(
+            state.async_shm.take_finished(t2),
+            Some(AsyncShmFinished {
+                transfer_id: t2,
+                drm_id,
+                client_id: Some(client1),
+                key: key2,
+                outcome: AsyncShmOutcome::Cancelled,
+            })
+        );
+        assert_eq!(
+            state.async_shm.take_finished(t3),
+            Some(AsyncShmFinished {
+                transfer_id: t3,
+                drm_id,
+                client_id: Some(client2),
+                key: key3,
+                outcome: AsyncShmOutcome::Cancelled,
+            })
+        );
+    }
+
+    #[test]
+    fn target_drm_for_surface_prefers_active_output_and_falls_back() {
+        let mut state = crate::test_support::state_for_tests();
+        assert_eq!(target_drm_for_surface(&state, None), None);
+
+        let drm_disabled = DrmId::from_parts(0, 1);
+        let drm1 = DrmId::from_parts(1, 1);
+        let drm2 = DrmId::from_parts(2, 1);
+
+        let disabled_renderer = MockRenderer::default();
+        let mut r1 = MockRenderer::default();
+        r1.set_async_shm_enabled(true);
+        let mut r2 = MockRenderer::default();
+        r2.set_async_shm_enabled(true);
+
+        state
+            .test_async_shm_renderers
+            .insert(drm_disabled, disabled_renderer);
+        state.test_async_shm_renderers.insert(drm1, r1);
+        state.test_async_shm_renderers.insert(drm2, r2);
+
+        let out_disabled = state.insert_output(crate::test_support::test_output(
+            crate::state::BackendOutputRef::new(drm_disabled),
+            10,
+            0,
+            0,
+            1920,
+            1080,
+            "OUT-DISABLED",
+        ));
+        let out2 = state.insert_output(crate::test_support::test_output(
+            crate::state::BackendOutputRef::new(drm2),
+            20,
+            1920,
+            0,
+            1920,
+            1080,
+            "OUT-2",
+        ));
+
+        // Active output's async-capable DRM is preferred over the first one in the map.
+        assert_eq!(target_drm_for_surface(&state, Some(out2)), Some(drm2));
+        // Active output with async-disabled DRM falls back to first async-capable DRM.
+        assert_eq!(target_drm_for_surface(&state, Some(out_disabled)), Some(drm1));
+        // Missing / None active output falls back to first async-capable DRM.
+        assert_eq!(target_drm_for_surface(&state, None), Some(drm1));
+        assert_eq!(target_drm_for_surface(&state, Some(OutputId::invalid())), Some(drm1));
+
+        // If no async-capable renderer remains, returns None.
+        state.test_async_shm_renderers.remove(&drm1);
+        state.test_async_shm_renderers.remove(&drm2);
+        assert_eq!(target_drm_for_surface(&state, Some(out_disabled)), None);
+        assert_eq!(target_drm_for_surface(&state, None), None);
+    }
+
+    #[test]
+    fn commit_front_on_state_forwards_full_and_partial_damage() {
+        let mut state = crate::test_support::state_for_tests();
+        let drm_id = DrmId::from_parts(0, 1);
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let key1 = ShmTextureKey::next();
+        let key2 = ShmTextureKey::next();
+        let r1 = RectI::new(0, 0, 10, 20).unwrap();
+        let r2 = RectI::new(5, 5, 15, 25).unwrap();
+
+        commit_front_on_state(&mut state, drm_id, key1, 5, &AsyncShmDamage::Full);
+        commit_front_on_state(&mut state, drm_id, key2, 6, &AsyncShmDamage::Partial(vec![r1, r2]));
+        // Absent DRM device is a safe no-op.
+        commit_front_on_state(&mut state, DrmId::from_parts(9, 9), key2, 7, &AsyncShmDamage::Full);
+
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].committed_async_shm_fronts(),
+            &[(key1, 5, Vec::new(), true), (key2, 6, vec![r1, r2], false)]
+        );
     }
 }
