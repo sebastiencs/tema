@@ -1,0 +1,658 @@
+use std::path::PathBuf;
+
+use crate::config::ConfigError;
+
+mod ast;
+mod compositor;
+mod shell;
+
+pub use {
+    ast::write_atomic_preserving_symlink,
+    compositor::{
+        apply_compositor_patch_to_str, default_tema_config_path, edit_compositor_config_file,
+        read_compositor_settings, CompositorSettings, CompositorSettingsPatch, OutputScaleSetting,
+        VrrMode, DEFAULT_NIGHT_TEMPERATURE_KELVIN, MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS,
+        MAX_NIGHT_TEMPERATURE_KELVIN, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+    },
+    shell::{
+        apply_shell_patch_to_str, apply_unified_shell_patch_to_str, edit_shell_config_file,
+        edit_unified_shell_config_file, ShellSettingsPatch,
+    },
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsEditError {
+    #[error("failed I/O on {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("KDL parse error: {0}")]
+    KdlParse(String),
+    #[error("invalid setting `{field}`: {message}")]
+    InvalidValue { field: String, message: String },
+    #[error("shell config validation failed: {0}")]
+    ShellValidation(#[from] ConfigError),
+    #[error("include resolution error: {0}")]
+    Include(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::{ast::TMP_SEQ, *},
+        crate::config::{
+            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, SwitcherAnimation,
+            SwitcherStyle, ThemePreset, WallpaperMode,
+        },
+        std::{
+            collections::BTreeMap,
+            fs,
+            os::unix::fs::symlink,
+            path::Path,
+            sync::atomic::Ordering,
+            time::{SystemTime, UNIX_EPOCH},
+        },
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("tema-shell-kdl-edit-{label}-{}-{nanos}-{seq}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shell_patch_preserves_comments_and_unrelated_sections() {
+        let source = r#"// Top user comment
+theme preset="clear_navy" // inline comment
+
+// Wallpaper setup
+wallpaper mode="image" path="/tmp/bg.png"
+
+output "DP-1" {
+    bar position="top" height=30
+}
+
+bar position="bottom" height=38 radius=8 {
+    left "tray"
+}
+"#;
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::TokyoNight),
+            bar_height: Some(44),
+            ..Default::default()
+        };
+
+        let updated = apply_shell_patch_to_str(source, &patch).expect("apply patch");
+
+        assert!(updated.contains("// Top user comment"));
+        assert!(updated.contains("// inline comment"));
+        assert!(updated.contains("// Wallpaper setup"));
+        assert!(updated.contains(r#"wallpaper mode="image" path="/tmp/bg.png""#));
+        assert!(updated.contains(r#"output "DP-1" {"#));
+        assert!(updated.contains(r#"left "tray""#));
+
+        let cfg = parse_kdl(&updated).expect("parse updated");
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.bar.height, 44);
+        assert_eq!(cfg.bar.position, BarPosition::Bottom);
+        assert_eq!(cfg.bar.radius, 8);
+        assert_eq!(cfg.bar.left, vec![BarModule::Tray]);
+        assert_eq!(cfg.wallpaper, WallpaperMode::Image(PathBuf::from("/tmp/bg.png")));
+        assert_eq!(cfg.outputs.len(), 1);
+        assert_eq!(cfg.outputs[0].name, "DP-1");
+    }
+
+    #[test]
+    fn shell_patch_creates_missing_nodes_from_empty_file() {
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::GraphiteIce),
+            animations_style: Some(AnimationStyle::Spring),
+            launcher_layout: Some(LauncherLayout::Bento),
+            ..Default::default()
+        };
+
+        let updated = apply_shell_patch_to_str("", &patch).expect("apply patch");
+        let cfg = parse_kdl(&updated).expect("parse updated");
+        assert_eq!(cfg.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg.animations.style, AnimationStyle::Spring);
+        assert_eq!(cfg.launcher.layout, LauncherLayout::Bento);
+    }
+
+    #[test]
+    fn shell_patch_updates_underscore_property_without_duplicating() {
+        let source = "launcher max_results=6 show_actions=#false\n";
+        let patch = ShellSettingsPatch {
+            launcher_max_results: Some(12),
+            launcher_show_actions: Some(true),
+            ..Default::default()
+        };
+
+        let updated = apply_shell_patch_to_str(source, &patch).expect("apply patch");
+        assert_eq!(
+            updated.matches("max_results").count() + updated.matches("max-results").count(),
+            1
+        );
+        assert_eq!(
+            updated.matches("show_actions").count() + updated.matches("show-actions").count(),
+            1
+        );
+
+        let cfg = parse_kdl(&updated).expect("parse updated");
+        assert_eq!(cfg.launcher.max_results, 12);
+        assert!(cfg.launcher.show_actions);
+    }
+
+    #[test]
+    fn shell_patch_removes_terminal_property_on_auto_detect() {
+        let source = r#"launcher layout="palette" terminal="alacritty -e"
+"#;
+        let patch_set = ShellSettingsPatch {
+            launcher_terminal: Some(Some("foot -e".into())),
+            ..Default::default()
+        };
+        let with_foot = apply_shell_patch_to_str(source, &patch_set).expect("set terminal");
+        assert_eq!(parse_kdl(&with_foot).unwrap().launcher.terminal.as_deref(), Some("foot -e"));
+
+        let patch_remove =
+            ShellSettingsPatch { launcher_terminal: Some(None), ..Default::default() };
+        let removed = apply_shell_patch_to_str(&with_foot, &patch_remove).expect("remove terminal");
+        assert!(!removed.contains("terminal"));
+        assert_eq!(parse_kdl(&removed).unwrap().launcher.terminal, None);
+    }
+
+    #[test]
+    fn shell_patch_rejects_out_of_bounds_values() {
+        let cases = [
+            ShellSettingsPatch { bar_height: Some(20), ..Default::default() },
+            ShellSettingsPatch { bar_radius: Some(40), ..Default::default() },
+            ShellSettingsPatch { launcher_max_results: Some(0), ..Default::default() },
+            ShellSettingsPatch {
+                launcher_terminal: Some(Some("  ".into())),
+                ..Default::default()
+            },
+        ];
+
+        for patch in cases {
+            let err = apply_shell_patch_to_str("", &patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_preserves_symlink_and_creates_missing_parent_dirs() {
+        let dir = TempDir::new("symlink");
+        let target_dir = dir.path().join("target");
+        let link_dir = dir.path().join("link");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let real_path = target_dir.join("real.kdl");
+        fs::write(&real_path, "theme preset=\"clear_navy\"\n").unwrap();
+        let link_path = link_dir.join("config.kdl");
+        symlink(&real_path, &link_path).unwrap();
+
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::TokyoNight),
+            ..Default::default()
+        };
+        let updated = edit_shell_config_file(&link_path, &patch).expect("edit via symlink");
+
+        assert!(fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let real_contents = fs::read_to_string(&real_path).unwrap();
+        assert_eq!(real_contents, updated);
+        assert_eq!(parse_kdl(&real_contents).unwrap().theme.preset, ThemePreset::TokyoNight);
+
+        let nested_path = dir.path().join("nested/a/b/config.kdl");
+        let nested_updated = edit_shell_config_file(&nested_path, &patch).expect("nested write");
+        assert_eq!(fs::read_to_string(&nested_path).unwrap(), nested_updated);
+        assert_eq!(parse_kdl(&nested_updated).unwrap().theme.preset, ThemePreset::TokyoNight);
+    }
+
+    #[test]
+    fn shell_patch_handles_unterminated_comments_and_duplicate_launcher_nodes() {
+        let comment_only = "// my config";
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::TokyoNight),
+            ..Default::default()
+        };
+        let out_comment = apply_shell_patch_to_str(comment_only, &patch).expect("comment only");
+        assert!(out_comment.starts_with("// my config\n"));
+        assert_eq!(parse_kdl(&out_comment).unwrap().theme.preset, ThemePreset::TokyoNight);
+
+        let eof_comment = "theme preset=\"clear_navy\" // foo; bar";
+        let out_eof = apply_shell_patch_to_str(
+            eof_comment,
+            &ShellSettingsPatch { bar_height: Some(42), ..Default::default() },
+        )
+        .expect("eof comment");
+        assert_eq!(parse_kdl(&out_eof).unwrap().bar.height, 42);
+
+        let dup_launcher = "launcher terminal=\"kitty -e\"\nlauncher terminal=\"foot -e\"\n";
+        let cleared = apply_shell_patch_to_str(
+            dup_launcher,
+            &ShellSettingsPatch { launcher_terminal: Some(None), ..Default::default() },
+        )
+        .expect("remove terminal from all launcher nodes");
+        assert!(!cleared.contains("terminal"));
+        assert_eq!(parse_kdl(&cleared).unwrap().launcher.terminal, None);
+    }
+
+    #[test]
+    fn atomic_write_handles_dangling_symlink_chain_and_symlink_loop() {
+        let dir = TempDir::new("dangling");
+        let missing = dir.path().join("missing/target.kdl");
+        let hop_b = dir.path().join("b.kdl");
+        let hop_a = dir.path().join("a.kdl");
+        symlink(&missing, &hop_b).unwrap();
+        symlink(&hop_b, &hop_a).unwrap();
+
+        let patch =
+            ShellSettingsPatch { bar_position: Some(BarPosition::Top), ..Default::default() };
+        let updated = edit_shell_config_file(&hop_a, &patch).expect("write through dangling chain");
+        assert!(fs::symlink_metadata(&hop_a)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&hop_b)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&missing).unwrap(), updated);
+        assert_eq!(parse_kdl(&updated).unwrap().bar.position, BarPosition::Top);
+
+        let loop_a = dir.path().join("loop_a.kdl");
+        let loop_b = dir.path().join("loop_b.kdl");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let err =
+            write_atomic_preserving_symlink(&loop_a, "theme preset=\"clear_navy\"\n").unwrap_err();
+        assert!(matches!(err, SettingsEditError::Io { .. }), "expected Io error, got {err:?}");
+    }
+
+    #[test]
+    fn compositor_patch_preserves_comments_binds_and_untouched_sections() {
+        let source = r#"// Compositor config header
+general {
+    // Keep existing cursor settings
+    cursor-theme "Adwaita"
+    outer-gap 4
+    inner-gap 4
+    vrr "on"
+}
+
+night-light {
+    enabled #false
+    temperature 4000
+    night-brightness 0.8
+}
+
+input {
+    touchpad {
+        tap #true
+        natural-scroll #false
+    }
+}
+
+output "DP-1" {
+    scale 1.25
+    vrr "auto"
+}
+
+binds {
+    Super+Return { spawn "kitty" }
+}
+"#;
+
+        let mut output_scales = BTreeMap::new();
+        output_scales.insert("DP-1".to_string(), OutputScaleSetting::Factor(1.5));
+
+        let patch = CompositorSettingsPatch {
+            outer_gap: Some(12),
+            vrr: Some(VrrMode::Auto),
+            night_light_enabled: Some(true),
+            night_light_temperature: Some(3200),
+            night_light_brightness: Some(0.7_f32),
+            touchpad_natural_scroll: Some(true),
+            output_scales,
+            ..Default::default()
+        };
+
+        let updated =
+            apply_compositor_patch_to_str(source, &patch).expect("apply compositor patch");
+
+        assert!(updated.contains("// Compositor config header"));
+        assert!(updated.contains("// Keep existing cursor settings"));
+        assert!(updated.contains(r#"cursor-theme "Adwaita""#));
+        assert!(updated.contains("tap #true"));
+        assert!(updated.contains("night-brightness 0.7\n"));
+        assert!(updated.contains("binds {\n    Super+Return { spawn \"kitty\" }\n}"));
+
+        let dir = TempDir::new("compositor-preserve");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback");
+        assert_eq!(readback.outer_gap, 12);
+        assert_eq!(readback.inner_gap, 4);
+        assert_eq!(readback.vrr, VrrMode::Auto);
+        assert!(readback.night_light_enabled);
+        assert_eq!(readback.night_light_temperature, 3200);
+        assert_eq!(readback.night_light_brightness, 0.7);
+        assert!(readback.touchpad_natural_scroll);
+        assert_eq!(readback.output_scales.get("DP-1"), Some(&OutputScaleSetting::Factor(1.5)));
+    }
+
+    #[test]
+    fn compositor_patch_supports_auto_and_numeric_output_scale() {
+        let initial = r#"output "eDP-1" {
+    scale 1.5
+}
+"#;
+        let to_auto = CompositorSettingsPatch {
+            output_scales: BTreeMap::from([("eDP-1".to_string(), OutputScaleSetting::Auto)]),
+            ..Default::default()
+        };
+        let auto_str = apply_compositor_patch_to_str(initial, &to_auto).expect("set auto");
+        let dir = TempDir::new("scale");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &auto_str).unwrap();
+        assert_eq!(
+            read_compositor_settings(&cfg_path)
+                .unwrap()
+                .output_scales
+                .get("eDP-1"),
+            Some(&OutputScaleSetting::Auto)
+        );
+
+        let to_numeric = CompositorSettingsPatch {
+            output_scales: BTreeMap::from([("eDP-1".to_string(), OutputScaleSetting::Factor(2.0))]),
+            ..Default::default()
+        };
+        let numeric_str = apply_compositor_patch_to_str(&auto_str, &to_numeric).expect("set 2.0");
+        fs::write(&cfg_path, &numeric_str).unwrap();
+        assert_eq!(
+            read_compositor_settings(&cfg_path)
+                .unwrap()
+                .output_scales
+                .get("eDP-1"),
+            Some(&OutputScaleSetting::Factor(2.0))
+        );
+    }
+
+    #[test]
+    fn compositor_reader_follows_includes_later_overrides_earlier() {
+        let dir = TempDir::new("includes");
+        let base_path = dir.path().join("base.kdl");
+        let root_path = dir.path().join("config.kdl");
+
+        fs::write(
+            &base_path,
+            r#"general {
+    outer-gap 16
+    inner-gap 8
+    vrr "off"
+}
+night-light {
+    enabled #false
+    temperature 4500
+    night-brightness 0.5
+}
+output "eDP-1" {
+    scale "1.25"
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &root_path,
+            r#"include "base.kdl"
+include "missing.kdl" optional=#true
+
+general {
+    inner-gap 6
+}
+"#,
+        )
+        .unwrap();
+
+        let initial = read_compositor_settings(&root_path).expect("read with includes");
+        assert_eq!(initial.outer_gap, 16);
+        assert_eq!(initial.inner_gap, 6);
+        assert_eq!(initial.vrr, VrrMode::Off);
+        assert!(!initial.night_light_enabled);
+        assert_eq!(initial.night_light_temperature, 4500);
+        assert_eq!(initial.night_light_brightness, 0.5);
+        assert_eq!(initial.output_scales.get("eDP-1"), Some(&OutputScaleSetting::Factor(1.25)));
+
+        let patch = CompositorSettingsPatch {
+            night_light_enabled: Some(true),
+            touchpad_natural_scroll: Some(true),
+            ..Default::default()
+        };
+        let updated = edit_compositor_config_file(&root_path, &patch).expect("patch root");
+        let include_pos = updated.find(r#"include "base.kdl""#).unwrap();
+        let night_pos = updated.find("night-light {").unwrap();
+        assert!(night_pos > include_pos);
+
+        let after = read_compositor_settings(&root_path).expect("re-read with includes");
+        assert!(after.night_light_enabled);
+        assert_eq!(after.night_light_temperature, 4500);
+        assert!(after.touchpad_natural_scroll);
+        assert_eq!(after.outer_gap, 16);
+        assert_eq!(after.inner_gap, 6);
+    }
+
+    #[test]
+    fn compositor_reader_detects_include_cycle() {
+        let dir = TempDir::new("cycle");
+        let a = dir.path().join("a.kdl");
+        let b = dir.path().join("b.kdl");
+        fs::write(&a, "include \"b.kdl\"\n").unwrap();
+        fs::write(&b, "include \"a.kdl\"\n").unwrap();
+
+        let err = read_compositor_settings(&a).unwrap_err();
+        assert!(
+            matches!(err, SettingsEditError::Include(_)),
+            "expected Include cycle error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn compositor_patch_rejects_invalid_bounds() {
+        let cases = [
+            CompositorSettingsPatch { outer_gap: Some(200), ..Default::default() },
+            CompositorSettingsPatch { inner_gap: Some(129), ..Default::default() },
+            CompositorSettingsPatch { night_light_temperature: Some(500), ..Default::default() },
+            CompositorSettingsPatch { night_light_brightness: Some(0.05), ..Default::default() },
+            CompositorSettingsPatch {
+                night_light_brightness: Some(f32::NAN),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_scales: BTreeMap::from([(
+                    "DP-1".to_string(),
+                    OutputScaleSetting::Factor(0.1),
+                )]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_scales: BTreeMap::from([(String::new(), OutputScaleSetting::Auto)]),
+                ..Default::default()
+            },
+        ];
+
+        for patch in cases {
+            let err = apply_compositor_patch_to_str("", &patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compositor_reader_handles_gap_clamping_and_i128_overflow() {
+        let dir = TempDir::new("gaps");
+        let cfg = dir.path().join("config.kdl");
+        fs::write(&cfg, "general {\n    outer-gap -5\n    inner-gap 10\n    vrr \" AUTO \"\n}\n")
+            .unwrap();
+        let settings = read_compositor_settings(&cfg).expect("clamped gaps");
+        assert_eq!(settings.outer_gap, 0);
+        assert_eq!(settings.inner_gap, 10);
+        assert_eq!(settings.vrr, VrrMode::Auto);
+
+        fs::write(&cfg, "general {\n    outer-gap 99999999999999999999\n}\n").unwrap();
+        let err = read_compositor_settings(&cfg).unwrap_err();
+        assert!(
+            matches!(err, SettingsEditError::InvalidValue { .. }),
+            "expected InvalidValue on i128 overflow, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn unified_shell_patch_preserves_compositor_sections_and_appends_after_include() {
+        let source = "include \"base.kdl\"\ngeneral {\n    outer-gap 10\n}\n";
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::TokyoNight),
+            switcher_style: Some(SwitcherStyle::Dock),
+            ..Default::default()
+        };
+
+        let updated =
+            apply_unified_shell_patch_to_str(source, &patch).expect("apply unified patch");
+
+        assert!(updated.contains("include \"base.kdl\""));
+        assert!(updated.contains("general {\n    outer-gap 10\n}"));
+        let include_pos = updated.find("include \"base.kdl\"").unwrap();
+        let shell_pos = updated.find("shell {").unwrap();
+        assert!(shell_pos > include_pos);
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.switcher.style, SwitcherStyle::Dock);
+    }
+
+    #[test]
+    fn unified_shell_patch_updates_existing_shell_block_in_place() {
+        let source = r#"// User header comment
+general {
+    outer-gap 12
+}
+
+shell {
+    // Keep bar comment
+    bar position="bottom" height=38
+    launcher layout="palette" terminal="foot -e"
+}
+"#;
+        let patch = ShellSettingsPatch {
+            bar_height: Some(44),
+            theme_preset: Some(ThemePreset::GraphiteIce),
+            launcher_terminal: Some(None),
+            ..Default::default()
+        };
+
+        let updated =
+            apply_unified_shell_patch_to_str(source, &patch).expect("update existing shell block");
+
+        assert!(updated.contains("// User header comment"));
+        assert!(updated.contains("// Keep bar comment"));
+        assert!(updated.contains("general {\n    outer-gap 12\n}"));
+        assert!(!updated.contains("terminal="));
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.bar.position, BarPosition::Bottom);
+        assert_eq!(cfg.bar.height, 44);
+        assert_eq!(cfg.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg.launcher.layout, LauncherLayout::Palette);
+        assert_eq!(cfg.launcher.terminal, None);
+
+        // Empty patch and terminal-removal-only patch without an existing `shell` block
+        // must NOT create an empty `shell {}` block.
+        let no_shell_source = "general {\n    outer-gap 8\n}\n";
+        let after_noop =
+            apply_unified_shell_patch_to_str(no_shell_source, &ShellSettingsPatch::default())
+                .expect("noop patch");
+        assert!(!after_noop.contains("shell"));
+        let (_, saw_after_noop) = crate::config::parse_unified_kdl(&after_noop).unwrap();
+        assert!(!saw_after_noop);
+
+        let after_remove_only = apply_unified_shell_patch_to_str(
+            no_shell_source,
+            &ShellSettingsPatch { launcher_terminal: Some(None), ..Default::default() },
+        )
+        .expect("terminal removal without shell block");
+        assert!(!after_remove_only.contains("shell"));
+        let (_, saw_after_remove) = crate::config::parse_unified_kdl(&after_remove_only).unwrap();
+        assert!(!saw_after_remove);
+    }
+
+    #[test]
+    fn shell_patch_sets_switcher_animation_standalone_and_unified() {
+        let standalone_out = apply_shell_patch_to_str(
+            "",
+            &ShellSettingsPatch {
+                switcher_animation: Some(SwitcherAnimation::Glide),
+                ..Default::default()
+            },
+        )
+        .expect("standalone switcher animation patch");
+        assert!(
+            standalone_out.contains("animation=\"glide\"")
+                || standalone_out.contains("animation=glide"),
+            "unexpected standalone output: {standalone_out}"
+        );
+        let standalone_cfg = parse_kdl(&standalone_out).expect("parse standalone");
+        assert_eq!(standalone_cfg.switcher.animation, SwitcherAnimation::Glide);
+
+        let unified_source = "general {\n    outer-gap 8\n}\n";
+        let unified_out = apply_unified_shell_patch_to_str(
+            unified_source,
+            &ShellSettingsPatch {
+                switcher_animation: Some(SwitcherAnimation::Both),
+                ..Default::default()
+            },
+        )
+        .expect("unified switcher animation patch");
+        assert!(
+            unified_out.contains("animation=\"both\"") || unified_out.contains("animation=both"),
+            "unexpected unified output: {unified_out}"
+        );
+        let (unified_cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&unified_out).expect("parse unified");
+        assert!(saw_shell);
+        assert_eq!(unified_cfg.switcher.animation, SwitcherAnimation::Both);
+    }
+}
