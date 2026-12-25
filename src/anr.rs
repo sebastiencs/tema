@@ -7,7 +7,8 @@ use std::{
 
 use crate::{
     anr_timer::AnrTimerAction,
-    clients::{ClientAction, ClientId, ProcessInfo},
+    clients::{ClientAction, ClientId, ClientManagerAction, ProcessInfo, Resolved},
+    protocol_generated::XdgWmBaseId,
     runner::Dispatcher,
     state::State,
     window::WindowId,
@@ -82,20 +83,33 @@ pub(crate) fn ping_window(
         state.anr.snoozed_until.remove(&window);
     }
 
-    let Some(xdg_toplevel) = state.window_xdg_toplevel(window) else {
+    enum PingTarget {
+        Xwayland,
+        Wayland(Resolved<XdgWmBaseId>),
+    }
+
+    let Some(toplevel) = state.toplevel(window) else {
         return;
     };
-    let Some(xdg_surface) = xdg_toplevel
-        .try_ref(state)
-        .map(|toplevel| toplevel.xdg_surface())
-    else {
-        return;
-    };
-    let Some(wm_base) = xdg_surface
-        .try_ref(state)
-        .map(|surface| surface.xdg_wm_base())
-    else {
-        return;
+    let target = if toplevel.is_xwayland() {
+        PingTarget::Xwayland
+    } else {
+        let Some(xdg_toplevel) = state.window_xdg_toplevel(window) else {
+            return;
+        };
+        let Some(xdg_surface) = xdg_toplevel
+            .try_ref(state)
+            .map(|toplevel| toplevel.xdg_surface())
+        else {
+            return;
+        };
+        let Some(wm_base) = xdg_surface
+            .try_ref(state)
+            .map(|surface| surface.xdg_wm_base())
+        else {
+            return;
+        };
+        PingTarget::Wayland(wm_base)
     };
 
     let serial = state.anr.allocate_serial();
@@ -104,8 +118,32 @@ pub(crate) fn ping_window(
         .anr
         .pending
         .insert(window, PendingPing { serial, deadline });
-    dispatcher.dispatch_to(wm_base.client_id(), ClientAction::SendWmBasePing { wm_base, serial });
+    match target {
+        PingTarget::Xwayland => {
+            if let Some(toplevel) = state.toplevel(window) {
+                toplevel.request_xwayland_ping(serial, dispatcher);
+            }
+        }
+        PingTarget::Wayland(wm_base) => {
+            dispatcher
+                .dispatch_to(wm_base.client_id(), ClientAction::SendWmBasePing { wm_base, serial });
+        }
+    }
     sync_timer(state, dispatcher);
+}
+
+fn finish_pong(
+    state: &mut State,
+    pending_changed: bool,
+    unresponsive_changed: bool,
+    dispatcher: &mut Dispatcher,
+) {
+    if pending_changed {
+        sync_timer(state, dispatcher);
+    }
+    if unresponsive_changed {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
 }
 
 /// Clear any pending or unresponsive entry whose `serial` matches for windows of `client_id`.
@@ -149,12 +187,31 @@ pub(crate) fn on_wayland_pong(
         state.anr.unresponsive.remove(&window);
     }
 
+    finish_pong(state, pending_changed, unresponsive_changed, dispatcher);
+}
+
+/// Clear any pending or unresponsive entry for XWayland `window` whose `serial` matches.
+pub(crate) fn on_xwayland_pong(
+    state: &mut State,
+    window: WindowId,
+    serial: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let pending_changed = state
+        .anr
+        .pending
+        .get(&window)
+        .is_some_and(|ping| ping.serial == serial);
     if pending_changed {
-        sync_timer(state, dispatcher);
+        state.anr.pending.remove(&window);
     }
+
+    let unresponsive_changed = state.anr.unresponsive.get(&window).copied() == Some(serial);
     if unresponsive_changed {
-        crate::ipc::mark_dirty(state, dispatcher);
+        state.anr.unresponsive.remove(&window);
     }
+
+    finish_pong(state, pending_changed, unresponsive_changed, dispatcher);
 }
 
 /// Promote expired pending pings into `unresponsive` and re-arm or disarm `AnrTimer`.
@@ -215,6 +272,47 @@ pub(crate) fn remove_window(state: &mut State, window: WindowId) -> bool {
     state.anr.unresponsive.remove(&window).is_some()
 }
 
+/// Force-terminate `window`: X11 `KillClient` for XWayland (never `SIGKILL`ing `Xwayland`),
+/// or `SIGKILL` on the client PID + `ClientManagerAction::Close` for Wayland windows.
+pub(crate) fn kill_window(
+    state: &mut State,
+    window: WindowId,
+    dispatcher: &mut Dispatcher,
+) -> bool {
+    let Some(toplevel) = state.toplevel(window) else {
+        return false;
+    };
+    if toplevel.is_xwayland() {
+        toplevel.request_xwayland_kill(dispatcher);
+    } else if let Some(client_id) = state
+        .window_root_surface(window)
+        .map(|root| root.client_id())
+    {
+        let pid = state
+            .client_process_info
+            .get(&client_id)
+            .and_then(|info| info.as_deref())
+            .and_then(ProcessInfo::pid);
+        if let Some(pid) = pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        dispatcher.dispatch(ClientManagerAction::Close { id: client_id });
+    }
+    let pending_changed = state.anr.pending.contains_key(&window);
+    remove_window(state, window);
+    if pending_changed {
+        sync_timer(state, dispatcher);
+    }
+    crate::ipc::mark_dirty(state, dispatcher);
+    true
+}
+
 pub(crate) fn has_unresponsive(state: &State) -> bool {
     !state.anr.unresponsive.is_empty()
 }
@@ -230,18 +328,23 @@ pub(crate) fn active_unresponsive(state: &State) -> Vec<AnrWindowInfo> {
         .keys()
         .filter_map(|&window| {
             let toplevel = state.toplevel(window)?;
-            let root_surface = state.window_root_surface(window)?;
-            let pid = state
-                .client_process_info
-                .get(&root_surface.client_id())
-                .and_then(|info| info.as_deref())
-                .and_then(ProcessInfo::pid);
+            let xwayland = toplevel.is_xwayland();
+            let pid = if xwayland {
+                toplevel.xwayland_pid()
+            } else {
+                let root_surface = state.window_root_surface(window)?;
+                state
+                    .client_process_info
+                    .get(&root_surface.client_id())
+                    .and_then(|info| info.as_deref())
+                    .and_then(ProcessInfo::pid)
+            };
             Some(AnrWindowInfo {
                 window_id: window,
                 app_id: toplevel.app_id().to_string(),
                 title: toplevel.title().to_string(),
                 pid,
-                xwayland: false,
+                xwayland,
             })
         })
         .collect()
@@ -514,5 +617,123 @@ mod tests {
             .session_lock
             .set_phase_for_tests(SessionLockPhase::Unlocked);
         assert_eq!(active_unresponsive(&state).len(), 1);
+    }
+
+    #[test]
+    fn kill_window_on_xwayland_never_sigkills_server_pid() {
+        use std::cell::Cell;
+
+        struct FakeXToplevel {
+            window: WindowId,
+            pid: Option<u32>,
+            kill_requested: Rc<Cell<bool>>,
+        }
+
+        impl crate::window::Toplevel for FakeXToplevel {
+            fn window(&self) -> WindowId {
+                self.window
+            }
+            fn title(&self) -> &str {
+                "XApp"
+            }
+            fn app_id(&self) -> &str {
+                "xapp"
+            }
+            fn parent_window(&self) -> Option<WindowId> {
+                None
+            }
+            fn size_constraints(&self) -> crate::window::InteractiveSizeConstraints {
+                crate::window::InteractiveSizeConstraints::new(None, None)
+            }
+            fn minimum_size(&self) -> Option<(i32, i32)> {
+                None
+            }
+            fn is_maximized(&self) -> bool {
+                false
+            }
+            fn is_fullscreen_requested(&self) -> bool {
+                false
+            }
+            fn decoration_mode(&self) -> crate::window::ToplevelDecorationMode {
+                crate::window::ToplevelDecorationMode::ServerSide
+            }
+            fn request_close(&self, _dispatcher: &mut Dispatcher) {}
+            fn is_xwayland(&self) -> bool {
+                true
+            }
+            fn xwayland_pid(&self) -> Option<u32> {
+                self.pid
+            }
+            fn request_xwayland_kill(&self, _dispatcher: &mut Dispatcher) {
+                self.kill_requested.set(true);
+            }
+            fn interactive_resize(
+                &self,
+                _dispatcher: &mut Dispatcher,
+                _size: (i32, i32),
+                _resizing: bool,
+            ) {
+            }
+            fn set_requested_fullscreen(&mut self, _fullscreen: bool) {}
+        }
+
+        impl crate::object::Object for FakeXToplevel {
+            fn as_toplevel(&self) -> Option<&dyn crate::window::Toplevel> {
+                Some(self)
+            }
+            fn as_toplevel_mut(&mut self) -> Option<&mut dyn crate::window::Toplevel> {
+                Some(self)
+            }
+        }
+
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let xwayland_client = ClientId::from_raw(50);
+        // Use our own PID as Xwayland's server PID: if kill_window ever sent SIGKILL
+        // to the Wayland client PID for an XWayland window, this test process would die.
+        state.set_client_process_info(
+            xwayland_client,
+            Some(Rc::new(ProcessInfo::for_tests("Xwayland", std::process::id() as libc::pid_t))),
+        );
+
+        let wl_id = WlSurfaceId::from(30);
+        let wl_oid = state.insert_object(WlSurface::new(wl_id, xwayland_client, 6));
+        let wl_surface = Resolved::new(xwayland_client, wl_id, wl_oid);
+        state.register_root_surface(wl_surface);
+
+        let window = state.allocate_window_id();
+        let kill_requested = Rc::new(Cell::new(false));
+        let toplevel_oid = state.insert_object(FakeXToplevel {
+            window,
+            pid: Some(98765),
+            kill_requested: Rc::clone(&kill_requested),
+        });
+        state.insert_window(window, wl_surface, toplevel_oid);
+
+        let t0 = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        ping_window(&mut state, window, t0, &mut dispatcher);
+        on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+        assert_eq!(
+            active_unresponsive(&state),
+            vec![AnrWindowInfo {
+                window_id: window,
+                app_id: "xapp".to_string(),
+                title: "XApp".to_string(),
+                pid: Some(98765),
+                xwayland: true,
+            }]
+        );
+
+        state.ipc_dirty = false;
+        let mut kill_dispatcher = Dispatcher::default();
+        assert!(kill_window(&mut state, window, &mut kill_dispatcher));
+        assert!(kill_requested.get());
+        assert!(!kill_dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::Close { id } if *id == xwayland_client)
+        }));
+        assert!(!has_unresponsive(&state));
+        assert!(state.ipc_dirty);
+        assert!(!kill_window(&mut state, WindowId::for_tests(9999), &mut kill_dispatcher));
     }
 }

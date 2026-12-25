@@ -2124,7 +2124,13 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()
         .into_iter()
-        .filter(|action| !matches!(action, crate::xwayland::XwaylandAction::KeyboardFocus))
+        .filter(|action| {
+            !matches!(
+                action,
+                crate::xwayland::XwaylandAction::KeyboardFocus
+                    | crate::xwayland::XwaylandAction::Wm { event: WmEvent::Ping { .. }, .. }
+            )
+        })
         .collect::<Vec<_>>();
     assert!(matches!(
         queued.as_slice(),
@@ -2547,7 +2553,13 @@ fn a_floating_move_sends_the_new_position() {
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()
         .into_iter()
-        .filter(|action| !matches!(action, crate::xwayland::XwaylandAction::KeyboardFocus))
+        .filter(|action| {
+            !matches!(
+                action,
+                crate::xwayland::XwaylandAction::KeyboardFocus
+                    | crate::xwayland::XwaylandAction::Wm { event: WmEvent::Ping { .. }, .. }
+            )
+        })
         .collect::<Vec<_>>();
     assert!(matches!(queued.as_slice(), [crate::xwayland::XwaylandAction::Reconfigure]));
 

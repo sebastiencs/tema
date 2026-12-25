@@ -417,10 +417,13 @@ pub(crate) fn enabled_outputs(state: &State) -> Vec<crate::state::OutputId> {
         .collect()
 }
 
-pub(crate) fn publish_locked_hint(state: &State, dispatcher: &mut crate::runner::Dispatcher) {
+pub(crate) fn publish_locked_hint(state: &mut State, dispatcher: &mut crate::runner::Dispatcher) {
     dispatcher.dispatch(crate::dbus::DbusAction::SetLockedHint {
         locked: state.session_lock.input_gated(),
     });
+    if crate::anr::has_unresponsive(state) {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
 }
 
 /// Mode, scale, and enable changes. A disabled output leaves the barrier without

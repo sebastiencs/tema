@@ -2128,6 +2128,17 @@ fn dispatch_pointer_button(
         return;
     }
 
+    if !state.session_lock.input_gated() && button_state == 1 {
+        if let Some(focus) = pointer_focus {
+            let root_surface = state
+                .root_surface_for_surface(focus.target.surface)
+                .unwrap_or(focus.target.surface);
+            if let Some(window) = state.window_for_root(root_surface) {
+                crate::anr::ping_window(state, window, std::time::Instant::now(), dispatcher);
+            }
+        }
+    }
+
     if !state.session_lock.input_gated()
         && button_state == 1
         && button == 0x110
