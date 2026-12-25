@@ -39,6 +39,10 @@ pub enum CtlRequest {
         #[serde(default)]
         mode: LauncherMode,
     },
+    GetDnd,
+    SetDnd {
+        enabled: bool,
+    },
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -51,7 +55,31 @@ pub enum CtlRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CtlReply {
     Ok,
+    Dnd { enabled: bool },
     Error { message: String },
+}
+
+/// A parsed control request paired with its open client socket for sending a custom [`CtlReply`].
+/// If dropped without calling [`Self::reply`], automatically sends [`CtlReply::Ok`].
+pub struct PendingCtlRequest {
+    pub request: CtlRequest,
+    stream: Option<UnixStream>,
+}
+
+impl PendingCtlRequest {
+    pub fn reply(mut self, reply: CtlReply) {
+        if let Some(stream) = self.stream.take() {
+            write_ctl_reply(stream, &reply);
+        }
+    }
+}
+
+impl Drop for PendingCtlRequest {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            write_ctl_reply(stream, &CtlReply::Ok);
+        }
+    }
 }
 
 pub fn default_ctl_socket_path() -> PathBuf {
@@ -183,6 +211,15 @@ impl CtlServer {
     }
 
     pub fn drain_requests(&mut self) -> Vec<CtlRequest> {
+        self.drain_pending_requests()
+            .into_iter()
+            .map(|p| p.request.clone())
+            .collect()
+    }
+
+    /// Drain all queued requests, returning handles so the caller can send custom replies
+    /// (such as [`CtlReply::Dnd`]).
+    pub fn drain_pending_requests(&mut self) -> Vec<PendingCtlRequest> {
         let mut requests = Vec::new();
         loop {
             match self.listener.accept() {
@@ -208,37 +245,42 @@ impl Drop for CtlServer {
     }
 }
 
-fn handle_client(mut stream: UnixStream) -> Option<CtlRequest> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
-
-    let mut line = String::new();
-    let mut reader = BufReader::new((&stream).take(MAX_REQUEST_LINE_BYTES));
-    let result = match reader.read_line(&mut line) {
-        Ok(0) => Err("empty request".to_string()),
-        Ok(n) if n as u64 >= MAX_REQUEST_LINE_BYTES && !line.ends_with('\n') => {
-            Err("request line exceeds 4096 bytes".to_string())
-        }
-        Ok(_) if !line.ends_with('\n') => Err("request must be newline-terminated".to_string()),
-        Ok(_) => serde_json::from_str::<CtlRequest>(line.trim())
-            .map_err(|err| format!("invalid control request: {err}")),
-        Err(err) => Err(format!("failed to read request: {err}")),
-    };
-
-    let (reply, parsed) = match result {
-        Ok(req) => (CtlReply::Ok, Some(req)),
-        Err(message) => (CtlReply::Error { message }, None),
-    };
-
-    if let Ok(mut json) = serde_json::to_string(&reply) {
+fn write_ctl_reply(mut stream: UnixStream, reply: &CtlReply) {
+    if let Ok(mut json) = serde_json::to_string(reply) {
         json.push('\n');
         let _ = stream.write_all(json.as_bytes());
         let _ = stream.flush();
     }
     let _ = stream.shutdown(Shutdown::Both);
+}
 
-    parsed
+fn handle_client(stream: UnixStream) -> Option<PendingCtlRequest> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+    let mut line = String::new();
+    let result = {
+        let mut reader = BufReader::new((&stream).take(MAX_REQUEST_LINE_BYTES));
+        match reader.read_line(&mut line) {
+            Ok(0) => Err("empty request".to_string()),
+            Ok(n) if n as u64 >= MAX_REQUEST_LINE_BYTES && !line.ends_with('\n') => {
+                Err("request line exceeds 4096 bytes".to_string())
+            }
+            Ok(_) if !line.ends_with('\n') => Err("request must be newline-terminated".to_string()),
+            Ok(_) => serde_json::from_str::<CtlRequest>(line.trim())
+                .map_err(|err| format!("invalid control request: {err}")),
+            Err(err) => Err(format!("failed to read request: {err}")),
+        }
+    };
+
+    match result {
+        Ok(request) => Some(PendingCtlRequest { request, stream: Some(stream) }),
+        Err(message) => {
+            write_ctl_reply(stream, &CtlReply::Error { message });
+            None
+        }
+    }
 }
 
 pub fn send_ctl_request(path: &Path, req: &CtlRequest) -> Result<CtlReply, String> {
@@ -486,5 +528,82 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize toggle-launcher");
             assert_eq!(decoded, req);
         }
+    }
+
+    #[test]
+    fn get_and_set_dnd_ctl_json_roundtrip() {
+        for req in [
+            CtlRequest::GetDnd,
+            CtlRequest::SetDnd { enabled: true },
+            CtlRequest::SetDnd { enabled: false },
+        ] {
+            let json = serde_json::to_string(&req).expect("serialize dnd request");
+            let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize dnd request");
+            assert_eq!(decoded, req);
+        }
+
+        for reply in [CtlReply::Dnd { enabled: true }, CtlReply::Dnd { enabled: false }] {
+            let json = serde_json::to_string(&reply).expect("serialize dnd reply");
+            let decoded: CtlReply = serde_json::from_str(&json).expect("deserialize dnd reply");
+            assert_eq!(decoded, reply);
+        }
+
+        let dir = unique_temp_dir("ctl-dnd");
+        let sock_path = dir.join("tema-shell.sock");
+        let mut server = CtlServer::bind(sock_path.clone()).expect("bind ctl server");
+
+        let client_path = sock_path.clone();
+        let get_handle =
+            std::thread::spawn(move || send_ctl_request(&client_path, &CtlRequest::GetDnd));
+
+        let mut pending_reqs = Vec::new();
+        for _ in 0..20 {
+            pending_reqs.extend(server.drain_pending_requests());
+            if !pending_reqs.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(pending_reqs.len(), 1);
+        let pending = pending_reqs.pop().expect("pending request");
+        assert_eq!(pending.request, CtlRequest::GetDnd);
+        pending.reply(CtlReply::Dnd { enabled: true });
+
+        let reply = get_handle
+            .join()
+            .expect("get-dnd client thread")
+            .expect("get-dnd reply");
+        assert_eq!(reply, CtlReply::Dnd { enabled: true });
+
+        let client_path = sock_path.clone();
+        let set_handle = std::thread::spawn(move || {
+            send_ctl_request(&client_path, &CtlRequest::SetDnd { enabled: false })
+        });
+
+        let mut pending_reqs = Vec::new();
+        for _ in 0..20 {
+            pending_reqs.extend(server.drain_pending_requests());
+            if !pending_reqs.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(pending_reqs.len(), 1);
+        let pending = pending_reqs.pop().expect("pending request");
+        assert_eq!(pending.request, CtlRequest::SetDnd { enabled: false });
+        pending.reply(CtlReply::Dnd { enabled: false });
+
+        let reply = set_handle
+            .join()
+            .expect("set-dnd client thread")
+            .expect("set-dnd reply");
+        assert_eq!(reply, CtlReply::Dnd { enabled: false });
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7748,6 +7748,7 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
     let sock_path = ctl::default_ctl_socket_path();
     match ctl::send_ctl_request(&sock_path, &req) {
         Ok(CtlReply::Ok) => ExitCode::SUCCESS,
+        Ok(CtlReply::Dnd { .. }) => ExitCode::SUCCESS,
         Ok(CtlReply::Error { message }) => {
             eprintln!("tema-shell ctl error: {message}");
             ExitCode::FAILURE
@@ -14665,8 +14666,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
-        for req in ctl_server.drain_requests() {
-            match req {
+        for pending in ctl_server.drain_pending_requests() {
+            match pending.request.clone() {
+                CtlRequest::GetDnd => {
+                    pending.reply(CtlReply::Dnd { enabled: dbus_snap.notifications.dnd });
+                }
+                CtlRequest::SetDnd { enabled } => {
+                    log::info!("ctl set-dnd requested: {enabled}");
+                    dbus.send_notification(NotificationCommand::SetDnd(enabled));
+                    pending.reply(CtlReply::Dnd { enabled });
+                }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
                     apply_reload_config(
