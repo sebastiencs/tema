@@ -95,7 +95,7 @@ pub(super) fn normalize_shell_key(name: &str) -> String {
     name.replace('-', "_")
 }
 
-fn ensure_last_node_terminated(doc: &mut KdlDocument) {
+pub(super) fn ensure_last_node_terminated(doc: &mut KdlDocument) {
     if doc.nodes().is_empty() {
         if let Some(fmt) = doc.format_mut() {
             if !fmt.leading.is_empty() && !fmt.leading.ends_with('\n') {
@@ -159,7 +159,7 @@ pub(super) fn find_or_append_top_node<'a>(
     doc.nodes_mut().last_mut().expect("just pushed node")
 }
 
-fn set_entry_value_preserving_format(entry: &mut KdlEntry, value: KdlValue) {
+pub(super) fn set_entry_value_preserving_format(entry: &mut KdlEntry, value: KdlValue) {
     *entry.value_mut() = value.clone();
     if let Some(fmt) = entry.format_mut() {
         fmt.value_repr = value.to_string();

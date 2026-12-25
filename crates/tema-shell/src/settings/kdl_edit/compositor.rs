@@ -9,8 +9,9 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 
 use super::{
     ast::{
-        ensure_block_node, ensure_nested_block, ensure_output_block, find_or_append_top_node,
-        parse_doc_v2, upsert_child_scalar, upsert_property, write_atomic_preserving_symlink,
+        ensure_block_node, ensure_last_node_terminated, ensure_nested_block, ensure_output_block,
+        find_or_append_top_node, parse_doc_v2, set_entry_value_preserving_format,
+        upsert_child_scalar, upsert_property, write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
@@ -22,6 +23,16 @@ pub const MAX_NIGHT_TEMPERATURE_KELVIN: u32 = 10_000;
 pub const DEFAULT_NIGHT_TEMPERATURE_KELVIN: u32 = 3_500;
 pub const MIN_NIGHT_BRIGHTNESS: f32 = 0.1;
 pub const MAX_NIGHT_BRIGHTNESS: f32 = 1.0;
+
+const IDLE_LOCK_CMD: &str = "loginctl lock-session";
+const IDLE_SUSPEND_CMD: &str = "systemctl suspend";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManagedIdleKind {
+    ScreenBlank,
+    Lock,
+    Suspend,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VrrMode {
@@ -76,6 +87,9 @@ pub struct CompositorSettings {
     pub output_modes: BTreeMap<String, String>,
     pub output_positions: BTreeMap<String, (i32, i32)>,
     pub output_enabled: BTreeMap<String, bool>,
+    pub idle_screen_blank_secs: Option<u64>,
+    pub idle_lock_secs: Option<u64>,
+    pub idle_suspend_secs: Option<u64>,
 }
 
 impl Default for CompositorSettings {
@@ -102,6 +116,9 @@ impl Default for CompositorSettings {
             output_modes: BTreeMap::new(),
             output_positions: BTreeMap::new(),
             output_enabled: BTreeMap::new(),
+            idle_screen_blank_secs: None,
+            idle_lock_secs: None,
+            idle_suspend_secs: None,
         }
     }
 }
@@ -133,6 +150,9 @@ pub struct CompositorSettingsPatch {
     pub output_positions: BTreeMap<String, (i32, i32)>,
     /// Key = connector name (e.g. `"eDP-1"`), Value = enabled flag.
     pub output_enabled: BTreeMap<String, bool>,
+    pub idle_screen_blank_secs: Option<Option<u64>>,
+    pub idle_lock_secs: Option<Option<u64>>,
+    pub idle_suspend_secs: Option<Option<u64>>,
 }
 
 pub fn default_tema_config_path() -> PathBuf {
@@ -501,6 +521,114 @@ fn resolve_include_path(base_file: &Path, raw: &str) -> Result<PathBuf, Settings
     }
 }
 
+fn classify_idle_timeout_node(node: &KdlNode) -> Option<(ManagedIdleKind, u64)> {
+    if node.name().value() != "timeout" {
+        return None;
+    }
+    let args = positional_values(node);
+    if args.len() != 1 {
+        return None;
+    }
+    let int = args[0].as_integer()?;
+    let secs = u64::try_from(int).ok()?;
+    if secs == 0 {
+        return None;
+    }
+
+    let children = node.children()?;
+    let mut on_timeout_nodes = children
+        .nodes()
+        .iter()
+        .filter(|c| c.name().value() == "on-timeout");
+    let on_timeout = on_timeout_nodes.next()?;
+    if on_timeout_nodes.next().is_some() || !on_timeout.entries().is_empty() {
+        return None;
+    }
+    let action_nodes = on_timeout.children()?.nodes();
+    if action_nodes.len() != 1 {
+        return None;
+    }
+    let action = &action_nodes[0];
+    if action.children().is_some() || action.entries().iter().any(|e| e.name().is_some()) {
+        return None;
+    }
+
+    let action_args = positional_values(action);
+    match action.name().value() {
+        "power-off-outputs" if action_args.is_empty() => Some((ManagedIdleKind::ScreenBlank, secs)),
+        "spawn" if action_args.len() == 1 => match action_args[0].as_string() {
+            Some(IDLE_LOCK_CMD) => Some((ManagedIdleKind::Lock, secs)),
+            Some(IDLE_SUSPEND_CMD) => Some((ManagedIdleKind::Suspend, secs)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn remove_managed_idle_timeouts(doc: &mut KdlDocument, kind: ManagedIdleKind) {
+    for node in doc.nodes_mut() {
+        if node.name().value() == "idle" {
+            if let Some(children) = node.children_mut() {
+                children.nodes_mut().retain(
+                    |child| !matches!(classify_idle_timeout_node(child), Some((k, _)) if k == kind),
+                );
+            }
+        }
+    }
+}
+
+fn build_managed_idle_timeout_node(
+    kind: ManagedIdleKind,
+    secs: u64,
+) -> Result<KdlNode, SettingsEditError> {
+    let snippet = match kind {
+        ManagedIdleKind::ScreenBlank => format!(
+            "    timeout {secs} {{\n        on-timeout {{ power-off-outputs; }}\n        on-resume {{ power-on-outputs; }}\n    }}\n"
+        ),
+        ManagedIdleKind::Lock => format!(
+            "    timeout {secs} {{\n        on-timeout {{ spawn \"{IDLE_LOCK_CMD}\"; }}\n    }}\n"
+        ),
+        ManagedIdleKind::Suspend => format!(
+            "    timeout {secs} {{\n        on-timeout {{ spawn \"{IDLE_SUSPEND_CMD}\"; }}\n    }}\n"
+        ),
+    };
+    let mut parsed = parse_doc_v2(&snippet)?;
+    Ok(parsed.nodes_mut().remove(0))
+}
+
+fn upsert_managed_idle_timeout(
+    idle_children: &mut KdlDocument,
+    kind: ManagedIdleKind,
+    secs: u64,
+) -> Result<(), SettingsEditError> {
+    if let Some(keep_idx) = idle_children
+        .nodes()
+        .iter()
+        .rposition(|n| matches!(classify_idle_timeout_node(n), Some((k, _)) if k == kind))
+    {
+        if let Some(entry) = idle_children.nodes_mut()[keep_idx]
+            .entries_mut()
+            .iter_mut()
+            .find(|e| e.name().is_none())
+        {
+            set_entry_value_preserving_format(entry, KdlValue::Integer(i128::from(secs)));
+        }
+        let mut idx = 0;
+        idle_children.nodes_mut().retain(|n| {
+            let keep = idx == keep_idx
+                || !matches!(classify_idle_timeout_node(n), Some((k, _)) if k == kind);
+            idx += 1;
+            keep
+        });
+        return Ok(());
+    }
+
+    ensure_last_node_terminated(idle_children);
+    let node = build_managed_idle_timeout_node(kind, secs)?;
+    idle_children.nodes_mut().push(node);
+    Ok(())
+}
+
 fn read_compositor_doc(
     doc: &KdlDocument,
     settings: &mut CompositorSettings,
@@ -825,6 +953,31 @@ fn read_compositor_doc(
                     }
                 }
             }
+            "idle" => {
+                let children = require_block(node, "idle")?;
+                if children
+                    .nodes()
+                    .iter()
+                    .any(|c| c.name().value() == "timeout")
+                {
+                    settings.idle_screen_blank_secs = None;
+                    settings.idle_lock_secs = None;
+                    settings.idle_suspend_secs = None;
+                    for child in children.nodes() {
+                        if let Some((kind, secs)) = classify_idle_timeout_node(child) {
+                            match kind {
+                                ManagedIdleKind::ScreenBlank => {
+                                    settings.idle_screen_blank_secs = Some(secs);
+                                }
+                                ManagedIdleKind::Lock => settings.idle_lock_secs = Some(secs),
+                                ManagedIdleKind::Suspend => {
+                                    settings.idle_suspend_secs = Some(secs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1020,6 +1173,18 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
     for connector in patch.output_enabled.keys() {
         validate_output_connector(connector)?;
     }
+    for (field, timeout) in [
+        ("idle.screen-blank", patch.idle_screen_blank_secs),
+        ("idle.lock", patch.idle_lock_secs),
+        ("idle.suspend", patch.idle_suspend_secs),
+    ] {
+        if let Some(Some(0)) = timeout {
+            return Err(SettingsEditError::InvalidValue {
+                field: field.into(),
+                message: "idle timeout must be at least 1 second".into(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1193,6 +1358,20 @@ pub fn apply_compositor_patch_to_str(
         let output = ensure_output_block(&mut doc, connector);
         upsert_child_scalar(output, "enabled", KdlValue::Bool(enabled), "    ");
     }
+    for (kind, patch_secs) in [
+        (ManagedIdleKind::ScreenBlank, patch.idle_screen_blank_secs),
+        (ManagedIdleKind::Lock, patch.idle_lock_secs),
+        (ManagedIdleKind::Suspend, patch.idle_suspend_secs),
+    ] {
+        match patch_secs {
+            None => {}
+            Some(None) => remove_managed_idle_timeouts(&mut doc, kind),
+            Some(Some(secs)) => {
+                let idle = ensure_block_node(&mut doc, "idle");
+                upsert_managed_idle_timeout(idle, kind, secs)?;
+            }
+        }
+    }
 
     let out = doc.to_string();
     let parsed_out = parse_doc_v2(&out)?;
@@ -1357,6 +1536,15 @@ pub fn apply_compositor_patch_to_str(
                 ),
             });
         }
+    }
+    if let Some(expected) = patch.idle_screen_blank_secs {
+        check_readback_debug("idle.screen-blank", expected, readback.idle_screen_blank_secs)?;
+    }
+    if let Some(expected) = patch.idle_lock_secs {
+        check_readback_debug("idle.lock", expected, readback.idle_lock_secs)?;
+    }
+    if let Some(expected) = patch.idle_suspend_secs {
+        check_readback_debug("idle.suspend", expected, readback.idle_suspend_secs)?;
     }
 
     Ok(out)

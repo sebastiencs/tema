@@ -1111,4 +1111,110 @@ output "DP-1" {
             );
         }
     }
+
+    #[test]
+    fn compositor_patch_roundtrips_idle_timeouts_preserving_custom_entries() {
+        let dir = TempDir::new("idle-timeouts");
+        let cfg_path = dir.path().join("config.kdl");
+
+        // 1. Upsert all three managed timeouts into an existing `idle` block with custom entries.
+        let source = r#"// Idle configuration
+idle {
+    before-sleep { spawn "swaylock -f"; }
+    timeout 60 {
+        on-timeout { spawn "my-dim"; }
+    }
+}
+"#;
+        let upsert_patch = CompositorSettingsPatch {
+            idle_screen_blank_secs: Some(Some(300)),
+            idle_lock_secs: Some(Some(600)),
+            idle_suspend_secs: Some(Some(1800)),
+            ..Default::default()
+        };
+        let upserted = apply_compositor_patch_to_str(source, &upsert_patch).expect("upsert idle");
+        assert!(upserted.contains("// Idle configuration"));
+        assert!(upserted.contains(r#"before-sleep { spawn "swaylock -f"; }"#));
+        assert!(upserted.contains(r#"spawn "my-dim""#));
+        assert!(upserted.contains("on-timeout { power-off-outputs; }"));
+        assert!(upserted.contains("on-resume { power-on-outputs; }"));
+        assert!(upserted.contains(r#"on-timeout { spawn "loginctl lock-session"; }"#));
+        assert!(upserted.contains(r#"on-timeout { spawn "systemctl suspend"; }"#));
+
+        fs::write(&cfg_path, &upserted).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback upserted");
+        assert_eq!(readback.idle_screen_blank_secs, Some(300));
+        assert_eq!(readback.idle_lock_secs, Some(600));
+        assert_eq!(readback.idle_suspend_secs, Some(1800));
+
+        // 2. Update existing managed timeouts in place and remove one (`Some(None)`),
+        //    preserving custom hooks, custom timeouts, and untouched managed timeouts.
+        let update_patch = CompositorSettingsPatch {
+            idle_screen_blank_secs: Some(Some(120)),
+            idle_lock_secs: Some(None),
+            ..Default::default()
+        };
+        let updated =
+            apply_compositor_patch_to_str(&upserted, &update_patch).expect("update/remove idle");
+        assert!(updated.contains(r#"before-sleep { spawn "swaylock -f"; }"#));
+        assert!(updated.contains(r#"spawn "my-dim""#));
+        assert!(!updated.contains("loginctl lock-session"));
+        assert!(updated.contains("timeout 120 {"));
+        assert!(updated.contains("on-resume { power-on-outputs; }"));
+        assert!(updated.contains(r#"spawn "systemctl suspend""#));
+
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback updated");
+        assert_eq!(readback.idle_screen_blank_secs, Some(120));
+        assert_eq!(readback.idle_lock_secs, None);
+        assert_eq!(readback.idle_suspend_secs, Some(1800));
+
+        // 3. Removing on a file without `idle` does not create an empty `idle {}` block.
+        let no_idle_removed = apply_compositor_patch_to_str(
+            "general {\n    outer-gap 8\n}\n",
+            &CompositorSettingsPatch { idle_suspend_secs: Some(None), ..Default::default() },
+        )
+        .expect("remove without idle block");
+        assert!(!no_idle_removed.contains("idle"));
+
+        // 4. Reject `Some(Some(0))` for all three idle timeout fields.
+        for bad_patch in [
+            CompositorSettingsPatch { idle_screen_blank_secs: Some(Some(0)), ..Default::default() },
+            CompositorSettingsPatch { idle_lock_secs: Some(Some(0)), ..Default::default() },
+            CompositorSettingsPatch { idle_suspend_secs: Some(Some(0)), ..Default::default() },
+        ] {
+            let err = apply_compositor_patch_to_str("", &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field.starts_with("idle.")),
+                "expected InvalidValue on idle.*, got {err:?}"
+            );
+        }
+
+        // 5. Included file timeouts are overridden only if a later `idle` block defines `timeout`.
+        let base_path = dir.path().join("base.kdl");
+        let root_path = dir.path().join("root.kdl");
+        fs::write(
+            &base_path,
+            "idle {\n    timeout 300 { on-timeout { power-off-outputs; } }\n    timeout 600 { on-timeout { spawn \"loginctl lock-session\"; } }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &root_path,
+            "include \"base.kdl\"\nidle {\n    before-sleep { spawn \"swaylock -f\"; }\n}\n",
+        )
+        .unwrap();
+        let hook_only = read_compositor_settings(&root_path).expect("hook-only idle override");
+        assert_eq!(hook_only.idle_screen_blank_secs, Some(300));
+        assert_eq!(hook_only.idle_lock_secs, Some(600));
+
+        fs::write(
+            &root_path,
+            "include \"base.kdl\"\nidle {\n    timeout 60 { on-timeout { spawn \"my-dim\"; } }\n}\n",
+        )
+        .unwrap();
+        let timeout_override = read_compositor_settings(&root_path).expect("timeout idle override");
+        assert_eq!(timeout_override.idle_screen_blank_secs, None);
+        assert_eq!(timeout_override.idle_lock_secs, None);
+        assert_eq!(timeout_override.idle_suspend_secs, None);
+    }
 }
