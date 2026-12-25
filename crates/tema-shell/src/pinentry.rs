@@ -23,7 +23,7 @@ pub const ASSUAN_ERR_UNKNOWN_CMD: u32 = 275; // ASSUAN_Unknown_Command
 
 const MAX_IPC_LINE_BYTES: u64 = 16 * 1024;
 const SERVER_READ_TIMEOUT: Duration = Duration::from_millis(500);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -142,11 +142,61 @@ fn verify_owned_socket(socket_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ProbeReply {
+    active: bool,
+}
+
+fn vt_active_from(xdg_vtnr: Option<&OsStr>, active_tty: Option<&str>) -> bool {
+    let Some(vtnr_str) = xdg_vtnr.and_then(|v| v.to_str()).map(str::trim) else {
+        return true;
+    };
+    let Ok(vtnr) = vtnr_str.parse::<u32>() else {
+        return true;
+    };
+    if vtnr == 0 {
+        return true;
+    }
+    let Some(active) = active_tty.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    active == format!("tty{vtnr}")
+}
+
+/// Returns `true` when this process's VT (`XDG_VTNR`) is currently active on `/sys/class/tty/tty0/active`
+/// (or when VT information is unavailable, e.g. in nested Wayland sessions).
+pub fn is_own_vt_active() -> bool {
+    let active_tty = std::fs::read_to_string("/sys/class/tty/tty0/active").ok();
+    vt_active_from(std::env::var_os("XDG_VTNR").as_deref(), active_tty.as_deref())
+}
+
 pub fn probe_pinentry_daemon(socket_path: &Path) -> bool {
     if verify_owned_socket(socket_path).is_err() {
         return false;
     }
-    UnixStream::connect(socket_path).is_ok()
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if stream
+        .set_write_timeout(Some(PROBE_TIMEOUT))
+        .and_then(|()| stream.set_read_timeout(Some(PROBE_TIMEOUT)))
+        .is_err()
+    {
+        return false;
+    }
+    if stream
+        .write_all(b"{\"probe\":true}\n")
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new((&stream).take(256));
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(serde_json::from_str::<ProbeReply>(line.trim()), Ok(ProbeReply { active: true }))
 }
 
 pub fn send_pinentry_request(
@@ -238,6 +288,13 @@ impl PinentryServer {
     pub fn accept_request(
         &self,
     ) -> std::io::Result<Option<(PinentryRequest, PendingPinentryClient)>> {
+        self.accept_request_with_active(is_own_vt_active)
+    }
+
+    pub fn accept_request_with_active<F: Fn() -> bool>(
+        &self,
+        vt_active: F,
+    ) -> std::io::Result<Option<(PinentryRequest, PendingPinentryClient)>> {
         loop {
             let (mut stream, _addr) = match self.listener.accept() {
                 Ok(conn) => conn,
@@ -267,7 +324,16 @@ impl PinentryServer {
             }
 
             let trimmed = line.trim();
-            if trimmed.is_empty() || is_probe_payload(trimmed) {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_probe_payload(trimmed) {
+                if let Ok(mut reply) = serde_json::to_vec(&ProbeReply { active: vt_active() }) {
+                    reply.push(b'\n');
+                    let _ = stream.write_all(&reply);
+                    let _ = stream.flush();
+                }
+                let _ = stream.shutdown(Shutdown::Both);
                 continue;
             }
 
@@ -991,12 +1057,38 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
 
-        // Probe connects and closes without producing a request.
-        assert!(probe_pinentry_daemon(&sock_path));
-        assert!(server
-            .accept_request()
-            .expect("accept after probe")
-            .is_none());
+        // Probe reports active/inactive VT state without producing a request.
+        assert!(vt_active_from(Some(OsStr::new("2")), Some("tty2\n")));
+        assert!(!vt_active_from(Some(OsStr::new("2")), Some("tty1\n")));
+        assert!(vt_active_from(None, Some("tty1\n")));
+        assert!(vt_active_from(Some(OsStr::new("0")), Some("tty1\n")));
+        assert!(vt_active_from(Some(OsStr::new("abc")), Some("tty1\n")));
+        assert!(vt_active_from(Some(OsStr::new("2")), None));
+        assert!(vt_active_from(Some(OsStr::new("2")), Some("  \n")));
+
+        for expected_active in [true, false] {
+            let probe_path = sock_path.clone();
+            let probe_handle = std::thread::spawn(move || probe_pinentry_daemon(&probe_path));
+            let mut got_req = None;
+            for _ in 0..20 {
+                if let Some(pair) = server
+                    .accept_request_with_active(|| expected_active)
+                    .expect("accept after probe")
+                {
+                    got_req = Some(pair);
+                    break;
+                }
+                if probe_handle.is_finished() {
+                    break;
+                }
+                let borrowed =
+                    unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+                let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+                let _ = poll(&mut fds, PollTimeout::from(50u16));
+            }
+            assert!(got_req.is_none());
+            assert_eq!(probe_handle.join().expect("probe thread"), expected_active);
+        }
 
         // Round-trip request/reply.
         let req = PinentryRequest {

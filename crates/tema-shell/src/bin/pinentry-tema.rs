@@ -21,12 +21,82 @@ impl PinentryBackend for SocketPinentryBackend {
     }
 }
 
-fn should_use_tema_shell(wayland_display: Option<&OsStr>, socket_path: &Path) -> bool {
-    wayland_display.is_some_and(|v| !v.is_empty()) && probe_pinentry_daemon(socket_path)
+fn wants_tty_fallback(
+    ssh_connection: Option<&OsStr>,
+    ssh_tty: Option<&OsStr>,
+    pinentry_user_data: Option<&OsStr>,
+) -> bool {
+    if ssh_connection.is_some_and(|v| !v.is_empty()) || ssh_tty.is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if let Some(data) = pinentry_user_data.and_then(|v| v.to_str()) {
+        let lower = data.to_ascii_lowercase();
+        if lower.contains("curses") || lower.contains("tty") || lower.contains("ssh") {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_use_tema_shell(
+    ssh_connection: Option<&OsStr>,
+    ssh_tty: Option<&OsStr>,
+    pinentry_user_data: Option<&OsStr>,
+    socket_path: &Path,
+) -> bool {
+    if wants_tty_fallback(ssh_connection, ssh_tty, pinentry_user_data) {
+        return false;
+    }
+    probe_pinentry_daemon(socket_path)
+}
+
+fn has_x11_display(display_env: Option<&OsStr>, args: &[OsString]) -> bool {
+    if display_env.is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "--display" || s == "-D" {
+            if let Some(val) = iter.next() {
+                let v = val.to_string_lossy();
+                if !v.is_empty() && !v.starts_with('-') {
+                    return true;
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--display=") {
+            if !val.is_empty() {
+                return true;
+            }
+        } else if let Some(val) = s.strip_prefix("-D") {
+            if !val.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn fallback_programs(has_display: bool, force_tty: bool) -> &'static [&'static str] {
+    if has_display && !force_tty {
+        &["pinentry-qt", "pinentry-curses", "pinentry-tty"]
+    } else {
+        &["pinentry-curses", "pinentry-tty"]
+    }
 }
 
 fn exec_fallback(program: &str, args: &[OsString]) -> io::Error {
-    Command::new(program).args(args).exec()
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if program == "pinentry-qt" {
+        // Ensure Qt uses X11 (xcb) rather than connecting to an inactive Wayland VT.
+        cmd.env_remove("WAYLAND_DISPLAY")
+            .env("QT_QPA_PLATFORM", "xcb");
+    }
+    cmd.exec()
 }
 
 fn is_broken_pipe(err: &io::Error) -> bool {
@@ -67,14 +137,26 @@ fn run_assuan_loop<R: BufRead, B: PinentryBackend, W: Write>(
 
 fn main() {
     let socket_path = default_pinentry_socket_path();
-    if !should_use_tema_shell(std::env::var_os("WAYLAND_DISPLAY").as_deref(), &socket_path) {
-        let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        let _curses_err = exec_fallback("pinentry-curses", &raw_args);
-        let _tty_err = exec_fallback("pinentry-tty", &raw_args);
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let ssh_conn = std::env::var_os("SSH_CONNECTION");
+    let ssh_tty = std::env::var_os("SSH_TTY");
+    let user_data = std::env::var_os("PINENTRY_USER_DATA");
+    if !should_use_tema_shell(
+        ssh_conn.as_deref(),
+        ssh_tty.as_deref(),
+        user_data.as_deref(),
+        &socket_path,
+    ) {
+        let force_tty =
+            wants_tty_fallback(ssh_conn.as_deref(), ssh_tty.as_deref(), user_data.as_deref());
+        let has_display = has_x11_display(std::env::var_os("DISPLAY").as_deref(), &raw_args);
+        for program in fallback_programs(has_display, force_tty) {
+            let _ = exec_fallback(program, &raw_args);
+        }
         let mut out = io::stdout().lock();
         let _ = writeln!(
             out,
-            "ERR {ASSUAN_ERR_GENERAL} No pinentry fallback available (tema-shell not running and pinentry-curses/pinentry-tty not found)"
+            "ERR {ASSUAN_ERR_GENERAL} No pinentry fallback available (tema-shell inactive/not running and no fallback pinentry found)"
         );
         let _ = out.flush();
         std::process::exit(1);
@@ -126,25 +208,72 @@ mod tests {
     }
 
     #[test]
-    fn pinentry_tema_fallback_decision_requires_wayland_and_reachable_socket() {
+    fn pinentry_tema_fallback_decision_checks_vt_active_ssh_and_x11_display() {
         let dir = unique_temp_dir("pinentry-tema-fallback");
         let sock_path = dir.join("tema-shell-pinentry.sock");
 
-        // Missing or empty WAYLAND_DISPLAY must fall back even before probing.
-        assert!(!should_use_tema_shell(None, &sock_path));
-        assert!(!should_use_tema_shell(Some(OsStr::new("")), &sock_path));
+        // Nonexistent socket must fall back.
+        assert!(!should_use_tema_shell(None, None, None, &sock_path));
 
-        // Non-empty WAYLAND_DISPLAY with nonexistent socket must fall back.
-        assert!(!should_use_tema_shell(Some(OsStr::new("wayland-1")), &sock_path));
-
-        // Live PinentryServer + non-empty WAYLAND_DISPLAY uses tema-shell.
+        // Live PinentryServer: returns true when VT is active, false when VT is inactive,
+        // and false when SSH_CONNECTION, SSH_TTY, or PINENTRY_USER_DATA requests curses/tty.
         let server = PinentryServer::bind(sock_path.clone()).expect("bind pinentry server");
-        assert!(!should_use_tema_shell(None, &sock_path));
-        assert!(!should_use_tema_shell(Some(OsStr::new("")), &sock_path));
-        assert!(should_use_tema_shell(Some(OsStr::new("wayland-1")), &sock_path));
+
+        assert!(!should_use_tema_shell(Some(OsStr::new("1.2.3.4 22")), None, None, &sock_path));
+        assert!(!should_use_tema_shell(None, Some(OsStr::new("/dev/pts/1")), None, &sock_path));
+        assert!(!should_use_tema_shell(None, None, Some(OsStr::new("USE_CURSES=1")), &sock_path));
+
+        for expected_active in [true, false] {
+            let probe_path = sock_path.clone();
+            let handle =
+                std::thread::spawn(move || should_use_tema_shell(None, None, None, &probe_path));
+            for _ in 0..20 {
+                let _ = server
+                    .accept_request_with_active(|| expected_active)
+                    .expect("accept probe");
+                if handle.is_finished() {
+                    break;
+                }
+                let borrowed = unsafe { BorrowedFd::borrow_raw(server.as_raw_fd()) };
+                let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+                let _ = poll(&mut fds, PollTimeout::from(50u16));
+            }
+            assert_eq!(handle.join().expect("probe thread"), expected_active);
+        }
+
+        // X11 display detection prefers pinentry-qt when DISPLAY or --display/-D is present.
+        assert!(!has_x11_display(None, &[]));
+        assert!(!has_x11_display(Some(OsStr::new("")), &[]));
+        assert!(has_x11_display(Some(OsStr::new(":0")), &[]));
+        assert!(has_x11_display(None, &[OsString::from("--display"), OsString::from(":0")]));
+        assert!(has_x11_display(None, &[OsString::from("--display=:0")]));
+        assert!(has_x11_display(None, &[OsString::from("-D"), OsString::from(":0")]));
+        assert!(has_x11_display(None, &[OsString::from("-D:0")]));
+        assert!(!has_x11_display(None, &[OsString::from("--display"), OsString::from("")]));
+        assert!(!has_x11_display(None, &[OsString::from("--display=")]));
+        assert!(!has_x11_display(None, &[OsString::from("-D")]));
+        assert!(!has_x11_display(None, &[OsString::from("-d"), OsString::from(":0")]));
+        assert!(!has_x11_display(
+            None,
+            &[
+                OsString::from("--display"),
+                OsString::from("--ttyname"),
+                OsString::from("/dev/pts/1")
+            ]
+        ));
+        assert!(!has_x11_display(
+            None,
+            &[OsString::from("--"), OsString::from("--display"), OsString::from(":0")]
+        ));
+        assert_eq!(
+            fallback_programs(true, false),
+            &["pinentry-qt", "pinentry-curses", "pinentry-tty"]
+        );
+        assert_eq!(fallback_programs(true, true), &["pinentry-curses", "pinentry-tty"]);
+        assert_eq!(fallback_programs(false, false), &["pinentry-curses", "pinentry-tty"]);
 
         drop(server);
-        assert!(!should_use_tema_shell(Some(OsStr::new("wayland-1")), &sock_path));
+        assert!(!should_use_tema_shell(None, None, None, &sock_path));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
