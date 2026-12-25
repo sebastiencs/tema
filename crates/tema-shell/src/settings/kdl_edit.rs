@@ -162,13 +162,25 @@ fn ensure_last_node_terminated(doc: &mut KdlDocument) {
     }
 }
 
-fn new_line_node(name: &str) -> KdlNode {
+fn new_line_node_indented(name: &str, indent: &str) -> KdlNode {
     let mut node = KdlNode::new(name);
-    node.set_format(KdlNodeFormat { terminator: "\n".into(), ..Default::default() });
+    node.set_format(KdlNodeFormat {
+        leading: indent.into(),
+        terminator: "\n".into(),
+        ..Default::default()
+    });
     node
 }
 
-fn find_or_append_top_node<'a>(doc: &'a mut KdlDocument, name: &str) -> &'a mut KdlNode {
+fn new_line_node(name: &str) -> KdlNode {
+    new_line_node_indented(name, "")
+}
+
+fn find_or_append_top_node<'a>(
+    doc: &'a mut KdlDocument,
+    name: &str,
+    indent: &str,
+) -> &'a mut KdlNode {
     let target_key = normalize_shell_key(name);
     if let Some(idx) = doc
         .nodes()
@@ -179,7 +191,9 @@ fn find_or_append_top_node<'a>(doc: &'a mut KdlDocument, name: &str) -> &'a mut 
     }
 
     ensure_last_node_terminated(doc);
-    doc.nodes_mut().push(new_line_node(name));
+    let node =
+        if indent.is_empty() { new_line_node(name) } else { new_line_node_indented(name, indent) };
+    doc.nodes_mut().push(node);
     doc.nodes_mut().last_mut().expect("just pushed node")
 }
 
@@ -294,20 +308,28 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
     Ok(())
 }
 
-pub fn apply_shell_patch_to_str(
-    source: &str,
-    patch: &ShellSettingsPatch,
-) -> Result<String, SettingsEditError> {
-    validate_shell_patch(patch)?;
-    let mut doc = parse_doc_v2(source)?;
+fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
+    patch.theme_preset.is_some()
+        || patch.bar_position.is_some()
+        || patch.bar_height.is_some()
+        || patch.bar_radius.is_some()
+        || patch.animations_style.is_some()
+        || patch.launcher_layout.is_some()
+        || patch.launcher_max_results.is_some()
+        || patch.launcher_show_actions.is_some()
+        || matches!(patch.launcher_terminal, Some(Some(_)))
+        || patch.switcher_style.is_some()
+        || patch.switcher_card_width.is_some()
+}
 
+fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, indent: &str) {
     if let Some(preset) = patch.theme_preset {
-        let node = find_or_append_top_node(&mut doc, "theme");
+        let node = find_or_append_top_node(doc, "theme", indent);
         upsert_property(node, "preset", KdlValue::String(theme_preset_str(preset).into()));
     }
 
     if patch.bar_position.is_some() || patch.bar_height.is_some() || patch.bar_radius.is_some() {
-        let node = find_or_append_top_node(&mut doc, "bar");
+        let node = find_or_append_top_node(doc, "bar", indent);
         if let Some(pos) = patch.bar_position {
             upsert_property(node, "position", KdlValue::String(bar_position_str(pos).into()));
         }
@@ -320,7 +342,7 @@ pub fn apply_shell_patch_to_str(
     }
 
     if let Some(style) = patch.animations_style {
-        let node = find_or_append_top_node(&mut doc, "animations");
+        let node = find_or_append_top_node(doc, "animations", indent);
         upsert_property(node, "style", KdlValue::String(animation_style_str(style).into()));
     }
 
@@ -329,7 +351,7 @@ pub fn apply_shell_patch_to_str(
         || patch.launcher_show_actions.is_some()
         || matches!(patch.launcher_terminal, Some(Some(_)))
     {
-        let node = find_or_append_top_node(&mut doc, "launcher");
+        let node = find_or_append_top_node(doc, "launcher", indent);
         if let Some(layout) = patch.launcher_layout {
             upsert_property(node, "layout", KdlValue::String(launcher_layout_str(layout).into()));
         }
@@ -353,7 +375,7 @@ pub fn apply_shell_patch_to_str(
     }
 
     if patch.switcher_style.is_some() || patch.switcher_card_width.is_some() {
-        let node = find_or_append_top_node(&mut doc, "switcher");
+        let node = find_or_append_top_node(doc, "switcher", indent);
         if let Some(style) = patch.switcher_style {
             upsert_property(node, "style", KdlValue::String(switcher_style_str(style).into()));
         }
@@ -361,7 +383,15 @@ pub fn apply_shell_patch_to_str(
             upsert_property(node, "card-width", KdlValue::Integer(i128::from(card_width)));
         }
     }
+}
 
+pub fn apply_shell_patch_to_str(
+    source: &str,
+    patch: &ShellSettingsPatch,
+) -> Result<String, SettingsEditError> {
+    validate_shell_patch(patch)?;
+    let mut doc = parse_doc_v2(source)?;
+    apply_shell_patch_to_doc(&mut doc, patch, "");
     let out = doc.to_string();
     crate::config::parse_kdl(&out)?;
     Ok(out)
@@ -380,6 +410,52 @@ pub fn edit_shell_config_file(
     };
 
     let updated = apply_shell_patch_to_str(&existing, patch)?;
+    write_atomic_preserving_symlink(path, &updated)?;
+    Ok(updated)
+}
+
+/// Applies `patch` inside the top-level `shell { ... }` block of a unified
+/// `~/.config/tema/config.kdl` document, preserving comments and all compositor
+/// sections. Appends a new `shell { ... }` block at the end (after any `include`
+/// directives) if none exists. Validates with `crate::config::parse_unified_kdl`.
+pub fn apply_unified_shell_patch_to_str(
+    source: &str,
+    patch: &ShellSettingsPatch,
+) -> Result<String, SettingsEditError> {
+    validate_shell_patch(patch)?;
+    let mut doc = parse_doc_v2(source)?;
+
+    if shell_patch_has_upserts(patch) {
+        let shell_block = ensure_block_node(&mut doc, "shell");
+        apply_shell_patch_to_doc(shell_block, patch, "    ");
+    } else if matches!(patch.launcher_terminal, Some(None)) {
+        for node in doc.nodes_mut() {
+            if node.name().value() == "shell" {
+                if let Some(children) = node.children_mut() {
+                    apply_shell_patch_to_doc(children, patch, "    ");
+                }
+            }
+        }
+    }
+
+    let out = doc.to_string();
+    crate::config::parse_unified_kdl(&out)?;
+    Ok(out)
+}
+
+pub fn edit_unified_shell_config_file(
+    path: &Path,
+    patch: &ShellSettingsPatch,
+) -> Result<String, SettingsEditError> {
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(SettingsEditError::Io { path: path.to_path_buf(), source });
+        }
+    };
+
+    let updated = apply_unified_shell_patch_to_str(&existing, patch)?;
     write_atomic_preserving_symlink(path, &updated)?;
     Ok(updated)
 }
@@ -1782,5 +1858,87 @@ general {
             matches!(err, SettingsEditError::InvalidValue { .. }),
             "expected InvalidValue on i128 overflow, got {err:?}"
         );
+    }
+
+    #[test]
+    fn unified_shell_patch_preserves_compositor_sections_and_appends_after_include() {
+        let source = "include \"base.kdl\"\ngeneral {\n    outer-gap 10\n}\n";
+        let patch = ShellSettingsPatch {
+            theme_preset: Some(ThemePreset::TokyoNight),
+            switcher_style: Some(SwitcherStyle::Dock),
+            ..Default::default()
+        };
+
+        let updated =
+            apply_unified_shell_patch_to_str(source, &patch).expect("apply unified patch");
+
+        assert!(updated.contains("include \"base.kdl\""));
+        assert!(updated.contains("general {\n    outer-gap 10\n}"));
+        let include_pos = updated.find("include \"base.kdl\"").unwrap();
+        let shell_pos = updated.find("shell {").unwrap();
+        assert!(shell_pos > include_pos);
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.switcher.style, SwitcherStyle::Dock);
+    }
+
+    #[test]
+    fn unified_shell_patch_updates_existing_shell_block_in_place() {
+        let source = r#"// User header comment
+general {
+    outer-gap 12
+}
+
+shell {
+    // Keep bar comment
+    bar position="bottom" height=38
+    launcher layout="palette" terminal="foot -e"
+}
+"#;
+        let patch = ShellSettingsPatch {
+            bar_height: Some(44),
+            theme_preset: Some(ThemePreset::GraphiteIce),
+            launcher_terminal: Some(None),
+            ..Default::default()
+        };
+
+        let updated =
+            apply_unified_shell_patch_to_str(source, &patch).expect("update existing shell block");
+
+        assert!(updated.contains("// User header comment"));
+        assert!(updated.contains("// Keep bar comment"));
+        assert!(updated.contains("general {\n    outer-gap 12\n}"));
+        assert!(!updated.contains("terminal="));
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.bar.position, BarPosition::Bottom);
+        assert_eq!(cfg.bar.height, 44);
+        assert_eq!(cfg.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg.launcher.layout, LauncherLayout::Palette);
+        assert_eq!(cfg.launcher.terminal, None);
+
+        // Empty patch and terminal-removal-only patch without an existing `shell` block
+        // must NOT create an empty `shell {}` block.
+        let no_shell_source = "general {\n    outer-gap 8\n}\n";
+        let after_noop =
+            apply_unified_shell_patch_to_str(no_shell_source, &ShellSettingsPatch::default())
+                .expect("noop patch");
+        assert!(!after_noop.contains("shell"));
+        let (_, saw_after_noop) = crate::config::parse_unified_kdl(&after_noop).unwrap();
+        assert!(!saw_after_noop);
+
+        let after_remove_only = apply_unified_shell_patch_to_str(
+            no_shell_source,
+            &ShellSettingsPatch { launcher_terminal: Some(None), ..Default::default() },
+        )
+        .expect("terminal removal without shell block");
+        assert!(!after_remove_only.contains("shell"));
+        let (_, saw_after_remove) = crate::config::parse_unified_kdl(&after_remove_only).unwrap();
+        assert!(!saw_after_remove);
     }
 }

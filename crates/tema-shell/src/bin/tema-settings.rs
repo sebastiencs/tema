@@ -25,8 +25,8 @@ use tema_shell::{
     },
     settings::kdl_edit::{
         default_tema_config_path, edit_compositor_config_file, edit_shell_config_file,
-        read_compositor_settings, CompositorSettings, CompositorSettingsPatch, OutputScaleSetting,
-        ShellSettingsPatch,
+        edit_unified_shell_config_file, read_compositor_settings, CompositorSettings,
+        CompositorSettingsPatch, OutputScaleSetting, ShellSettingsPatch,
     },
     ui::{CompositorUiData, SettingsAction, SettingsSlider, SettingsStatus, SettingsView},
     wayland::{
@@ -309,10 +309,15 @@ fn acquire_gpu_slot(
     Ok(Some(slot_idx))
 }
 
+fn is_unified_config_path(shell_path: &Path, tema_path: &Path) -> bool {
+    shell_path == tema_path || shell_path == config::default_config_path()
+}
+
 fn apply_shell_action(
     action: SettingsAction,
     config: &mut ShellConfig,
     config_path: &Path,
+    unified: bool,
     status: &mut SettingsStatus,
 ) -> bool {
     let patch = match action {
@@ -402,24 +407,36 @@ fn apply_shell_action(
         | SettingsAction::SetTouchpadNaturalScroll(_) => return false,
     };
 
-    match edit_shell_config_file(config_path, &patch) {
-        Ok(updated) => match config::parse_kdl(&updated) {
-            Ok(parsed) => {
-                *config = parsed;
-                *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
-                if config_path == config::default_config_path() {
-                    let ctl_path = tema_shell::ctl::default_ctl_socket_path();
-                    let _ = tema_shell::ctl::send_ctl_request(
-                        &ctl_path,
-                        &tema_shell::ctl::CtlRequest::Reload,
-                    );
+    let edit_res = if unified {
+        edit_unified_shell_config_file(config_path, &patch)
+    } else {
+        edit_shell_config_file(config_path, &patch)
+    };
+    match edit_res {
+        Ok(updated) => {
+            let parsed_res = if unified {
+                config::load_unified_from_path(config_path).map(|(cfg, _)| cfg)
+            } else {
+                config::parse_kdl(&updated)
+            };
+            match parsed_res {
+                Ok(parsed) => {
+                    *config = parsed;
+                    *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
+                    if config_path == config::default_config_path() {
+                        let ctl_path = tema_shell::ctl::default_ctl_socket_path();
+                        let _ = tema_shell::ctl::send_ctl_request(
+                            &ctl_path,
+                            &tema_shell::ctl::CtlRequest::Reload,
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!("failed to parse updated config {}: {err}", config_path.display());
+                    *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
                 }
             }
-            Err(err) => {
-                log::warn!("failed to parse updated config {}: {err}", config_path.display());
-                *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
-            }
-        },
+        }
         Err(err) => {
             log::warn!("failed to update config {}: {err}", config_path.display());
             *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
@@ -582,7 +599,13 @@ fn apply_setting_action(
         | SettingsAction::SetTouchpadNaturalScroll(_) => {
             apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
         }
-        _ => apply_shell_action(action, config, config_path, status),
+        _ => apply_shell_action(
+            action,
+            config,
+            config_path,
+            is_unified_config_path(config_path, tema_config_path),
+            status,
+        ),
     }
 }
 
@@ -678,6 +701,24 @@ fn present_window(
     Ok(())
 }
 
+fn reload_compositor_settings(
+    tema_config_path: &Path,
+    compositor_ui: &mut CompositorUiData,
+    dirty: &mut bool,
+) {
+    match read_compositor_settings(tema_config_path) {
+        Ok(new_settings) => {
+            if new_settings != compositor_ui.settings {
+                compositor_ui.settings = new_settings;
+                *dirty = true;
+            }
+        }
+        Err(err) => {
+            log::warn!("failed to reload compositor config {}: {err}", tema_config_path.display());
+        }
+    }
+}
+
 fn run_settings(opts: CliOptions) -> Result<(), String> {
     install_signal_handlers()?;
 
@@ -720,14 +761,19 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     };
     sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
 
-    let mut tema_watcher = match ConfigWatcher::new(opts.tema_config_path.clone()) {
-        Ok(watcher) => Some(watcher),
-        Err(err) => {
-            log::warn!(
-                "failed to initialize compositor config watcher for {}: {err}; continuing without hot-reload",
-                opts.tema_config_path.display()
-            );
-            None
+    let same_config_path = opts.config_path == opts.tema_config_path;
+    let mut tema_watcher = if same_config_path {
+        None
+    } else {
+        match ConfigWatcher::new(opts.tema_config_path.clone()) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                log::warn!(
+                    "failed to initialize compositor config watcher for {}: {err}; continuing without hot-reload",
+                    opts.tema_config_path.display()
+                );
+                None
+            }
         }
     };
 
@@ -811,25 +857,23 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         log::warn!("failed to reload config {}: {err}", opts.config_path.display());
                     }
                 }
+                if same_config_path {
+                    reload_compositor_settings(
+                        &opts.tema_config_path,
+                        &mut compositor_ui,
+                        &mut window.dirty,
+                    );
+                }
             }
         }
 
         if let Some(watcher) = tema_watcher.as_mut() {
             if watcher.drain_changed() {
-                match read_compositor_settings(&opts.tema_config_path) {
-                    Ok(new_settings) => {
-                        if new_settings != compositor_ui.settings {
-                            compositor_ui.settings = new_settings;
-                            window.dirty = true;
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "failed to reload compositor config {}: {err}",
-                            opts.tema_config_path.display()
-                        );
-                    }
-                }
+                reload_compositor_settings(
+                    &opts.tema_config_path,
+                    &mut compositor_ui,
+                    &mut window.dirty,
+                );
             }
         }
 
@@ -1098,6 +1142,7 @@ mod tests {
             SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
             &mut config,
             &config_path,
+            false,
             &mut status,
         ));
         assert_eq!(status, SettingsStatus::default());
@@ -1106,6 +1151,7 @@ mod tests {
             SettingsAction::SetThemePreset(ThemePreset::TokyoNight),
             &mut config,
             &config_path,
+            false,
             &mut status,
         ));
         assert!(!status.is_error);
@@ -1116,6 +1162,7 @@ mod tests {
             SettingsAction::SetBarHeight(48),
             &mut config,
             &config_path,
+            false,
             &mut status,
         ));
         assert!(!status.is_error);
@@ -1125,6 +1172,70 @@ mod tests {
         assert_eq!(reloaded, config);
         assert_eq!(reloaded.theme.preset, ThemePreset::TokyoNight);
         assert_eq!(reloaded.bar.height, 48);
+    }
+
+    #[test]
+    fn apply_shell_and_compositor_actions_share_single_unified_kdl_file() {
+        let dir = TempDir::new("unified");
+        let base_path = dir.path().join("base.kdl");
+        let config_path = dir.path().join("config.kdl");
+
+        fs::write(&base_path, "shell {\n    bar position=\"top\" height=40\n}\n")
+            .expect("seed base.kdl");
+        fs::write(&config_path, "include \"base.kdl\"\ngeneral {\n    outer-gap 4\n}\n")
+            .expect("seed unified config.kdl");
+
+        let (mut config, saw_shell) =
+            config::load_unified_from_path(&config_path).expect("load unified shell config");
+        assert!(saw_shell);
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&config_path).expect("load compositor settings"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+        };
+        let mut status = SettingsStatus::default();
+
+        assert!(apply_setting_action(
+            SettingsAction::SetThemePreset(ThemePreset::TokyoNight),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+        assert_eq!(config.theme.preset, ThemePreset::TokyoNight);
+        // Included settings from base.kdl must remain intact in memory.
+        assert_eq!(config.bar.position, tema_shell::config::BarPosition::Top);
+        assert_eq!(config.bar.height, 40);
+
+        assert!(apply_setting_action(
+            SettingsAction::SetOuterGap(16),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(compositor.settings.outer_gap, 16);
+
+        let contents = fs::read_to_string(&config_path).expect("read unified config.kdl");
+        assert!(contents.contains("include \"base.kdl\""));
+        assert!(contents.contains("shell {"));
+        assert!(contents.contains("outer-gap 16"));
+
+        let (reloaded_shell, reloaded_saw_shell) =
+            config::load_unified_from_path(&config_path).expect("reload unified shell");
+        assert!(reloaded_saw_shell);
+        assert_eq!(reloaded_shell, config);
+
+        let reloaded_compositor =
+            read_compositor_settings(&config_path).expect("reload unified compositor");
+        assert_eq!(reloaded_compositor, compositor.settings);
     }
 
     #[test]

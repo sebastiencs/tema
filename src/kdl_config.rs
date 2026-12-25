@@ -519,6 +519,15 @@ fn apply_doc_permissive(
                     config.idle.timeouts = file_timeouts;
                 }
             }
+            "shell" => {
+                if let Err(err) = mark_seen(&mut seen_sections, name, "config") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                if let Err(err) = require_block(node, "shell") {
+                    errors.push(format!("{err:#}"));
+                }
+            }
             other => errors.push(format!("unknown top-level config section `{other}`")),
         }
     }
@@ -702,6 +711,10 @@ fn apply_doc(
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "idle")?;
                 parse_idle(children, &mut config.idle)?;
+            }
+            "shell" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let _ = require_block(node, "shell")?;
             }
             other => bail!("unknown top-level config section `{other}`"),
         }
@@ -3504,5 +3517,37 @@ mod tests {
         assert_eq!(parsed.animations.bezier.len(), 2);
         assert!(parsed.animations.windows.is_some());
         assert_eq!(parsed.input.devices.len(), 2);
+    }
+
+    #[test]
+    fn accepts_top_level_shell_block_and_ignores_its_children() {
+        let kdl = r#"
+            general {
+                outer-gap 8
+            }
+
+            shell {
+                theme preset="tokyo_night"
+                bar position="top" height=40
+                switcher style="dock"
+            }
+
+            binds {
+                Super+Q { close; }
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("top-level shell block should be accepted");
+        assert_eq!(parsed.general.outer_gap, 8);
+        assert!(parsed.bindings.contains_key("Super+Q"));
+    }
+
+    #[test]
+    fn rejects_duplicate_or_non_block_shell_section() {
+        for bad_kdl in
+            ["shell preset=\"clear_navy\"", "shell", "shell \"arg\" {}", "shell {}\nshell {}"]
+        {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
     }
 }
