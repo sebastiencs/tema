@@ -5,8 +5,9 @@ use std::{
 };
 
 use zbus::{
-    fdo::PropertiesProxy, names::InterfaceName, Connection, ObjectPath, OwnedObjectPath,
-    OwnedVariant, Variant,
+    fdo::{PropertiesChangedStream, PropertiesProxy},
+    names::InterfaceName,
+    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
 };
 
 use {
@@ -25,6 +26,66 @@ const NM_WIRELESS_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_WIRELESS_IFACE);
 const NM_AP_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_AP_IFACE);
+
+async fn list_saved_wifi_connections(conn: &Connection) -> Vec<(OwnedObjectPath, String)> {
+    let list_reply = match conn
+        .call_method(
+            Some(NM_DEST),
+            NM_SETTINGS_PATH,
+            Some(NM_SETTINGS_IFACE),
+            "ListConnections",
+            &(),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::warn!("networkmanager ListConnections failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    let conn_paths: Vec<OwnedObjectPath> = match list_reply.body().deserialize() {
+        Ok(paths) => paths,
+        Err(err) => {
+            log::warn!("networkmanager ListConnections deserialize failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    let mut saved = Vec::new();
+    for conn_path in conn_paths {
+        let Ok(reply) = conn
+            .call_method(
+                Some(NM_DEST),
+                conn_path.as_str(),
+                Some(NM_SETTINGS_CONN_IFACE),
+                "GetSettings",
+                &(),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Ok(settings) = reply
+            .body()
+            .deserialize::<HashMap<String, HashMap<String, OwnedVariant>>>()
+        else {
+            continue;
+        };
+        let Some(ssid_bytes) = settings
+            .get("802-11-wireless")
+            .and_then(|wireless| wireless.get("ssid"))
+            .and_then(|v| extract_bytes(v))
+        else {
+            continue;
+        };
+        if let Some(ssid) = decode_ssid(&ssid_bytes) {
+            saved.push((conn_path, ssid));
+        }
+    }
+    saved
+}
 
 async fn fetch_wifi_state(conn: &Connection) -> WifiState {
     let nm_props = match PropertiesProxy::builder(conn)
@@ -90,13 +151,23 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         return WifiState::default();
     };
 
+    let mut saved_ssids: Vec<String> = list_saved_wifi_connections(conn)
+        .await
+        .into_iter()
+        .map(|(_, ssid)| ssid)
+        .collect();
+    saved_ssids.sort();
+    saved_ssids.dedup();
+
     if !enabled {
         return WifiState {
             available: true,
             enabled: false,
             device_path: Some(dev_path.to_string()),
             active_ssid: None,
+            saved_ssids,
             access_points: Vec::new(),
+            last_error: None,
         };
     }
 
@@ -175,7 +246,8 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         if active && active_ssid.is_none() {
             active_ssid = Some(ssid.clone());
         }
-        raw_aps.push(WifiAccessPoint { ssid, strength, secured, active });
+        let saved = saved_ssids.binary_search(&ssid).is_ok();
+        raw_aps.push(WifiAccessPoint { ssid, strength, secured, active, saved });
     }
 
     WifiState {
@@ -183,8 +255,20 @@ async fn fetch_wifi_state(conn: &Connection) -> WifiState {
         enabled: true,
         device_path: Some(dev_path.to_string()),
         active_ssid,
+        saved_ssids,
         access_points: dedup_and_sort_aps(raw_aps),
+        last_error: None,
     }
+}
+
+pub(super) async fn setup_network_stream(conn: &Connection) -> Option<PropertiesChangedStream> {
+    let proxy = PropertiesProxy::builder(conn)
+        .destination(NM_DEST)
+        .path(NM_PATH)
+        .build()
+        .await
+        .ok()?;
+    proxy.receive_properties_changed().await.ok()
 }
 
 pub(super) async fn refresh_wifi(
@@ -192,11 +276,19 @@ pub(super) async fn refresh_wifi(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
 ) {
-    let next = match system_conn {
+    let mut next = match system_conn {
         Some(conn) => fetch_wifi_state(conn).await,
         None => WifiState::default(),
     };
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        next.last_error = if (next.active_ssid.is_some()
+            && next.active_ssid != snap.wifi.active_ssid)
+            || !next.enabled
+        {
+            None
+        } else {
+            snap.wifi.last_error.clone()
+        };
         if snap.wifi != next {
             snap.wifi = next;
             true
@@ -206,12 +298,64 @@ pub(super) async fn refresh_wifi(
     });
 }
 
+async fn add_and_activate_wifi(
+    conn: &Connection,
+    dev_path_str: &str,
+    ssid: &str,
+    password: Option<&str>,
+) -> Option<String> {
+    let dev_path = match ObjectPath::try_from(dev_path_str) {
+        Ok(path) => path,
+        Err(err) => {
+            log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
+            return Some(format!("Invalid Wi-Fi device path: {err}"));
+        }
+    };
+
+    let mut connection_section: HashMap<&str, Variant<'_>> = HashMap::new();
+    connection_section.insert("id", Variant::from(ssid));
+    connection_section.insert("type", Variant::from("802-11-wireless"));
+
+    let mut wireless_section: HashMap<&str, Variant<'_>> = HashMap::new();
+    wireless_section.insert("ssid", Variant::from(ssid.as_bytes().to_vec()));
+    wireless_section.insert("mode", Variant::from("infrastructure"));
+
+    let mut settings: HashMap<&str, HashMap<&str, Variant<'_>>> = HashMap::new();
+    settings.insert("connection", connection_section);
+    settings.insert("802-11-wireless", wireless_section);
+
+    if let Some(psk) = password {
+        let mut security_section: HashMap<&str, Variant<'_>> = HashMap::new();
+        security_section.insert("key-mgmt", Variant::from("wpa-psk"));
+        security_section.insert("psk", Variant::from(psk));
+        settings.insert("802-11-wireless-security", security_section);
+    }
+
+    if let Err(err) = conn
+        .call_method(
+            Some(NM_DEST),
+            NM_PATH,
+            Some(NM_IFACE),
+            "AddAndActivateConnection",
+            &(&settings, &dev_path, ObjectPath::from_static_str_unchecked("/")),
+        )
+        .await
+    {
+        log::warn!("networkmanager AddAndActivateConnection for SSID {ssid:?} failed: {err}");
+        return Some(format!("Failed to connect to \"{ssid}\": {err}"));
+    }
+
+    None
+}
+
 pub(super) async fn handle_network_command(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: NetworkCommand,
 ) {
+    let mut cmd_error: Option<String> = None;
+
     match cmd {
         NetworkCommand::Refresh => {}
         NetworkCommand::SetWifiEnabled(enabled) => {
@@ -260,62 +404,39 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::ConnectSsid(ssid) => {
-            let device_path = snapshot
+            let (device_path, is_open) = snapshot
                 .lock()
-                .map(|s| s.wifi.device_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
+                .map(|s| {
+                    (
+                        s.wifi.device_path.clone(),
+                        s.wifi
+                            .access_points
+                            .iter()
+                            .find(|ap| ap.ssid == ssid)
+                            .is_some_and(|ap| !ap.secured),
+                    )
+                })
+                .unwrap_or_else(|poisoned| {
+                    let s = poisoned.into_inner();
+                    (
+                        s.wifi.device_path.clone(),
+                        s.wifi
+                            .access_points
+                            .iter()
+                            .find(|ap| ap.ssid == ssid)
+                            .is_some_and(|ap| !ap.secured),
+                    )
+                });
             if let (Some(conn), Some(dev_path_str)) = (system_conn, device_path.as_deref()) {
-                match ObjectPath::try_from(dev_path_str) {
-                    Ok(dev_path) => {
-                        let list_reply = conn
-                            .call_method(
-                                Some(NM_DEST),
-                                NM_SETTINGS_PATH,
-                                Some(NM_SETTINGS_IFACE),
-                                "ListConnections",
-                                &(),
-                            )
-                            .await;
-                        let conn_paths: Vec<OwnedObjectPath> = match list_reply {
-                            Ok(r) => r.body().deserialize().unwrap_or_default(),
-                            Err(err) => {
-                                log::warn!("networkmanager ListConnections failed: {err}");
-                                Vec::new()
-                            }
-                        };
+                let matched_conn = list_saved_wifi_connections(conn)
+                    .await
+                    .into_iter()
+                    .find(|(_, s)| s == &ssid)
+                    .map(|(path, _)| path);
 
-                        let mut matched_conn: Option<OwnedObjectPath> = None;
-                        for conn_path in conn_paths {
-                            let Ok(reply) = conn
-                                .call_method(
-                                    Some(NM_DEST),
-                                    conn_path.as_str(),
-                                    Some(NM_SETTINGS_CONN_IFACE),
-                                    "GetSettings",
-                                    &(),
-                                )
-                                .await
-                            else {
-                                continue;
-                            };
-                            let Ok(settings) = reply
-                                .body()
-                                .deserialize::<HashMap<String, HashMap<String, OwnedVariant>>>()
-                            else {
-                                continue;
-                            };
-                            let is_match = settings
-                                .get("802-11-wireless")
-                                .and_then(|wireless| wireless.get("ssid"))
-                                .and_then(|v| extract_bytes(v))
-                                .is_some_and(|bytes| bytes == ssid.as_bytes());
-                            if is_match {
-                                matched_conn = Some(conn_path);
-                                break;
-                            }
-                        }
-
-                        if let Some(conn_path) = matched_conn {
+                if let Some(conn_path) = matched_conn {
+                    match ObjectPath::try_from(dev_path_str) {
+                        Ok(dev_path) => {
                             if let Err(err) = conn
                                 .call_method(
                                     Some(NM_DEST),
@@ -333,17 +454,62 @@ pub(super) async fn handle_network_command(
                                 log::warn!(
                                     "networkmanager ActivateConnection for SSID {ssid:?} failed: {err}"
                                 );
+                                cmd_error = Some(format!("Failed to connect to \"{ssid}\": {err}"));
                             }
-                        } else {
-                            log::debug!(
-                                "no saved NetworkManager connection found for SSID {ssid:?}"
-                            );
+                        }
+                        Err(err) => {
+                            log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
+                            cmd_error = Some(format!("Invalid Wi-Fi device path: {err}"));
                         }
                     }
-                    Err(err) => {
-                        log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
+                } else if is_open {
+                    cmd_error = add_and_activate_wifi(conn, dev_path_str, &ssid, None).await;
+                } else {
+                    log::debug!("no saved NetworkManager connection found for SSID {ssid:?}");
+                    cmd_error = Some(format!("No saved profile for \"{ssid}\""));
+                }
+            } else {
+                cmd_error = Some("Wi-Fi device unavailable".to_string());
+            }
+        }
+        NetworkCommand::ConnectWithPassword { ssid, password } => {
+            let device_path = snapshot
+                .lock()
+                .map(|s| s.wifi.device_path.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
+            if let (Some(conn), Some(dev_path_str)) = (system_conn, device_path.as_deref()) {
+                cmd_error = add_and_activate_wifi(conn, dev_path_str, &ssid, Some(&password)).await;
+            } else {
+                cmd_error = Some("Wi-Fi device unavailable".to_string());
+            }
+        }
+        NetworkCommand::ForgetSsid(ssid) => {
+            if let Some(conn) = system_conn {
+                let matches: Vec<OwnedObjectPath> = list_saved_wifi_connections(conn)
+                    .await
+                    .into_iter()
+                    .filter_map(|(path, s)| if s == ssid { Some(path) } else { None })
+                    .collect();
+                for conn_path in matches {
+                    if let Err(err) = conn
+                        .call_method(
+                            Some(NM_DEST),
+                            conn_path.as_str(),
+                            Some(NM_SETTINGS_CONN_IFACE),
+                            "Delete",
+                            &(),
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            "networkmanager Delete connection {} for SSID {ssid:?} failed: {err}",
+                            conn_path.as_str()
+                        );
+                        cmd_error = Some(format!("Failed to forget \"{ssid}\": {err}"));
                     }
                 }
+            } else {
+                cmd_error = Some("System D-Bus unavailable".to_string());
             }
         }
         NetworkCommand::Disconnect => {
@@ -362,5 +528,17 @@ pub(super) async fn handle_network_command(
         }
     }
 
-    refresh_wifi(system_conn, snapshot, wakeup_write_fd).await;
+    let mut next = match system_conn {
+        Some(conn) => fetch_wifi_state(conn).await,
+        None => WifiState::default(),
+    };
+    next.last_error = cmd_error;
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.wifi != next {
+            snap.wifi = next;
+            true
+        } else {
+            false
+        }
+    });
 }

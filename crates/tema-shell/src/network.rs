@@ -37,6 +37,7 @@ pub struct WifiAccessPoint {
     pub strength: u8, // 0..=100
     pub secured: bool,
     pub active: bool,
+    pub saved: bool,
 }
 
 /// Snapshot of NetworkManager Wi-Fi adapter and access point state.
@@ -46,7 +47,9 @@ pub struct WifiState {
     pub enabled: bool,
     pub device_path: Option<String>,
     pub active_ssid: Option<String>,
+    pub saved_ssids: Vec<String>,
     pub access_points: Vec<WifiAccessPoint>,
+    pub last_error: Option<String>,
 }
 
 /// Wi-Fi command dispatched to the background D-Bus runtime.
@@ -56,6 +59,8 @@ pub enum NetworkCommand {
     SetWifiEnabled(bool),
     Scan,
     ConnectSsid(String),
+    ConnectWithPassword { ssid: String, password: String },
+    ForgetSsid(String),
     Disconnect,
 }
 
@@ -82,9 +87,11 @@ pub fn dedup_and_sort_aps(raw: Vec<WifiAccessPoint>) -> Vec<WifiAccessPoint> {
     for ap in raw {
         match by_ssid.get_mut(&ap.ssid) {
             Some(existing) => {
+                let saved = existing.saved || ap.saved;
                 if (ap.active, ap.strength) > (existing.active, existing.strength) {
                     *existing = ap;
                 }
+                existing.saved = saved;
             }
             None => {
                 by_ssid.insert(ap.ssid.clone(), ap);
@@ -127,18 +134,21 @@ mod tests {
                 strength: 60,
                 secured: true,
                 active: false,
+                saved: false,
             },
             WifiAccessPoint {
                 ssid: "Alpha".to_string(),
                 strength: 60,
                 secured: false,
                 active: false,
+                saved: false,
             },
             WifiAccessPoint {
                 ssid: "Office".to_string(),
                 strength: 95,
                 secured: true,
                 active: false,
+                saved: false,
             },
             // Active AP must win over stronger duplicate inactive AP with same SSID.
             WifiAccessPoint {
@@ -146,18 +156,21 @@ mod tests {
                 strength: 40,
                 secured: true,
                 active: true,
+                saved: false,
             },
             WifiAccessPoint {
                 ssid: "Strongest".to_string(),
                 strength: 75,
                 secured: true,
                 active: false,
+                saved: false,
             },
             WifiAccessPoint {
                 ssid: "Strongest".to_string(),
                 strength: 88,
                 secured: true,
                 active: false,
+                saved: false,
             },
         ];
 
@@ -170,24 +183,83 @@ mod tests {
                     strength: 40,
                     secured: true,
                     active: true,
+                    saved: false,
                 },
                 WifiAccessPoint {
                     ssid: "Strongest".to_string(),
                     strength: 88,
                     secured: true,
                     active: false,
+                    saved: false,
                 },
                 WifiAccessPoint {
                     ssid: "Alpha".to_string(),
                     strength: 60,
                     secured: false,
                     active: false,
+                    saved: false,
                 },
                 WifiAccessPoint {
                     ssid: "Bravo".to_string(),
                     strength: 60,
                     secured: true,
                     active: false,
+                    saved: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dedup_and_sort_aps_preserves_saved_flag_across_duplicate_bssids() {
+        let raw = vec![
+            WifiAccessPoint {
+                ssid: "MeshA".to_string(),
+                strength: 50,
+                secured: true,
+                active: false,
+                saved: true,
+            },
+            WifiAccessPoint {
+                ssid: "MeshA".to_string(),
+                strength: 90,
+                secured: true,
+                active: true,
+                saved: false,
+            },
+            WifiAccessPoint {
+                ssid: "MeshB".to_string(),
+                strength: 80,
+                secured: true,
+                active: false,
+                saved: true,
+            },
+            WifiAccessPoint {
+                ssid: "MeshB".to_string(),
+                strength: 40,
+                secured: true,
+                active: false,
+                saved: false,
+            },
+        ];
+
+        let sorted = dedup_and_sort_aps(raw);
+        assert_eq!(
+            sorted,
+            vec![
+                WifiAccessPoint {
+                    ssid: "MeshA".to_string(),
+                    strength: 90,
+                    secured: true,
+                    active: true,
+                    saved: true,
+                },
+                WifiAccessPoint {
+                    ssid: "MeshB".to_string(),
+                    strength: 80,
+                    secured: true,
+                    active: false,
+                    saved: true,
                 },
             ]
         );

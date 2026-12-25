@@ -71,6 +71,7 @@ enum LoopEvent {
     Upower(Option<zbus::fdo::PropertiesChanged>),
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
+    Network(Option<zbus::fdo::PropertiesChanged>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -355,6 +356,10 @@ async fn run_dbus_loop(
         Some(conn) => system::setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
         None => None,
     };
+    let mut nm_stream = match system_conn.as_ref() {
+        Some(conn) => network::setup_network_stream(conn).await,
+        None => None,
+    };
 
     let dbus_proxy = if daemon {
         match session_conn.as_ref() {
@@ -533,7 +538,10 @@ async fn run_dbus_loop(
                         async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
                         future::or(
                             async { LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await) },
-                            async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
+                            future::or(
+                                async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
+                                async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
+                            ),
                         ),
                     ),
                 ),
@@ -782,6 +790,13 @@ async fn run_dbus_loop(
                     }
                 }
             }
+            LoopEvent::Network(None) => {
+                nm_stream = None;
+            }
+            LoopEvent::Network(Some(_)) => {
+                network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref())
+                    .await;
+            }
         }
     }
 
@@ -869,7 +884,9 @@ mod tests {
         assert!(!snap.wifi.enabled);
         assert_eq!(snap.wifi.device_path, None);
         assert_eq!(snap.wifi.active_ssid, None);
+        assert!(snap.wifi.saved_ssids.is_empty());
         assert!(snap.wifi.access_points.is_empty());
+        assert_eq!(snap.wifi.last_error, None);
         assert_eq!(snap.bluetooth, BluetoothState::default());
         assert!(!snap.bluetooth.available);
         assert!(!snap.bluetooth.powered);

@@ -2562,32 +2562,38 @@ mod tests {
                 enabled: true,
                 device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
                 active_ssid: Some("OfficeNet".to_string()),
+                saved_ssids: Vec::new(),
                 access_points: vec![
                     WifiAccessPoint {
                         ssid: "OfficeNet".to_string(),
                         strength: 92,
                         secured: true,
                         active: true,
+                        saved: false,
                     },
                     WifiAccessPoint {
                         ssid: "Home5G".to_string(),
                         strength: 78,
                         secured: true,
                         active: false,
+                        saved: false,
                     },
                     WifiAccessPoint {
                         ssid: "GuestOpen".to_string(),
                         strength: 55,
                         secured: false,
                         active: false,
+                        saved: false,
                     },
                     WifiAccessPoint {
                         ssid: "OverflowNet".to_string(),
                         strength: 20,
                         secured: true,
                         active: false,
+                        saved: false,
                     },
                 ],
+                last_error: None,
             },
             bluetooth: BluetoothState {
                 available: true,
