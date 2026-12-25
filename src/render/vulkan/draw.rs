@@ -6,7 +6,11 @@
 
 use ash::vk;
 
-use std::{collections::HashMap, os::fd::AsRawFd, rc::Rc};
+use std::{
+    collections::HashMap,
+    os::fd::{AsFd, AsRawFd},
+    rc::Rc,
+};
 
 use crate::{
     color::ColorTransform,
@@ -559,8 +563,21 @@ pub(super) fn paint(
             flushed.push((tex, upload));
         }
     }
+    let mut sampled_shm_textures: Vec<&texture::VulkanTexture> = Vec::new();
+    let mut seen_sampled_images: Vec<vk::Image> = Vec::new();
+    for tex in &kept_textures {
+        let Some(sampled) = texture::sampled_texture(tex.as_ref(), device.device_id()) else {
+            continue;
+        };
+        if sampled.foreign() || seen_sampled_images.contains(&sampled.image()) {
+            continue;
+        }
+        seen_sampled_images.push(sampled.image());
+        sampled_shm_textures.push(sampled);
+    }
     let external = target.external();
     let graphics_family = device.graphics_queue_family;
+    let distinct_transfer_family = device.distinct_transfer_queue_family;
     let submitted = match device.submit_rendered(explicit, waits.as_slice(), |vulkan, command| {
         if !flushed.is_empty() {
             let mut image_layouts: HashMap<vk::Image, vk::ImageLayout> = HashMap::new();
@@ -617,6 +634,25 @@ pub(super) fn paint(
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::SHADER_READ,
                 );
+            }
+        }
+        if let Some(tf) = distinct_transfer_family {
+            for tex in &sampled_shm_textures {
+                if tex.ownership().get() == texture::QueueOwnership::ReleasedToGraphics {
+                    command::image_ownership_barrier(
+                        vulkan,
+                        command,
+                        tex.image(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::SHADER_READ,
+                        tf,
+                        graphics_family,
+                    );
+                }
             }
         }
         let old_layout = target.layout().get();
@@ -770,6 +806,12 @@ pub(super) fn paint(
     for (tex, _) in &flushed {
         tex.layout().set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
+    for tex in &sampled_shm_textures {
+        if tex.ownership().get() == texture::QueueOwnership::ReleasedToGraphics {
+            tex.ownership().set(texture::QueueOwnership::Graphics);
+            tex.layout().set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
     target.layout().set(if external {
         vk::ImageLayout::GENERAL
     } else {
@@ -786,6 +828,9 @@ pub(super) fn paint(
     let recycle = FrameRecycle { ubo_buffers, blur_scratches };
     match submitted {
         RenderedSubmit::Blocked => {
+            for tex in &sampled_shm_textures {
+                tex.set_last_gfx_use(None);
+            }
             if !device.is_lost() {
                 waits.recycle_into(device);
                 draw.recycle_frame(recycle);
@@ -794,6 +839,31 @@ pub(super) fn paint(
         }
         RenderedSubmit::Explicit(detached) => {
             super::sync::attach_implicit_read_fence(device, &foreign_planes, detached.sync_fd());
+            if !sampled_shm_textures.is_empty() {
+                match super::memory::duplicate_fd(detached.sync_fd()) {
+                    Ok(dup) => {
+                        let shared = Rc::new(dup);
+                        for tex in &sampled_shm_textures {
+                            tex.set_last_gfx_use(Some(Rc::clone(&shared)));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "vulkan failed to duplicate explicit render sync_fd for SHM tracking: {err}"
+                        );
+                        if let Err(wait_err) =
+                            crate::sync::wait_sync_file_cpu(detached.sync_fd().as_fd())
+                        {
+                            log::warn!(
+                                "vulkan fallback wait on explicit render sync_fd failed: {wait_err}"
+                            );
+                        }
+                        for tex in &sampled_shm_textures {
+                            tex.set_last_gfx_use(None);
+                        }
+                    }
+                }
+            }
             let pools = draw.park_pools();
             let target_keep_alive = target.keep_alive();
             let (sync_fd, parked) = detached.into_frame(

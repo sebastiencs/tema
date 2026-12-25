@@ -3,9 +3,9 @@
 
 use std::{
     any::Any,
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt::Debug,
-    os::fd::OwnedFd,
+    os::fd::{AsFd, OwnedFd},
     rc::{Rc, Weak},
 };
 
@@ -14,6 +14,7 @@ use {ash::vk, gpu_alloc::UsageFlags};
 use crate::{
     dmabuf::DmaBuf,
     drm::{client_format, FormatKind},
+    kms::DrmFourcc,
     region::RectI,
     render::{RenderDeviceId, RendererError, ShmImage, Texture},
 };
@@ -34,6 +35,20 @@ pub(super) struct PendingShmUpload {
     pub(super) full_upload: bool,
 }
 
+/// Queue-family ownership state for an async SHM `VulkanTexture`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QueueOwnership {
+    /// Owned by the graphics queue (default for all non-async textures).
+    Graphics,
+    /// Graphics->transfer release barrier submitted; waiting for its `sync_file`.
+    ReleasingToTransfer,
+    /// Owned by the transfer queue while `vkCmdCopyBufferToImage` runs.
+    Transfer,
+    /// Transfer->graphics release barrier submitted; next graphics frame must acquire
+    /// before `vkCmdBeginRenderPass`.
+    ReleasedToGraphics,
+}
+
 pub(super) struct VulkanTexture {
     device: Rc<VulkanDevice>,
     device_id: RenderDeviceId,
@@ -44,6 +59,8 @@ pub(super) struct VulkanTexture {
     yuv_mode: u32,
     yuv_size: [f32; 2],
     layout: Cell<vk::ImageLayout>,
+    ownership: Cell<QueueOwnership>,
+    last_gfx_use: RefCell<Option<Rc<OwnedFd>>>,
     memory: TextureMemory,
     /// One dup of each distinct dma-buf plane. Empty for uploaded textures.
     planes: Vec<OwnedFd>,
@@ -106,6 +123,27 @@ impl VulkanTexture {
 
     pub(super) fn layout(&self) -> &Cell<vk::ImageLayout> {
         &self.layout
+    }
+
+    pub(super) fn ownership(&self) -> &Cell<QueueOwnership> {
+        &self.ownership
+    }
+
+    pub(super) fn set_last_gfx_use(&self, sync_fd: Option<Rc<OwnedFd>>) {
+        *self.last_gfx_use.borrow_mut() = sync_fd;
+    }
+
+    pub(super) fn unsignaled_gfx_use_fd(&self) -> std::io::Result<Option<OwnedFd>> {
+        let maybe_fd = self.last_gfx_use.borrow().clone();
+        let Some(fd) = maybe_fd else {
+            return Ok(None);
+        };
+        if crate::sync::AcquireSync::SyncFile(Rc::clone(&fd)).is_ready_now() {
+            *self.last_gfx_use.borrow_mut() = None;
+            Ok(None)
+        } else {
+            fd.as_fd().try_clone_to_owned().map(Some)
+        }
     }
 
     /// A client dma-buf. Each frame acquires it from the foreign queue.
@@ -300,6 +338,8 @@ impl VulkanTexture {
             yuv_mode,
             yuv_size: [source.width as f32, source.height as f32],
             layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            ownership: Cell::new(QueueOwnership::Graphics),
+            last_gfx_use: RefCell::new(None),
             memory: TextureMemory::Imported(memories),
             planes,
         })
@@ -340,6 +380,8 @@ impl VulkanTexture {
             yuv_mode: 0,
             yuv_size: [0.0, 0.0],
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            ownership: Cell::new(QueueOwnership::Graphics),
+            last_gfx_use: RefCell::new(None),
             memory: TextureMemory::Gpu(allocation),
             planes: Vec::new(),
         });
@@ -351,6 +393,41 @@ impl VulkanTexture {
             full_upload: true,
         };
         Ok((tex, upload))
+    }
+
+    /// Create an empty `VulkanTexture` (`layout = UNDEFINED`, `ownership = Graphics`) with
+    /// `TRANSFER_DST | SAMPLED` usage and no staging buffer allocation or submission.
+    pub(super) fn create_empty_shm(
+        device: &Rc<VulkanDevice>,
+        width: i32,
+        height: i32,
+        fourcc: DrmFourcc,
+    ) -> Result<(Rc<Self>, usize), RendererError> {
+        let (format, components, bpp) =
+            validate_shm_format_and_extents(device, width, height, fourcc)?;
+        let (vk_image, allocation, view) = create_sampled_image(
+            device,
+            width,
+            height,
+            format,
+            components,
+            RendererError::ImportFailed,
+        )?;
+        let tex = Rc::new(Self {
+            device: device.clone(),
+            device_id: device.device_id(),
+            image: vk_image,
+            view,
+            uv_view: vk::ImageView::null(),
+            yuv_mode: 0,
+            yuv_size: [0.0, 0.0],
+            layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            ownership: Cell::new(QueueOwnership::Graphics),
+            last_gfx_use: RefCell::new(None),
+            memory: TextureMemory::Gpu(allocation),
+            planes: Vec::new(),
+        });
+        Ok((tex, bpp))
     }
 
     /// Pack damaged sub-rects into a tightly-packed staging buffer and return a `PendingShmUpload`
@@ -480,40 +557,55 @@ fn checked_rows(
     Ok(())
 }
 
-fn validate_shm_image(
+fn validate_shm_format_and_extents(
     device: &VulkanDevice,
-    image: &ShmImage<'_>,
+    width: i32,
+    height: i32,
+    fourcc: DrmFourcc,
 ) -> Result<(vk::Format, vk::ComponentMapping, usize), RendererError> {
-    let Some(described) = client_format(image.fourcc) else {
-        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+    let Some(described) = client_format(fourcc) else {
+        log::warn!("vulkan shared-memory import does not support {:?}", fourcc);
         return Err(RendererError::UnsupportedFormat);
     };
     if !matches!(described.kind, FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16) {
-        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+        log::warn!("vulkan shared-memory import does not support {:?}", fourcc);
         return Err(RendererError::UnsupportedFormat);
     }
-    let format = vk_format(image.fourcc);
+    let format = vk_format(fourcc);
     if format == vk::Format::UNDEFINED {
-        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+        log::warn!("vulkan shared-memory import does not support {:?}", fourcc);
         return Err(RendererError::UnsupportedFormat);
     }
     let Some(max) = device.formats.shm_max.get(&format) else {
         log::warn!("vulkan SHM format {format:?} is not supported");
         return Err(RendererError::UnsupportedFormat);
     };
-    let bpp = described.bpp as usize;
-    checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
-    if (image.width as u32) > max.width || (image.height as u32) > max.height {
+    if width <= 0 || height <= 0 {
+        log::warn!("vulkan texture upload has no positive size");
+        return Err(RendererError::UploadFailed);
+    }
+    if (width as u32) > max.width || (height as u32) > max.height {
         log::warn!(
             "vulkan SHM image {}x{} exceeds max {}x{}",
-            image.width,
-            image.height,
+            width,
+            height,
             max.width,
             max.height
         );
         return Err(RendererError::UploadFailed);
     }
+    let bpp = described.bpp as usize;
     Ok((format, resources::component_mapping(!described.has_alpha), bpp))
+}
+
+fn validate_shm_image(
+    device: &VulkanDevice,
+    image: &ShmImage<'_>,
+) -> Result<(vk::Format, vk::ComponentMapping, usize), RendererError> {
+    let (format, components, bpp) =
+        validate_shm_format_and_extents(device, image.width, image.height, image.fourcc)?;
+    checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
+    Ok((format, components, bpp))
 }
 
 pub(super) fn pack_shm_subrects(
@@ -795,6 +887,8 @@ fn upload_sampled(
         yuv_mode: 0,
         yuv_size: [0.0, 0.0],
         layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        ownership: Cell::new(QueueOwnership::Graphics),
+        last_gfx_use: RefCell::new(None),
         memory: TextureMemory::Gpu(allocation),
         planes: Vec::new(),
     })
@@ -978,6 +1072,8 @@ impl VulkanTexture {
             yuv_mode: 0,
             yuv_size: [0.0, 0.0],
             layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            ownership: Cell::new(QueueOwnership::Graphics),
+            last_gfx_use: RefCell::new(None),
             memory: TextureMemory::Gpu(allocation),
             planes: Vec::new(),
         })
@@ -1016,7 +1112,7 @@ fn distinct_plane_fds(
     Ok(fds)
 }
 
-fn color_layers() -> vk::ImageSubresourceLayers {
+pub(super) fn color_layers() -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: 0,
