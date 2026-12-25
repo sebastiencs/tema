@@ -186,7 +186,25 @@ impl Model for Udev {
                         message: format!("device enumeration failed: {error}"),
                     }));
                 }
-                self.shutdown_if_no_output()?;
+                let configured_virtual_outputs = state.config.virtual_outputs.clone();
+                for vo in configured_virtual_outputs {
+                    if let Err(error) = crate::virtual_output::create_virtual_output(
+                        state,
+                        dispatcher,
+                        Some(vo.name.clone()),
+                        vo.width,
+                        vo.height,
+                        vo.refresh_millihz,
+                        vo.scale,
+                        vo.position,
+                    ) {
+                        log::warn!(
+                            "failed to create configured virtual output '{}': {error}",
+                            vo.name
+                        );
+                    }
+                }
+                self.shutdown_if_no_output(state)?;
             }
             UdevAction::Event => {
                 for event in self.udev_monitor.iter().collect::<Vec<_>>() {
@@ -1149,8 +1167,8 @@ impl Udev {
         }
     }
 
-    fn shutdown_if_no_output(&self) -> std::result::Result<(), ModelFailure> {
-        Self::fatal_when(Self::bringup_decision(0, self.initial_drm.len()))
+    fn shutdown_if_no_output(&self, state: &State) -> std::result::Result<(), ModelFailure> {
+        Self::fatal_when(Self::bringup_decision(usable_output_count(state), self.initial_drm.len()))
     }
 
     fn record_drm_startup_outputs(&mut self, devnum: libc::dev_t, has_outputs: bool) {
@@ -2479,5 +2497,57 @@ mod tests {
             client.process(&mut state, action, &mut dispatcher).unwrap();
         }
         assert_eq!(state.drm_leases, vec![surviving_lease]);
+    }
+
+    #[test]
+    fn udev_start_with_configured_virtual_output_succeeds_without_drm_devices() {
+        use crate::{
+            config::VirtualOutputConfig,
+            runner::{Model, ModelFailure, ShutdownReason},
+        };
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        state.config.virtual_outputs.push(VirtualOutputConfig {
+            name: "HEADLESS-1".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 60_000,
+            scale: Some(1.5),
+            position: Some((100, 200)),
+        });
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        udev.process(&mut state, super::UdevAction::Start, &mut dispatcher)
+            .expect("configured virtual output keeps startup alive");
+
+        // Ensure zero physical DRM devices still succeeds when a virtual output exists.
+        udev.initial_drm.clear();
+        udev.shutdown_if_no_output(&state)
+            .expect("0 DRM devices with 1 virtual output must not shut down");
+
+        assert_eq!(usable_output_count(&state), 1);
+        let (_, output) = state
+            .outputs
+            .iter()
+            .next()
+            .expect("configured virtual output created");
+        assert!(output.backend.is_virtual());
+        assert_eq!(output.name, "HEADLESS-1");
+        assert_eq!((output.x, output.y), (100, 200));
+        assert_eq!(output.current_mode.width, 1920);
+        assert_eq!(output.current_mode.height, 1080);
+        assert_eq!(output.current_mode.refresh_millihz, 60_000);
+
+        // Without any usable output and 0 DRM devices, startup must still fail cleanly.
+        let empty_state = state_for_tests();
+        let error = udev
+            .shutdown_if_no_output(&empty_state)
+            .expect_err("0 DRM devices and 0 virtual outputs must fail");
+        assert!(matches!(
+            error,
+            ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
+                if message == "no usable output"
+        ));
     }
 }
