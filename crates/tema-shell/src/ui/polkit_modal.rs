@@ -8,27 +8,36 @@ use crate::{
     polkit::PolkitRequest,
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     ui::{
+        fade_rgba,
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
-        PasswordInput,
+        lerp_rgba, PasswordInput,
     },
 };
 
-pub const POLKIT_LOGICAL_W: u32 = 420;
-pub const POLKIT_LOGICAL_H: u32 = 260;
+pub const POLKIT_LOGICAL_W: u32 = 380;
+pub const POLKIT_LOGICAL_H: u32 = 310;
 
 const HIT_CANCEL: HitId = HitId(1);
 const HIT_SUBMIT: HitId = HitId(2);
+const HIT_TOGGLE_REVEAL: HitId = HitId(3);
+
+const SHIELD_ICON: &str = "\u{f132}";
+const EYE_ICON_SHOW: &str = "\u{f06e}";
+const EYE_ICON_HIDE: &str = "\u{f070}";
+const MAX_REVEALED_TAIL_CHARS: usize = 32;
 
 /// Interactive button action returned by [`PolkitModalView::hit_test`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolkitModalAction {
     Cancel,
     Submit,
+    ToggleReveal,
 }
 
 /// Centered Clear Navy Polkit authentication modal view laid out with `taffy`.
 pub struct PolkitModalView {
     last_layout: LayoutOutput,
+    reveal_password: bool,
 }
 
 impl Default for PolkitModalView {
@@ -40,7 +49,17 @@ impl Default for PolkitModalView {
 impl PolkitModalView {
     /// Create an empty [`PolkitModalView`].
     pub fn new() -> Self {
-        Self { last_layout: LayoutOutput::default() }
+        Self { last_layout: LayoutOutput::default(), reveal_password: false }
+    }
+
+    /// Toggle plaintext reveal for the password field.
+    pub fn toggle_reveal(&mut self) {
+        self.reveal_password = !self.reveal_password;
+    }
+
+    /// Whether the password field is currently revealed in plaintext.
+    pub fn is_revealed(&self) -> bool {
+        self.reveal_password
     }
 
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`.
@@ -59,37 +78,22 @@ impl PolkitModalView {
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad_x = 20.0 * s;
-        let pad_y = 16.0 * s;
-        let gap = 8.0 * s;
+        let pad_x = 22.0 * s;
+        let pad_top = 22.0 * s;
+        let pad_bottom = 20.0 * s;
+        let gap = 12.0 * s;
         let border_w = (1.0 * s).max(1.0);
         let inner_w = (w - 2.0 * (pad_x + border_w)).max(80.0);
 
-        let header = build_header(theme, &request.username, s, border_w);
-        let details = build_details(theme, request, inner_w, s);
-        let password_pill = build_password_pill(theme, password, inner_w, s);
+        let emblem = build_hero_emblem(theme, s, border_w);
+        let hero_head = build_hero_header(theme, request, inner_w, s, border_w);
+        let password_field =
+            build_password_field(theme, password, self.reveal_password, inner_w, s);
 
-        let mut children = vec![header, details, password_pill];
+        let mut children = vec![emblem, hero_head, password_field];
 
         if let Some(err_msg) = password.error_message() {
-            children.push(UiNode {
-                style: Style {
-                    max_size: Size {
-                        width: LengthPercentageAuto::length(inner_w),
-                        height: LengthPercentageAuto::auto(),
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Text(TextSpec {
-                    text: err_msg.to_string(),
-                    font_family: theme.font.clone(),
-                    font_size_px: 11.5 * s,
-                    bold: false,
-                    color: theme.danger,
-                }),
-            });
+            children.push(build_error_banner(theme, err_msg, inner_w, s, border_w));
         }
 
         children.push(UiNode {
@@ -100,17 +104,19 @@ impl PolkitModalView {
         });
         children.push(build_buttons_row(theme, password, inner_w, s, border_w));
 
+        let card_border = lerp_rgba(theme.accent, theme.highlight, 0.25);
         let root = UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
+                align_items: AlignItems::CENTER,
                 box_sizing: BoxSizing::BorderBox,
                 size: Size { width: Dimension::length(w), height: Dimension::length(h) },
                 padding: taffy::Rect {
                     left: LengthPercentage::length(pad_x),
                     right: LengthPercentage::length(pad_x),
-                    top: LengthPercentage::length(pad_y),
-                    bottom: LengthPercentage::length(pad_y),
+                    top: LengthPercentage::length(pad_top),
+                    bottom: LengthPercentage::length(pad_bottom),
                 },
                 border: uniform_rect(border_w),
                 gap: Size {
@@ -121,9 +127,9 @@ impl PolkitModalView {
             },
             background: UiBackground::RoundedRect(rounded_style(
                 theme.background,
-                14.0 * s,
+                16.0 * s,
                 border_w,
-                theme.accent,
+                card_border,
             )),
             hit_id: None,
             content: UiContent::Container(children),
@@ -149,11 +155,12 @@ impl PolkitModalView {
         self.last_layout.paint(renderer, text);
     }
 
-    /// Hit-test `Cancel` and `Authenticate` buttons at physical coordinates `(phys_x, phys_y)`.
+    /// Hit-test `Cancel`, `Authenticate`, and eye-toggle buttons at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<PolkitModalAction> {
         match self.last_layout.hit_test(phys_x, phys_y) {
             Some(HIT_CANCEL) => Some(PolkitModalAction::Cancel),
             Some(HIT_SUBMIT) => Some(PolkitModalAction::Submit),
+            Some(HIT_TOGGLE_REVEAL) => Some(PolkitModalAction::ToggleReveal),
             _ => None,
         }
     }
@@ -220,18 +227,70 @@ fn text_node(
     }
 }
 
-fn build_header(theme: &ThemeConfig, username: &str, s: f32, border_w: f32) -> UiNode {
-    let user_badge = UiNode {
+fn visible_tail(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        s.to_string()
+    } else {
+        let skip = total - max_chars;
+        let tail: String = s.chars().skip(skip).collect();
+        format!("…{tail}")
+    }
+}
+
+fn build_hero_emblem(theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
+    let size = 48.0 * s;
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(size),
+                height: Dimension::length(size),
+            },
+            border: uniform_rect(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.highlight, 0.14),
+            size * 0.5,
+            border_w,
+            fade_rgba(theme.highlight, 0.35),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            SHIELD_ICON,
+            theme,
+            20.0 * s,
+            false,
+            theme.highlight,
+            None,
+        )]),
+    }
+}
+
+fn build_hero_header(
+    theme: &ThemeConfig,
+    request: &PolkitRequest,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let user_chip = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             box_sizing: BoxSizing::BorderBox,
             padding: taffy::Rect {
-                left: LengthPercentage::length(9.0 * s),
-                right: LengthPercentage::length(9.0 * s),
-                top: LengthPercentage::length(3.0 * s),
-                bottom: LengthPercentage::length(3.0 * s),
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(2.5 * s),
+                bottom: LengthPercentage::length(2.5 * s),
             },
             border: uniform_rect(border_w),
             ..Default::default()
@@ -244,9 +303,9 @@ fn build_header(theme: &ThemeConfig, username: &str, s: f32, border_w: f32) -> U
         )),
         hit_id: None,
         content: UiContent::Container(vec![text_node(
-            username,
+            request.username.as_str(),
             theme,
-            11.0 * s,
+            10.5 * s,
             true,
             theme.highlight,
             None,
@@ -256,89 +315,136 @@ fn build_header(theme: &ThemeConfig, username: &str, s: f32, border_w: f32) -> U
     UiNode {
         style: Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            align_items: AlignItems::CENTER,
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::ZERO,
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![
-            text_node("Authentication Required", theme, 13.5 * s, true, theme.text, None),
-            user_badge,
-        ]),
-    }
-}
-
-fn build_details(theme: &ThemeConfig, request: &PolkitRequest, inner_w: f32, s: f32) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
             flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::length(inner_w), height: Dimension::auto() },
             gap: Size {
                 width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::length(5.0 * s),
             },
             ..Default::default()
         },
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(vec![
+            text_node("Authentication Required", theme, 15.0 * s, true, theme.text, Some(inner_w)),
             text_node(
                 request.message.as_str(),
                 theme,
-                12.5 * s,
+                12.0 * s,
                 false,
                 theme.secondary_text,
                 Some(inner_w),
             ),
-            text_node(
-                request.action_id.as_str(),
-                theme,
-                10.5 * s,
-                false,
-                theme.muted,
-                Some(inner_w),
-            ),
+            user_chip,
         ]),
     }
 }
 
-fn build_password_pill(
+fn build_error_banner(
+    theme: &ThemeConfig,
+    err_msg: &str,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::length(inner_w), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(7.0 * s),
+                bottom: LengthPercentage::length(7.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            border: uniform_rect(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.danger, 0.13),
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.danger, 0.45),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            format!("⚠ {err_msg}"),
+            theme,
+            11.5 * s,
+            false,
+            theme.danger,
+            Some((inner_w - 22.0 * s).max(40.0)),
+        )]),
+    }
+}
+
+fn build_password_field(
     theme: &ThemeConfig,
     password: &PasswordInput,
+    reveal_password: bool,
     inner_w: f32,
     s: f32,
 ) -> UiNode {
-    let pill_h = (40.0 * s).max(24.0);
-    let pill_border_w = (1.5 * s).max(1.0);
+    let field_h = (40.0 * s).max(24.0);
+    let field_border_w = (1.5 * s).max(1.0);
     let shake_px = password.shake_offset_px(s);
 
-    let (pill_text, pill_color) = if password.is_submitting() {
+    let (field_text, field_color) = if password.is_submitting() {
         ("Authenticating...".to_string(), theme.secondary_text)
     } else if !password.is_empty() {
-        (password.masked_dots(), theme.text)
+        let txt = if reveal_password {
+            visible_tail(password.as_str(), MAX_REVEALED_TAIL_CHARS)
+        } else {
+            password.masked_dots()
+        };
+        (txt, theme.text)
     } else {
         ("Enter password".to_string(), theme.muted)
     };
 
-    let pill_border_color = if password.error_message().is_some() {
-        theme.danger
-    } else if !password.is_empty() || password.is_submitting() {
-        theme.highlight
-    } else {
-        theme.accent
+    let field_border_color =
+        if password.error_message().is_some() { theme.danger } else { theme.highlight };
+    let field_fill = lerp_rgba(theme.background, Rgba::rgb(0x08, 0x0b, 0x10), 0.35);
+
+    let eye_glyph = if reveal_password { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
+    let eye_btn = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(26.0 * s),
+                height: Dimension::length(26.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_TOGGLE_REVEAL),
+        content: UiContent::Container(vec![text_node(
+            eye_glyph,
+            theme,
+            14.0 * s,
+            false,
+            theme.muted,
+            None,
+        )]),
     };
 
     UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
             align_items: AlignItems::CENTER,
             box_sizing: BoxSizing::BorderBox,
             position: Position::Relative,
@@ -350,32 +456,39 @@ fn build_password_pill(
             },
             size: Size {
                 width: Dimension::length(inner_w),
-                height: Dimension::length(pill_h),
+                height: Dimension::length(field_h),
             },
             padding: taffy::Rect {
-                left: LengthPercentage::length(16.0 * s),
-                right: LengthPercentage::length(16.0 * s),
+                left: LengthPercentage::length(13.0 * s),
+                right: LengthPercentage::length(8.0 * s),
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
-            border: uniform_rect(pill_border_w),
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            border: uniform_rect(field_border_w),
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            pill_h * 0.5,
-            pill_border_w,
-            pill_border_color,
+            field_fill,
+            10.0 * s,
+            field_border_w,
+            field_border_color,
         )),
         hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            pill_text,
-            theme,
-            14.5 * s,
-            false,
-            pill_color,
-            Some((inner_w - 32.0 * s).max(20.0)),
-        )]),
+        content: UiContent::Container(vec![
+            text_node(
+                field_text,
+                theme,
+                13.5 * s,
+                false,
+                field_color,
+                Some((inner_w - 52.0 * s).max(20.0)),
+            ),
+            eye_btn,
+        ]),
     }
 }
 
@@ -438,7 +551,7 @@ fn build_buttons_row(
     let (submit_fill, submit_border, submit_text) = if can_submit {
         (theme.highlight, theme.highlight, theme.background)
     } else {
-        (theme.surface, theme.accent, theme.muted)
+        (fade_rgba(theme.highlight, 0.35), fade_rgba(theme.highlight, 0.35), theme.background)
     };
 
     UiNode {
@@ -513,7 +626,7 @@ mod tests {
         );
 
         let out = view.last_layout();
-        assert_eq!(out.hit_rects.len(), 2);
+        assert_eq!(out.hit_rects.len(), 3);
 
         let cancel_rect = out
             .hit_rects
@@ -527,9 +640,16 @@ mod tests {
             .find(|hr| hr.id == HIT_SUBMIT)
             .map(|hr| hr.rect)
             .expect("submit hit rect");
+        let eye_rect = out
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_TOGGLE_REVEAL)
+            .map(|hr| hr.rect)
+            .expect("eye toggle hit rect");
 
         assert!(cancel_rect.width > 0.0 && cancel_rect.height > 0.0);
         assert!(submit_rect.width > 0.0 && submit_rect.height > 0.0);
+        assert!(eye_rect.width > 0.0 && eye_rect.height > 0.0);
         assert!(submit_rect.x > cancel_rect.x);
         assert!(
             cancel_rect.y + cancel_rect.height <= POLKIT_LOGICAL_H as f32,
@@ -549,6 +669,10 @@ mod tests {
                 submit_rect.y + submit_rect.height * 0.5,
             ),
             Some(PolkitModalAction::Submit)
+        );
+        assert_eq!(
+            view.hit_test(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5),
+            Some(PolkitModalAction::ToggleReveal)
         );
         assert_eq!(view.hit_test(2.0, 2.0), None);
         assert_eq!(view.hit_test(-10.0, -10.0), None);
@@ -571,6 +695,20 @@ mod tests {
             .iter()
             .any(|op| matches!(op, DrawOp::RoundedRect { style, .. } if style.border_color == config.theme.highlight));
         assert!(has_pill_box);
+
+        assert!(!view.is_revealed());
+        view.toggle_reveal();
+        assert!(view.is_revealed());
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_eq!(view.last_layout().hit_rects.len(), 3);
 
         pw.trigger_error("Authentication failed");
         view.layout(
@@ -598,6 +736,6 @@ mod tests {
             2.0,
             &mut text,
         );
-        assert_eq!(view.last_layout().hit_rects.len(), 2);
+        assert_eq!(view.last_layout().hit_rects.len(), 3);
     }
 }

@@ -4574,7 +4574,7 @@ fn sync_polkit_error(
 
 fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f32) -> bool {
     match modal.view.hit_test(phys_x, phys_y) {
-        Some(PolkitModalAction::Cancel) => true,
+        Some(PolkitModalAction::Cancel | PolkitModalAction::ToggleReveal) => true,
         Some(PolkitModalAction::Submit) => {
             !modal.password.is_submitting() && !modal.password.is_empty()
         }
@@ -11775,6 +11775,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         .view
                                         .hit_test((x as f32) * scale, (y as f32) * scale)
                                     {
+                                        Some(PolkitModalAction::ToggleReveal) => {
+                                            modal.view.toggle_reveal();
+                                            if let Some((w, h)) = modal.configured {
+                                                present_polkit_modal(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    modal,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    modal.password.is_animating(),
+                                                )?;
+                                            }
+                                        }
                                         Some(PolkitModalAction::Cancel) => {
                                             let cookie = modal.request.cookie.clone();
                                             dbus.send_polkit(PolkitCommand::Cancel {

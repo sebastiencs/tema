@@ -8,13 +8,14 @@ use crate::{
     pinentry::{PinentryKind, PinentryReply, PinentryRequest},
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     ui::{
+        fade_rgba,
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
-        PasswordEvent, PasswordInput,
+        lerp_rgba, PasswordEvent, PasswordInput,
     },
 };
 
-pub const PINENTRY_LOGICAL_W: u32 = 420;
-pub const PINENTRY_MIN_LOGICAL_H: u32 = 200;
+pub const PINENTRY_LOGICAL_W: u32 = 380;
+pub const PINENTRY_MIN_LOGICAL_H: u32 = 250;
 pub const PINENTRY_MAX_LOGICAL_H: u32 = 460;
 
 const XKB_KEY_TAB: u32 = 0xff09;
@@ -24,6 +25,9 @@ const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 
 const MAX_REVEALED_TAIL_CHARS: usize = 32;
+const KEY_ICON: &str = "\u{f084}";
+const CONFIRM_ICON: &str = "\u{f059}";
+const INFO_ICON: &str = "\u{f05a}";
 const EYE_ICON_SHOW: &str = "\u{f06e}";
 const EYE_ICON_HIDE: &str = "\u{f070}";
 
@@ -204,20 +208,21 @@ impl PinentryModalView {
 
     /// Estimate the modal's logical height clamped to `PINENTRY_MIN_LOGICAL_H..=PINENTRY_MAX_LOGICAL_H`.
     pub fn preferred_height(&self, request: &PinentryRequest, state: &PinentryModalState) -> u32 {
-        let desc_lines = estimate_wrapped_lines(&request.description, 46);
-        let mut h: u32 = 34 + 24 + 36 + 16; // root pad/border + header + buttons + spacer/gaps
+        let desc_lines = estimate_wrapped_lines(&request.description, 40);
+        // root pad (42) + emblem (48) + title+chip (48) + buttons (36) + gaps (44)
+        let mut h: u32 = 218;
         if desc_lines > 0 {
-            h += desc_lines * 18 + 8;
+            h += desc_lines * 17 + 6;
         }
         if request.kind == PinentryKind::GetPin {
-            h += 58 + 8; // primary prompt + pill + gap
+            h += 40 + 12; // primary field + gap
             if request.repeat_prompt.is_some() {
-                h += 58 + 8; // repeat prompt + pill + gap
+                h += 40 + 10; // repeat field + gap
             }
         }
         if let Some(err) = state.active_error_message() {
-            let err_lines = estimate_wrapped_lines(err, 48).max(1);
-            h += err_lines * 17 + 8;
+            let err_lines = estimate_wrapped_lines(err, 40).max(1);
+            h += err_lines * 16 + 24;
         }
         h.clamp(PINENTRY_MIN_LOGICAL_H, PINENTRY_MAX_LOGICAL_H)
     }
@@ -238,34 +243,29 @@ impl PinentryModalView {
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad_x = 20.0 * s;
-        let pad_y = 16.0 * s;
-        let gap = 8.0 * s;
+        let pad_x = 22.0 * s;
+        let pad_top = 22.0 * s;
+        let pad_bottom = 20.0 * s;
+        let gap = 12.0 * s;
         let border_w = (1.0 * s).max(1.0);
         let inner_w = (w - 2.0 * (pad_x + border_w)).max(80.0);
 
         let title = if request.title.is_empty() { "GPG Pinentry" } else { &request.title };
-        let mut children = vec![build_header(theme, title, inner_w, s, border_w)];
-
-        if !request.description.is_empty() {
-            children.push(text_node(
-                request.description.as_str(),
-                theme,
-                12.0 * s,
-                false,
-                theme.secondary_text,
-                Some(inner_w),
-            ));
-        }
+        let emblem = build_hero_emblem(theme, request.kind, s, border_w);
+        let hero_head = build_hero_header(theme, title, &request.description, inner_w, s, border_w);
+        let mut children = vec![emblem, hero_head];
 
         if request.kind == PinentryKind::GetPin {
             let primary_focused = request.repeat_prompt.is_none() || !state.focus_repeat;
-            children.push(build_input_section(
+            let primary_placeholder = field_placeholder(&request.prompt, "Enter passphrase");
+            let primary_error =
+                state.primary.error_message().is_some() && state.repeat.error_message().is_none();
+            children.push(build_input_field(
                 theme,
-                &request.prompt,
                 &state.primary,
-                "Enter passphrase",
+                primary_placeholder,
                 primary_focused,
+                primary_error,
                 state.reveal_pin,
                 true,
                 HIT_FOCUS_PRIMARY,
@@ -274,12 +274,14 @@ impl PinentryModalView {
             ));
 
             if let Some(repeat_prompt) = &request.repeat_prompt {
-                children.push(build_input_section(
+                let repeat_placeholder = field_placeholder(repeat_prompt, "Repeat passphrase");
+                let repeat_error = state.repeat.error_message().is_some();
+                children.push(build_input_field(
                     theme,
-                    repeat_prompt,
                     &state.repeat,
-                    "Repeat passphrase",
+                    repeat_placeholder,
                     state.focus_repeat,
+                    repeat_error,
                     state.reveal_pin,
                     false,
                     HIT_FOCUS_REPEAT,
@@ -290,7 +292,7 @@ impl PinentryModalView {
         }
 
         if let Some(err) = state.active_error_message() {
-            children.push(text_node(err, theme, 11.5 * s, false, theme.danger, Some(inner_w)));
+            children.push(build_error_banner(theme, err, inner_w, s, border_w));
         }
 
         children.push(UiNode {
@@ -301,17 +303,19 @@ impl PinentryModalView {
         });
         children.push(build_buttons_row(theme, request, inner_w, s, border_w));
 
+        let card_border = lerp_rgba(theme.accent, theme.highlight, 0.25);
         let root = UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
+                align_items: AlignItems::CENTER,
                 box_sizing: BoxSizing::BorderBox,
                 size: Size { width: Dimension::length(w), height: Dimension::length(h) },
                 padding: taffy::Rect {
                     left: LengthPercentage::length(pad_x),
                     right: LengthPercentage::length(pad_x),
-                    top: LengthPercentage::length(pad_y),
-                    bottom: LengthPercentage::length(pad_y),
+                    top: LengthPercentage::length(pad_top),
+                    bottom: LengthPercentage::length(pad_bottom),
                 },
                 border: uniform_rect(border_w),
                 gap: Size {
@@ -322,9 +326,9 @@ impl PinentryModalView {
             },
             background: UiBackground::RoundedRect(rounded_style(
                 theme.background,
-                14.0 * s,
+                16.0 * s,
                 border_w,
-                theme.accent,
+                card_border,
             )),
             hit_id: None,
             content: UiContent::Container(children),
@@ -446,19 +450,77 @@ fn text_node(
     }
 }
 
-fn build_header(theme: &ThemeConfig, title: &str, inner_w: f32, s: f32, border_w: f32) -> UiNode {
-    let gpg_badge = UiNode {
+fn field_placeholder<'a>(prompt: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = prompt.trim().trim_end_matches(':').trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("passphrase")
+        || trimmed.eq_ignore_ascii_case("repeat")
+    {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+fn build_hero_emblem(theme: &ThemeConfig, kind: PinentryKind, s: f32, border_w: f32) -> UiNode {
+    let size = 48.0 * s;
+    let icon = match kind {
+        PinentryKind::GetPin => KEY_ICON,
+        PinentryKind::Confirm => CONFIRM_ICON,
+        PinentryKind::Message => INFO_ICON,
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(size),
+                height: Dimension::length(size),
+            },
+            border: uniform_rect(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.highlight, 0.14),
+            size * 0.5,
+            border_w,
+            fade_rgba(theme.highlight, 0.35),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            icon,
+            theme,
+            20.0 * s,
+            false,
+            theme.highlight,
+            None,
+        )]),
+    }
+}
+
+fn build_hero_header(
+    theme: &ThemeConfig,
+    title: &str,
+    description: &str,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let gpg_chip = UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             box_sizing: BoxSizing::BorderBox,
-            flex_shrink: 0.0,
             padding: taffy::Rect {
-                left: LengthPercentage::length(9.0 * s),
-                right: LengthPercentage::length(9.0 * s),
-                top: LengthPercentage::length(3.0 * s),
-                bottom: LengthPercentage::length(3.0 * s),
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(2.5 * s),
+                bottom: LengthPercentage::length(2.5 * s),
             },
             border: uniform_rect(border_w),
             ..Default::default()
@@ -473,54 +535,111 @@ fn build_header(theme: &ThemeConfig, title: &str, inner_w: f32, s: f32, border_w
         content: UiContent::Container(vec![text_node(
             "GPG",
             theme,
-            11.0 * s,
+            10.5 * s,
             true,
             theme.highlight,
             None,
         )]),
     };
 
-    let title_max_w = (inner_w - 56.0 * s).max(60.0);
+    let mut nodes = vec![text_node(title, theme, 15.0 * s, true, theme.text, Some(inner_w))];
+    if !description.is_empty() {
+        nodes.push(text_node(
+            description,
+            theme,
+            12.0 * s,
+            false,
+            theme.secondary_text,
+            Some(inner_w),
+        ));
+    }
+    nodes.push(gpg_chip);
+
     UiNode {
         style: Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SPACE_BETWEEN,
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::length(inner_w), height: Dimension::auto() },
             gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::ZERO,
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(5.0 * s),
             },
             ..Default::default()
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![
-            text_node(title, theme, 14.0 * s, true, theme.text, Some(title_max_w)),
-            gpg_badge,
-        ]),
+        content: UiContent::Container(nodes),
+    }
+}
+
+fn build_error_banner(
+    theme: &ThemeConfig,
+    err_msg: &str,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::length(inner_w), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(7.0 * s),
+                bottom: LengthPercentage::length(7.0 * s),
+            },
+            border: uniform_rect(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.danger, 0.13),
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.danger, 0.45),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            format!("⚠ {err_msg}"),
+            theme,
+            11.5 * s,
+            false,
+            theme.danger,
+            Some((inner_w - 22.0 * s).max(40.0)),
+        )]),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_input_section(
+fn build_input_field(
     theme: &ThemeConfig,
-    label: &str,
     input: &PasswordInput,
     placeholder: &str,
     focused: bool,
+    has_error: bool,
     reveal_pin: bool,
     with_eye_toggle: bool,
     pill_hit_id: HitId,
     inner_w: f32,
     s: f32,
 ) -> UiNode {
-    let pill_h = 38.0 * s;
-    let pill_border_w = (1.5 * s).max(1.0);
+    let field_h = 40.0 * s;
+    let field_border_w = (1.5 * s).max(1.0);
     let shake_px = input.shake_offset_px(s);
-    let border_color = if focused { theme.highlight } else { theme.accent };
+    let border_color = if has_error {
+        theme.danger
+    } else if focused {
+        theme.highlight
+    } else {
+        theme.accent
+    };
+    let field_fill = lerp_rgba(theme.background, Rgba::rgb(0x08, 0x0b, 0x10), 0.35);
 
-    let (pill_text, pill_color) = if input.is_empty() {
+    let (field_text, field_color) = if input.is_empty() {
         (placeholder.to_string(), theme.muted)
     } else if reveal_pin {
         (visible_tail(input.as_str(), MAX_REVEALED_TAIL_CHARS), theme.text)
@@ -528,17 +647,18 @@ fn build_input_section(
         (input.masked_dots(), theme.text)
     };
 
-    let pad_h = 12.0 * s;
+    let pad_l = 13.0 * s;
+    let pad_r = if with_eye_toggle { 8.0 * s } else { 13.0 * s };
     let reserved_eye_w = if with_eye_toggle { 32.0 * s } else { 0.0 };
-    let text_max_w = (inner_w - 2.0 * pad_h - reserved_eye_w).max(20.0);
+    let text_max_w = (inner_w - pad_l - pad_r - reserved_eye_w).max(20.0);
 
-    let mut pill_children =
-        vec![text_node(pill_text, theme, 14.0 * s, false, pill_color, Some(text_max_w))];
+    let mut children =
+        vec![text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w))];
 
     if with_eye_toggle {
         let eye_glyph = if reveal_pin { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
         let eye_btn_size = 26.0 * s;
-        pill_children.push(UiNode {
+        children.push(UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -558,13 +678,13 @@ fn build_input_section(
                 theme,
                 14.0 * s,
                 false,
-                theme.secondary_text,
+                theme.muted,
                 None,
             )]),
         });
     }
 
-    let pill = UiNode {
+    UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
@@ -580,11 +700,11 @@ fn build_input_section(
             },
             size: Size {
                 width: Dimension::length(inner_w),
-                height: Dimension::length(pill_h),
+                height: Dimension::length(field_h),
             },
             padding: taffy::Rect {
-                left: LengthPercentage::length(pad_h),
-                right: LengthPercentage::length(if with_eye_toggle { 8.0 * s } else { pad_h }),
+                left: LengthPercentage::length(pad_l),
+                right: LengthPercentage::length(pad_r),
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
@@ -592,35 +712,17 @@ fn build_input_section(
                 width: LengthPercentage::length(6.0 * s),
                 height: LengthPercentage::ZERO,
             },
-            border: uniform_rect(pill_border_w),
+            border: uniform_rect(field_border_w),
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            pill_h * 0.5,
-            pill_border_w,
+            field_fill,
+            10.0 * s,
+            field_border_w,
             border_color,
         )),
         hit_id: Some(pill_hit_id),
-        content: UiContent::Container(pill_children),
-    };
-
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(4.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![
-            text_node(label, theme, 11.0 * s, false, theme.muted, Some(inner_w)),
-            pill,
-        ]),
+        content: UiContent::Container(children),
     }
 }
 
@@ -644,26 +746,19 @@ fn build_action_button(
             justify_content: JustifyContent::CENTER,
             align_items: AlignItems::CENTER,
             box_sizing: BoxSizing::BorderBox,
-            min_size: Size {
-                width: LengthPercentageAuto::length(76.0 * s),
-                height: LengthPercentageAuto::auto(),
-            },
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
             size: Size { width: Dimension::auto(), height: Dimension::length(btn_h) },
             padding: taffy::Rect {
-                left: LengthPercentage::length(14.0 * s),
-                right: LengthPercentage::length(14.0 * s),
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
             border: uniform_rect(border_w),
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            fill,
-            10.0 * s,
-            border_w,
-            border_color,
-        )),
+        background: UiBackground::RoundedRect(rounded_style(fill, 9.0 * s, border_w, border_color)),
         hit_id: Some(hit_id),
         content: UiContent::Container(vec![text_node(
             label,
