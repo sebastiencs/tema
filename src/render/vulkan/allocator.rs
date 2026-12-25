@@ -3,7 +3,7 @@
 //! Jay allocates the same way (`Config::i_am_prototyping` plus `gpu-alloc-ash`).
 //! dma-buf import stays on dedicated memory in `memory::import_memory`.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, ptr::NonNull, rc::Rc};
 
 use {
     ash::vk,
@@ -18,6 +18,7 @@ pub(super) struct GpuAllocation {
     memory: vk::DeviceMemory,
     offset: u64,
     block: Cell<Option<MemoryBlock<vk::DeviceMemory>>>,
+    mapped: Cell<Option<NonNull<u8>>>,
 }
 
 impl GpuAllocation {
@@ -27,6 +28,31 @@ impl GpuAllocation {
 
     pub(super) fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// Persistently map the full allocation for repeated CPU writes (e.g. `CpuWorker` staging).
+    /// Must be unmapped before `dealloc` in `Drop`.
+    pub(super) fn map_persistent(&self) -> Result<(NonNull<u8>, usize), String> {
+        self.with_block(|block| {
+            let size = usize::try_from(block.size())
+                .map_err(|_| "vulkan allocation size exceeds address space".to_string())?;
+            if let Some(ptr) = self.mapped.get() {
+                return Ok((ptr, size));
+            }
+            let ptr = unsafe { block.map(AshMemoryDevice::wrap(&self.device.device), 0, size) }
+                .map_err(|error| format!("vulkan persistent map failed: {error}"))?;
+            self.mapped.set(Some(ptr));
+            Ok((ptr, size))
+        })
+    }
+
+    /// Flush non-coherent host writes on the main thread before GPU transfer submission.
+    /// No-op for `HOST_COHERENT` memory.
+    pub(super) fn flush_non_coherent(&self, offset: u64, size: u64) -> Result<(), String> {
+        self.with_block(|block| {
+            unsafe { block.flush_range(AshMemoryDevice::wrap(&self.device.device), offset, size) }
+                .map_err(|error| format!("vulkan flush_range failed: {error}"))
+        })
     }
 
     pub(super) fn write_bytes(&self, offset: u64, data: &[u8]) -> Result<(), String> {
@@ -59,10 +85,13 @@ impl GpuAllocation {
 
 impl Drop for GpuAllocation {
     fn drop(&mut self) {
-        let Some(block) = self.block.take() else {
+        let Some(mut block) = self.block.take() else {
             return;
         };
         unsafe {
+            if self.mapped.take().is_some() {
+                block.unmap(AshMemoryDevice::wrap(&self.device.device));
+            }
             self.device
                 .allocator()
                 .dealloc(AshMemoryDevice::wrap(&self.device.device), block);
@@ -75,6 +104,7 @@ pub(super) struct AllocatedBuffer {
     buffer: vk::Buffer,
     size: u64,
     allocation: GpuAllocation,
+    mapped_ptr: Option<NonNull<u8>>,
 }
 
 impl AllocatedBuffer {
@@ -106,7 +136,26 @@ impl AllocatedBuffer {
             unsafe { device.device.destroy_buffer(buffer, None) };
             return Err(format!("vulkan buffer bind failed: {error}"));
         }
-        Ok(Self { device: device.clone(), buffer, size, allocation })
+        Ok(Self {
+            device: device.clone(),
+            buffer,
+            size,
+            allocation,
+            mapped_ptr: None,
+        })
+    }
+
+    /// Create a host-visible buffer with a persistent CPU mapping (`mapped_ptr` valid until `Drop`).
+    pub(super) fn create_persistently_mapped(
+        device: &Rc<VulkanDevice>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, String> {
+        let mut buffer =
+            Self::create(device, size, usage, UsageFlags::UPLOAD | UsageFlags::HOST_ACCESS)?;
+        let (ptr, _mapped_size) = buffer.allocation.map_persistent()?;
+        buffer.mapped_ptr = Some(ptr);
+        Ok(buffer)
     }
 
     pub(super) fn buffer(&self) -> vk::Buffer {
@@ -115,6 +164,14 @@ impl AllocatedBuffer {
 
     pub(super) fn size(&self) -> u64 {
         self.size
+    }
+
+    pub(super) fn mapped_ptr(&self) -> Option<NonNull<u8>> {
+        self.mapped_ptr
+    }
+
+    pub(super) fn flush_non_coherent(&self, offset: u64, size: u64) -> Result<(), String> {
+        self.allocation.flush_non_coherent(offset, size)
     }
 
     pub(super) fn write(&self, bytes: &[u8]) -> Result<(), String> {
@@ -154,6 +211,7 @@ impl VulkanDevice {
             memory: *block.memory(),
             offset: block.offset(),
             block: Cell::new(Some(block)),
+            mapped: Cell::new(None),
         })
     }
 }
