@@ -11,9 +11,11 @@ pub use {
     compositor::{
         apply_compositor_patch_to_str, default_tema_config_path, edit_compositor_config_file,
         read_compositor_settings, AccelProfile, CompositorSettings, CompositorSettingsPatch,
-        OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_NIGHT_TEMPERATURE_KELVIN,
-        MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS, MAX_NIGHT_TEMPERATURE_KELVIN, MAX_OUTPUT_COORD,
-        MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+        OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_KEYBOARD_REPEAT_DELAY,
+        DEFAULT_KEYBOARD_REPEAT_RATE, DEFAULT_NIGHT_TEMPERATURE_KELVIN, MAX_INCLUDE_DEPTH,
+        MAX_KEYBOARD_REPEAT_DELAY, MAX_KEYBOARD_REPEAT_RATE, MAX_NIGHT_BRIGHTNESS,
+        MAX_NIGHT_TEMPERATURE_KELVIN, MAX_OUTPUT_COORD, MIN_KEYBOARD_REPEAT_DELAY,
+        MIN_KEYBOARD_REPEAT_RATE, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
     },
     shell::{
         apply_shell_patch_to_str, apply_unified_shell_patch_to_str, edit_shell_config_file,
@@ -1216,5 +1218,211 @@ idle {
         assert_eq!(timeout_override.idle_screen_blank_secs, None);
         assert_eq!(timeout_override.idle_lock_secs, None);
         assert_eq!(timeout_override.idle_suspend_secs, None);
+    }
+
+    #[test]
+    fn compositor_patch_roundtrips_input_keyboard() {
+        // Patching keyboard alone must not create empty `touchpad {}` or `mouse {}` blocks.
+        let kb_only = apply_compositor_patch_to_str(
+            "",
+            &CompositorSettingsPatch {
+                keyboard_layout: Some("fr".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("keyboard-only patch");
+        assert!(kb_only.contains("keyboard {"));
+        assert!(!kb_only.contains("touchpad"));
+        assert!(!kb_only.contains("mouse"));
+
+        // Preserve sibling `touchpad`, `mouse`, and `device` blocks while trimming whitespace
+        // and supporting empty `variant` / `options`.
+        let source = r#"input {
+    touchpad {
+        tap #true
+    }
+    mouse {
+        natural-scroll #true
+    }
+    device name="Trackball" {
+        left-handed #true
+    }
+}
+"#;
+        let patch = CompositorSettingsPatch {
+            keyboard_layout: Some(" de ".to_string()),
+            keyboard_variant: Some(" nodeadkeys ".to_string()),
+            keyboard_options: Some(" ctrl:nocaps ".to_string()),
+            keyboard_repeat_rate: Some(40),
+            keyboard_repeat_delay: Some(300),
+            ..Default::default()
+        };
+        let updated = apply_compositor_patch_to_str(source, &patch).expect("apply keyboard patch");
+        assert!(updated.contains("tap #true"));
+        assert!(updated.contains("natural-scroll #true"));
+        assert!(updated.contains(r#"device name="Trackball""#));
+        assert!(updated.contains("left-handed #true"));
+        assert!(
+            updated.contains(r#"layout "de""#) || updated.contains("layout de"),
+            "unexpected layout in:\n{updated}"
+        );
+        assert!(
+            updated.contains(r#"variant "nodeadkeys""#) || updated.contains("variant nodeadkeys"),
+            "unexpected variant in:\n{updated}"
+        );
+        assert!(
+            updated.contains(r#"options "ctrl:nocaps""#) || updated.contains("options ctrl:nocaps"),
+            "unexpected options in:\n{updated}"
+        );
+        assert!(updated.contains("repeat-rate 40"));
+        assert!(updated.contains("repeat-delay 300"));
+
+        let dir = TempDir::new("keyboard-roundtrip");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback keyboard settings");
+        assert_eq!(readback.keyboard_layout, "de");
+        assert_eq!(readback.keyboard_variant, "nodeadkeys");
+        assert_eq!(readback.keyboard_options, "ctrl:nocaps");
+        assert_eq!(readback.keyboard_repeat_rate, 40);
+        assert_eq!(readback.keyboard_repeat_delay, 300);
+        assert!(readback.touchpad_tap);
+        assert!(readback.mouse_natural_scroll);
+
+        // Clearing `variant` / `options` with empty or whitespace-only strings trims to `""`.
+        let cleared = apply_compositor_patch_to_str(
+            &updated,
+            &CompositorSettingsPatch {
+                keyboard_variant: Some(String::new()),
+                keyboard_options: Some("   ".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("clear variant and options");
+        fs::write(&cfg_path, &cleared).unwrap();
+        let cleared_read = read_compositor_settings(&cfg_path).expect("readback cleared");
+        assert_eq!(cleared_read.keyboard_layout, "de");
+        assert_eq!(cleared_read.keyboard_variant, "");
+        assert_eq!(cleared_read.keyboard_options, "");
+        assert_eq!(cleared_read.keyboard_repeat_rate, 40);
+        assert_eq!(cleared_read.keyboard_repeat_delay, 300);
+
+        // Defaults when no `input.keyboard` block exists.
+        let empty_cfg = dir.path().join("empty.kdl");
+        fs::write(&empty_cfg, "").unwrap();
+        let defaults = read_compositor_settings(&empty_cfg).expect("defaults");
+        assert_eq!(defaults.keyboard_layout, "us");
+        assert_eq!(defaults.keyboard_variant, "");
+        assert_eq!(defaults.keyboard_options, "");
+        assert_eq!(defaults.keyboard_repeat_rate, DEFAULT_KEYBOARD_REPEAT_RATE);
+        assert_eq!(defaults.keyboard_repeat_delay, DEFAULT_KEYBOARD_REPEAT_DELAY);
+
+        // Invalid patch values must return InvalidValue with expected field names.
+        let bad_patches = [
+            (
+                "input.keyboard.layout",
+                CompositorSettingsPatch {
+                    keyboard_layout: Some(String::new()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.layout",
+                CompositorSettingsPatch {
+                    keyboard_layout: Some("   ".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.layout",
+                CompositorSettingsPatch {
+                    keyboard_layout: Some("us\0".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.variant",
+                CompositorSettingsPatch {
+                    keyboard_variant: Some("in\0tl".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.options",
+                CompositorSettingsPatch {
+                    keyboard_options: Some("ctrl:nocaps\0".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.repeat-rate",
+                CompositorSettingsPatch {
+                    keyboard_repeat_rate: Some(MIN_KEYBOARD_REPEAT_RATE - 1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.repeat-rate",
+                CompositorSettingsPatch {
+                    keyboard_repeat_rate: Some(MAX_KEYBOARD_REPEAT_RATE + 1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.repeat-delay",
+                CompositorSettingsPatch {
+                    keyboard_repeat_delay: Some(MIN_KEYBOARD_REPEAT_DELAY - 1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "input.keyboard.repeat-delay",
+                CompositorSettingsPatch {
+                    keyboard_repeat_delay: Some(MAX_KEYBOARD_REPEAT_DELAY + 1),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (expected_field, bad_patch) in bad_patches {
+            let err = apply_compositor_patch_to_str("", &bad_patch).unwrap_err();
+            match err {
+                SettingsEditError::InvalidValue { field, .. } => {
+                    assert_eq!(field, expected_field);
+                }
+                other => panic!("expected InvalidValue for {expected_field}, got {other:?}"),
+            }
+        }
+
+        // Invalid KDL values on read must return InvalidValue with expected field names.
+        let bad_kdl = dir.path().join("bad-keyboard.kdl");
+        let bad_sources = [
+            ("input.keyboard.layout", "input { keyboard { layout \"\" } }\n"),
+            ("input.keyboard.layout", "input { keyboard { layout \"   \" } }\n"),
+            ("input.keyboard.layout", "input { keyboard { layout \"us\\u{0}\" } }\n"),
+            ("input.keyboard.variant", "input { keyboard { variant \"in\\u{0}tl\" } }\n"),
+            ("input.keyboard.options", "input { keyboard { options \"ctrl\\u{0}:nocaps\" } }\n"),
+            ("input.keyboard.repeat-rate", "input { keyboard { repeat-rate 0 } }\n"),
+            ("input.keyboard.repeat-rate", "input { keyboard { repeat-rate 201 } }\n"),
+            (
+                "input.keyboard.repeat-rate",
+                "input { keyboard { repeat-rate 99999999999999999999 } }\n",
+            ),
+            ("input.keyboard.repeat-delay", "input { keyboard { repeat-delay 49 } }\n"),
+            ("input.keyboard.repeat-delay", "input { keyboard { repeat-delay 5001 } }\n"),
+            (
+                "input.keyboard.repeat-delay",
+                "input { keyboard { repeat-delay 99999999999999999999 } }\n",
+            ),
+        ];
+        for (expected_field, bad_src) in bad_sources {
+            fs::write(&bad_kdl, bad_src).unwrap();
+            let err = read_compositor_settings(&bad_kdl).unwrap_err();
+            match err {
+                SettingsEditError::InvalidValue { field, .. } => {
+                    assert_eq!(field, expected_field, "for `{bad_src}`");
+                }
+                other => panic!("expected InvalidValue for `{bad_src}`, got {other:?}"),
+            }
+        }
     }
 }

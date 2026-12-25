@@ -23,6 +23,12 @@ pub const MAX_NIGHT_TEMPERATURE_KELVIN: u32 = 10_000;
 pub const DEFAULT_NIGHT_TEMPERATURE_KELVIN: u32 = 3_500;
 pub const MIN_NIGHT_BRIGHTNESS: f32 = 0.1;
 pub const MAX_NIGHT_BRIGHTNESS: f32 = 1.0;
+pub const MIN_KEYBOARD_REPEAT_RATE: i32 = 1;
+pub const MAX_KEYBOARD_REPEAT_RATE: i32 = 200;
+pub const DEFAULT_KEYBOARD_REPEAT_RATE: i32 = 25;
+pub const MIN_KEYBOARD_REPEAT_DELAY: i32 = 50;
+pub const MAX_KEYBOARD_REPEAT_DELAY: i32 = 5_000;
+pub const DEFAULT_KEYBOARD_REPEAT_DELAY: i32 = 250;
 
 const IDLE_LOCK_CMD: &str = "loginctl lock-session";
 const IDLE_SUSPEND_CMD: &str = "systemctl suspend";
@@ -83,6 +89,11 @@ pub struct CompositorSettings {
     pub mouse_left_handed: bool,
     pub mouse_accel_profile: AccelProfile,
     pub mouse_accel_speed: f32,
+    pub keyboard_layout: String,
+    pub keyboard_variant: String,
+    pub keyboard_options: String,
+    pub keyboard_repeat_rate: i32,
+    pub keyboard_repeat_delay: i32,
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
     pub output_modes: BTreeMap<String, String>,
     pub output_positions: BTreeMap<String, (i32, i32)>,
@@ -112,6 +123,11 @@ impl Default for CompositorSettings {
             mouse_left_handed: false,
             mouse_accel_profile: AccelProfile::Adaptive,
             mouse_accel_speed: 0.0,
+            keyboard_layout: "us".to_string(),
+            keyboard_variant: String::new(),
+            keyboard_options: String::new(),
+            keyboard_repeat_rate: DEFAULT_KEYBOARD_REPEAT_RATE,
+            keyboard_repeat_delay: DEFAULT_KEYBOARD_REPEAT_DELAY,
             output_scales: BTreeMap::new(),
             output_modes: BTreeMap::new(),
             output_positions: BTreeMap::new(),
@@ -142,6 +158,11 @@ pub struct CompositorSettingsPatch {
     pub mouse_left_handed: Option<bool>,
     pub mouse_accel_profile: Option<AccelProfile>,
     pub mouse_accel_speed: Option<f32>,
+    pub keyboard_layout: Option<String>,
+    pub keyboard_variant: Option<String>,
+    pub keyboard_options: Option<String>,
+    pub keyboard_repeat_rate: Option<i32>,
+    pub keyboard_repeat_delay: Option<i32>,
     /// Key = connector name (e.g. `"eDP-1"`), Value = `"auto"` or numeric scale.
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
     /// Key = connector name (e.g. `"eDP-1"`), Value = mode string (e.g. `"1920x1080@60"`).
@@ -238,6 +259,57 @@ fn parse_accel_speed(node: &KdlNode, field: &str) -> Result<f32, SettingsEditErr
         });
     }
     Ok(cast)
+}
+
+fn validate_keyboard_str(
+    raw: &str,
+    field: &str,
+    allow_empty: bool,
+) -> Result<String, SettingsEditError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\0') {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "must not contain NUL bytes".into(),
+        });
+    }
+    if !allow_empty && trimmed.is_empty() {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "must not be empty".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_i32_range(num: i32, field: &str, min: i32, max: i32) -> Result<i32, SettingsEditError> {
+    if !(min..=max).contains(&num) {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("expected integer in {min}..={max}, got {num}"),
+        });
+    }
+    Ok(num)
+}
+
+fn parse_bounded_i32(
+    node: &KdlNode,
+    field: &str,
+    min: i32,
+    max: i32,
+) -> Result<i32, SettingsEditError> {
+    let val = single_value(node, field)?;
+    let int = val
+        .as_integer()
+        .ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "expected integer".into(),
+        })?;
+    let num = i32::try_from(int).map_err(|_| SettingsEditError::InvalidValue {
+        field: field.into(),
+        message: format!("integer {int} out of range for i32"),
+    })?;
+    validate_i32_range(num, field, min, max)
 }
 
 struct PointerSettingsTarget<'a> {
@@ -835,6 +907,54 @@ fn read_compositor_doc(
                                 )?;
                             }
                         }
+                        "keyboard" => {
+                            let kb_children = require_block(child, "input.keyboard")?;
+                            for kb_node in kb_children.nodes() {
+                                match kb_node.name().value() {
+                                    "layout" => {
+                                        let s = single_string(kb_node, "input.keyboard.layout")?;
+                                        settings.keyboard_layout = validate_keyboard_str(
+                                            &s,
+                                            "input.keyboard.layout",
+                                            false,
+                                        )?;
+                                    }
+                                    "variant" => {
+                                        let s = single_string(kb_node, "input.keyboard.variant")?;
+                                        settings.keyboard_variant = validate_keyboard_str(
+                                            &s,
+                                            "input.keyboard.variant",
+                                            true,
+                                        )?;
+                                    }
+                                    "options" => {
+                                        let s = single_string(kb_node, "input.keyboard.options")?;
+                                        settings.keyboard_options = validate_keyboard_str(
+                                            &s,
+                                            "input.keyboard.options",
+                                            true,
+                                        )?;
+                                    }
+                                    "repeat-rate" => {
+                                        settings.keyboard_repeat_rate = parse_bounded_i32(
+                                            kb_node,
+                                            "input.keyboard.repeat-rate",
+                                            MIN_KEYBOARD_REPEAT_RATE,
+                                            MAX_KEYBOARD_REPEAT_RATE,
+                                        )?;
+                                    }
+                                    "repeat-delay" => {
+                                        settings.keyboard_repeat_delay = parse_bounded_i32(
+                                            kb_node,
+                                            "input.keyboard.repeat-delay",
+                                            MIN_KEYBOARD_REPEAT_DELAY,
+                                            MAX_KEYBOARD_REPEAT_DELAY,
+                                        )?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1137,6 +1257,31 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
             }
         }
     }
+    if let Some(layout) = &patch.keyboard_layout {
+        validate_keyboard_str(layout, "input.keyboard.layout", false)?;
+    }
+    if let Some(variant) = &patch.keyboard_variant {
+        validate_keyboard_str(variant, "input.keyboard.variant", true)?;
+    }
+    if let Some(options) = &patch.keyboard_options {
+        validate_keyboard_str(options, "input.keyboard.options", true)?;
+    }
+    if let Some(rate) = patch.keyboard_repeat_rate {
+        validate_i32_range(
+            rate,
+            "input.keyboard.repeat-rate",
+            MIN_KEYBOARD_REPEAT_RATE,
+            MAX_KEYBOARD_REPEAT_RATE,
+        )?;
+    }
+    if let Some(delay) = patch.keyboard_repeat_delay {
+        validate_i32_range(
+            delay,
+            "input.keyboard.repeat-delay",
+            MIN_KEYBOARD_REPEAT_DELAY,
+            MAX_KEYBOARD_REPEAT_DELAY,
+        )?;
+    }
     for (connector, scale) in &patch.output_scales {
         validate_output_connector(connector)?;
         if let OutputScaleSetting::Factor(f) = scale {
@@ -1240,6 +1385,11 @@ pub fn apply_compositor_patch_to_str(
         }
     }
 
+    let has_keyboard_patch = patch.keyboard_layout.is_some()
+        || patch.keyboard_variant.is_some()
+        || patch.keyboard_options.is_some()
+        || patch.keyboard_repeat_rate.is_some()
+        || patch.keyboard_repeat_delay.is_some();
     let has_touchpad_patch = patch.touchpad_tap.is_some()
         || patch.touchpad_natural_scroll.is_some()
         || patch.touchpad_dwt.is_some()
@@ -1252,8 +1402,51 @@ pub fn apply_compositor_patch_to_str(
         || patch.mouse_accel_profile.is_some()
         || patch.mouse_accel_speed.is_some();
 
-    if has_touchpad_patch || has_mouse_patch {
+    if has_keyboard_patch || has_touchpad_patch || has_mouse_patch {
         let input = ensure_block_node(&mut doc, "input");
+        if has_keyboard_patch {
+            let keyboard = ensure_nested_block(input, "keyboard", "    ");
+            if let Some(layout) = &patch.keyboard_layout {
+                upsert_child_scalar(
+                    keyboard,
+                    "layout",
+                    KdlValue::String(layout.trim().to_string()),
+                    "        ",
+                );
+            }
+            if let Some(variant) = &patch.keyboard_variant {
+                upsert_child_scalar(
+                    keyboard,
+                    "variant",
+                    KdlValue::String(variant.trim().to_string()),
+                    "        ",
+                );
+            }
+            if let Some(options) = &patch.keyboard_options {
+                upsert_child_scalar(
+                    keyboard,
+                    "options",
+                    KdlValue::String(options.trim().to_string()),
+                    "        ",
+                );
+            }
+            if let Some(rate) = patch.keyboard_repeat_rate {
+                upsert_child_scalar(
+                    keyboard,
+                    "repeat-rate",
+                    KdlValue::Integer(i128::from(rate)),
+                    "        ",
+                );
+            }
+            if let Some(delay) = patch.keyboard_repeat_delay {
+                upsert_child_scalar(
+                    keyboard,
+                    "repeat-delay",
+                    KdlValue::Integer(i128::from(delay)),
+                    "        ",
+                );
+            }
+        }
         if has_touchpad_patch {
             let touchpad = ensure_nested_block(input, "touchpad", "    ");
             if let Some(tap) = patch.touchpad_tap {
@@ -1491,6 +1684,33 @@ pub fn apply_compositor_patch_to_str(
     if let Some(raw_expected) = patch.mouse_accel_speed {
         let expected = round_accel_speed_hundredths(raw_expected) as f32;
         check_readback("input.mouse.accel-speed", expected, readback.mouse_accel_speed)?;
+    }
+    if let Some(expected) = &patch.keyboard_layout {
+        check_readback_debug(
+            "input.keyboard.layout",
+            expected.trim(),
+            readback.keyboard_layout.as_str(),
+        )?;
+    }
+    if let Some(expected) = &patch.keyboard_variant {
+        check_readback_debug(
+            "input.keyboard.variant",
+            expected.trim(),
+            readback.keyboard_variant.as_str(),
+        )?;
+    }
+    if let Some(expected) = &patch.keyboard_options {
+        check_readback_debug(
+            "input.keyboard.options",
+            expected.trim(),
+            readback.keyboard_options.as_str(),
+        )?;
+    }
+    if let Some(expected) = patch.keyboard_repeat_rate {
+        check_readback("input.keyboard.repeat-rate", expected, readback.keyboard_repeat_rate)?;
+    }
+    if let Some(expected) = patch.keyboard_repeat_delay {
+        check_readback("input.keyboard.repeat-delay", expected, readback.keyboard_repeat_delay)?;
     }
     for (connector, expected) in &patch.output_scales {
         if readback.output_scales.get(connector) != Some(expected) {
