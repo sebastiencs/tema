@@ -2224,6 +2224,48 @@ fn next_preview_capture_deadline(closing: bool, jobs: &[CaptureJob]) -> Option<I
     jobs.iter().filter_map(|job| job.next_capture_at).min()
 }
 
+fn pump_due_capture_jobs(
+    jobs: &mut Vec<CaptureJob>,
+    now: Instant,
+    gpu: Option<&GpuState>,
+    client: &mut WaylandClient,
+) {
+    let mut idx = 0;
+    while idx < jobs.len() {
+        let due = {
+            let job = &jobs[idx];
+            job.frame_id.is_none() && job.next_capture_at.is_some_and(|at| now >= at)
+        };
+        if !due {
+            idx += 1;
+            continue;
+        }
+        let remove = {
+            let job = &mut jobs[idx];
+            job.next_capture_at = None;
+            if let Some(constraints) = job.pending_constraints.take() {
+                !apply_preview_capture_constraints(job, &constraints, gpu, client)
+            } else {
+                if let Some(buf) = job.dmabuf_slots[job.active_slot].as_ref() {
+                    job.frame_id = Some(client.start_capture_frame(
+                        job.session_id,
+                        buf.buffer_id,
+                        buf.width,
+                        buf.height,
+                    ));
+                }
+                false
+            }
+        };
+        if remove {
+            let job = jobs.remove(idx);
+            cleanup_capture_job(job, client);
+        } else {
+            idx += 1;
+        }
+    }
+}
+
 fn apply_preview_capture_constraints(
     job: &mut CaptureJob,
     constraints: &CaptureConstraints,
@@ -4954,13 +4996,21 @@ fn start_window_switcher_captures(
         switcher.cards.len(),
         switcher.selected_index,
     );
-    if wanted_indices.is_empty() {
-        for job in switcher.capture_jobs.drain(..) {
+    let wanted_ids: HashSet<String> = wanted_indices
+        .iter()
+        .filter_map(|&idx| switcher.cards.get(idx))
+        .filter_map(|card| card.foreign_toplevel_id.clone())
+        .collect();
+    let mut idx = 0;
+    while idx < switcher.capture_jobs.len() {
+        if wanted_ids.contains(&switcher.capture_jobs[idx].toplevel_id) {
+            idx += 1;
+        } else {
+            let job = switcher.capture_jobs.remove(idx);
             cleanup_capture_job(job, client);
         }
-        return;
     }
-    if !gpu_available || !client.can_capture_toplevels() {
+    if wanted_ids.is_empty() || !gpu_available || !client.can_capture_toplevels() {
         return;
     }
     for idx in wanted_indices {
@@ -4970,11 +5020,10 @@ fn start_window_switcher_captures(
         let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
             continue;
         };
-        if switcher.textures.contains_key(toplevel_id)
-            || switcher
-                .capture_jobs
-                .iter()
-                .any(|job| job.toplevel_id == toplevel_id)
+        if switcher
+            .capture_jobs
+            .iter()
+            .any(|job| job.toplevel_id == toplevel_id)
         {
             continue;
         }
@@ -7998,6 +8047,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(capture_at) = preview_popup
             .as_ref()
             .and_then(|p| next_preview_capture_deadline(p.closing, &p.capture_jobs))
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
+        }
+        if let Some(capture_at) = switcher_popup
+            .as_ref()
+            .and_then(|s| next_preview_capture_deadline(false, &s.capture_jobs))
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
         }
@@ -13913,10 +13968,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .position(|job| job.frame_id == Some(frame_id))
                     }) {
                         let switcher = switcher_popup.as_mut().expect("checked");
-                        let job = switcher.capture_jobs.remove(pos);
-                        let toplevel_id = job.toplevel_id.clone();
-                        let active_slot = job.active_slot;
-                        if let Some(buf) = job.dmabuf_slots[active_slot].as_ref() {
+                        let toplevel_id = switcher.capture_jobs[pos].toplevel_id.clone();
+                        let active_slot = switcher.capture_jobs[pos].active_slot;
+                        let is_dmabuf =
+                            switcher.capture_jobs[pos].dmabuf_slots[active_slot].is_some();
+                        let captured_dims = if is_dmabuf {
+                            client.destroy_capture_frame(frame_id);
+                            let job = &mut switcher.capture_jobs[pos];
+                            job.frame_id = None;
+                            let buf = job.dmabuf_slots[active_slot].as_ref().expect("checked");
                             if let Some(gpu_state) = gpu.as_ref() {
                                 match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
                                     Ok(tex) => {
@@ -13930,23 +13990,49 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
-                        } else if let Some(buf) = job.shm_buf.as_ref() {
-                            if let Some(gpu_state) = gpu.as_mut() {
-                                let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
-                                match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
-                                    Ok(tex) => {
-                                        switcher.textures.insert(toplevel_id.clone(), tex);
-                                        switcher.dirty = true;
+                            let dims = (buf.width, buf.height);
+                            if job.dmabuf_slots[job.active_slot ^ 1].is_some() {
+                                job.active_slot ^= 1;
+                            }
+                            job.next_capture_at =
+                                Some(Instant::now() + LIVE_PREVIEW_REFRESH_INTERVAL);
+                            Some(dims)
+                        } else {
+                            let job = switcher.capture_jobs.remove(pos);
+                            let dims = if let Some(buf) = job.shm_buf.as_ref() {
+                                if let Some(gpu_state) = gpu.as_mut() {
+                                    let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
+                                    match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
+                                        Ok(tex) => {
+                                            switcher.textures.insert(toplevel_id.clone(), tex);
+                                            switcher.dirty = true;
+                                        }
+                                        Err(err) => {
+                                            log::debug!(
+                                                "switcher upload_rgba_texture({toplevel_id}) failed: {err}"
+                                            );
+                                        }
                                     }
-                                    Err(err) => {
-                                        log::debug!(
-                                            "switcher upload_rgba_texture({toplevel_id}) failed: {err}"
-                                        );
-                                    }
+                                }
+                                Some((buf.width, buf.height))
+                            } else {
+                                None
+                            };
+                            cleanup_capture_job(job, &mut client);
+                            dims
+                        };
+                        if let Some((bw, bh)) = captured_dims.filter(|&(bw, bh)| bw > 0 && bh > 0) {
+                            let ar = bw as f32 / bh as f32;
+                            preview_aspect_ratios.insert(toplevel_id.clone(), ar);
+                            for card in &mut switcher.cards {
+                                if card.foreign_toplevel_id.as_deref() == Some(toplevel_id.as_str())
+                                    && card.aspect_ratio != Some(ar)
+                                {
+                                    card.aspect_ratio = Some(ar);
+                                    switcher.dirty = true;
                                 }
                             }
                         }
-                        cleanup_capture_job(job, &mut client);
                     } else if active_screenshot_capture
                         .as_ref()
                         .is_some_and(|cap| cap.frame_id == Some(frame_id))
@@ -14280,45 +14366,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             )?;
         }
         if let Some(preview) = preview_popup.as_mut().filter(|p| !p.closing) {
-            let mut idx = 0;
-            while idx < preview.capture_jobs.len() {
-                let due = {
-                    let job = &preview.capture_jobs[idx];
-                    job.frame_id.is_none() && job.next_capture_at.is_some_and(|at| grace_now >= at)
-                };
-                if !due {
-                    idx += 1;
-                    continue;
-                }
-                let remove = {
-                    let job = &mut preview.capture_jobs[idx];
-                    job.next_capture_at = None;
-                    if let Some(constraints) = job.pending_constraints.take() {
-                        !apply_preview_capture_constraints(
-                            job,
-                            &constraints,
-                            gpu.as_ref(),
-                            &mut client,
-                        )
-                    } else {
-                        if let Some(buf) = job.dmabuf_slots[job.active_slot].as_ref() {
-                            job.frame_id = Some(client.start_capture_frame(
-                                job.session_id,
-                                buf.buffer_id,
-                                buf.width,
-                                buf.height,
-                            ));
-                        }
-                        false
-                    }
-                };
-                if remove {
-                    let job = preview.capture_jobs.remove(idx);
-                    cleanup_capture_job(job, &mut client);
-                } else {
-                    idx += 1;
-                }
-            }
+            pump_due_capture_jobs(&mut preview.capture_jobs, grace_now, gpu.as_ref(), &mut client);
+        }
+        if let Some(switcher) = switcher_popup.as_mut() {
+            pump_due_capture_jobs(&mut switcher.capture_jobs, grace_now, gpu.as_ref(), &mut client);
         }
         if monitor_hover
             .grace
