@@ -392,6 +392,12 @@ impl MonitorHoverState {
         }
     }
 
+    fn toggle_pin(&mut self) -> bool {
+        self.grace = None;
+        self.pinned = !self.pinned;
+        self.pinned || self.hovered_pill || self.hovered_popup
+    }
+
     fn reset_popup(&mut self) {
         self.grace = None;
         self.hovered_popup = false;
@@ -2992,11 +2998,9 @@ fn toggle_monitor_popup(
     now: Instant,
 ) -> Result<(), String> {
     if monitor_popup.as_ref().is_some_and(|m| !m.closing) {
-        monitor_hover.grace = None;
-        monitor_hover.pinned = !monitor_hover.pinned;
-        if monitor_hover.pinned {
+        if monitor_hover.toggle_pin() {
             let monitor = monitor_popup.as_mut().expect("checked");
-            monitor.view.set_pinned(true);
+            monitor.view.set_pinned(monitor_hover.pinned);
             if let Some((w, h)) = monitor.configured {
                 present_monitor(
                     client,
@@ -3306,11 +3310,9 @@ fn toggle_media_popup(
     now: Instant,
 ) -> Result<(), String> {
     if media_popup.as_ref().is_some_and(|m| !m.closing) {
-        media_hover.grace = None;
-        media_hover.pinned = !media_hover.pinned;
-        if media_hover.pinned {
+        if media_hover.toggle_pin() {
             let media = media_popup.as_mut().expect("checked");
-            media.view.set_pinned(true);
+            media.view.set_pinned(media_hover.pinned);
             if let Some((w, h)) = media.configured {
                 present_media_popup(
                     client,
@@ -6336,10 +6338,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                             MonitorAction::TogglePin => {
                                                 let click_now = Instant::now();
-                                                monitor_hover.grace = None;
-                                                monitor_hover.pinned = !monitor_hover.pinned;
+                                                let keep_open = monitor_hover.toggle_pin();
                                                 monitor.view.set_pinned(monitor_hover.pinned);
-                                                if monitor_hover.pinned {
+                                                if keep_open {
                                                     if let Some((w, h)) = monitor.configured {
                                                         present_monitor(
                                                             &mut client,
@@ -6395,10 +6396,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                             MediaPopupAction::TogglePin => {
                                                 let click_now = Instant::now();
-                                                media_hover.grace = None;
-                                                media_hover.pinned = !media_hover.pinned;
+                                                let keep_open = media_hover.toggle_pin();
                                                 media.view.set_pinned(media_hover.pinned);
-                                                if media_hover.pinned {
+                                                if keep_open {
                                                     if let Some((w, h)) = media.configured {
                                                         present_media_popup(
                                                             &mut client,
@@ -8437,5 +8437,37 @@ mod tests {
             ),
             (Anchor::BOTTOM | Anchor::RIGHT, 12, 0)
         );
+    }
+
+    #[test]
+    fn monitor_hover_toggle_pin_keeps_open_while_hovered_and_closes_when_outside() {
+        let now = Instant::now();
+        let mut hover = MonitorHoverState::default();
+
+        // Hovering the bar pill: pin keeps open, unpin also keeps open until pointer leaves.
+        hover.on_enter_pill();
+        assert!(hover.toggle_pin());
+        assert!(hover.pinned);
+        assert!(hover.toggle_pin());
+        assert!(!hover.pinned);
+        assert!(hover.grace.is_none());
+
+        // Leaving the pill after unpinning starts the grace timer.
+        hover.on_leave_pill(true, now);
+        assert!(hover.grace.is_some());
+
+        // Hovering the popup: pin and unpin both keep open.
+        hover.on_enter_popup();
+        assert!(hover.toggle_pin());
+        assert!(hover.pinned);
+        assert!(hover.toggle_pin());
+        assert!(!hover.pinned);
+        hover.on_leave_popup(true, now);
+        assert!(hover.grace.is_some());
+
+        // Pointer outside both pill and popup (e.g. ctl toggle): pin keeps open, unpin closes.
+        let mut outside = MonitorHoverState { pinned: true, ..Default::default() };
+        assert!(!outside.toggle_pin());
+        assert!(!outside.pinned);
     }
 }
