@@ -2496,11 +2496,13 @@ pub fn handle_keyboard_key_at(
         {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
-            if !bypasses_inhibit
-                && crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
+            let inhibited =
+                crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
                     state, seat,
-                )
-            {
+                ) || crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::keyboard_grabbed(
+                    state, seat,
+                );
+            if !bypasses_inhibit && inhibited {
                 log::debug!(
                     "seat binding inhibited by the focused surface key={} action={:?}",
                     key,

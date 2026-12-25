@@ -51,6 +51,13 @@ pub struct ZwpXwaylandKeyboardGrabManagerV1 {
     id: ZwpXwaylandKeyboardGrabManagerV1Id,
 }
 
+impl ZwpXwaylandKeyboardGrabManagerV1 {
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(id: ZwpXwaylandKeyboardGrabManagerV1Id) -> Self {
+        Self { id }
+    }
+}
+
 impl WaylandObject for ZwpXwaylandKeyboardGrabManagerV1 {
     fn wayland_id(&self) -> WaylandId {
         self.id.into()
@@ -81,15 +88,31 @@ impl WaylandObject for ZwpXwaylandKeyboardGrabManagerV1 {
                     .try_ref(state)
                     .map(|s| s.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
-                client.insert_object(
-                    state,
-                    ZwpXwaylandKeyboardGrabV1::new(
-                        id,
-                        (seat_id != SeatId::TOMBSTONE).then_some(surface),
-                        seat_id != SeatId::TOMBSTONE,
+                if seat_id == SeatId::TOMBSTONE {
+                    client.insert_object(
+                        state,
+                        ZwpXwaylandKeyboardGrabV1::new(id, None, false, SeatId::TOMBSTONE),
+                    );
+                } else {
+                    let granted = !surface.rref(state).shortcuts_inhibit_denied(seat_id);
+                    let (grab, _) = client.insert_object(
+                        state,
+                        ZwpXwaylandKeyboardGrabV1::new(id, Some(surface), granted, seat_id),
+                    );
+                    let previous = surface
+                        .ref_mut(state)
+                        .set_xwayland_keyboard_grab(seat_id, grab);
+                    crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::detach_destroyed_surface(
+                        previous, state,
+                    );
+                    log::info!(
+                        "xwayland keyboard grab client={:?} surface={:?} seat={:?} granted={}",
+                        client.client_id(),
+                        surface,
                         seat_id,
-                    ),
-                );
+                        granted,
+                    );
+                }
             }
         }
         Ok(())

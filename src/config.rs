@@ -3383,6 +3383,7 @@ pub fn execute_action_with_mods(
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::toggle_focused(
                 state, dispatcher, seat,
             );
+            crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::toggle_focused(state, seat);
         }
         CompositorAction::PowerOffOutputs => {
             crate::output_power::set_all_outputs_power(state, dispatcher, false);
