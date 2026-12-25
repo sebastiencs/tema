@@ -63,6 +63,7 @@ use crate::{
     seats::SeatId,
 };
 
+mod color_pipeline;
 pub(crate) mod edid_cta;
 mod kms_submit;
 use kms_submit::*;
