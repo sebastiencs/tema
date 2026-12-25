@@ -13,10 +13,11 @@ use crate::{
 
 use super::{
     cursor_in_fence_value, cursor_plane_commit_dimensions, dropped_in_fence_wait,
-    einval_counts_as_content_type_rejection, pending_modeset_scope, rejected_explicit_kms_sync,
-    render_commit_attempts, retired_mode_blob, stale_non_primary_planes, CursorPlaneCandidate,
-    DirectScanoutCandidate, Drm, ExternalScanoutFb, OptionalColorEinval, PendingModesetScope,
-    Plane, ProgrammedHdr, PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
+    einval_counts_as_content_type_rejection, overlay_alloc::PlannedOverlay, pending_modeset_scope,
+    rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
+    stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmOutput,
+    ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
+    PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
     SubmissionPresentationFeedback, SubmittedFrame, SubmittedFrameRegistration, SurfaceKey,
 };
 
@@ -162,6 +163,7 @@ pub(super) struct AsyncFlipGate {
     pub(super) content_type_dirty: bool,
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
+    pub(super) overlays_active_or_detaching: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,6 +174,7 @@ pub(super) enum AsyncFlipBlock {
     Cursor,
     Color,
     VariableRefresh,
+    Overlay,
 }
 
 pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipBlock> {
@@ -197,6 +200,9 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
     }
     if gate.committed_vrr_enabled != Some(gate.vrr_enabled) {
         return Some(AsyncFlipBlock::VariableRefresh);
+    }
+    if gate.overlays_active_or_detaching {
+        return Some(AsyncFlipBlock::Overlay);
     }
     None
 }
@@ -454,6 +460,28 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
     }
 }
 
+fn overlay_planes_to_detach(
+    output: &DrmOutput,
+    active_overlays: &[PlannedOverlay],
+) -> Vec<(PlaneId, PropId, PropId)> {
+    output
+        .committed_overlay_planes
+        .iter()
+        .filter(|handle| {
+            !active_overlays
+                .iter()
+                .any(|overlay| overlay.plane_props.handle == **handle)
+        })
+        .filter_map(|handle| {
+            output
+                .in_use
+                .overlay_planes()
+                .find(|plane| plane.handle == *handle)
+                .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
+        })
+        .collect()
+}
+
 impl Drm {
     fn append_cursor_plane_changes(
         &self,
@@ -557,6 +585,7 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        has_overlays: bool,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
@@ -576,6 +605,8 @@ impl Drm {
             content_type_dirty: output.content_type_update(now).is_some(),
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
+            overlays_active_or_detaching: has_overlays
+                || !output.committed_overlay_planes.is_empty(),
         })
     }
 
@@ -584,9 +615,11 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        has_overlays: bool,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
-        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, now) else {
+        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, has_overlays, now)
+        else {
             return Some(AsyncFlipBlock::Capability);
         };
         async_flip_block_reason(&gate)
@@ -597,9 +630,10 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        has_overlays: bool,
         now: Instant,
     ) -> bool {
-        self.async_flip_block(drm_crtc_id, geometry, cursor, now)
+        self.async_flip_block(drm_crtc_id, geometry, cursor, has_overlays, now)
             .is_none()
     }
 
@@ -722,6 +756,7 @@ impl Drm {
         render_started_at: Instant,
         protected: bool,
         async_flip: bool,
+        overlays: Vec<PlannedOverlay>,
     ) -> std::io::Result<SubmittedFrameRegistration> {
         // One clock read for every content-type decision of this submission: the async
         // gate, the attempt loop and the colour changes must agree on whether a write is due.
@@ -739,7 +774,14 @@ impl Drm {
             .iter()
             .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
             .collect();
-        let (want_damage_clips, want_in_fence, pending_modeset, crtc_commit, detached_planes) = {
+        let (
+            want_damage_clips,
+            want_in_fence,
+            pending_modeset,
+            crtc_commit,
+            detached_planes,
+            detached_overlay_planes,
+        ) = {
             let output = self.output(drm_crtc_id).unwrap();
             let pending_modeset = output.pending_modeset;
             let crtc_commit = pending_modeset
@@ -758,22 +800,33 @@ impl Drm {
             } else {
                 Vec::new()
             };
+            let detached_overlay_planes = overlay_planes_to_detach(output, &overlays);
             (
                 ENABLE_DAMAGE
                     && output.allow_fb_damage_clips
                     && primary_plane.fb_damage_clips.is_some()
                     && !rects.is_empty(),
                 output.allow_in_fence_fd
-                    && primary_plane.in_fence_fd.is_some()
-                    && render_completion.in_fence_fd.is_some(),
+                    && ((primary_plane.in_fence_fd.is_some()
+                        && render_completion.in_fence_fd.is_some())
+                        || overlays.iter().any(|o| {
+                            o.acquire_fence.is_some() && o.plane_props.in_fence_fd.is_some()
+                        })),
                 pending_modeset,
                 crtc_commit,
                 detached_planes,
+                detached_overlay_planes,
             )
         };
         if async_flip {
             let geometry = self.requested_render_geometry(drm_crtc_id);
-            if self.async_flip_allowed(drm_crtc_id, geometry, cursor_plane.as_ref(), now) {
+            if self.async_flip_allowed(
+                drm_crtc_id,
+                geometry,
+                cursor_plane.as_ref(),
+                !overlays.is_empty(),
+                now,
+            ) {
                 let use_damage_rects = ENABLE_DAMAGE
                     && self
                         .output(drm_crtc_id)
@@ -868,6 +921,7 @@ impl Drm {
             !cursor.completion.used_blocking_fallback && cursor.completion.in_fence_fd.is_some()
         });
         let mut waited_dropped_fence = false;
+        let mut waited_overlay_fences = vec![false; overlays.len()];
         for attempt in render_commit_attempts(
             want_damage_clips,
             want_in_fence,
@@ -892,6 +946,19 @@ impl Drm {
                         self.wait_fence_dup(
                             fence,
                             "cursor render fence before a KMS commit without IN_FENCE_FD",
+                        );
+                    }
+                }
+            }
+            for (idx, overlay) in overlays.iter().enumerate() {
+                if !waited_overlay_fences[idx]
+                    && (!attempt.in_fence || overlay.plane_props.in_fence_fd.is_none())
+                {
+                    waited_overlay_fences[idx] = true;
+                    if let Some(fence) = overlay.acquire_fence.as_ref() {
+                        self.wait_fence_dup(
+                            fence,
+                            "overlay acquire fence before a KMS commit without IN_FENCE_FD",
                         );
                     }
                 }
@@ -954,11 +1021,41 @@ impl Drm {
                     }
                 }
                 for &(handle, fb_id, crtc_id) in &detached_planes {
-                    stage_plane_commit(
-                        &mut changes,
-                        &PlaneCommit::Detach { handle, fb_id, crtc_id },
-                    );
+                    if !overlays.iter().any(|o| o.plane_props.handle == handle) {
+                        stage_plane_commit(
+                            &mut changes,
+                            &PlaneCommit::Detach { handle, fb_id, crtc_id },
+                        );
+                    }
                 }
+            }
+            for overlay in &overlays {
+                let overlay_in_fence_fd = if attempt.in_fence {
+                    overlay
+                        .acquire_fence
+                        .as_ref()
+                        .map(|fd| fd.as_raw_fd() as i64)
+                        .or(Some(-1))
+                } else {
+                    Some(-1)
+                };
+                stage_plane_commit(
+                    &mut changes,
+                    &PlaneCommit::Attach {
+                        props: overlay.plane_props,
+                        crtc: Some(crtc),
+                        fb: Some(overlay.framebuffer.id()),
+                        geometry: Some(overlay.geometry),
+                        in_fence_fd: overlay_in_fence_fd,
+                        damage_clips: Some(0),
+                        hotspot: None,
+                        color_encoding: overlay.color_encoding,
+                        color_range: overlay.color_range,
+                    },
+                );
+            }
+            for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
+                stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
             }
             self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
 
@@ -1091,6 +1188,24 @@ impl Drm {
                         cursor_plane.as_ref(),
                         CommittedFramebufferKind::RenderBuffer,
                     );
+                    let committed_overlay_planes: Vec<PlaneId> = overlays
+                        .iter()
+                        .map(|overlay| overlay.plane_props.handle)
+                        .collect();
+                    let last_overlay_surface_keys: Vec<SurfaceKey> =
+                        overlays.iter().map(|overlay| overlay.surface_key).collect();
+                    let overlay_fbs: Vec<ExternalScanoutFb> = overlays
+                        .into_iter()
+                        .map(|overlay| ExternalScanoutFb {
+                            framebuffer: overlay.framebuffer,
+                            release_token: overlay.release_token,
+                        })
+                        .collect();
+                    {
+                        let output = self.output_mut(drm_crtc_id).unwrap();
+                        output.committed_overlay_planes = committed_overlay_planes;
+                        output.last_overlay_surface_keys = last_overlay_surface_keys;
+                    }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
                         submission_id,
@@ -1117,7 +1232,7 @@ impl Drm {
                             damage_blob,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                             release_tokens,
-                            overlay_fbs: Vec::new(),
+                            overlay_fbs,
                         },
                     );
                     return Ok(SubmittedFrameRegistration {
@@ -1207,7 +1322,13 @@ impl Drm {
                 .map_err(DirectScanoutSubmitError::ExportFence)?;
         let mut cursor_plane = cursor_plane.take();
         if async_flip
-            && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref(), now)
+            && self.async_flip_allowed(
+                drm_crtc_id,
+                scanout_geometry,
+                cursor_plane.as_ref(),
+                false,
+                now,
+            )
         {
             let empty_damage = Vec::new();
             let damage_rects = primary_plane
@@ -1299,6 +1420,11 @@ impl Drm {
                 color_range: None,
             },
         );
+        let detached_overlay_planes =
+            overlay_planes_to_detach(self.output(drm_crtc_id).unwrap(), &[]);
+        for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
+            stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
+        }
         self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
 
         let color_blobs =
@@ -1339,6 +1465,11 @@ impl Drm {
             cursor_plane.as_ref(),
             CommittedFramebufferKind::DirectScanout,
         );
+        {
+            let output = self.output_mut(drm_crtc_id).unwrap();
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
+        }
         let submitted_at = Instant::now();
         let render_submit_duration = Duration::ZERO;
         let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
@@ -1401,6 +1532,7 @@ pub(super) fn submit_render_buffer(
     render_started_at: std::time::Instant,
     protected: bool,
     async_flip: bool,
+    overlays: Vec<PlannedOverlay>,
 ) -> std::io::Result<SubmittedFrameRegistration> {
     drm.submit_render_buffer(
         drm_crtc_id,
@@ -1419,6 +1551,7 @@ pub(super) fn submit_render_buffer(
         render_started_at,
         protected,
         async_flip,
+        overlays,
     )
 }
 
@@ -1665,5 +1798,40 @@ mod tests {
         expected_yuv.set(primary_props.handle, primary_props.color_encoding.unwrap(), 2u64);
         expected_yuv.set(primary_props.handle, primary_props.color_range.unwrap(), 1u64);
         assert_reqs_equal(&staged_yuv, &expected_yuv);
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_when_overlays_are_active_or_detaching() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.overlays_active_or_detaching = true;
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Overlay));
+        assert!(!async_flip_is_allowed(&gate));
     }
 }

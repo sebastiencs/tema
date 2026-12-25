@@ -735,6 +735,8 @@ pub struct DrmOutput {
     committed_vrr_enabled: Option<bool>,
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_overlay_planes: Vec<PlaneId>,
+    last_overlay_surface_keys: Vec<SurfaceKey>,
     async_flip_rejections: u64,
     scanout_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
@@ -2000,6 +2002,7 @@ enum TearingStopReason {
     Color,
     Modeset,
     Capability,
+    Overlay,
     KernelRejection,
 }
 
@@ -2017,6 +2020,7 @@ impl TearingStopReason {
             Self::Color => "color",
             Self::Modeset => "modeset",
             Self::Capability => "capability",
+            Self::Overlay => "overlay",
             Self::KernelRejection => "kernel rejection",
         }
     }
@@ -2091,6 +2095,7 @@ fn sync_stop_reason(
         Some(AsyncFlipBlock::Color) => TearingStopReason::Color,
         Some(AsyncFlipBlock::Modeset) => TearingStopReason::Modeset,
         Some(AsyncFlipBlock::Capability) => TearingStopReason::Capability,
+        Some(AsyncFlipBlock::Overlay) => TearingStopReason::Overlay,
         None => TearingStopReason::KernelRejection,
     }
 }
@@ -4577,6 +4582,8 @@ impl Drm {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
         }
         Ok(())
@@ -4604,6 +4611,8 @@ impl Drm {
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
             let pending = output
                 .pending_modeset
@@ -5262,6 +5271,8 @@ impl Drm {
             output.crtc_powered = true;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.scanout_backoff.clear();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
@@ -6470,6 +6481,8 @@ impl Drm {
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
+            committed_overlay_planes: Vec::new(),
+            last_overlay_surface_keys: Vec::new(),
             async_flip_rejections: 0,
             scanout_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
@@ -8926,7 +8939,7 @@ fn render_prepared_toplevels(
             scale_scene_items(&mut items, item.scale);
             scale_recorded_frame_elements(&mut elements, item.scale);
             let recipe = build_output_frame_recipe(&items, &elements, None, &[]);
-            wait_scene_acquires(drm, &items);
+            wait_scene_acquires(drm, &items, &[]);
             let (reference_width, reference_height) = drm
                 .output(drm_crtc_id)
                 .map(|output| {
@@ -9223,7 +9236,8 @@ impl DrmOutputModel {
                     }],
                 );
             }
-            if crate::capture::output_capture_pending(state, self.output_id) {
+            let capture_pending = crate::capture::output_capture_pending(state, self.output_id);
+            if capture_pending {
                 direct_scanout = None;
                 scanout_candidate = None;
             }
@@ -9249,7 +9263,7 @@ impl DrmOutputModel {
             // desktop cursor in its composition, so it does not receive one here either.
             let capture_cursor = if protected {
                 None
-            } else if crate::capture::output_capture_pending(state, self.output_id) {
+            } else if capture_pending {
                 capture_cursor_overlay(state, self.output_id)
             } else {
                 None
@@ -9260,7 +9274,7 @@ impl DrmOutputModel {
                 &scene,
                 &frame_elements,
                 protected,
-                crate::capture::output_capture_pending(state, self.output_id),
+                capture_pending,
             );
             let tearing_eligible = tearing_decision.is_ok();
             let effect_color = effect_color_transform(state, self.output_id);
@@ -9334,6 +9348,7 @@ impl DrmOutputModel {
                                     drm_crtc_id,
                                     scanout_geometry,
                                     cursor_plane.as_ref(),
+                                    false,
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -9503,6 +9518,53 @@ impl DrmOutputModel {
                 }
             }
 
+            let (pending_modeset, output_bounds, primary_fb, has_overlay_planes) = {
+                let output = drm.output(drm_crtc_id).unwrap();
+                (
+                    output.pending_modeset.is_some(),
+                    output.output_bounds(),
+                    output.render_buffer().drm_fb.id(),
+                    output.in_use.overlay_planes().next().is_some(),
+                )
+            };
+            let inhibit_overlays =
+                capture_pending || pending_modeset || protected || live_workspace_transition;
+            let overlays = if !inhibit_overlays && has_overlay_planes {
+                let primary_geometry = drm.requested_render_geometry(drm_crtc_id);
+                overlay_alloc::allocate_overlay_planes(
+                    drm,
+                    drm_crtc_id,
+                    &items,
+                    &frame_elements,
+                    output_bounds,
+                    inhibit_overlays,
+                    primary_fb,
+                    primary_geometry,
+                    cursor_plane.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let new_overlay_keys: Vec<SurfaceKey> =
+                overlays.iter().map(|overlay| overlay.surface_key).collect();
+            if new_overlay_keys != drm.output(drm_crtc_id).unwrap().last_overlay_surface_keys {
+                damage = DamageRegion::from_rect(output_bounds);
+                history_damage = DamageRegion::from_rect(output_bounds);
+                preserve_contents = false;
+                for item in &mut items {
+                    item.damage = item
+                        .state
+                        .bounds
+                        .intersection(output_bounds)
+                        .map(DamageRegion::from_rect)
+                        .unwrap_or_default();
+                }
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .pipeline
+                    .set_force_full_redraw(true);
+            }
+
             if damage.is_empty()
                 && cursor_plane.is_none()
                 && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot()
@@ -9542,8 +9604,14 @@ impl DrmOutputModel {
                 }
                 (false, false)
             } else {
-                wait_scene_acquires(drm, &items);
-                let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
+                let promoted_indices: Vec<usize> = overlays.iter().map(|o| o.item_index).collect();
+                wait_scene_acquires(drm, &items, &promoted_indices);
+                let recipe = build_output_frame_recipe(
+                    &items,
+                    &frame_elements,
+                    effect_color,
+                    &promoted_indices,
+                );
                 let render_started_at = Instant::now();
                 let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
                     let tf = output.color_description.transfer_function();
@@ -9684,13 +9752,18 @@ impl DrmOutputModel {
                     drm_crtc_id,
                     render_geometry,
                     cursor_plane.as_ref(),
+                    !overlays.is_empty(),
                     Instant::now(),
                 );
                 let release_tokens = items
                     .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !promoted_indices.contains(idx))
+                    .map(|(_, item)| item)
                     .chain(software_cursor_items.iter())
                     .filter_map(|item| item.release_token.clone())
                     .collect();
+                let submit_had_overlays = !overlays.is_empty();
                 let submit_result = kms_submit::submit_render_buffer(
                     drm,
                     drm_crtc_id,
@@ -9709,8 +9782,15 @@ impl DrmOutputModel {
                     render_started_at,
                     protected,
                     tearing_eligible,
+                    overlays,
                 );
                 if let Err(error) = submit_result {
+                    if submit_had_overlays {
+                        drm.output_mut(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .set_force_full_redraw(true);
+                    }
                     if submit_had_cursor_plane {
                         if !software_cursor_items.is_empty() {
                             log::warn!(
@@ -9733,7 +9813,7 @@ impl DrmOutputModel {
                                     }],
                                 );
                             }
-                            wait_scene_acquires(drm, &fallback_plan.items);
+                            wait_scene_acquires(drm, &fallback_plan.items, &[]);
                             let fallback_recipe = build_output_frame_recipe(
                                 &fallback_plan.items,
                                 &fallback_plan.frame_elements,
@@ -9806,6 +9886,7 @@ impl DrmOutputModel {
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
+                                false,
                                 Instant::now(),
                             );
                             let fallback_release_tokens = fallback_plan
@@ -9832,6 +9913,7 @@ impl DrmOutputModel {
                                 render_started_at,
                                 protected,
                                 tearing_eligible,
+                                Vec::new(),
                             ) {
                                 Ok(registration) => {
                                     if let Some(output) = state.outputs.try_get_mut(self.output_id)
@@ -11325,7 +11407,7 @@ pub(crate) fn render_virtual_output_capture(
     let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
     let drm = state.drm.get_mut(drm_id);
     drm.bind_context();
-    wait_scene_acquires(drm, &items);
+    wait_scene_acquires(drm, &items, &[]);
 
     let offscreen_target = drm
         .renderer
@@ -11927,8 +12009,11 @@ fn import_client_texture(
     import_client_texture_parts(&mut drm.single_pixel_textures, drm.renderer.as_mut(), buffer, None)
 }
 
-fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem]) {
-    for item in items {
+fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem], skipped_items: &[usize]) {
+    for (idx, item) in items.iter().enumerate() {
+        if skipped_items.contains(&idx) {
+            continue;
+        }
         let _ = drm.renderer.wait_acquire(&item.sync.acquire);
     }
 }
@@ -19446,6 +19531,7 @@ mod presentation_timing_tests {
             content_type_dirty: false,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
+            overlays_active_or_detaching: false,
         }
     }
 
@@ -19673,6 +19759,10 @@ mod presentation_timing_tests {
         let mut vrr = matching_async_gate();
         vrr.vrr_enabled = true;
         assert!(!async_flip_is_allowed(&vrr));
+
+        let mut overlay = matching_async_gate();
+        overlay.overlays_active_or_detaching = true;
+        assert_eq!(async_flip_block_reason(&overlay), Some(AsyncFlipBlock::Overlay));
     }
 
     #[test]
