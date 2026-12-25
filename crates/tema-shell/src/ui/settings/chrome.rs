@@ -1,0 +1,509 @@
+use std::collections::HashMap;
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
+};
+
+use crate::{
+    config::{ShellConfig, ThemeConfig},
+    ui::layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
+};
+
+use super::{
+    widgets::{alloc_hit, is_action_hovered, rounded_style, text_node, uniform_padding, zero_rgba},
+    HoverTarget, SettingsAction, SettingsPage, SettingsStatus, FIRST_CHROME_HIT_ID,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_chrome_tree(
+    config: &ShellConfig,
+    status: &SettingsStatus,
+    active_page: SettingsPage,
+    hovered: Option<&HoverTarget>,
+    sidebar_w: f32,
+    header_h: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let theme = &config.theme;
+    let mut next_hit_id = FIRST_CHROME_HIT_ID;
+
+    let brand_hit = alloc_hit(&mut next_hit_id, hits, SettingsAction::DragWindow);
+    let brand_dot = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(8.0 * s),
+                height: Dimension::length(8.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+    let brand_header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(header_h),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(9.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(brand_hit),
+        content: UiContent::Container(vec![
+            brand_dot,
+            text_node("Tema Settings", theme, 14.0 * s, true, theme.text),
+        ]),
+    };
+
+    let nav_body = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::length(8.0 * s),
+                bottom: LengthPercentage::length(16.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            nav_section_label("SHELL", theme, 4.0 * s, s),
+            nav_pill(
+                "Appearance",
+                SettingsPage::Appearance,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "Bar",
+                SettingsPage::Bar,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "Launcher",
+                SettingsPage::Launcher,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "Window Switcher",
+                SettingsPage::WindowSwitcher,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_section_label("COMPOSITOR", theme, 16.0 * s, s),
+            nav_pill(
+                "Displays & Gaps",
+                SettingsPage::DisplaysGaps,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "Night Light & Input",
+                SettingsPage::NightLightInput,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+        ]),
+    };
+
+    let sidebar_inner = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![brand_header, nav_body]),
+    };
+
+    let sidebar_border = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(border_w),
+                height: Dimension::percent(1.0),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(theme.accent, 0.0, 0.0, zero_rgba())),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let sidebar = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(sidebar_w),
+                height: Dimension::percent(1.0),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(theme.surface, 0.0, 0.0, zero_rgba())),
+        hit_id: None,
+        content: UiContent::Container(vec![sidebar_inner, sidebar_border]),
+    };
+
+    let title_drag_hit = alloc_hit(&mut next_hit_id, hits, SettingsAction::DragWindow);
+    let title_area = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(title_drag_hit),
+        content: UiContent::Container(vec![text_node(
+            active_page.title(),
+            theme,
+            15.0 * s,
+            true,
+            theme.text,
+        )]),
+    };
+
+    let mut right_items = Vec::new();
+    if let Some(msg) = status.message.as_deref().filter(|m| !m.is_empty()) {
+        let pill_color = if status.is_error { theme.danger } else { theme.success };
+        right_items.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(10.0 * s),
+                    right: LengthPercentage::length(10.0 * s),
+                    top: LengthPercentage::length(4.0 * s),
+                    bottom: LengthPercentage::length(4.0 * s),
+                },
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(pill_color, 0.16),
+                999.0 * s,
+                border_w,
+                fade_rgba(pill_color, 0.65),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(msg, theme, 11.0 * s, true, pill_color)]),
+        });
+    }
+
+    let close_hovered = is_action_hovered(hovered, &SettingsAction::CloseWindow);
+    let close_hit = alloc_hit(&mut next_hit_id, hits, SettingsAction::CloseWindow);
+    let (close_fill, close_border, close_text) = if close_hovered {
+        (fade_rgba(theme.danger, 0.22), theme.danger, theme.danger)
+    } else {
+        (fade_rgba(theme.surface, 0.9), theme.accent, theme.secondary_text)
+    };
+    let close_btn = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(28.0 * s),
+                height: Dimension::length(28.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            close_fill,
+            8.0 * s,
+            border_w,
+            close_border,
+        )),
+        hit_id: Some(close_hit),
+        content: UiContent::Container(vec![text_node("×", theme, 15.0 * s, true, close_text)]),
+    };
+    right_items.push(close_btn);
+
+    let header_right = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: Size {
+                width: LengthPercentage::length(10.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(right_items),
+    };
+
+    let header_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length((header_h - border_w).max(1.0)),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(24.0 * s),
+                right: LengthPercentage::length(18.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![title_area, header_right]),
+    };
+
+    let header_border = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(border_w),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(theme.accent, 0.0, 0.0, zero_rgba())),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let right_header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(header_h),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.surface, 0.45),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![header_row, header_border]),
+    };
+
+    let right_column = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![right_header]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![sidebar, right_column]),
+    }
+}
+
+fn nav_section_label(label: &str, theme: &ThemeConfig, top_margin: f32, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            margin: taffy::Rect {
+                left: LengthPercentageAuto::length(8.0 * s),
+                right: LengthPercentageAuto::ZERO,
+                top: LengthPercentageAuto::length(top_margin),
+                bottom: LengthPercentageAuto::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.to_string(),
+            font_family: theme.font.clone(),
+            font_size_px: 10.0 * s,
+            bold: true,
+            color: theme.muted,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_pill(
+    label: &str,
+    page: SettingsPage,
+    active_page: SettingsPage,
+    hovered: Option<&HoverTarget>,
+    theme: &ThemeConfig,
+    s: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let action = SettingsAction::SelectPage(page);
+    let active = active_page == page;
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let (fill, text_color) = if active {
+        (theme.accent, theme.text)
+    } else if is_hovered {
+        (fade_rgba(theme.accent, 0.45), theme.text)
+    } else {
+        (zero_rgba(), theme.secondary_text)
+    };
+
+    let indicator_color = if active { theme.highlight } else { zero_rgba() };
+    let indicator = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(3.0 * s),
+                height: Dimension::length(16.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            indicator_color,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(34.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(8.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, 0.0, zero_rgba())),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![
+            indicator,
+            text_node(label, theme, 12.0 * s, active, text_color),
+        ]),
+    }
+}
