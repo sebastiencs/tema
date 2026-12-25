@@ -81,6 +81,17 @@ fn append_workspace_scene_entries(
             }
         }
     }
+    if let Some(maximized) = workspace.layout.maximized.as_ref() {
+        if let Some(root_surface) = state.window_root_surface(maximized.window) {
+            if state.root_surface_is_mapped(root_surface) {
+                push_workspace_root(entries, next_id, seen, root_surface, workspace_id);
+                for floating_root in crate::tiling::floating_scene_order(state, &workspace.layout) {
+                    push_workspace_root(entries, next_id, seen, floating_root, workspace_id);
+                }
+                return;
+            }
+        }
+    }
     for root_surface in crate::tiling::tiled_scene_order(state, &workspace.layout) {
         push_workspace_root(entries, next_id, seen, root_surface, workspace_id);
     }

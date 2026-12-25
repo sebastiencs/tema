@@ -72,6 +72,11 @@ pub(crate) fn apply_interaction_intent(
             true
         }
         InteractionIntent::StartMove(target) | InteractionIntent::StartResize(target, _) => {
+            if let WindowRoleSnapshot::Toplevel { window, .. } = target.role {
+                if state.window_is_maximized(window) {
+                    return false;
+                }
+            }
             let target = if options.prepare_window {
                 prepare_window_for_pointer_grab(state, dispatcher, seat, &target)
             } else {
@@ -1258,5 +1263,112 @@ mod tests {
         assert_eq!(super::preview_root_for_pointer((0.0, 0.0), size, (0, 0)), (-20, -10));
         assert_eq!(super::preview_root_for_pointer((1000.0, 1000.0), size, (2, 3)), (978, 987));
         assert_eq!(super::preview_root_for_pointer((50.0, 50.0), (200, 200), (0, 0)), (-50, -50));
+    }
+
+    #[test]
+    fn maximized_window_blocks_move_and_resize_grabs() {
+        use crate::{
+            input::{
+                InteractionIntent, WindowRoleSnapshot, WindowSnapshot,
+                POINTER_INTERACTION_START_OPTIONS,
+            },
+            protocol_generated::{
+                xdg_toplevel::ResizeEdge, XdgSurfaceId, XdgToplevelId, XdgWmBaseId,
+            },
+            root_geometry::WindowTargetGeometry,
+            state::{BackendOutputRef, DrmId, ObjectId},
+            test_support::test_output_with_crtc_name,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{
+                    xdg_toplevel::{
+                        InteractiveSizeConstraints, ToplevelDecorationMode, XdgToplevel,
+                    },
+                    XdgSurface,
+                },
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(32);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let (root, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(210), client.client_id(), 6),
+        );
+        let root_oid = root.object_id();
+        {
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(root_oid)
+                .unwrap();
+            assert!(wl
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .is_ok());
+            wl.test_map(ObjectId::from(1usize), 0, 0, 800, 600);
+        }
+        state.register_root_surface(root);
+        let (xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(211),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
+                root,
+                7,
+            ),
+        );
+        state
+            .objects
+            .try_ref_object_mut::<WlSurface>(root_oid)
+            .unwrap()
+            .set_xdg_surface_impl(xdg);
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client
+            .insert_object(&mut state, XdgToplevel::new(XdgToplevelId::from(212), xdg, 7, window));
+        state.insert_window(window, root, toplevel.object_id());
+        state.assign_root_surface_to_workspace(root, workspace_id);
+        state.confirm_window_mapped(window);
+        state.relayout_dirty_workspaces();
+        assert!(state.set_window_maximized(window, true));
+
+        let seat = crate::seats::SeatId::SEAT0;
+        let target = WindowSnapshot {
+            root_surface: root,
+            role: WindowRoleSnapshot::Toplevel {
+                window,
+                size_constraints: InteractiveSizeConstraints::default(),
+                is_maximized: true,
+                is_fullscreen: false,
+                decoration_mode: ToplevelDecorationMode::ServerSide,
+            },
+            geometry: WindowTargetGeometry {
+                root_pos: (0, 0),
+                resize_size: (800, 600),
+                target_rect: RectI { x: 0, y: 0, width: 800, height: 600 },
+                binding_rect: RectI { x: 0, y: 0, width: 800, height: 600 },
+            },
+        };
+
+        assert!(!super::apply_interaction_intent(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            InteractionIntent::StartMove(target),
+            POINTER_INTERACTION_START_OPTIONS,
+        ));
+        assert!(state.seats[seat].pointer_interactive_grab.is_none());
+
+        assert!(!super::apply_interaction_intent(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            InteractionIntent::StartResize(target, ResizeEdge::BottomRight as u32),
+            POINTER_INTERACTION_START_OPTIONS,
+        ));
+        assert!(state.seats[seat].pointer_interactive_grab.is_none());
     }
 }

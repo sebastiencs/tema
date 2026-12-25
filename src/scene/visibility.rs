@@ -350,16 +350,24 @@ pub(crate) fn fullscreen_allows_root(
     let Some(workspace) = state.workspaces.try_get(workspace_id) else {
         return false;
     };
-    let Some(fullscreen) = workspace.layout.fullscreen.as_ref() else {
-        return true;
-    };
-    let Some(fullscreen_root) = state.window_root_surface(fullscreen.window) else {
-        return true;
-    };
-    if !state.root_surface_is_mapped(fullscreen_root) {
-        return true;
+    if let Some(fullscreen) = workspace.layout.fullscreen.as_ref() {
+        if let Some(fullscreen_root) = state.window_root_surface(fullscreen.window) {
+            if state.root_surface_is_mapped(fullscreen_root) {
+                return fullscreen_root == root_surface;
+            }
+        }
     }
-    fullscreen_root == root_surface
+    if let Some(maximized) = workspace.layout.maximized.as_ref() {
+        if let Some(maximized_root) = state.window_root_surface(maximized.window) {
+            if state.root_surface_is_mapped(maximized_root) {
+                return maximized_root == root_surface
+                    || state
+                        .window_for_root(root_surface)
+                        .is_some_and(|window| workspace.layout.is_floating_window(window));
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn output_has_mapped_fullscreen(state: &State, output_id: OutputId) -> bool {
@@ -924,6 +932,150 @@ mod tests {
         state.managed_window_mut(fullscreen).unwrap().mapped = true;
         state.config.general.fullscreen_hides_top_layer = false;
         let top_entry = entry_for(&state, top_root);
+        assert!(top_entry.participates_in_render);
+        assert!(top_entry.participates_in_input);
+        assert!(top_entry.participates_in_protocol_visibility);
+    }
+
+    #[test]
+    fn maximized_hides_sibling_tiled_but_keeps_floating_and_top_layer() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+                zwlr_layer_surface_v1::{LayerShellLayer, ZwlrLayerSurfaceV1},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(31);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let insert_mapped_toplevel =
+            |state: &mut crate::state::State,
+             client: &mut crate::clients::Client,
+             client_dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+             base_id: u32|
+             -> (crate::clients::Resolved<WlSurfaceId>, crate::window::WindowId) {
+                let (surface, _) = client.insert_object(
+                    state,
+                    WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+                );
+                let object_id = surface.object_id();
+                {
+                    let wl = state
+                        .objects
+                        .try_ref_object_mut::<WlSurface>(object_id)
+                        .unwrap();
+                    assert!(wl.set_role(Role::XdgSurface, client_dispatcher).is_ok());
+                    wl.test_map(ObjectId::from(1usize), 0, 0, 200, 150);
+                }
+                state.register_root_surface(surface);
+                let (xdg, _) = client.insert_object(
+                    state,
+                    XdgSurface::new(
+                        XdgSurfaceId::from(base_id + 1),
+                        crate::clients::Resolved::new(
+                            client.client_id(),
+                            XdgWmBaseId::from(1u32),
+                            ObjectId::from(1usize),
+                        ),
+                        surface,
+                        7,
+                    ),
+                );
+                state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(object_id)
+                    .unwrap()
+                    .set_xdg_surface_impl(xdg);
+                let window = state.allocate_window_id();
+                let (toplevel, _) = client.insert_object(
+                    state,
+                    XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+                );
+                state.insert_window(window, surface, toplevel.object_id());
+                state.assign_root_surface_to_workspace(surface, workspace_id);
+                state.confirm_window_mapped(window);
+                state.relayout_dirty_workspaces();
+                (surface, window)
+            };
+
+        let (root_a, win_a) =
+            insert_mapped_toplevel(&mut state, &mut client, &mut client_dispatcher, 110);
+        let (root_b, _win_b) =
+            insert_mapped_toplevel(&mut state, &mut client, &mut client_dispatcher, 120);
+        let (root_f, win_f) =
+            insert_mapped_toplevel(&mut state, &mut client, &mut client_dispatcher, 130);
+        assert!(state.set_window_floating(win_f, true));
+
+        let top_root = {
+            let oid = state.insert_object(WlSurface::new(
+                WlSurfaceId::from(140),
+                ClientId::from_raw(1),
+                6,
+            ));
+            let root =
+                crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(140), oid);
+            state.register_root_surface(root);
+            let mut layer_obj = ZwlrLayerSurfaceV1::new(
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(240u32),
+                crate::clients::Resolved::new(
+                    ClientId::from_raw(1),
+                    crate::protocol_generated::ZwlrLayerShellV1Id::from(96u32),
+                    ObjectId::from(96usize),
+                ),
+                4,
+                root,
+                Some(output_id),
+                LayerShellLayer::Top,
+                "panel".to_string(),
+            );
+            layer_obj.test_set_mapped(true);
+            let layer_oid = state.insert_object(layer_obj);
+            let layer_resolved = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(240u32),
+                layer_oid,
+            );
+            state
+                .objects
+                .get_mut(root.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .set_layer_surface_impl(layer_resolved);
+            state.register_layer_surface_object(layer_resolved);
+            root
+        };
+
+        assert!(state.set_window_maximized(win_a, true));
+
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_a));
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_f));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_b));
+        assert!(!super::output_has_mapped_fullscreen(&state, output_id));
+
+        let scene = crate::scene::build_scene_model(&state);
+        let workspace_roots = scene
+            .entries
+            .iter()
+            .filter(|entry| entry.role == crate::scene::SceneRole::WorkspaceRoot)
+            .map(|entry| entry.root_surface)
+            .collect::<Vec<_>>();
+        assert_eq!(workspace_roots, vec![root_a, root_f]);
+
+        let composed = super::compose_output(&state, &scene, output_id, None);
+        let top_entry = composed
+            .entries
+            .iter()
+            .find(|entry| entry.root_surface == top_root)
+            .expect("top layer entry composed");
         assert!(top_entry.participates_in_render);
         assert!(top_entry.participates_in_input);
         assert!(top_entry.participates_in_protocol_visibility);

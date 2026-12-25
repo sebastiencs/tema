@@ -488,7 +488,7 @@ fn resolve_toplevel_snapshot(
     WindowRoleSnapshot::Toplevel {
         window,
         size_constraints: toplevel.size_constraints(),
-        is_maximized: toplevel.is_maximized(),
+        is_maximized: state.window_is_maximized(window) || toplevel.is_maximized(),
         is_fullscreen: state.window_is_fullscreen(window),
         decoration_mode: toplevel.decoration_mode(),
     }
