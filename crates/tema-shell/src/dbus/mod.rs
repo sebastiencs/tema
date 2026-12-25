@@ -1,12 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::CStr,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        raw::c_char,
-    },
-    path::Path,
-    ptr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -20,10 +14,9 @@ use {
     zbus::{
         fdo::{
             DBusProxy, NameOwnerChangedStream, ObjectManagerProxy, PropertiesChangedStream,
-            PropertiesProxy, RequestNameFlags, RequestNameReply,
+            PropertiesProxy,
         },
         names::InterfaceName,
-        object_server::{InterfaceRef, SignalEmitter},
         Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
     },
 };
@@ -37,46 +30,32 @@ use crate::{
         sort_bt_devices, BluetoothCommand, BluetoothDevice, BluetoothState, BLUEZ_ADAPTER_IFACE,
         BLUEZ_DEST, BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
     },
-    icons,
-    mpris::{
-        apply_mpris_properties, extract_mpris_position, player_display_name, MediaCommand,
-        MediaPlayerSummary, MediaState, PlaybackStatus, MPRIS_PATH, MPRIS_PLAYER_IFACE,
-        MPRIS_PREFIX,
-    },
+    mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
     network::{
         ap_is_secured, decode_ssid, dedup_and_sort_aps, NetworkCommand, WifiAccessPoint, WifiState,
         NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_PATH,
         NM_SETTINGS_CONN_IFACE, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NM_WIRELESS_IFACE,
     },
-    notifications::{
-        extract_hints, parse_action_pairs, NotificationCommand, NotificationState,
-        CLOSE_REASON_CLOSED, CLOSE_REASON_DISMISSED,
-    },
-    pam::current_username,
-    polkit::{
-        find_helper_binary, resolve_session_id, run_helper_auth, PolkitCommand, PolkitRequest,
-        PolkitState,
-    },
+    notifications::{NotificationCommand, NotificationState},
+    polkit::{PolkitCommand, PolkitState},
     system::{
         read_system_backlight, BrightnessState, SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE,
         LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE,
     },
-    tray::{
-        parse_dbusmenu_node, parse_sni_service, OpenTrayMenu, TrayCommand, TrayItem, TrayState,
-    },
+    tray::{TrayCommand, TrayState},
+};
+
+mod mpris;
+mod notifications;
+mod polkit;
+mod tray;
+
+pub use polkit::{
+    PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
 };
 
 const UPOWER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(UPOWER_DEVICE_IFACE);
-const MPRIS_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(MPRIS_PLAYER_IFACE);
-const SNW_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
-const SNW_PATH: &str = "/StatusNotifierWatcher";
-const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
-const SNI_IFACE_NAME: InterfaceName<'static> = InterfaceName::from_static_str_unchecked(SNI_IFACE);
-const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
-const NOTIFICATIONS_IFACE: &str = "org.freedesktop.Notifications";
-const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const NM_IFACE_NAME: InterfaceName<'static> = InterfaceName::from_static_str_unchecked(NM_IFACE);
 const NM_DEVICE_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_DEVICE_IFACE);
@@ -86,30 +65,6 @@ const NM_AP_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_AP_IFACE);
 const BLUEZ_ADAPTER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(BLUEZ_ADAPTER_IFACE);
-
-/// PolicyKit D-Bus destination service name.
-pub const POLKIT_DEST: &str = "org.freedesktop.PolicyKit1";
-
-/// PolicyKit Authority D-Bus object path.
-pub const POLKIT_AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
-
-/// PolicyKit Authority D-Bus interface name.
-pub const POLKIT_AUTHORITY_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
-
-/// Object path where `tema-shell` exports `org.freedesktop.PolicyKit1.AuthenticationAgent`.
-pub const POLKIT_AGENT_PATH: &str = "/org/tema/PolkitAgent";
-
-/// D-Bus error returned by the Polkit AuthenticationAgent interface.
-#[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "org.freedesktop.PolicyKit1.Error", impl_display = true)]
-pub enum PolkitError {
-    #[zbus(error)]
-    ZBus(zbus::Error),
-    Cancelled(String),
-    Failed(String),
-}
-
-type PendingPolkitMap = Arc<Mutex<HashMap<String, async_channel::Sender<Result<(), PolkitError>>>>>;
 
 /// Combined snapshot of D-Bus-backed shell state published to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -369,617 +324,6 @@ async fn setup_upower(
     }
 }
 
-async fn fetch_mpris_position(conn: &Connection, bus_name: &str) -> Option<u64> {
-    let proxy = PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(MPRIS_PATH)
-        .build()
-        .await
-        .ok()?;
-    let val = proxy.get(MPRIS_IFACE_NAME, "Position").await.ok()?;
-    extract_mpris_position(&val)
-}
-
-async fn refresh_mpris_position(
-    conn: &Connection,
-    bus_name: &str,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-) {
-    if let Some(pos_us) = fetch_mpris_position(conn, bus_name).await {
-        let now = Instant::now();
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            if snap.media.player_name.as_deref() == Some(bus_name) {
-                snap.media.position_us = pos_us;
-                snap.media.position_sampled_at = Some(now);
-                true
-            } else {
-                false
-            }
-        });
-    }
-}
-
-async fn fetch_mpris_candidate(conn: &Connection, bus_name: &str) -> Option<MediaState> {
-    let proxy = PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(MPRIS_PATH)
-        .build()
-        .await
-        .ok()?;
-    let props = proxy.get_all(MPRIS_IFACE_NAME).await.ok()?;
-    let mut state = MediaState {
-        player_name: Some(bus_name.to_string()),
-        ..MediaState::default()
-    };
-    apply_mpris_properties(&mut state, props.iter().map(|(k, v)| (k.as_str(), &**v)));
-    if !props.contains_key("Position") {
-        if let Ok(pos_val) = proxy.get(MPRIS_IFACE_NAME, "Position").await {
-            if let Some(pos_us) = extract_mpris_position(&pos_val) {
-                state.position_us = pos_us;
-            }
-        }
-    }
-    state.position_sampled_at = Some(Instant::now());
-    Some(state)
-}
-
-fn assemble_selected_mpris_state(
-    mut candidates: Vec<MediaState>,
-    preferred: Option<&str>,
-) -> MediaState {
-    if candidates.is_empty() {
-        return MediaState::default();
-    }
-
-    let mut players: Vec<MediaPlayerSummary> = candidates
-        .iter()
-        .map(|c| {
-            let bus_name = c.player_name.clone().unwrap_or_default();
-            MediaPlayerSummary {
-                display_name: player_display_name(&bus_name),
-                bus_name,
-                status: c.status,
-                title: c.title.clone(),
-            }
-        })
-        .collect();
-    players.sort_by(|a, b| {
-        (a.status != PlaybackStatus::Playing, &a.display_name, &a.bus_name).cmp(&(
-            b.status != PlaybackStatus::Playing,
-            &b.display_name,
-            &b.bus_name,
-        ))
-    });
-
-    let preferred_idx = preferred.and_then(|pref| {
-        candidates
-            .iter()
-            .position(|c| c.player_name.as_deref() == Some(pref))
-    });
-    let selected_idx = preferred_idx.unwrap_or_else(|| {
-        let top_bus = &players[0].bus_name;
-        candidates
-            .iter()
-            .position(|c| c.player_name.as_deref() == Some(top_bus.as_str()))
-            .unwrap_or(0)
-    });
-
-    let mut state = candidates.swap_remove(selected_idx);
-    state.players = players;
-    state
-}
-
-async fn select_mpris_player(
-    conn: &Connection,
-    dbus_proxy: &DBusProxy<'_>,
-    preferred: Option<&str>,
-) -> (MediaState, Option<PropertiesChangedStream>) {
-    let names = match dbus_proxy.list_names().await {
-        Ok(names) => names,
-        Err(err) => {
-            log::debug!("dbus list_names failed: {err}");
-            return (MediaState::default(), None);
-        }
-    };
-
-    let mut candidates = Vec::new();
-    for bus_name in names {
-        let name = bus_name.as_str();
-        if !name.starts_with(MPRIS_PREFIX) {
-            continue;
-        }
-        if let Some(candidate) = fetch_mpris_candidate(conn, name).await {
-            candidates.push(candidate);
-        }
-    }
-
-    let state = assemble_selected_mpris_state(candidates, preferred);
-    if state.player_name.is_none() {
-        return (state, None);
-    }
-
-    let stream = match state.player_name.as_deref() {
-        Some(player) => match PropertiesProxy::builder(conn)
-            .destination(player)
-            .path(MPRIS_PATH)
-            .build()
-            .await
-        {
-            Ok(proxy) => proxy.receive_properties_changed().await.ok(),
-            Err(err) => {
-                log::debug!("mpris properties proxy failed for {player}: {err}");
-                None
-            }
-        },
-        None => None,
-    };
-
-    (state, stream)
-}
-
-struct StatusNotifierWatcher {
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    reg_tx: async_channel::Sender<(String, String)>,
-}
-
-#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
-impl StatusNotifierWatcher {
-    async fn register_status_notifier_item(
-        &self,
-        #[zbus(header)] header: zbus::message::Header<'_>,
-        service: String,
-    ) {
-        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        let _ = self.reg_tx.try_send((sender, service));
-    }
-
-    async fn register_status_notifier_host(
-        &self,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        _service: String,
-    ) {
-        let _ = Self::status_notifier_host_registered(&emitter).await;
-    }
-
-    #[zbus(property)]
-    async fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.snapshot
-            .lock()
-            .map(|s| s.tray.items.iter().map(|i| i.service.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    #[zbus(property)]
-    async fn is_status_notifier_host_registered(&self) -> bool {
-        true
-    }
-
-    #[zbus(property)]
-    async fn protocol_version(&self) -> i32 {
-        0
-    }
-
-    #[zbus(signal)]
-    async fn status_notifier_item_registered(
-        emitter: &SignalEmitter<'_>,
-        service: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn status_notifier_item_unregistered(
-        emitter: &SignalEmitter<'_>,
-        service: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn status_notifier_host_registered(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-}
-
-async fn setup_status_notifier_watcher(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-) -> async_channel::Receiver<(String, String)> {
-    let (reg_tx, reg_rx) = async_channel::unbounded();
-    let watcher = StatusNotifierWatcher { snapshot: Arc::clone(snapshot), reg_tx };
-
-    match conn.object_server().at(SNW_PATH, watcher).await {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            log::warn!("object already exported at {SNW_PATH}");
-        }
-        Err(err) => {
-            log::warn!("failed to export {SNW_PATH}: {err}");
-            return reg_rx;
-        }
-    }
-
-    if let Err(err) = conn
-        .request_name_with_flags(
-            SNW_BUS_NAME,
-            RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE,
-        )
-        .await
-    {
-        log::warn!("failed to acquire {SNW_BUS_NAME}: {err}");
-    }
-
-    reg_rx
-}
-
-struct NotificationsServer {
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-}
-
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl NotificationsServer {
-    fn get_capabilities(&self) -> Vec<String> {
-        vec![
-            "body".to_string(),
-            "actions".to_string(),
-            "icon-static".to_string(),
-            "persistence".to_string(),
-        ]
-    }
-
-    fn get_server_information(&self) -> (String, String, String, String) {
-        ("tema-shell".to_string(), "tema".to_string(), "0.1.0".to_string(), "1.2".to_string())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn notify(
-        &self,
-        app_name: String,
-        replaces_id: u32,
-        app_icon: String,
-        summary: String,
-        body: String,
-        actions: Vec<String>,
-        hints: HashMap<String, OwnedVariant>,
-        expire_timeout: i32,
-    ) -> u32 {
-        let (urgency, resident, icon_rgba) = extract_hints(&hints, &app_icon);
-        let parsed_actions = parse_action_pairs(&actions);
-        let now = Instant::now();
-        let mut assigned_id = 0;
-        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            assigned_id = snap.notifications.push_or_replace(
-                replaces_id,
-                app_name,
-                summary,
-                body,
-                urgency,
-                resident,
-                parsed_actions,
-                icon_rgba,
-                expire_timeout,
-                now,
-            );
-            true
-        });
-        assigned_id
-    }
-
-    async fn close_notification(
-        &self,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        id: u32,
-    ) {
-        let mut removed = false;
-        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            removed = snap.notifications.dismiss(id);
-            removed
-        });
-        if removed {
-            if let Err(err) = Self::notification_closed(&emitter, id, CLOSE_REASON_CLOSED).await {
-                log::debug!("failed to emit NotificationClosed({id}): {err}");
-            }
-        }
-    }
-
-    #[zbus(signal)]
-    async fn notification_closed(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        reason: u32,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn action_invoked(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        action_key: &str,
-    ) -> zbus::Result<()>;
-}
-
-async fn setup_notifications(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-) {
-    let server = NotificationsServer { snapshot: Arc::clone(snapshot), wakeup_write_fd };
-    if let Err(err) = conn.object_server().at(NOTIFICATIONS_PATH, server).await {
-        log::warn!("failed to export {NOTIFICATIONS_PATH}: {err}");
-        return;
-    }
-    match conn
-        .request_name_with_flags(
-            NOTIFICATIONS_IFACE,
-            RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE,
-        )
-        .await
-    {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
-        Ok(reply) => {
-            log::warn!("did not acquire {NOTIFICATIONS_IFACE}: {reply:?}");
-        }
-        Err(err) => {
-            log::warn!("failed to acquire {NOTIFICATIONS_IFACE}: {err}");
-        }
-    }
-}
-
-struct PolkitAgent {
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-    pending: PendingPolkitMap,
-}
-
-#[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
-impl PolkitAgent {
-    async fn begin_authentication(
-        &self,
-        action_id: String,
-        message: String,
-        icon_name: String,
-        details: HashMap<String, String>,
-        cookie: String,
-        identities: Vec<(String, HashMap<String, zbus::OwnedVariant>)>,
-    ) -> Result<(), PolkitError> {
-        let _ = (icon_name, details);
-        let username = resolve_identity_username(&identities);
-        let request = PolkitRequest { cookie: cookie.clone(), action_id, message, username };
-
-        let (tx, rx) = async_channel::bounded(1);
-        let prev_tx = {
-            let mut guard = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(cookie.clone(), tx.clone())
-        };
-        if let Some(old_tx) = prev_tx {
-            let _ = old_tx.try_send(Err(PolkitError::Cancelled(
-                "Replaced by new authentication request".to_string(),
-            )));
-        }
-
-        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            snap.polkit.active = Some(request);
-            snap.polkit.last_error = None;
-            true
-        });
-
-        let result = rx.recv().await.unwrap_or_else(|_| {
-            Err(PolkitError::Cancelled("Authentication agent shutting down".to_string()))
-        });
-
-        {
-            let mut guard = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = guard.get(&cookie) {
-                if existing.same_channel(&tx) {
-                    guard.remove(&cookie);
-                }
-            }
-        }
-
-        result
-    }
-
-    async fn cancel_authentication(&self, cookie: String) -> Result<(), PolkitError> {
-        resolve_pending_polkit(
-            &self.pending,
-            &self.snapshot,
-            self.wakeup_write_fd.as_deref(),
-            &cookie,
-            Err(PolkitError::Cancelled("Cancelled by polkitd".to_string())),
-        );
-        Ok(())
-    }
-}
-
-fn extract_unix_user_uid(
-    identities: &[(String, HashMap<String, zbus::OwnedVariant>)],
-) -> Option<u32> {
-    identities.iter().find_map(|(kind, props)| {
-        if kind == "unix-user" {
-            props.get("uid").and_then(|v| u32::try_from(v).ok())
-        } else {
-            None
-        }
-    })
-}
-
-fn username_for_uid(uid: u32) -> Option<String> {
-    let initial = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
-    let mut buf_len = if initial > 0 { (initial as usize).clamp(1024, 16384) } else { 4096 };
-
-    loop {
-        let mut buf = vec![0u8; buf_len];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result: *mut libc::passwd = ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid as libc::uid_t,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            if !result.is_null() {
-                let pwd = unsafe { pwd.assume_init() };
-                if !pwd.pw_name.is_null() {
-                    let name = unsafe { CStr::from_ptr(pwd.pw_name) }
-                        .to_string_lossy()
-                        .into_owned();
-                    if !name.is_empty() {
-                        return Some(name);
-                    }
-                }
-            }
-            return None;
-        }
-        if rc == libc::ERANGE && buf_len < 65536 {
-            buf_len *= 2;
-            continue;
-        }
-        return None;
-    }
-}
-
-fn resolve_identity_username(
-    identities: &[(String, HashMap<String, zbus::OwnedVariant>)],
-) -> String {
-    extract_unix_user_uid(identities)
-        .and_then(username_for_uid)
-        .unwrap_or_else(current_username)
-}
-
-fn resolve_pending_polkit(
-    pending: &PendingPolkitMap,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    write_fd: Option<&OwnedFd>,
-    cookie: &str,
-    result: Result<(), PolkitError>,
-) {
-    let tx = {
-        let mut guard = pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(cookie)
-    };
-    if let Some(tx) = tx {
-        let _ = tx.try_send(result);
-    }
-    update_snapshot(snapshot, write_fd, |snap| {
-        if snap
-            .polkit
-            .active
-            .as_ref()
-            .is_some_and(|req| req.cookie == cookie)
-        {
-            snap.polkit.active = None;
-            snap.polkit.last_error = None;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-fn cancel_all_pending_polkit(
-    pending: &PendingPolkitMap,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    write_fd: Option<&OwnedFd>,
-) {
-    let txs: Vec<_> = {
-        let mut guard = pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.drain().map(|(_, tx)| tx).collect()
-    };
-    for tx in txs {
-        let _ = tx.try_send(Err(PolkitError::Cancelled(
-            "Authentication agent shutting down".to_string(),
-        )));
-    }
-    update_snapshot(snapshot, write_fd, |snap| {
-        if snap.polkit.active.is_some() || snap.polkit.last_error.is_some() {
-            snap.polkit.active = None;
-            snap.polkit.last_error = None;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-async fn setup_polkit_agent(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-    pending: &PendingPolkitMap,
-) -> Option<String> {
-    let Some(session_id) = resolve_session_id() else {
-        log::debug!("polkit agent skipped: no session ID available");
-        return None;
-    };
-
-    let agent = PolkitAgent {
-        snapshot: Arc::clone(snapshot),
-        wakeup_write_fd,
-        pending: Arc::clone(pending),
-    };
-
-    if let Err(err) = conn.object_server().at(POLKIT_AGENT_PATH, agent).await {
-        log::warn!("failed to export polkit agent at {POLKIT_AGENT_PATH}: {err}");
-        return None;
-    }
-
-    let subject =
-        ("unix-session", HashMap::from([("session-id", zbus::Variant::from(session_id.as_str()))]));
-    match conn
-        .call_method(
-            Some(POLKIT_DEST),
-            POLKIT_AUTHORITY_PATH,
-            Some(POLKIT_AUTHORITY_IFACE),
-            "RegisterAuthenticationAgent",
-            &(subject, "", POLKIT_AGENT_PATH),
-        )
-        .await
-    {
-        Ok(_) => {
-            log::info!("registered polkit authentication agent for session {session_id}");
-            Some(session_id)
-        }
-        Err(err) => {
-            log::warn!("RegisterAuthenticationAgent failed for session {session_id}: {err}");
-            let _ = conn
-                .object_server()
-                .remove::<PolkitAgent, _>(POLKIT_AGENT_PATH)
-                .await;
-            None
-        }
-    }
-}
-
-async fn unregister_polkit_agent(conn: &Connection, session_id: &str) {
-    let subject =
-        ("unix-session", HashMap::from([("session-id", zbus::Variant::from(session_id))]));
-    if let Err(err) = conn
-        .call_method(
-            Some(POLKIT_DEST),
-            POLKIT_AUTHORITY_PATH,
-            Some(POLKIT_AUTHORITY_IFACE),
-            "UnregisterAuthenticationAgent",
-            &(subject, POLKIT_AGENT_PATH),
-        )
-        .await
-    {
-        log::debug!("UnregisterAuthenticationAgent failed for session {session_id}: {err}");
-    }
-    let _ = conn
-        .object_server()
-        .remove::<PolkitAgent, _>(POLKIT_AGENT_PATH)
-        .await;
-}
-
 async fn run_dbus_loop(
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
@@ -1001,16 +345,17 @@ async fn run_dbus_loop(
     };
 
     if let Some(conn) = session_conn.as_ref() {
-        setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
+        notifications::setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
     }
 
-    let polkit_pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+    let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
     let (polkit_helper_tx, polkit_helper_rx) =
         async_channel::unbounded::<(String, Result<(), String>)>();
 
     let polkit_session_id = match system_conn.as_ref() {
         Some(conn) => {
-            setup_polkit_agent(conn, &snapshot, wakeup_write_fd.clone(), &polkit_pending).await
+            polkit::setup_polkit_agent(conn, &snapshot, wakeup_write_fd.clone(), &polkit_pending)
+                .await
         }
         None => None,
     };
@@ -1030,7 +375,7 @@ async fn run_dbus_loop(
     };
 
     let sni_reg_rx = match session_conn.as_ref() {
-        Some(conn) => setup_status_notifier_watcher(conn, &snapshot).await,
+        Some(conn) => tray::setup_status_notifier_watcher(conn, &snapshot).await,
         None => async_channel::unbounded().1,
     };
     let mut tray_owner_senders: HashMap<(String, String), String> = HashMap::new();
@@ -1040,7 +385,7 @@ async fn run_dbus_loop(
         match (session_conn.as_ref(), dbus_proxy.as_ref()) {
             (Some(conn), Some(proxy)) => {
                 let (initial_media, stream) =
-                    select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
+                    mpris::select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
                 update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
                     if snap.media != initial_media {
                         snap.media = initial_media;
@@ -1063,7 +408,7 @@ async fn run_dbus_loop(
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
                 RuntimeCommand::Media(media_cmd) => {
-                    handle_media_command(
+                    mpris::handle_media_command(
                         session_conn.as_ref(),
                         dbus_proxy.as_ref(),
                         &snapshot,
@@ -1075,7 +420,7 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Tray(tray_cmd) => {
-                    handle_tray_command(
+                    tray::handle_tray_command(
                         session_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -1084,7 +429,7 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Notifications(notif_cmd) => {
-                    handle_notification_command(
+                    notifications::handle_notification_command(
                         session_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -1093,7 +438,7 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Polkit(mut polkit_cmd) => {
-                    handle_polkit_command(
+                    polkit::handle_polkit_command(
                         &snapshot,
                         wakeup_write_fd.as_deref(),
                         &polkit_pending,
@@ -1132,7 +477,7 @@ async fn run_dbus_loop(
         }
         while let Ok((sender, service)) = sni_reg_rx.try_recv() {
             if let Some(conn) = session_conn.as_ref() {
-                handle_sni_registration(
+                tray::handle_sni_registration(
                     conn,
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -1145,7 +490,7 @@ async fn run_dbus_loop(
         }
 
         while let Ok((cookie, res)) = polkit_helper_rx.try_recv() {
-            handle_polkit_helper_result(
+            polkit::handle_polkit_helper_result(
                 &polkit_pending,
                 &snapshot,
                 wakeup_write_fd.as_deref(),
@@ -1175,7 +520,7 @@ async fn run_dbus_loop(
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
             LoopEvent::Cmd(Ok(RuntimeCommand::Media(media_cmd))) => {
-                handle_media_command(
+                mpris::handle_media_command(
                     session_conn.as_ref(),
                     dbus_proxy.as_ref(),
                     &snapshot,
@@ -1187,7 +532,7 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Tray(tray_cmd))) => {
-                handle_tray_command(
+                tray::handle_tray_command(
                     session_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -1197,7 +542,7 @@ async fn run_dbus_loop(
             }
             LoopEvent::SniReg(Ok((sender, service))) => {
                 if let Some(conn) = session_conn.as_ref() {
-                    handle_sni_registration(
+                    tray::handle_sni_registration(
                         conn,
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -1210,7 +555,7 @@ async fn run_dbus_loop(
             }
             LoopEvent::SniReg(Err(_)) => {}
             LoopEvent::Cmd(Ok(RuntimeCommand::Notifications(notif_cmd))) => {
-                handle_notification_command(
+                notifications::handle_notification_command(
                     session_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -1219,7 +564,7 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
-                handle_polkit_command(
+                polkit::handle_polkit_command(
                     &snapshot,
                     wakeup_write_fd.as_deref(),
                     &polkit_pending,
@@ -1255,7 +600,7 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
-                handle_polkit_helper_result(
+                polkit::handle_polkit_helper_result(
                     &polkit_pending,
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -1292,7 +637,8 @@ async fn run_dbus_loop(
                             preferred_player = None;
                         }
                         let (new_media, new_stream) =
-                            select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
+                            mpris::select_mpris_player(conn, proxy, preferred_player.as_deref())
+                                .await;
                         mpris_stream = new_stream;
                         update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
                             if snap.media != new_media {
@@ -1305,7 +651,7 @@ async fn run_dbus_loop(
                     }
 
                     if args.new_owner().is_none() {
-                        remove_vanished_tray_items(
+                        tray::remove_vanished_tray_items(
                             conn,
                             &snapshot,
                             wakeup_write_fd.as_deref(),
@@ -1321,7 +667,7 @@ async fn run_dbus_loop(
             }
             LoopEvent::Mpris(Some(signal)) => {
                 if let Ok(args) = signal.args() {
-                    if args.interface_name == MPRIS_IFACE_NAME {
+                    if args.interface_name == mpris::MPRIS_IFACE_NAME {
                         let metadata_changed = args.changed_properties.contains_key("Metadata");
                         let position_in_signal = args.changed_properties.contains_key("Position");
                         let mut active_player_for_pos: Option<String> = None;
@@ -1383,7 +729,7 @@ async fn run_dbus_loop(
                         if let (Some(conn), Some(player)) =
                             (session_conn.as_ref(), active_player_for_pos.as_deref())
                         {
-                            refresh_mpris_position(
+                            mpris::refresh_mpris_position(
                                 conn,
                                 player,
                                 &snapshot,
@@ -1397,227 +743,9 @@ async fn run_dbus_loop(
         }
     }
 
-    cancel_all_pending_polkit(&polkit_pending, &snapshot, wakeup_write_fd.as_deref());
+    polkit::cancel_all_pending_polkit(&polkit_pending, &snapshot, wakeup_write_fd.as_deref());
     if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
-        unregister_polkit_agent(conn, session_id).await;
-    }
-}
-
-fn handle_polkit_command(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    pending: &PendingPolkitMap,
-    helper_tx: &async_channel::Sender<(String, Result<(), String>)>,
-    cmd: &mut PolkitCommand,
-) {
-    match cmd {
-        PolkitCommand::Cancel { cookie } => {
-            resolve_pending_polkit(
-                pending,
-                snapshot,
-                wakeup_write_fd,
-                cookie,
-                Err(PolkitError::Cancelled("Authentication cancelled".to_string())),
-            );
-        }
-        PolkitCommand::Submit { cookie, password } => {
-            let pw = std::mem::take(password);
-            let active_username = snapshot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .polkit
-                .active
-                .as_ref()
-                .filter(|req| req.cookie == *cookie)
-                .map(|req| req.username.clone());
-            let Some(username) = active_username else {
-                *password = pw;
-                return;
-            };
-
-            let Some(helper) = find_helper_binary() else {
-                *password = pw;
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap
-                        .polkit
-                        .active
-                        .as_ref()
-                        .is_some_and(|req| req.cookie == *cookie)
-                    {
-                        snap.polkit.last_error =
-                            Some("polkit-agent-helper-1 not found".to_string());
-                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                return;
-            };
-
-            let cookie_owned = cookie.clone();
-            let tx = helper_tx.clone();
-            if let Err(err) = thread::Builder::new()
-                .name("tema-polkit-helper".to_string())
-                .spawn(move || {
-                    let result = run_helper_auth(&helper, &username, &cookie_owned, pw);
-                    let _ = tx.try_send((cookie_owned, result));
-                })
-            {
-                log::warn!("failed to spawn polkit helper thread: {err}");
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap
-                        .polkit
-                        .active
-                        .as_ref()
-                        .is_some_and(|req| req.cookie == *cookie)
-                    {
-                        snap.polkit.last_error =
-                            Some(format!("failed to start polkit helper: {err}"));
-                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-        }
-    }
-}
-
-fn handle_polkit_helper_result(
-    pending: &PendingPolkitMap,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cookie: String,
-    res: Result<(), String>,
-) {
-    match res {
-        Ok(()) => {
-            resolve_pending_polkit(pending, snapshot, wakeup_write_fd, &cookie, Ok(()));
-        }
-        Err(msg) => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap
-                    .polkit
-                    .active
-                    .as_ref()
-                    .is_some_and(|req| req.cookie == cookie)
-                {
-                    snap.polkit.last_error = Some(msg);
-                    snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-}
-
-async fn notifications_iface_ref(
-    session_conn: Option<&Connection>,
-) -> Option<InterfaceRef<NotificationsServer>> {
-    let conn = session_conn?;
-    match conn
-        .object_server()
-        .interface::<_, NotificationsServer>(NOTIFICATIONS_PATH)
-        .await
-    {
-        Ok(iface_ref) => Some(iface_ref),
-        Err(err) => {
-            log::debug!("notifications interface lookup failed: {err}");
-            None
-        }
-    }
-}
-
-async fn emit_notification_closed(session_conn: Option<&Connection>, id: u32, reason: u32) {
-    let Some(iface_ref) = notifications_iface_ref(session_conn).await else {
-        return;
-    };
-    if let Err(err) =
-        NotificationsServer::notification_closed(iface_ref.signal_emitter(), id, reason).await
-    {
-        log::debug!("failed to emit NotificationClosed({id}, {reason}): {err}");
-    }
-}
-
-async fn emit_action_invoked(session_conn: Option<&Connection>, id: u32, action_key: &str) {
-    let Some(iface_ref) = notifications_iface_ref(session_conn).await else {
-        return;
-    };
-    if let Err(err) =
-        NotificationsServer::action_invoked(iface_ref.signal_emitter(), id, action_key).await
-    {
-        log::debug!("failed to emit ActionInvoked({id}, {action_key}): {err}");
-    }
-}
-
-async fn handle_notification_command(
-    session_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: NotificationCommand,
-) {
-    match cmd {
-        NotificationCommand::Dismiss { id, reason } => {
-            let mut removed = false;
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                removed = snap.notifications.dismiss(id);
-                removed
-            });
-            if removed {
-                emit_notification_closed(session_conn, id, reason).await;
-            }
-        }
-        NotificationCommand::InvokeAction { id, action_key } => {
-            let mut matched = false;
-            let mut should_dismiss = false;
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if let Some(notif) = snap.notifications.active.iter().find(|n| n.id == id) {
-                    matched = true;
-                    should_dismiss = !notif.resident;
-                }
-                if should_dismiss {
-                    snap.notifications.dismiss(id)
-                } else {
-                    false
-                }
-            });
-            if matched {
-                emit_action_invoked(session_conn, id, &action_key).await;
-            }
-            if should_dismiss {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_DISMISSED).await;
-            }
-        }
-        NotificationCommand::SetDnd(dnd) => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.notifications.dnd == dnd {
-                    false
-                } else {
-                    snap.notifications.dnd = dnd;
-                    true
-                }
-            });
-        }
-        NotificationCommand::ToggleDnd => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.notifications.dnd = !snap.notifications.dnd;
-                true
-            });
-        }
-        NotificationCommand::ClearHistory => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.notifications.history.is_empty() {
-                    false
-                } else {
-                    snap.notifications.history.clear();
-                    true
-                }
-            });
-        }
+        polkit::unregister_polkit_agent(conn, session_id).await;
     }
 }
 
@@ -1655,432 +783,6 @@ fn extract_bytes(v: &Variant<'_>) -> Option<Vec<u8>> {
         return Some(out);
     }
     None
-}
-
-fn pick_best_icon_pixmap(entries: &[(i32, i32, Vec<u8>)]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut candidates: Vec<&(i32, i32, Vec<u8>)> = entries
-        .iter()
-        .filter(|(w, h, _)| *w > 0 && *h > 0)
-        .collect();
-    candidates.sort_by_key(|(w, h, _)| {
-        let size = (*w).max(*h) as u32;
-        (size.abs_diff(24), std::cmp::Reverse(size))
-    });
-    for (w, h, bytes) in candidates {
-        if let Some(decoded) = icons::decode_argb32_pixmap(*w, *h, bytes) {
-            return Some((decoded.width, decoded.height, decoded.rgba));
-        }
-    }
-    None
-}
-
-async fn fetch_sni_item(conn: &Connection, bus_name: &str, object_path: &str) -> Option<TrayItem> {
-    let proxy = match PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(object_path)
-        .build()
-        .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("sni properties proxy failed for {bus_name}{object_path}: {err}");
-            return None;
-        }
-    };
-
-    let props = match proxy.get_all(SNI_IFACE_NAME).await {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("sni get_all failed for {bus_name}{object_path}: {err}");
-            return None;
-        }
-    };
-
-    let id = props
-        .get("Id")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let title = props
-        .get("Title")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let icon_name = props
-        .get("IconName")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let icon_theme_path = props
-        .get("IconThemePath")
-        .and_then(|v| extract_str(v))
-        .filter(|s| !s.is_empty());
-    let menu_path = props
-        .get("Menu")
-        .and_then(|v| extract_str(v))
-        .filter(|s| !s.is_empty());
-    let passive = props
-        .get("Status")
-        .and_then(|v| extract_str(v))
-        .is_some_and(|s| s.eq_ignore_ascii_case("passive"));
-
-    let pixmap_entries: Vec<(i32, i32, Vec<u8>)> = props
-        .get("IconPixmap")
-        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
-        .and_then(|ov| Vec::<(i32, i32, Vec<u8>)>::try_from(ov).ok())
-        .unwrap_or_default();
-
-    let icon_pixmap = pick_best_icon_pixmap(&pixmap_entries).or_else(|| {
-        if icon_name.is_empty() {
-            None
-        } else {
-            icons::load_icon(&icon_name, 24, icon_theme_path.as_deref().map(Path::new))
-                .map(|d| (d.width, d.height, d.rgba))
-        }
-    });
-
-    Some(TrayItem {
-        service: format!("{bus_name}{object_path}"),
-        bus_name: bus_name.to_string(),
-        object_path: object_path.to_string(),
-        id,
-        title,
-        icon_name,
-        icon_theme_path,
-        icon_pixmap,
-        menu_path,
-        passive,
-    })
-}
-
-async fn handle_sni_registration(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &mut HashMap<(String, String), String>,
-    sender: String,
-    service: String,
-) {
-    let (bus_name, object_path) = parse_sni_service(&service, &sender);
-    if bus_name.is_empty() {
-        return;
-    }
-
-    let Some(item) = fetch_sni_item(conn, &bus_name, &object_path).await else {
-        return;
-    };
-
-    if !sender.is_empty() {
-        owner_senders.insert((bus_name.clone(), object_path.clone()), sender);
-    }
-
-    let service_id = item.service.clone();
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if let Some(existing) = snap
-            .tray
-            .items
-            .iter_mut()
-            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
-        {
-            if *existing != item {
-                *existing = item;
-                true
-            } else {
-                false
-            }
-        } else {
-            snap.tray.items.push(item);
-            true
-        }
-    });
-
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, StatusNotifierWatcher>(SNW_PATH)
-        .await
-    {
-        let _ = StatusNotifierWatcher::status_notifier_item_registered(
-            iface.signal_emitter(),
-            &service_id,
-        )
-        .await;
-    }
-}
-
-async fn remove_vanished_tray_items(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &mut HashMap<(String, String), String>,
-    vanished_name: &str,
-) {
-    let mut removed_services = Vec::new();
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        let mut changed = false;
-        snap.tray.items.retain(|item| {
-            let matches_bus = item.bus_name == vanished_name;
-            let matches_sender = owner_senders
-                .get(&(item.bus_name.clone(), item.object_path.clone()))
-                .is_some_and(|s| s == vanished_name);
-            if matches_bus || matches_sender {
-                removed_services.push(item.service.clone());
-                changed = true;
-                false
-            } else {
-                true
-            }
-        });
-        if snap
-            .tray
-            .open_menu
-            .as_ref()
-            .is_some_and(|m| m.bus_name == vanished_name)
-        {
-            snap.tray.open_menu = None;
-            changed = true;
-        }
-        changed
-    });
-
-    owner_senders.retain(|(bus, _), sender| bus != vanished_name && sender != vanished_name);
-
-    if !removed_services.is_empty() {
-        if let Ok(iface) = conn
-            .object_server()
-            .interface::<_, StatusNotifierWatcher>(SNW_PATH)
-            .await
-        {
-            for service_id in &removed_services {
-                let _ = StatusNotifierWatcher::status_notifier_item_unregistered(
-                    iface.signal_emitter(),
-                    service_id,
-                )
-                .await;
-            }
-        }
-    }
-}
-
-async fn handle_tray_command(
-    session_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: TrayCommand,
-) {
-    match cmd {
-        TrayCommand::CloseMenu => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| snap.tray.open_menu.take().is_some());
-        }
-        TrayCommand::Activate { bus_name, object_path, x, y } => {
-            let Some(conn) = session_conn else {
-                return;
-            };
-            if let Err(err) = conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    object_path.as_str(),
-                    Some(SNI_IFACE),
-                    "Activate",
-                    &(x, y),
-                )
-                .await
-            {
-                log::debug!("sni Activate on {bus_name}{object_path} failed: {err}");
-            }
-        }
-        TrayCommand::OpenMenu { bus_name, menu_path } => {
-            let Some(conn) = session_conn else {
-                return;
-            };
-            if let Err(err) = conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    menu_path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "AboutToShow",
-                    &(0i32,),
-                )
-                .await
-            {
-                log::debug!("dbusmenu AboutToShow on {bus_name}{menu_path} failed: {err}");
-            }
-
-            let reply = match conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    menu_path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "GetLayout",
-                    &(0i32, -1i32, Vec::<&str>::new()),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    log::debug!("dbusmenu GetLayout on {bus_name}{menu_path} failed: {err}");
-                    return;
-                }
-            };
-
-            let (revision, (root_id, root_props, root_children)): (
-                u32,
-                (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>),
-            ) = match reply.body().deserialize() {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    log::debug!("dbusmenu GetLayout deserialize failed: {err}");
-                    return;
-                }
-            };
-
-            let root = parse_dbusmenu_node(root_id, &root_props, &root_children);
-            let menu = OpenTrayMenu { bus_name, menu_path, revision, items: root.children };
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.tray.open_menu.as_ref() != Some(&menu) {
-                    snap.tray.open_menu = Some(menu);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        TrayCommand::ClickMenuItem { bus_name, menu_path, id } => {
-            if let Some(conn) = session_conn {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(bus_name.as_str()),
-                        menu_path.as_str(),
-                        Some(DBUSMENU_IFACE),
-                        "Event",
-                        &(id, "clicked", Variant::from(""), 0u32),
-                    )
-                    .await
-                {
-                    log::debug!("dbusmenu Event on {bus_name}{menu_path} id={id} failed: {err}");
-                }
-            }
-            update_snapshot(snapshot, wakeup_write_fd, |snap| snap.tray.open_menu.take().is_some());
-        }
-    }
-}
-
-async fn handle_media_command(
-    session_conn: Option<&Connection>,
-    dbus_proxy: Option<&DBusProxy<'_>>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    preferred_player: &mut Option<String>,
-    mpris_stream: &mut Option<PropertiesChangedStream>,
-    cmd: MediaCommand,
-) {
-    let Some(conn) = session_conn else {
-        return;
-    };
-
-    if let MediaCommand::SelectPlayer(bus_name) = cmd {
-        *preferred_player = Some(bus_name);
-        if let Some(proxy) = dbus_proxy {
-            let (new_media, new_stream) =
-                select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
-            if new_media.player_name.as_deref() != preferred_player.as_deref() {
-                *preferred_player = None;
-            }
-            *mpris_stream = new_stream;
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.media != new_media {
-                    snap.media = new_media;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        return;
-    }
-
-    let (player_name, track_id, interp_pos_us, length_us) = {
-        let guard = snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            guard.media.player_name.clone(),
-            guard.media.track_id.clone(),
-            guard.media.interpolated_position_us(Instant::now()),
-            guard.media.length_us,
-        )
-    };
-    let Some(player) = player_name else {
-        return;
-    };
-
-    match cmd {
-        MediaCommand::PlayPause | MediaCommand::Next | MediaCommand::Previous => {
-            if let Some(method) = cmd.dbus_method() {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(player.as_str()),
-                        MPRIS_PATH,
-                        Some(MPRIS_PLAYER_IFACE),
-                        method,
-                        &(),
-                    )
-                    .await
-                {
-                    log::debug!("mpris {method} on {player} failed: {err}");
-                } else {
-                    refresh_mpris_position(conn, &player, snapshot, wakeup_write_fd).await;
-                }
-            }
-        }
-        MediaCommand::SetPosition(pos_us) => {
-            let clamped_pos_us = match length_us {
-                Some(len) => pos_us.min(len),
-                None => pos_us,
-            };
-            let pos_i64 = i64::try_from(clamped_pos_us).unwrap_or(i64::MAX);
-            let sent = if let Some(obj_path) = track_id
-                .as_deref()
-                .and_then(|p| ObjectPath::try_from(p).ok())
-            {
-                conn.call_method(
-                    Some(player.as_str()),
-                    MPRIS_PATH,
-                    Some(MPRIS_PLAYER_IFACE),
-                    "SetPosition",
-                    &(obj_path, pos_i64),
-                )
-                .await
-                .map_err(|err| log::debug!("mpris SetPosition on {player} failed: {err}"))
-                .is_ok()
-            } else {
-                let cur_i64 = i64::try_from(interp_pos_us).unwrap_or(i64::MAX);
-                let delta = pos_i64.saturating_sub(cur_i64);
-                conn.call_method(
-                    Some(player.as_str()),
-                    MPRIS_PATH,
-                    Some(MPRIS_PLAYER_IFACE),
-                    "Seek",
-                    &(delta,),
-                )
-                .await
-                .map_err(|err| log::debug!("mpris Seek on {player} failed: {err}"))
-                .is_ok()
-            };
-            if sent {
-                let now = Instant::now();
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap.media.player_name.as_deref() == Some(player.as_str()) {
-                        snap.media.position_us = clamped_pos_us;
-                        snap.media.position_sampled_at = Some(now);
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-        }
-        MediaCommand::RefreshPosition => {
-            refresh_mpris_position(conn, &player, snapshot, wakeup_write_fd).await;
-        }
-        MediaCommand::SelectPlayer(_) => {}
-    }
 }
 
 fn refresh_brightness(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
@@ -2695,7 +1397,16 @@ async fn call_bt_device_method(system_conn: Option<&Connection>, path: &str, met
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::battery::BatteryStatus};
+    use {
+        super::*,
+        crate::{battery::BatteryStatus, pam::current_username, polkit::PolkitRequest},
+        mpris::assemble_selected_mpris_state,
+        polkit::{
+            extract_unix_user_uid, handle_polkit_command, handle_polkit_helper_result,
+            resolve_identity_username, PendingPolkitMap,
+        },
+        tray::pick_best_icon_pixmap,
+    };
 
     #[test]
     fn dbus_snapshot_defaults_are_empty_and_absent() {
