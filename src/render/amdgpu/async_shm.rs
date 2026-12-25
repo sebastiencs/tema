@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, os::fd::OwnedFd, rc::Rc};
 
 use crate::{
     cpu_worker::{CpuJobOutcome, RawDstSlice, ShmCopyError, ShmCopyJob},
+    dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+    drm::Modifier,
     kms::DrmFourcc,
     region::{DamageRegion, RectI, MAX_DAMAGE_RECTS},
     render::{
@@ -12,7 +14,13 @@ use crate::{
     },
 };
 
-use super::resources::AmdGpuTexture;
+use super::{descriptors::GFX11_LINEAR_ALIGN_BYTES, resources::AmdGpuTexture};
+
+/// Returns whether a `/dev/udmabuf` sub-offset and row stride satisfy GFX11 linear texture alignment.
+pub(super) fn amdgpu_udmabuf_linear_aligned(offset: usize, stride: usize) -> bool {
+    let align = GFX11_LINEAR_ALIGN_BYTES as usize;
+    offset % align == 0 && stride % align == 0
+}
 
 /// Abstraction over an AMDGPU async SHM BO target so the state machine (`AmdAsyncShmState<T>`)
 /// can be unit-tested deterministically without a real AMDGPU render node.
@@ -179,6 +187,7 @@ pub(super) struct AmdAsyncTransfer<T> {
 pub(super) struct AmdAsyncShmState<T = AmdGpuTexture> {
     pub surfaces: BoundedLruCache<ShmTextureKey, DoubleBufferedShm<Rc<T>>>,
     pub transfers: BTreeMap<AsyncShmTransferId, AmdAsyncTransfer<T>>,
+    pub pending_zero_copy: BTreeMap<ShmTextureKey, (Rc<T>, i32, i32, DrmFourcc)>,
 }
 
 impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
@@ -186,6 +195,58 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
         Self {
             surfaces: BoundedLruCache::new(capacity),
             transfers: BTreeMap::new(),
+            pending_zero_copy: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn try_stage_zero_copy(
+        &mut self,
+        request: &AsyncShmUploadRequest,
+        import_dmabuf: impl FnOnce(&DmaBuf) -> Result<T, RendererError>,
+    ) -> Option<AsyncShmStep> {
+        let u = request.udmabuf.as_ref()?;
+        if u.zero_copy_rejected.get() {
+            return None;
+        }
+        let width = i32::try_from(request.desc.width).ok()?;
+        let height = i32::try_from(request.desc.height).ok()?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        if !amdgpu_udmabuf_linear_aligned(u.offset, request.desc.stride) {
+            u.zero_copy_rejected.set(true);
+            return None;
+        }
+        let Some(format) = crate::drm::known_format(request.fourcc) else {
+            u.zero_copy_rejected.set(true);
+            return None;
+        };
+        let (Ok(offset), Ok(stride)) =
+            (u32::try_from(u.offset), u32::try_from(request.desc.stride))
+        else {
+            u.zero_copy_rejected.set(true);
+            return None;
+        };
+        let fd = u.fd.try_clone().ok()?;
+        let dmabuf = DmaBuf {
+            id: DmaBufId::next(),
+            width,
+            height,
+            format,
+            modifier: Modifier::LINEAR,
+            planes: Box::new([DmaBufPlane { offset, stride, fd }]),
+            sampling_device: None,
+        };
+        match import_dmabuf(&dmabuf) {
+            Ok(tex) => {
+                self.pending_zero_copy
+                    .insert(request.key, (Rc::new(tex), width, height, request.fourcc));
+                Some(AsyncShmStep::Ready)
+            }
+            Err(_) => {
+                u.zero_copy_rejected.set(true);
+                None
+            }
         }
     }
 
@@ -210,6 +271,8 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
         request: AsyncShmUploadRequest,
         alloc: impl FnOnce(i32, i32, DrmFourcc) -> Result<T, RendererError>,
     ) -> AsyncShmStep {
+        self.pending_zero_copy.remove(&request.key);
+
         let Ok(width) = i32::try_from(request.desc.width) else {
             return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
         };
@@ -398,6 +461,7 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
 
     pub(super) fn on_device_lost(&mut self) {
         self.surfaces.clear();
+        self.pending_zero_copy.clear();
         self.transfers.retain(|_, transfer| match transfer.stage {
             AmdTransferStage::WaitingGfxIdle { .. } => false,
             AmdTransferStage::CopyingCpu => {
@@ -415,6 +479,10 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
         applied_damage: &[RectI],
         full_damage: bool,
     ) -> Option<(Rc<T>, i32, i32, DrmFourcc)> {
+        if let Some((tex, width, height, fourcc)) = self.pending_zero_copy.remove(&key) {
+            self.surfaces.remove(&key);
+            return Some((tex, width, height, fourcc));
+        }
         let entry = self.surfaces.get_mut(&key)?;
         if entry.back.texture.is_none() {
             return None;
@@ -428,6 +496,7 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
     pub(super) fn cancel_all(&mut self) {
         self.transfers.clear();
         self.surfaces.clear();
+        self.pending_zero_copy.clear();
     }
 }
 
@@ -954,5 +1023,171 @@ mod tests {
         assert!(dropped_wait.get());
         assert!(dropped_copy.get());
         assert!(dropped_front.get());
+    }
+
+    fn make_udmabuf(offset: usize, size: usize) -> crate::buffer_content::ShmUdmabuf {
+        crate::buffer_content::ShmUdmabuf {
+            fd: Arc::new(dummy_fd()),
+            offset,
+            size,
+            zero_copy_rejected: Rc::new(Cell::new(false)),
+        }
+    }
+
+    #[test]
+    fn udmabuf_alignment_requires_256_byte_offset_and_stride() {
+        assert!(amdgpu_udmabuf_linear_aligned(0, 256));
+        assert!(amdgpu_udmabuf_linear_aligned(256, 512));
+        assert!(amdgpu_udmabuf_linear_aligned(4096, 1024));
+        assert!(!amdgpu_udmabuf_linear_aligned(128, 256));
+        assert!(!amdgpu_udmabuf_linear_aligned(0, 260));
+        assert!(!amdgpu_udmabuf_linear_aligned(4, 64));
+
+        let mut state = AmdAsyncShmState::<FakeTarget>::new(4);
+        let key = ShmTextureKey::next();
+
+        // Unaligned stride (64 * 4 = 256 is aligned, so use width=4 -> stride=16) rejects without calling import_dmabuf.
+        let mut req_unaligned_stride = make_upload_request(key, 4, 4, AsyncShmDamage::Full);
+        let u_stride = make_udmabuf(0, 4096);
+        req_unaligned_stride.udmabuf = Some(u_stride.clone());
+        let mut import_called = false;
+        assert!(state
+            .try_stage_zero_copy(&req_unaligned_stride, |_| {
+                import_called = true;
+                Err(RendererError::ImportFailed)
+            })
+            .is_none());
+        assert!(!import_called);
+        assert!(u_stride.zero_copy_rejected.get());
+
+        // Unaligned offset (stride=256, offset=128) also rejects without calling import_dmabuf.
+        let mut req_unaligned_offset = make_upload_request(key, 64, 4, AsyncShmDamage::Full);
+        let u_offset = make_udmabuf(128, 4096);
+        req_unaligned_offset.udmabuf = Some(u_offset.clone());
+        assert!(state
+            .try_stage_zero_copy(&req_unaligned_offset, |_| {
+                import_called = true;
+                Err(RendererError::ImportFailed)
+            })
+            .is_none());
+        assert!(!import_called);
+        assert!(u_offset.zero_copy_rejected.get());
+
+        // Failed import sets zero_copy_rejected and returns None; subsequent calls skip import_dmabuf.
+        let mut req_fail = make_upload_request(key, 64, 4, AsyncShmDamage::Full);
+        let u_fail = make_udmabuf(256, 4096);
+        req_fail.udmabuf = Some(u_fail.clone());
+        assert!(state
+            .try_stage_zero_copy(&req_fail, |_| {
+                import_called = true;
+                Err(RendererError::ImportFailed)
+            })
+            .is_none());
+        assert!(import_called);
+        assert!(u_fail.zero_copy_rejected.get());
+
+        import_called = false;
+        assert!(state
+            .try_stage_zero_copy(&req_fail, |_| {
+                import_called = true;
+                Err(RendererError::ImportFailed)
+            })
+            .is_none());
+        assert!(!import_called);
+
+        // Aligned offset and stride succeeds and stages Ready in pending_zero_copy.
+        let mut req_ok = make_upload_request(key, 64, 4, AsyncShmDamage::Full);
+        let u_ok = make_udmabuf(256, 4096);
+        req_ok.udmabuf = Some(u_ok.clone());
+        let (target, _dropped) = FakeTarget::new(64, 4, None);
+        let mut target_opt = Some(target);
+        let step = state.try_stage_zero_copy(&req_ok, |dmabuf| {
+            assert_eq!(dmabuf.modifier, Modifier::LINEAR);
+            assert_eq!(dmabuf.planes.len(), 1);
+            assert_eq!(dmabuf.planes[0].offset, 256);
+            assert_eq!(dmabuf.planes[0].stride, 256);
+            Ok(target_opt.take().unwrap())
+        });
+        assert!(matches!(step, Some(AsyncShmStep::Ready)));
+        assert!(!u_ok.zero_copy_rejected.get());
+        assert!(state.pending_zero_copy.contains_key(&key));
+    }
+
+    #[test]
+    fn zero_copy_commit_front_invalidates_retained_writable_slots() {
+        let mut state = AmdAsyncShmState::<FakeTarget>::new(4);
+        let key = ShmTextureKey::next();
+
+        // Populate both front and back writable slots via two normal CpuWorker commits.
+        let (t1, dropped1) = FakeTarget::new(64, 4, None);
+        let mut t1_opt = Some(t1);
+        let tid1 = AsyncShmTransferId(100);
+        let _ = state.begin_upload(
+            tid1,
+            make_upload_request(key, 64, 4, AsyncShmDamage::Full),
+            |_, _, _| Ok(t1_opt.take().unwrap()),
+        );
+        assert!(matches!(
+            state.advance_upload(tid1, AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed), false),
+            AsyncShmStep::Ready
+        ));
+        assert!(state.commit_front(key, 1, &[], true).is_some());
+
+        let (t2, dropped2) = FakeTarget::new(64, 4, None);
+        let mut t2_opt = Some(t2);
+        let tid2 = AsyncShmTransferId(101);
+        let _ = state.begin_upload(
+            tid2,
+            make_upload_request(key, 64, 4, AsyncShmDamage::Full),
+            |_, _, _| Ok(t2_opt.take().unwrap()),
+        );
+        assert!(matches!(
+            state.advance_upload(tid2, AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed), false),
+            AsyncShmStep::Ready
+        ));
+        assert!(state.commit_front(key, 2, &[], true).is_some());
+        assert!(state.surfaces.peek(&key).is_some());
+        assert!(!dropped1.get());
+        assert!(!dropped2.get());
+
+        // Stage and commit a zero-copy texture: both retained writable slots must be dropped.
+        let mut zc_req = make_upload_request(key, 64, 4, AsyncShmDamage::Full);
+        zc_req.udmabuf = Some(make_udmabuf(0, 4096));
+        let (zc_target, dropped_zc) = FakeTarget::new(64, 4, None);
+        let mut zc_opt = Some(zc_target);
+        let zc_step = state.try_stage_zero_copy(&zc_req, |_| Ok(zc_opt.take().unwrap()));
+        assert!(matches!(zc_step, Some(AsyncShmStep::Ready)));
+
+        let (committed, w, h, fourcc) = state.commit_front(key, 3, &[], true).expect("zc commit");
+        assert_eq!((w, h, fourcc), (64, 4, DrmFourcc::Argb8888));
+        assert!(state.pending_zero_copy.is_empty());
+        assert!(state.surfaces.peek(&key).is_none());
+        assert!(dropped1.get());
+        assert!(dropped2.get());
+        assert!(!dropped_zc.get());
+        drop(committed);
+        assert!(dropped_zc.get());
+
+        // Falling back to CpuWorker in begin_upload clears any uncommitted pending_zero_copy entry.
+        let (zc_stale, dropped_stale) = FakeTarget::new(64, 4, None);
+        let mut zc_stale_opt = Some(zc_stale);
+        assert!(matches!(
+            state.try_stage_zero_copy(&zc_req, |_| Ok(zc_stale_opt.take().unwrap())),
+            Some(AsyncShmStep::Ready)
+        ));
+        assert!(state.pending_zero_copy.contains_key(&key));
+
+        let (t3, dropped3) = FakeTarget::new(64, 4, None);
+        let mut t3_opt = Some(t3);
+        let tid3 = AsyncShmTransferId(102);
+        let step3 = state.begin_upload(
+            tid3,
+            make_upload_request(key, 64, 4, AsyncShmDamage::Full),
+            |_, _, _| Ok(t3_opt.take().unwrap()),
+        );
+        assert!(matches!(step3, AsyncShmStep::Pending(_)));
+        assert!(!state.pending_zero_copy.contains_key(&key));
+        assert!(dropped_stale.get());
+        assert!(!dropped3.get());
     }
 }

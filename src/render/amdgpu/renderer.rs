@@ -582,12 +582,14 @@ impl Renderer for AmdGpuRenderer {
                         return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
                     }
                     ShmUploadDamage::Partial(rects) => {
-                        if Rc::strong_count(&entry.texture) == 1
+                        if !entry.texture.bo.is_foreign()
+                            && Rc::strong_count(&entry.texture) == 1
                             && Rc::weak_count(&entry.texture) == 0
                             && Rc::strong_count(&entry.texture.bo) == 1
                             && Rc::weak_count(&entry.texture.bo) == 0
                         {
                             self.async_shm.surfaces.remove(&key);
+                            self.async_shm.pending_zero_copy.remove(&key);
                             let tex_mut = Rc::get_mut(&mut entry.texture)
                                 .expect("unique AmdGpuTexture checked above");
                             update_shm_texture_subrects(tex_mut, image, rects)?;
@@ -601,6 +603,7 @@ impl Renderer for AmdGpuRenderer {
         }
 
         self.async_shm.surfaces.remove(&key);
+        self.async_shm.pending_zero_copy.remove(&key);
         let width = image.width;
         let height = image.height;
         let fourcc = image.fourcc;
@@ -615,6 +618,7 @@ impl Renderer for AmdGpuRenderer {
     fn invalidate_shm(&mut self, key: ShmTextureKey) {
         self.shm_textures.remove(&key);
         self.async_shm.surfaces.remove(&key);
+        self.async_shm.pending_zero_copy.remove(&key);
     }
 
     fn invalidate_dmabuf(&mut self, id: DmaBufId) {
@@ -1271,6 +1275,12 @@ impl Renderer for AmdGpuRenderer {
             return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
         }
         let device = &self.ctx.device;
+        if let Some(step) = self
+            .async_shm
+            .try_stage_zero_copy(&request, |dmabuf| import_dmabuf_texture(device, dmabuf))
+        {
+            return step;
+        }
         self.async_shm
             .begin_upload(transfer_id, request, |w, h, f| alloc_linear_shm_texture(device, w, h, f))
     }
@@ -2924,5 +2934,327 @@ mod tests {
         renderer.invalidate_shm(key);
         assert_eq!(renderer.cached_shm_revision(key), None);
         assert!(renderer.async_shm.surfaces.peek(&key).is_none());
+    }
+
+    fn make_sealed_shm_buffer(
+        offset: usize,
+        width: usize,
+        height: usize,
+        stride: usize,
+        pixels: &[u8],
+    ) -> Rc<crate::buffer_content::BufferContent> {
+        use std::os::fd::FromRawFd;
+
+        let page_size = crate::udmabuf::host_page_size();
+        let mem_len = (offset + stride * height)
+            .next_multiple_of(page_size)
+            .max(page_size * 2);
+        let name = std::ffi::CString::new("amdgpu-udmabuf-test").unwrap();
+        let raw_fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), mem_len as libc::off_t) }, 0);
+        let mut written = 0;
+        while written < pixels.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    pixels[written..].as_ptr().cast(),
+                    pixels.len() - written,
+                    (offset + written) as libc::off_t,
+                )
+            };
+            assert!(n > 0);
+            written += n as usize;
+        }
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+        let mem = crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap_fd(
+            std::sync::Arc::new(fd),
+            mem_len,
+        )
+        .unwrap();
+        crate::buffer_content::BufferContent::new_shm(
+            offset as i32,
+            width as i32,
+            height as i32,
+            stride as i32,
+            crate::drm::ARGB8888,
+            mem,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn amdgpu_udmabuf_zero_copy_roundtrip_if_available() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let mut renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+
+        let holder = crate::udmabuf::UdmabufHolder::new();
+        let width = 64usize;
+        let height = 4usize;
+        let stride = width * 4; // 256-byte aligned for GFX11 linear import
+        let sub_offset = 256usize;
+        let mut pixels = vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let off = y * stride + x * 4;
+                pixels[off..off + 4].copy_from_slice(&[
+                    ((x * 3 + 11) & 0xff) as u8,
+                    ((y * 47 + 23) & 0xff) as u8,
+                    (((x + y) * 19 + 5) & 0xff) as u8,
+                    255,
+                ]);
+            }
+        }
+        let content = make_sealed_shm_buffer(sub_offset, width, height, stride, &pixels);
+        let Some(udmabuf) = content.shm_udmabuf(&holder) else {
+            eprintln!("skipping /dev/udmabuf AMDGPU live test: /dev/udmabuf unavailable");
+            return;
+        };
+
+        let key = ShmTextureKey::next();
+        let req = AsyncShmUploadRequest {
+            key,
+            tag: 1,
+            desc: content.shm_read_backing().expect("shm_read_backing"),
+            fourcc: DrmFourcc::Argb8888,
+            damage: AsyncShmDamage::Full,
+            udmabuf: Some(udmabuf.clone()),
+        };
+
+        let step = renderer.begin_async_shm_upload(AsyncShmTransferId(1), req);
+        assert!(
+            matches!(step, AsyncShmStep::Ready),
+            "expected immediate Ready for 256-byte aligned udmabuf, got {step:?}"
+        );
+        assert!(!udmabuf.zero_copy_rejected.get());
+
+        renderer.commit_async_shm_front(key, 1, &[], true);
+        assert_eq!(renderer.cached_shm_revision(key), Some(1));
+        assert!(renderer.async_shm.surfaces.peek(&key).is_none());
+
+        let tex = renderer
+            .import_shm_cached(
+                key,
+                1,
+                ShmImage {
+                    bytes: &pixels,
+                    width: width as i32,
+                    height: height as i32,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached_shm hit at rev 1");
+
+        let mut target = renderer
+            .create_offscreen_target(width as i32, height as i32)
+            .expect("offscreen target");
+        let full_rect = RectI::new(0, 0, width as i32, height as i32).unwrap();
+        let full_damage = DamageRegion::from_rect(full_rect);
+        let recipe = OutputFrameRecipe {
+            elements: vec![FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: Rc::clone(&tex),
+                    x: 0,
+                    y: 0,
+                    width: width as i32,
+                    height: height as i32,
+                    tex_transform: Mat3::identity(),
+                    damage: full_damage.clone(),
+                    blend: false,
+                    alpha: 255,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                    explicit_sync: true,
+                },
+            }],
+        };
+        let comp = renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render zero-copy udmabuf texture");
+        drop(tex);
+        if let Some(fence) = comp.in_fence_fd {
+            renderer
+                .wait_fence(fence)
+                .expect("wait zero-copy render fence");
+            renderer.reap();
+        }
+
+        let mut readback_px = vec![0u8; pixels.len()];
+        renderer
+            .readback(&*target, full_rect, stride, &mut readback_px)
+            .expect("readback zero-copy udmabuf");
+        assert_eq!(readback_px, pixels);
+
+        // Partial update via import_shm_cached must not attempt in-place write on a foreign BO.
+        let d_partial = RectI::new(0, 0, 4, 4).unwrap();
+        let tex_fallback_sync = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &pixels,
+                    width: width as i32,
+                    height: height as i32,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Partial(&[d_partial]),
+            )
+            .expect("partial import_shm_cached after foreign zero-copy");
+        drop(tex_fallback_sync);
+
+        // Unaligned stride (16 bytes) must set zero_copy_rejected and fall back to CpuWorker.
+        let worker = crate::cpu_worker::CpuWorker::new(1).expect("CpuWorker");
+        let small_w = 4usize;
+        let small_h = 4usize;
+        let small_stride = small_w * 4;
+        let mut small_px = vec![0u8; small_stride * small_h];
+        for (i, chunk) in small_px.chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&[(i * 13) as u8, 200, 40, 255]);
+        }
+        let unaligned_content =
+            make_sealed_shm_buffer(0, small_w, small_h, small_stride, &small_px);
+        let unaligned_udmabuf = unaligned_content
+            .shm_udmabuf(&holder)
+            .expect("udmabuf for unaligned stride");
+        assert!(!unaligned_udmabuf.zero_copy_rejected.get());
+
+        let unaligned_req = AsyncShmUploadRequest {
+            key,
+            tag: 2,
+            desc: unaligned_content
+                .shm_read_backing()
+                .expect("shm_read_backing"),
+            fourcc: DrmFourcc::Argb8888,
+            damage: AsyncShmDamage::Full,
+            udmabuf: Some(unaligned_udmabuf.clone()),
+        };
+        let mut step = renderer.begin_async_shm_upload(AsyncShmTransferId(2), unaligned_req);
+        assert!(
+            matches!(step, AsyncShmStep::Pending(_)),
+            "expected CpuWorker Pending fallback for unaligned stride, got {step:?}"
+        );
+        assert!(unaligned_udmabuf.zero_copy_rejected.get());
+
+        loop {
+            match step {
+                AsyncShmStep::Ready => break,
+                AsyncShmStep::Pending(pending) => {
+                    if let Some(sync_fd) = pending.sync_file {
+                        let ok = renderer.wait_fence(sync_fd).is_ok();
+                        step = renderer.advance_async_shm_upload(
+                            AsyncShmTransferId(2),
+                            AsyncShmEvent::SyncFileReady { ok },
+                        );
+                    } else if let Some(job) = pending.cpu_job {
+                        let handle = worker.submit(job);
+                        let completion = wait_cpu_worker_completion(&worker);
+                        assert_eq!(completion.id, handle.id());
+                        step = renderer.advance_async_shm_upload(
+                            AsyncShmTransferId(2),
+                            AsyncShmEvent::CpuJobDone(completion.outcome),
+                        );
+                    } else {
+                        panic!("Pending with neither sync_file nor cpu_job");
+                    }
+                }
+                AsyncShmStep::Waiting => panic!("AMDGPU never returns Waiting"),
+                AsyncShmStep::Failed(err) => panic!("fallback upload failed: {err:?}"),
+            }
+        }
+        renderer.commit_async_shm_front(key, 3, &[], true);
+        assert_eq!(renderer.cached_shm_revision(key), Some(3));
+
+        let tex_unaligned = renderer
+            .import_shm_cached(
+                key,
+                3,
+                ShmImage {
+                    bytes: &small_px,
+                    width: small_w as i32,
+                    height: small_h as i32,
+                    stride: small_stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached_shm hit at rev 3");
+        let mut small_target = renderer
+            .create_offscreen_target(small_w as i32, small_h as i32)
+            .expect("small offscreen target");
+        let small_rect = RectI::new(0, 0, small_w as i32, small_h as i32).unwrap();
+        let small_damage = DamageRegion::from_rect(small_rect);
+        let small_recipe = OutputFrameRecipe {
+            elements: vec![FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: Rc::clone(&tex_unaligned),
+                    x: 0,
+                    y: 0,
+                    width: small_w as i32,
+                    height: small_h as i32,
+                    tex_transform: Mat3::identity(),
+                    damage: small_damage.clone(),
+                    blend: false,
+                    alpha: 255,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                    explicit_sync: true,
+                },
+            }],
+        };
+        renderer
+            .render(
+                &mut *small_target,
+                RenderFrame {
+                    recipe: &small_recipe,
+                    damage: &small_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render fallback unaligned texture");
+        drop(tex_unaligned);
+
+        let mut small_readback = vec![0u8; small_px.len()];
+        renderer
+            .readback(&*small_target, small_rect, small_stride, &mut small_readback)
+            .expect("readback fallback unaligned texture");
+        assert_eq!(small_readback, small_px);
     }
 }
