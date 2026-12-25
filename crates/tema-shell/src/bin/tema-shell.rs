@@ -21,7 +21,10 @@ use tema_shell::{
     audio::{AudioBackend, AudioCommand},
     bluetooth::BluetoothCommand,
     clock,
-    config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
+    config::{
+        self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, SwitcherConfig,
+        WallpaperMode,
+    },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
@@ -47,8 +50,8 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        fade_rgba, launcher_logical_size, layout::HitId, switcher_strip_logical_size, BarAction,
-        BarView, BentoMonitorView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
+        fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size, BarAction, BarView,
+        BentoMonitorView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
         ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, MediaPopupAction,
         MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
         PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
@@ -4317,14 +4320,26 @@ fn start_window_switcher_captures(
     switcher: &mut WindowSwitcherSurface,
     client: &mut WaylandClient,
     gpu_available: bool,
+    switcher_cfg: &SwitcherConfig,
 ) {
+    let wanted_indices = switcher.view.capture_indices(
+        switcher_cfg.style,
+        switcher.cards.len(),
+        switcher.selected_index,
+    );
+    if wanted_indices.is_empty() {
+        for job in switcher.capture_jobs.drain(..) {
+            cleanup_capture_job(job, client);
+        }
+        return;
+    }
     if !gpu_available || !client.can_capture_toplevels() {
         return;
     }
-    let visible = switcher
-        .view
-        .visible_range(switcher.cards.len(), switcher.selected_index);
-    for card in &switcher.cards[visible] {
+    for idx in wanted_indices {
+        let Some(card) = switcher.cards.get(idx) else {
+            continue;
+        };
         let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
             continue;
         };
@@ -4490,7 +4505,7 @@ fn sync_window_switcher(
         .output
         .clone()
         .or_else(|| resolved_output_name(output_id, bars, client));
-    let (w, h) = switcher_strip_logical_size(cards.len(), config.switcher.card_width);
+    let (w, h) = switcher_logical_size(cards.len(), &config.switcher);
 
     let needs_recreate = switcher_popup
         .as_ref()
@@ -4510,7 +4525,7 @@ fn sync_window_switcher(
         switcher.cards = cards;
         switcher.selected_index = selected_index;
         switcher.dirty = true;
-        start_window_switcher_captures(switcher, client, gpu_available);
+        start_window_switcher_captures(switcher, client, gpu_available, &config.switcher);
         return Ok(());
     }
 
@@ -4589,7 +4604,7 @@ fn sync_window_switcher(
         pointer_pos: None,
         dirty: true,
     };
-    start_window_switcher_captures(&mut switcher, client, gpu_available);
+    start_window_switcher_captures(&mut switcher, client, gpu_available, &config.switcher);
     log::debug!(
         "opened window switcher output={:?} ({:?}) {}x{}",
         switcher.output_id,
@@ -13162,6 +13177,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut next_sample_at,
                 &mut bars_dirty,
             )?;
+            if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
+                sync_window_switcher(
+                    &mut switcher_popup,
+                    tema_ipc.state(),
+                    &desktop_entries,
+                    &polkit_modal,
+                    &mut launcher_popup,
+                    &mut key_repeat,
+                    &mut control_center,
+                    &mut monitor_popup,
+                    &mut monitor_hover,
+                    &mut media_popup,
+                    &mut media_hover,
+                    &mut preview_popup,
+                    &mut preview_texture_cache,
+                    &mut tray_menu_popup,
+                    &mut pending_tray_menu_anchor,
+                    &mut backdrop,
+                    &mut collector,
+                    &mut client,
+                    gpu.is_some(),
+                    &config,
+                    &dbus,
+                    &bars,
+                )?;
+            }
         }
 
         for req in ctl_server.drain_requests() {
@@ -13201,6 +13242,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut next_sample_at,
                         &mut bars_dirty,
                     )?;
+                    if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
+                        sync_window_switcher(
+                            &mut switcher_popup,
+                            tema_ipc.state(),
+                            &desktop_entries,
+                            &polkit_modal,
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut control_center,
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut media_popup,
+                            &mut media_hover,
+                            &mut preview_popup,
+                            &mut preview_texture_cache,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &mut collector,
+                            &mut client,
+                            gpu.is_some(),
+                            &config,
+                            &dbus,
+                            &bars,
+                        )?;
+                    }
                 }
                 CtlRequest::ToggleStats => {
                     if polkit_modal.is_some() {
