@@ -281,6 +281,9 @@ pub enum SettingsAction {
     SetAudioNodeMute { node_id: u32, muted: bool },
     SetBrightnessPct(u8),
     SetPowerProfile(String),
+    SetIdleScreenBlank(Option<u64>),
+    SetIdleLock(Option<u64>),
+    SetIdleSuspend(Option<u64>),
     SetDnd(bool),
     SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
     SetNtp(bool),
@@ -2174,7 +2177,10 @@ mod tests {
             1.0,
         );
         assert!(view.slider_rects.is_empty());
-        assert!(view.content_hits.is_empty());
+        assert!(!view
+            .content_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetPowerProfile(_))));
 
         let dbus = DbusSnapshot {
             battery: BatteryState {
@@ -2492,6 +2498,85 @@ mod tests {
             SettingsAction::SetTimezone("America/Los_Angeles".to_string()),
             SettingsAction::SetTimezone("Asia/Tokyo".to_string()),
             SettingsAction::SetTimezone("Australia/Sydney".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn power_page_emits_idle_timeout_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Power);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut compositor = CompositorUiData::default();
+        compositor.settings.idle_screen_blank_secs = Some(45);
+        let dbus = DbusSnapshot::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let mut texts = Vec::new();
+        let mut dummy_hits = HashMap::new();
+        for node in &pages::build_page_content(
+            SettingsPage::Power,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut dummy_hits,
+        ) {
+            collect_texts(node, &mut texts);
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "No battery, backlight, or power profile controls detected."),
+            "missing hardware-detection notice in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Idle & Sleep"),
+            "missing Idle & Sleep header in {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Custom: 45s"), "missing custom subtitle in {texts:?}");
+
+        for target in [
+            SettingsAction::SetIdleScreenBlank(None),
+            SettingsAction::SetIdleScreenBlank(Some(120)),
+            SettingsAction::SetIdleScreenBlank(Some(300)),
+            SettingsAction::SetIdleScreenBlank(Some(600)),
+            SettingsAction::SetIdleScreenBlank(Some(900)),
+            SettingsAction::SetIdleLock(None),
+            SettingsAction::SetIdleLock(Some(300)),
+            SettingsAction::SetIdleLock(Some(600)),
+            SettingsAction::SetIdleLock(Some(900)),
+            SettingsAction::SetIdleLock(Some(1800)),
+            SettingsAction::SetIdleSuspend(None),
+            SettingsAction::SetIdleSuspend(Some(900)),
+            SettingsAction::SetIdleSuspend(Some(1800)),
+            SettingsAction::SetIdleSuspend(Some(3600)),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));

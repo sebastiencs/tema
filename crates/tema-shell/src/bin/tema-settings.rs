@@ -471,6 +471,9 @@ fn apply_shell_action(
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
+        | SettingsAction::SetIdleScreenBlank(_)
+        | SettingsAction::SetIdleLock(_)
+        | SettingsAction::SetIdleSuspend(_)
         | SettingsAction::SetDnd(_)
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
@@ -778,6 +781,24 @@ fn apply_compositor_action(
             }
             patch.mouse_accel_speed = Some(speed);
         }
+        SettingsAction::SetIdleScreenBlank(secs) => {
+            if compositor.settings.idle_screen_blank_secs == secs {
+                return false;
+            }
+            patch.idle_screen_blank_secs = Some(secs);
+        }
+        SettingsAction::SetIdleLock(secs) => {
+            if compositor.settings.idle_lock_secs == secs {
+                return false;
+            }
+            patch.idle_lock_secs = Some(secs);
+        }
+        SettingsAction::SetIdleSuspend(secs) => {
+            if compositor.settings.idle_suspend_secs == secs {
+                return false;
+            }
+            patch.idle_suspend_secs = Some(secs);
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -904,6 +925,15 @@ fn apply_compositor_action(
             for (conn, enabled) in patch.output_enabled {
                 compositor.settings.output_enabled.insert(conn, enabled);
             }
+            if let Some(v) = patch.idle_screen_blank_secs {
+                compositor.settings.idle_screen_blank_secs = v;
+            }
+            if let Some(v) = patch.idle_lock_secs {
+                compositor.settings.idle_lock_secs = v;
+            }
+            if let Some(v) = patch.idle_suspend_secs {
+                compositor.settings.idle_suspend_secs = v;
+            }
             *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
         }
         Err(err) => {
@@ -946,7 +976,10 @@ fn apply_setting_action(
         | SettingsAction::SetMouseNaturalScroll(_)
         | SettingsAction::SetMouseLeftHanded(_)
         | SettingsAction::SetMouseAccelProfile(_)
-        | SettingsAction::SetMouseAccelSpeed(_) => {
+        | SettingsAction::SetMouseAccelSpeed(_)
+        | SettingsAction::SetIdleScreenBlank(_)
+        | SettingsAction::SetIdleLock(_)
+        | SettingsAction::SetIdleSuspend(_) => {
             apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
         }
         _ => apply_shell_action(
@@ -2415,5 +2448,101 @@ mod tests {
             Some((2000, 300))
         );
         assert_eq!(compositor.settings.output_enabled.get("HDMI-A-1").copied(), Some(true));
+    }
+
+    #[test]
+    fn apply_setting_action_updates_idle_timeouts_kdl() {
+        let dir = TempDir::new("apply-idle");
+        let config_path = dir.path().join("shell.kdl");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed shell config");
+        fs::write(&tema_config_path, "idle {\n    before-sleep { spawn \"my-hook\"; }\n}\n")
+            .expect("seed tema config");
+
+        let mut config = config::load_from_path(&config_path).expect("load shell config");
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
+        };
+        let mut status = SettingsStatus::default();
+
+        // No-op guard when value is already None.
+        assert!(!apply_setting_action(
+            SettingsAction::SetIdleScreenBlank(None),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        for action in [
+            SettingsAction::SetIdleScreenBlank(Some(300)),
+            SettingsAction::SetIdleLock(Some(600)),
+            SettingsAction::SetIdleSuspend(Some(1800)),
+        ] {
+            assert!(
+                apply_setting_action(
+                    action.clone(),
+                    &mut config,
+                    &config_path,
+                    &mut compositor,
+                    &tema_config_path,
+                    None,
+                    &mut status,
+                ),
+                "expected {action:?} to apply"
+            );
+            assert!(!status.is_error, "unexpected error status for {action:?}: {status:?}");
+            assert_eq!(status.message.as_deref(), Some("Saved"));
+        }
+
+        // No-op guard when value matches current state.
+        assert!(!apply_setting_action(
+            SettingsAction::SetIdleLock(Some(600)),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+
+        assert_eq!(compositor.settings.idle_screen_blank_secs, Some(300));
+        assert_eq!(compositor.settings.idle_lock_secs, Some(600));
+        assert_eq!(compositor.settings.idle_suspend_secs, Some(1800));
+
+        // Remove screen blank and suspend via None.
+        assert!(apply_setting_action(
+            SettingsAction::SetIdleScreenBlank(None),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(apply_setting_action(
+            SettingsAction::SetIdleSuspend(None),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(compositor.settings.idle_screen_blank_secs, None);
+        assert_eq!(compositor.settings.idle_lock_secs, Some(600));
+        assert_eq!(compositor.settings.idle_suspend_secs, None);
+
+        let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config");
+        assert_eq!(reloaded, compositor.settings);
+        let kdl = fs::read_to_string(&tema_config_path).expect("read tema config");
+        assert!(kdl.contains("before-sleep { spawn \"my-hook\"; }"), "custom hook lost:\n{kdl}");
     }
 }

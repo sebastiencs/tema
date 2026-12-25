@@ -76,6 +76,7 @@ pub(super) fn build_page_content(
             &dbus.battery,
             &dbus.brightness,
             &dbus.power_profile,
+            &compositor.settings,
             hovered,
             s,
             border_w,

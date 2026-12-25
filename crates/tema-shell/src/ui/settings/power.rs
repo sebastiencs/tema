@@ -5,14 +5,15 @@ use taffy::{BoxSizing, LengthPercentage, Style};
 use crate::{
     battery::{BatteryState, BatteryStatus},
     config::ThemeConfig,
+    settings::kdl_edit::CompositorSettings,
     system::{format_duration_hm, BrightnessState, PowerProfileState},
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        rounded_style, segmented_pills, setting_card, setting_header, setting_row_card,
-        slider_card, text_node, uniform_padding,
+        rounded_style, row_with_control, segmented_pills, setting_card, setting_header,
+        setting_row_card, slider_card, text_node, uniform_padding,
     },
     HoverTarget, SettingsAction, SettingsSlider,
 };
@@ -23,6 +24,7 @@ pub(super) fn build_power_page(
     battery: &BatteryState,
     brightness: &BrightnessState,
     power_profile: &PowerProfileState,
+    compositor_settings: &CompositorSettings,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -145,5 +147,101 @@ pub(super) fn build_power_page(
         ));
     }
 
+    let screen_blank_row = idle_timeout_row(
+        theme,
+        "Screen Blank",
+        "Turn off monitors after inactivity",
+        compositor_settings.idle_screen_blank_secs,
+        &[
+            ("Never", None),
+            ("2m", Some(120)),
+            ("5m", Some(300)),
+            ("10m", Some(600)),
+            ("15m", Some(900)),
+        ],
+        SettingsAction::SetIdleScreenBlank,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+    let lock_row = idle_timeout_row(
+        theme,
+        "Auto-Lock",
+        "Lock session after inactivity",
+        compositor_settings.idle_lock_secs,
+        &[
+            ("Never", None),
+            ("5m", Some(300)),
+            ("10m", Some(600)),
+            ("15m", Some(900)),
+            ("30m", Some(1800)),
+        ],
+        SettingsAction::SetIdleLock,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+    let suspend_row = idle_timeout_row(
+        theme,
+        "Auto-Suspend",
+        "Suspend system after inactivity",
+        compositor_settings.idle_suspend_secs,
+        &[("Never", None), ("15m", Some(900)), ("30m", Some(1800)), ("60m", Some(3600))],
+        SettingsAction::SetIdleSuspend,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    cards.push(setting_card(
+        theme,
+        vec![
+            setting_header(
+                theme,
+                "Idle & Sleep",
+                Some("Automatic screen blanking, locking, and suspend timeouts"),
+                s,
+            ),
+            screen_blank_row,
+            lock_row,
+            suspend_row,
+        ],
+        s,
+        border_w,
+    ));
+
     cards
+}
+
+#[allow(clippy::too_many_arguments)]
+fn idle_timeout_row(
+    theme: &ThemeConfig,
+    title: &str,
+    default_subtitle: &str,
+    current: Option<u64>,
+    presets: &[(&str, Option<u64>)],
+    make_action: impl Fn(Option<u64>) -> SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let custom_sub = current.and_then(|secs| {
+        (!presets.iter().any(|(_, preset)| *preset == Some(secs)))
+            .then(|| format!("Custom: {secs}s"))
+    });
+    let subtitle = custom_sub.as_deref().unwrap_or(default_subtitle);
+    let options: Vec<(&str, bool, SettingsAction)> = presets
+        .iter()
+        .map(|(label, val)| (*label, current == *val, make_action(*val)))
+        .collect();
+    let pills = segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
+    row_with_control(theme, title, Some(subtitle), pills, s)
 }
