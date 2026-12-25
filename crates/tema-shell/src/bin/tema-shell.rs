@@ -23,7 +23,7 @@ use tema_shell::{
     clock,
     config::{
         self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, SwitcherConfig,
-        WallpaperMode,
+        SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::DbusRuntime,
@@ -557,6 +557,7 @@ struct PreviewSurface {
 struct WindowSwitcherSurface {
     output_id: Option<u32>,
     output_name: Option<String>,
+    style: SwitcherStyle,
     ids: LayerSurfaceIds,
     configured: Option<(u32, u32)>,
     logical_size: (u32, u32),
@@ -575,6 +576,7 @@ struct WindowSwitcherSurface {
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
     dirty: bool,
+    frame_pending: bool,
 }
 
 struct NotificationSurface {
@@ -4603,6 +4605,7 @@ fn present_window_switcher(
     switcher: &mut WindowSwitcherSurface,
     config: &ShellConfig,
     launcher_icons: &mut LauncherIconCache,
+    now: Instant,
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
@@ -4647,8 +4650,14 @@ fn present_window_switcher(
             phys_w,
             phys_h,
             scale,
+            now,
         );
         gpu.renderer.end_frame();
+
+        if switcher.view.has_active_animations() && !switcher.frame_pending {
+            client.request_frame(switcher.ids.surface_id);
+            switcher.frame_pending = true;
+        }
 
         let wl_buffer_id = switcher.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(
@@ -4662,6 +4671,10 @@ fn present_window_switcher(
         );
     } else {
         switcher.dirty = false;
+        if switcher.view.has_active_animations() && !switcher.frame_pending {
+            client.request_frame(switcher.ids.surface_id);
+            switcher.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &switcher.ids,
@@ -4726,27 +4739,32 @@ fn sync_window_switcher(
         .output
         .clone()
         .or_else(|| resolved_output_name(output_id, bars, client));
-    let visible_range = switcher_popup
-        .as_ref()
-        .map(|s| s.view.visible_range(cards.len(), selected_index))
-        .unwrap_or_else(|| {
-            let len = cards
-                .len()
-                .min(tema_shell::ui::SWITCHER_MAX_VISIBLE_STRIP_CARDS);
-            let start = selected_index.saturating_add(1).saturating_sub(len);
-            start..(start + len)
-        });
-    let (w, h) = switcher_logical_size_for_cards(&cards, visible_range, &config.switcher);
+    let is_strip = config.switcher.style == SwitcherStyle::Strip;
+    let (w, h) = if is_strip {
+        (0, 0)
+    } else {
+        let visible_range = switcher_popup
+            .as_ref()
+            .map(|s| s.view.visible_range(cards.len(), selected_index))
+            .unwrap_or_else(|| {
+                let len = cards
+                    .len()
+                    .min(tema_shell::ui::SWITCHER_MAX_VISIBLE_STRIP_CARDS);
+                let start = selected_index.saturating_add(1).saturating_sub(len);
+                start..(start + len)
+            });
+        switcher_logical_size_for_cards(&cards, visible_range, &config.switcher)
+    };
 
-    let needs_recreate = switcher_popup
-        .as_ref()
-        .is_some_and(|s| s.output_id != output_id || s.output_name != output_name);
+    let needs_recreate = switcher_popup.as_ref().is_some_and(|s| {
+        s.output_id != output_id || s.output_name != output_name || s.style != config.switcher.style
+    });
     if needs_recreate {
         close_window_switcher(switcher_popup, client);
     }
 
     if let Some(switcher) = switcher_popup.as_mut() {
-        if switcher.logical_size != (w, h) {
+        if !is_strip && switcher.logical_size != (w, h) {
             switcher.logical_size = (w, h);
             client.set_layer_size(switcher.ids.layer_surface_id, w, h);
             if switcher.configured.is_some() {
@@ -4797,6 +4815,11 @@ fn sync_window_switcher(
         true,
     );
 
+    let (anchors, exclusive_zone) = if is_strip {
+        (Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, -1)
+    } else {
+        (Anchor::empty(), 0)
+    };
     let ids = client
         .create_layer_surface(
             output_id,
@@ -4804,8 +4827,8 @@ fn sync_window_switcher(
             "tema-window-switcher",
             w,
             h,
-            Anchor::empty(),
-            0,
+            anchors,
+            exclusive_zone,
             zwlr_layer_surface_v1::KB_NONE,
         )
         .map_err(|e| format!("create_layer_surface window-switcher: {e}"))?;
@@ -4814,9 +4837,14 @@ fn sync_window_switcher(
         resolved_output_scale_120(output_id, output_name.as_deref(), bars, tema, client);
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
+    let mut view = WindowSwitcherView::new();
+    if is_strip {
+        view.start_open(config.animations.style, Instant::now());
+    }
     let mut switcher = WindowSwitcherSurface {
         output_id,
         output_name,
+        style: config.switcher.style,
         ids,
         configured: None,
         logical_size: (w, h),
@@ -4829,11 +4857,12 @@ fn sync_window_switcher(
         swapchain,
         swapchain_generation,
         shm_buffers: Vec::new(),
-        view: WindowSwitcherView::new(),
+        view,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
         dirty: true,
+        frame_pending: false,
     };
     start_window_switcher_captures(&mut switcher, client, gpu_available, &config.switcher);
     log::debug!(
@@ -8241,16 +8270,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_mut()
                         .filter(|s| s.ids.surface_id == surface_id)
                     {
-                        let w = if width == 0 { switcher.logical_size.0 } else { width };
-                        let h = if height == 0 { switcher.logical_size.1 } else { height };
+                        let fallback = if switcher.style == SwitcherStyle::Strip {
+                            switcher
+                                .output_id
+                                .and_then(|id| {
+                                    client.outputs().iter().find(|o| o.wl_output_id == id)
+                                })
+                                .map(|o| (o.width.max(1) as u32, o.height.max(1) as u32))
+                                .unwrap_or((1280, 720))
+                        } else {
+                            switcher.logical_size
+                        };
+                        let w = if width == 0 { fallback.0 } else { width };
+                        let h = if height == 0 { fallback.1 } else { height };
                         switcher.configured = Some((w, h));
                         switcher.dirty = true;
+                        let cfg_now = Instant::now();
+                        switcher.view.step_animations(cfg_now);
                         present_window_switcher(
                             &mut client,
                             gpu.as_mut(),
                             switcher,
                             &config,
                             &mut launcher_icons,
+                            cfg_now,
                             Some(serial),
                             w,
                             h,
@@ -8742,6 +8785,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 switcher,
                                 &config,
                                 &mut launcher_icons,
+                                Instant::now(),
                                 None,
                                 w,
                                 h,
@@ -9417,14 +9461,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     if released_switcher {
                         if let Some(switcher) = switcher_popup.as_mut() {
-                            if switcher.dirty {
+                            if switcher.dirty
+                                || (!switcher.frame_pending
+                                    && switcher.view.has_active_animations())
+                            {
                                 if let Some((w, h)) = switcher.configured {
+                                    let release_now = Instant::now();
+                                    switcher.view.step_animations(release_now);
                                     present_window_switcher(
                                         &mut client,
                                         gpu.as_mut(),
                                         switcher,
                                         &config,
                                         &mut launcher_icons,
+                                        release_now,
                                         None,
                                         w,
                                         h,
@@ -9900,6 +9950,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     switcher,
                                     &config,
                                     &mut launcher_icons,
+                                    Instant::now(),
                                     None,
                                     w,
                                     h,
@@ -10175,6 +10226,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     switcher,
                                     &config,
                                     &mut launcher_icons,
+                                    Instant::now(),
                                     None,
                                     w,
                                     h,
@@ -10572,6 +10624,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     switcher,
                                     &config,
                                     &mut launcher_icons,
+                                    Instant::now(),
                                     None,
                                     w,
                                     h,
@@ -12448,6 +12501,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(switcher) = switcher_popup
+                        .as_mut()
+                        .filter(|s| s.ids.surface_id == surface_id)
+                    {
+                        switcher.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = switcher.view.step_animations(frame_now);
+                        let active = switcher.view.has_active_animations();
+                        if changed || active || switcher.dirty {
+                            if let Some((w, h)) = switcher.configured {
+                                present_window_switcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    switcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    frame_now,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -14042,6 +14118,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         switcher,
                         &config,
                         &mut launcher_icons,
+                        Instant::now(),
                         None,
                         w,
                         h,
