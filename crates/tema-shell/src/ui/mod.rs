@@ -2,6 +2,7 @@ pub mod anim;
 pub mod backdrop;
 pub mod bar;
 pub mod control_center;
+pub mod launcher;
 pub mod layout;
 pub mod media;
 pub mod monitor;
@@ -21,6 +22,10 @@ pub use {
     bar::{BarAction, BarView},
     control_center::{
         ControlCenterAction, ControlCenterDrawer, ControlCenterView, CC_LOGICAL_H, CC_LOGICAL_W,
+    },
+    launcher::{
+        launcher_logical_size, LauncherIconCache, LauncherUiAction, LauncherView,
+        LAUNCHER_PALETTE_H, LAUNCHER_PALETTE_W, PALETTE_MAX_VISIBLE_ROWS,
     },
     layout::{
         compute_layout, fade_rgba, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground,
