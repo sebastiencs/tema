@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -50,6 +54,106 @@ const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const MAX_CORE_BARS: usize = 32;
 const MAX_PROCESS_ROWS: usize = 5;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MonitorLayoutCacheKey(u64);
+
+impl MonitorLayoutCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        config: &ShellConfig,
+        snap: &TelemetrySnapshot,
+        sort: ProcessSort,
+        pinned: bool,
+        w: f32,
+        h: f32,
+        s: f32,
+        atlas_generation: u64,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        atlas_generation.hash(&mut hasher);
+        w.to_bits().hash(&mut hasher);
+        h.to_bits().hash(&mut hasher);
+        s.to_bits().hash(&mut hasher);
+        pinned.hash(&mut hasher);
+        match sort {
+            ProcessSort::Cpu => 0u8.hash(&mut hasher),
+            ProcessSort::Memory => 1u8.hash(&mut hasher),
+        }
+
+        let theme = &config.theme;
+        theme.font.hash(&mut hasher);
+        for color in [
+            theme.background,
+            theme.surface,
+            theme.accent,
+            theme.text,
+            theme.secondary_text,
+            theme.muted,
+            theme.highlight,
+            theme.danger,
+            theme.success,
+        ] {
+            [color.r, color.g, color.b, color.a].hash(&mut hasher);
+        }
+
+        snap.cpu_model.hash(&mut hasher);
+        snap.cpu_pct.to_bits().hash(&mut hasher);
+        snap.ram_pct.to_bits().hash(&mut hasher);
+        snap.ram_used_gb.to_bits().hash(&mut hasher);
+        snap.ram_total_gb.to_bits().hash(&mut hasher);
+        snap.ram_cache_gb.to_bits().hash(&mut hasher);
+        snap.temp_c.map(f32::to_bits).hash(&mut hasher);
+        snap.net_rx_bps.hash(&mut hasher);
+        snap.net_tx_bps.hash(&mut hasher);
+        snap.net_iface.hash(&mut hasher);
+        snap.cpu_freq_ghz.map(f32::to_bits).hash(&mut hasher);
+        snap.zram_used_gb.to_bits().hash(&mut hasher);
+        snap.zram_total_gb.to_bits().hash(&mut hasher);
+        snap.disk_read_mb_s.to_bits().hash(&mut hasher);
+        snap.disk_write_mb_s.to_bits().hash(&mut hasher);
+
+        snap.per_core_pct.len().hash(&mut hasher);
+        for &pct in &snap.per_core_pct {
+            pct.to_bits().hash(&mut hasher);
+        }
+
+        for v in snap.load_avg {
+            v.to_bits().hash(&mut hasher);
+        }
+        snap.uptime_secs.hash(&mut hasher);
+
+        match &snap.gpu {
+            None => 0u8.hash(&mut hasher),
+            Some(gpu) => {
+                1u8.hash(&mut hasher);
+                gpu.name.hash(&mut hasher);
+                gpu.busy_pct.map(f32::to_bits).hash(&mut hasher);
+                gpu.temp_c.map(f32::to_bits).hash(&mut hasher);
+                gpu.vram_used_mb.hash(&mut hasher);
+                gpu.vram_total_mb.hash(&mut hasher);
+            }
+        }
+
+        snap.mounts.len().hash(&mut hasher);
+        for mount in &snap.mounts {
+            mount.mount_point.hash(&mut hasher);
+            mount.used_gb.to_bits().hash(&mut hasher);
+            mount.total_gb.to_bits().hash(&mut hasher);
+        }
+
+        snap.top_processes.len().hash(&mut hasher);
+        for proc in &snap.top_processes {
+            proc.pid.hash(&mut hasher);
+            proc.name.hash(&mut hasher);
+            proc.cpu_pct.to_bits().hash(&mut hasher);
+            proc.mem_pct.to_bits().hash(&mut hasher);
+            proc.rss_bytes.hash(&mut hasher);
+        }
+
+        Self(hasher.finish())
+    }
+}
+
 /// Bento Telemetry Dashboard view laid out with `taffy` and rendered with GLES3 sparklines.
 pub struct BentoMonitorView {
     opened: bool,
@@ -57,6 +161,10 @@ pub struct BentoMonitorView {
     pinned: bool,
     last_layout: LayoutOutput,
     sparkline_rects: Vec<(RectF, SparklineKind)>,
+    cache_key: Option<MonitorLayoutCacheKey>,
+    base_layout: LayoutOutput,
+    #[cfg(test)]
+    layout_recompute_count: usize,
 }
 
 impl Default for BentoMonitorView {
@@ -74,6 +182,10 @@ impl BentoMonitorView {
             pinned: false,
             last_layout: LayoutOutput::default(),
             sparkline_rects: Vec::new(),
+            cache_key: None,
+            base_layout: LayoutOutput::default(),
+            #[cfg(test)]
+            layout_recompute_count: 0,
         }
     }
 
@@ -137,44 +249,63 @@ impl BentoMonitorView {
         scale: f32,
         text: &mut TextEngine,
     ) {
-        let theme = &config.theme;
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad = 12.0 * s;
-        let gap = 8.0 * s;
-        let border_w = (1.0 * s).max(1.0);
+        let key = MonitorLayoutCacheKey::compute(
+            config,
+            snap,
+            sort,
+            self.pinned,
+            w,
+            h,
+            s,
+            text.atlas().generation(),
+        );
+        if self.cache_key != Some(key) {
+            let theme = &config.theme;
+            let pad = 12.0 * s;
+            let gap = 8.0 * s;
+            let border_w = (1.0 * s).max(1.0);
 
-        let header = build_header(theme, snap, self.pinned, s, border_w);
-        let hero_row = build_hero_row(theme, snap, s, border_w);
-        let middle_row = build_middle_row(theme, snap, s, border_w);
-        let processes_panel = build_processes_panel(theme, snap, sort, s, border_w);
+            let header = build_header(theme, snap, self.pinned, s, border_w);
+            let hero_row = build_hero_row(theme, snap, s, border_w);
+            let middle_row = build_middle_row(theme, snap, s, border_w);
+            let processes_panel = build_processes_panel(theme, snap, sort, s, border_w);
 
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(pad),
-                border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(pad),
+                    border: uniform_padding(border_w),
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                14.0 * s,
-                border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![header, hero_row, middle_row, processes_panel]),
-        };
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    14.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![header, hero_row, middle_row, processes_panel]),
+            };
 
-        self.last_layout = compute_layout(&root, w, h, text);
+            self.base_layout = compute_layout(&root, w, h, text);
+            self.cache_key = Some(key);
+            #[cfg(test)]
+            {
+                self.layout_recompute_count += 1;
+            }
+        }
+
+        self.last_layout = self.base_layout.clone();
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
             let dir = match config.bar.position {
@@ -1784,5 +1915,35 @@ mod tests {
         }
         assert!(view.is_fully_closed());
         assert_eq!(view.open_progress(), 0.0);
+    }
+
+    #[test]
+    fn monitor_reuses_cached_base_layout_across_open_animation_frames() {
+        let config = ShellConfig::default();
+        let mut snap = sample_snapshot();
+        let mut text = TextEngine::new();
+        let mut view = BentoMonitorView::new();
+        let phys_w = BENTO_LOGICAL_W as f32;
+        let phys_h = BENTO_LOGICAL_H as f32;
+
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        for dt_ms in [0u64, 45, 90, 180] {
+            view.step_animations(t0 + Duration::from_millis(dt_ms));
+            view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+            assert_eq!(view.sparkline_rects().len(), 3);
+        }
+        assert_eq!(view.layout_recompute_count, 1);
+
+        snap.cpu_pct = 75.0;
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
+
+        view.layout(&config, &snap, ProcessSort::Memory, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 3);
+
+        view.set_pinned(true);
+        view.layout(&config, &snap, ProcessSort::Memory, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 4);
     }
 }

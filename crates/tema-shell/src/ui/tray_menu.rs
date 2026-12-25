@@ -36,6 +36,17 @@ pub enum TrayMenuAction {
     ClickItem(i32),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct TrayMenuLayoutCacheKey {
+    theme: ThemeConfig,
+    items: Vec<MenuItem>,
+    hovered: Option<i32>,
+    phys_w_bits: u32,
+    phys_h_bits: u32,
+    scale_bits: u32,
+    atlas_generation: u64,
+}
+
 /// Themed right-click `com.canonical.dbusmenu` popup view backed by `taffy`.
 #[derive(Debug)]
 pub struct TrayMenuView {
@@ -44,6 +55,11 @@ pub struct TrayMenuView {
     hovered: Option<i32>,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, TrayMenuAction>,
+    cache_key: Option<TrayMenuLayoutCacheKey>,
+    base_layout: LayoutOutput,
+    base_hit_actions: HashMap<HitId, TrayMenuAction>,
+    #[cfg(test)]
+    layout_recompute_count: usize,
 }
 
 impl Default for TrayMenuView {
@@ -66,6 +82,11 @@ impl TrayMenuView {
             hovered: None,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
+            cache_key: None,
+            base_layout: LayoutOutput::default(),
+            base_hit_actions: HashMap::new(),
+            #[cfg(test)]
+            layout_recompute_count: 0,
         }
     }
 
@@ -162,73 +183,93 @@ impl TrayMenuView {
         scale: f32,
         text: &mut TextEngine,
     ) {
-        self.hit_actions.clear();
-
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad = MENU_PAD_LOGICAL as f32 * s;
-        let gap = ROW_GAP_LOGICAL as f32 * s;
-        let border_w = (1.0 * s).max(1.0);
-        let theme = &config.theme;
+        let key = TrayMenuLayoutCacheKey {
+            theme: config.theme.clone(),
+            items: items.to_vec(),
+            hovered: self.hovered,
+            phys_w_bits: w.to_bits(),
+            phys_h_bits: h.to_bits(),
+            scale_bits: s.to_bits(),
+            atlas_generation: text.atlas().generation(),
+        };
 
-        let mut rows = Vec::new();
-        flatten_visible_items(items, 0, &mut rows);
+        if self.cache_key.as_ref() != Some(&key) {
+            self.base_hit_actions.clear();
 
-        let mut children = Vec::with_capacity(rows.len().max(1));
-        if rows.is_empty() {
-            children.push(build_empty_row(theme, s));
-        } else {
-            let mut next_hit_id = 1u64;
-            let content_w = (w - 2.0 * (pad + border_w)).max(1.0);
-            for row in rows {
-                if row.item.is_separator {
-                    children.push(build_separator_row(theme, s, border_w));
-                    continue;
+            let pad = MENU_PAD_LOGICAL as f32 * s;
+            let gap = ROW_GAP_LOGICAL as f32 * s;
+            let border_w = (1.0 * s).max(1.0);
+            let theme = &config.theme;
+
+            let mut rows = Vec::new();
+            flatten_visible_items(items, 0, &mut rows);
+
+            let mut children = Vec::with_capacity(rows.len().max(1));
+            if rows.is_empty() {
+                children.push(build_empty_row(theme, s));
+            } else {
+                let mut next_hit_id = 1u64;
+                let content_w = (w - 2.0 * (pad + border_w)).max(1.0);
+                for row in rows {
+                    if row.item.is_separator {
+                        children.push(build_separator_row(theme, s, border_w));
+                        continue;
+                    }
+
+                    let hit_id = if row.item.enabled {
+                        let id = HitId(next_hit_id);
+                        next_hit_id += 1;
+                        self.base_hit_actions
+                            .insert(id, TrayMenuAction::ClickItem(row.item.id));
+                        Some(id)
+                    } else {
+                        None
+                    };
+
+                    let is_hovered = row.item.enabled && self.hovered == Some(row.item.id);
+                    children.push(build_item_row(
+                        theme, row.item, row.depth, hit_id, is_hovered, content_w, s, border_w,
+                    ));
                 }
+            }
 
-                let hit_id = if row.item.enabled {
-                    let id = HitId(next_hit_id);
-                    next_hit_id += 1;
-                    self.hit_actions
-                        .insert(id, TrayMenuAction::ClickItem(row.item.id));
-                    Some(id)
-                } else {
-                    None
-                };
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(pad),
+                    border: uniform_padding(border_w),
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    12.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(children),
+            };
 
-                let is_hovered = row.item.enabled && self.hovered == Some(row.item.id);
-                children.push(build_item_row(
-                    theme, row.item, row.depth, hit_id, is_hovered, content_w, s, border_w,
-                ));
+            self.base_layout = compute_layout(&root, w, h, text);
+            self.cache_key = Some(key);
+            #[cfg(test)]
+            {
+                self.layout_recompute_count += 1;
             }
         }
 
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(pad),
-                border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                12.0 * s,
-                border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(children),
-        };
-
-        self.last_layout = compute_layout(&root, w, h, text);
+        self.last_layout = self.base_layout.clone();
+        self.hit_actions = self.base_hit_actions.clone();
 
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
@@ -703,5 +744,28 @@ mod tests {
             }
         }
         assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
+    }
+
+    #[test]
+    fn tray_menu_reuses_cached_base_layout_across_open_animation_frames() {
+        let config = ShellConfig::default();
+        let items = sample_menu();
+        let (w, h) = TrayMenuView::preferred_size(&items);
+        let phys_w = w as f32;
+        let phys_h = h as f32;
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        for dt_ms in [0u64, 45, 90, 180] {
+            view.step_animations(t0 + Duration::from_millis(dt_ms));
+            view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
+        }
+        assert_eq!(view.layout_recompute_count, 1);
+
+        assert!(view.set_hovered(Some(7)));
+        view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
     }
 }
