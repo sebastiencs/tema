@@ -646,16 +646,34 @@ impl Model for EisControlConn {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
+        io::Write,
         os::{
-            fd::{AsRawFd, OwnedFd},
+            fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
             unix::{fs::PermissionsExt, net::UnixStream},
         },
         path::PathBuf,
+        rc::Rc,
         sync::atomic::{AtomicU64, Ordering::Relaxed},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    use {super::*, crate::test_support::state_for_tests};
+    use reis::{
+        ei,
+        event::{EiEvent, EiEventConverter},
+        handshake::EiHandshaker,
+        request::DeviceCapability,
+        PendingRequestResult,
+    };
+
+    use {
+        super::*,
+        crate::{
+            io_uring::model::IoUringState,
+            runner::{Model, ModelAction, Runner, ShutdownReason},
+            test_support::{state_for_tests, test_output_drm0_wh},
+        },
+    };
 
     struct TempDir {
         path: PathBuf,
@@ -1054,5 +1072,326 @@ mod tests {
         .unwrap();
         assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
         assert_eq!(state.seats[SeatId::SEAT0].pointer_position(), (150.0, 250.0));
+    }
+
+    #[derive(Debug)]
+    enum ShutdownTriggerAction {
+        Triggered,
+    }
+
+    impl ModelAction for ShutdownTriggerAction {}
+
+    struct ShutdownTrigger {
+        read_fd: OwnedFd,
+        transient_count_on_shutdown: Rc<Cell<usize>>,
+    }
+
+    impl Model for ShutdownTrigger {
+        type Action = ShutdownTriggerAction;
+
+        fn process(
+            &mut self,
+            state: &mut State,
+            action: Self::Action,
+            dispatcher: &mut Dispatcher,
+        ) -> std::result::Result<(), crate::runner::ModelFailure> {
+            match action {
+                ShutdownTriggerAction::Triggered => {
+                    let mut byte = [0u8; 1];
+                    let _ = unsafe {
+                        libc::read(self.read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+                    };
+                    self.transient_count_on_shutdown
+                        .set(state.seats.transient_count());
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn send_control_request(stream: &mut UnixStream, req: &EisControlRequest) {
+        let bytes = encode_line(req);
+        stream.write_all(&bytes).unwrap();
+    }
+
+    fn recv_control_reply(
+        stream: &UnixStream,
+        pending_bytes: &mut Vec<u8>,
+        pending_fds: &mut Vec<OwnedFd>,
+    ) -> (EisControlReply, Vec<OwnedFd>) {
+        loop {
+            if let Some(pos) = pending_bytes.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending_bytes.drain(..=pos).collect();
+                let reply: EisControlReply = serde_json::from_slice(&line).unwrap();
+                let fds = std::mem::take(pending_fds);
+                return (reply, fds);
+            }
+
+            let mut buf = [0u8; 4096];
+            let mut cmsg_buf =
+                vec![0u8; unsafe { libc::CMSG_SPACE(8 * size_of::<RawFd>() as u32) } as usize];
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.len();
+
+            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            assert!(n >= 0, "recvmsg failed: {}", io::Error::last_os_error());
+            assert!(n > 0, "unexpected EOF waiting for EIS control reply");
+            pending_bytes.extend_from_slice(&buf[..n as usize]);
+
+            let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+            while !cmsg.is_null() {
+                unsafe {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let data_ptr = libc::CMSG_DATA(cmsg);
+                        let hdr_len = libc::CMSG_LEN(0) as usize;
+                        let payload_len = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_len);
+                        let fd_count = payload_len / size_of::<RawFd>();
+                        for idx in 0..fd_count {
+                            let mut raw_fd: RawFd = -1;
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr.add(idx * size_of::<RawFd>()),
+                                (&mut raw_fd as *mut RawFd).cast(),
+                                size_of::<RawFd>(),
+                            );
+                            if raw_fd >= 0 {
+                                pending_fds.push(OwnedFd::from_raw_fd(raw_fd));
+                            }
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+        }
+    }
+
+    fn poll_readable(fd: RawFd, timeout: Duration) {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
+        assert!(rc > 0, "poll timed out or failed: rc={rc} err={}", io::Error::last_os_error());
+    }
+
+    fn complete_ei_handshake_and_sync(
+        fd: OwnedFd,
+        context_type: ei::handshake::ContextType,
+    ) -> (ei::Context, EiEventConverter, RawFd) {
+        let raw_fd = fd.as_raw_fd();
+        let stream = UnixStream::from(fd);
+        stream.set_nonblocking(true).unwrap();
+        let ctx = ei::Context::new(stream).unwrap();
+        let mut handshaker = EiHandshaker::new("e2e-client", context_type);
+        let mut conv: Option<EiEventConverter> = None;
+        let synced = Rc::new(Cell::new(false));
+        let mut sync_sent = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while !synced.get() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "EI handshake/sync timed out");
+            match ctx.read() {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    poll_readable(raw_fd, remaining);
+                    continue;
+                }
+                Err(err) => panic!("unexpected EI read error during handshake: {err}"),
+            }
+            while let Some(pending) = ctx.pending_event() {
+                let event = match pending {
+                    PendingRequestResult::Request(event) => event,
+                    other => panic!("unexpected EI pending event: {other:?}"),
+                };
+                if let Some(c) = &mut conv {
+                    c.handle_event(event).unwrap();
+                } else if let Some(resp) = handshaker.handle_event(event).unwrap() {
+                    conv = Some(EiEventConverter::new(&ctx, resp));
+                }
+            }
+            let _ = ctx.flush();
+
+            if let Some(c) = &mut conv {
+                while let Some(ev) = c.next_event() {
+                    match ev {
+                        EiEvent::SeatAdded(added) => {
+                            added.seat.bind_capabilities(
+                                DeviceCapability::Pointer | DeviceCapability::Keyboard,
+                            );
+                        }
+                        EiEvent::DeviceResumed(_) if !sync_sent => {
+                            sync_sent = true;
+                            let cb = c.connection().connection().sync(1);
+                            let flag = synced.clone();
+                            c.add_callback_handler(cb, move |_| flag.set(true));
+                        }
+                        EiEvent::Disconnected(disc) => {
+                            panic!("unexpected EI disconnect during handshake: {disc:?}");
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = ctx.flush();
+            }
+        }
+
+        (ctx, conv.unwrap(), raw_fd)
+    }
+
+    fn wait_for_ei_disconnect(ctx: &ei::Context, conv: &mut EiEventConverter, raw_fd: RawFd) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for EI session teardown");
+            match ctx.read() {
+                Ok(_) => {
+                    while let Some(PendingRequestResult::Request(event)) = ctx.pending_event() {
+                        if conv.handle_event(event).is_err() {
+                            return;
+                        }
+                    }
+                    while let Some(ev) = conv.next_event() {
+                        if matches!(ev, EiEvent::Disconnected(_)) {
+                            return;
+                        }
+                    }
+                    poll_readable(raw_fd, remaining);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    poll_readable(raw_fd, remaining);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_control_socket_scm_rights_capture_commands_and_disconnect_cleanup() {
+        let Ok(ring) = IoUringState::try_new() else {
+            return;
+        };
+        let dir = TempDir::new();
+        let sock = dir.path.join("tema-eis.sock");
+        let server = EisControlServer::bind(&sock).unwrap();
+
+        let mut pipe_fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let shutdown_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let shutdown_read_raw = shutdown_read.as_raw_fd();
+        let mut shutdown_write = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+
+        let transient_count_on_shutdown = Rc::new(Cell::new(usize::MAX));
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(1920, 1080));
+
+        let mut runner = Runner::with_state(state);
+        runner.add_model(Box::new(ring));
+        runner.add_model(Box::new(server));
+        runner.add_model(Box::new(ShutdownTrigger {
+            read_fd: shutdown_read,
+            transient_count_on_shutdown: transient_count_on_shutdown.clone(),
+        }));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.start::<EisControlServer>();
+        dispatcher.dispatch(IoUringAction::Poll {
+            id: None,
+            fd: shutdown_read_raw,
+            dispatch_to: Redispatcher::to::<ShutdownTrigger>(|_| ShutdownTriggerAction::Triggered),
+        });
+
+        let sock_client = sock.clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut ctrl = UnixStream::connect(&sock_client).unwrap();
+            ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut pending_bytes = Vec::new();
+            let mut pending_fds = Vec::new();
+
+            // 1. CreateSession (Receiver) -> SessionCreated + working SCM_RIGHTS EIS FD.
+            send_control_request(
+                &mut ctrl,
+                &EisControlRequest::CreateSession {
+                    mode: EisSessionMode::Receiver,
+                    pointer: true,
+                    keyboard: true,
+                    transient_seat: false,
+                },
+            );
+            let (reply, mut fds) = recv_control_reply(&ctrl, &mut pending_bytes, &mut pending_fds);
+            let session_1 = match reply {
+                EisControlReply::SessionCreated { session_id } => session_id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            };
+            assert_eq!(fds.len(), 1);
+            let (ei_ctx_1, mut ei_conv_1, ei_raw_1) = complete_ei_handshake_and_sync(
+                fds.pop().unwrap(),
+                ei::handshake::ContextType::Receiver,
+            );
+
+            // 2. SetBarriers + EnableCapture + DisableCapture + CloseSession round-trip.
+            for req in [
+                EisControlRequest::SetBarriers {
+                    session_id: session_1,
+                    barriers: vec![BarrierSpec { id: 1, x1: 0, y1: 0, x2: 0, y2: 1080 }],
+                },
+                EisControlRequest::EnableCapture { session_id: session_1 },
+                EisControlRequest::DisableCapture { session_id: session_1 },
+                EisControlRequest::CloseSession { session_id: session_1 },
+            ] {
+                send_control_request(&mut ctrl, &req);
+                let (reply, fds) = recv_control_reply(&ctrl, &mut pending_bytes, &mut pending_fds);
+                assert_eq!(reply, EisControlReply::Ok);
+                assert!(fds.is_empty());
+            }
+            wait_for_ei_disconnect(&ei_ctx_1, &mut ei_conv_1, ei_raw_1);
+            drop(ei_ctx_1);
+
+            // Closed session is no longer registered.
+            send_control_request(
+                &mut ctrl,
+                &EisControlRequest::EnableCapture { session_id: session_1 },
+            );
+            let (err_reply, _) = recv_control_reply(&ctrl, &mut pending_bytes, &mut pending_fds);
+            assert!(matches!(err_reply, EisControlReply::Error { .. }));
+
+            // 3. CreateSession (Sender + transient_seat) and drop control socket to verify teardown.
+            send_control_request(
+                &mut ctrl,
+                &EisControlRequest::CreateSession {
+                    mode: EisSessionMode::Sender,
+                    pointer: true,
+                    keyboard: false,
+                    transient_seat: true,
+                },
+            );
+            let (reply2, mut fds2) =
+                recv_control_reply(&ctrl, &mut pending_bytes, &mut pending_fds);
+            assert!(matches!(reply2, EisControlReply::SessionCreated { .. }));
+            assert_eq!(fds2.len(), 1);
+            let (ei_ctx_2, mut ei_conv_2, ei_raw_2) = complete_ei_handshake_and_sync(
+                fds2.pop().unwrap(),
+                ei::handshake::ContextType::Sender,
+            );
+
+            drop(ctrl);
+            wait_for_ei_disconnect(&ei_ctx_2, &mut ei_conv_2, ei_raw_2);
+            drop(ei_ctx_2);
+
+            shutdown_write.write_all(&[1]).unwrap();
+        });
+
+        let outcome = runner.run(dispatcher);
+        client_handle.join().unwrap();
+
+        assert_eq!(outcome.code, 0);
+        assert_eq!(transient_count_on_shutdown.get(), 0);
+        assert!(!runner.test_has_model::<EisControlServer>());
+        assert!(!sock.exists());
     }
 }

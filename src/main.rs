@@ -395,6 +395,13 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
             None
         }
     };
+    let eis_server = match eis::control::EisControlServer::new() {
+        Ok(server) => Some(server),
+        Err(error) => {
+            log::error!("eis control socket bind failed: {error}");
+            None
+        }
+    };
     let config_watcher =
         Box::new(config::ConfigWatcher::try_new(&state.config).map_err(StartupError::Config)?);
 
@@ -424,6 +431,10 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     if let Some(ipc_server) = ipc_server {
         runner.add_model(ipc_server);
     }
+    let start_eis = eis_server.is_some();
+    if let Some(eis_server) = eis_server {
+        runner.add_model(eis_server);
+    }
     runner.add_model(config_watcher);
     runner.add_model(Box::new(drm::VisualAnimationPump::new()));
     shm_sigbus::install().map_err(StartupError::ShmSigbus)?;
@@ -436,6 +447,9 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     dispatcher.start::<ClientManager>();
     if start_ipc {
         dispatcher.start::<ipc::IpcServer>();
+    }
+    if start_eis {
+        dispatcher.start::<eis::control::EisControlServer>();
     }
     dispatcher.start::<process::ProcessManager>();
     for (key, value) in process::default_environment() {
