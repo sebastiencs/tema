@@ -470,6 +470,8 @@ fn apply_shell_action(
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
         | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::ConfirmBluetoothPairing { .. }
+        | SettingsAction::CancelBluetoothPairing(_)
         | SettingsAction::SetDefaultAudioSink(_)
         | SettingsAction::SetDefaultAudioSource(_)
         | SettingsAction::SetOutputVolume(_)
@@ -874,6 +876,8 @@ fn apply_compositor_action(
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
         | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::ConfirmBluetoothPairing { .. }
+        | SettingsAction::CancelBluetoothPairing(_)
         | SettingsAction::SetDefaultAudioSink(_)
         | SettingsAction::SetDefaultAudioSource(_)
         | SettingsAction::SetOutputVolume(_)
@@ -1104,7 +1108,7 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
     }
 }
 
-fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime) {
+fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut WindowState) {
     match action {
         SettingsAction::ToggleBluetooth(powered) => {
             dbus.send_bluetooth(BluetoothCommand::SetPowered(powered));
@@ -1126,6 +1130,22 @@ fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime) {
         }
         SettingsAction::RemoveBluetooth(path) => {
             dbus.send_bluetooth(BluetoothCommand::Remove(path));
+        }
+        SettingsAction::ConfirmBluetoothPairing { request_id, pin } => {
+            dbus.send_bluetooth(BluetoothCommand::RespondPairing {
+                request_id,
+                accepted: true,
+                pin,
+            });
+            window.view.close_modal();
+        }
+        SettingsAction::CancelBluetoothPairing(request_id) => {
+            dbus.send_bluetooth(BluetoothCommand::RespondPairing {
+                request_id,
+                accepted: false,
+                pin: None,
+            });
+            window.view.close_modal();
         }
         _ => {}
     }
@@ -1481,6 +1501,12 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             let next_snap = dbus.snapshot();
             if next_snap != dbus_snap {
                 dbus_snap = next_snap;
+                if window
+                    .view
+                    .sync_bluetooth_pairing_modal(dbus_snap.bluetooth.pending_pairing.as_ref())
+                {
+                    window.dragging_slider = None;
+                }
                 window.dirty = true;
             }
         }
@@ -1569,7 +1595,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     match window.view.handle_key(keysym, &utf8, modifiers) {
                         SettingsKeyOutcome::Redraw => window.dirty = true,
                         SettingsKeyOutcome::Action(action) => {
-                            handle_wifi_action(action, &dbus, &mut window);
+                            match action {
+                                act @ (SettingsAction::ConfirmBluetoothPairing { .. }
+                                | SettingsAction::CancelBluetoothPairing(_)) => {
+                                    handle_bluetooth_action(act, &dbus, &mut window);
+                                }
+                                act => handle_wifi_action(act, &dbus, &mut window),
+                            }
                             window.dirty = true;
                         }
                         SettingsKeyOutcome::Unhandled => {
@@ -1700,8 +1732,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::DisconnectBluetooth(_)
                                 | SettingsAction::PairBluetooth(_)
                                 | SettingsAction::SetBluetoothTrusted { .. }
-                                | SettingsAction::RemoveBluetooth(_)) => {
-                                    handle_bluetooth_action(act, &dbus);
+                                | SettingsAction::RemoveBluetooth(_)
+                                | SettingsAction::ConfirmBluetoothPairing { .. }
+                                | SettingsAction::CancelBluetoothPairing(_)) => {
+                                    handle_bluetooth_action(act, &dbus, &mut window);
                                     window.dirty = true;
                                 }
                                 act @ (SettingsAction::SetDefaultAudioSink(_)

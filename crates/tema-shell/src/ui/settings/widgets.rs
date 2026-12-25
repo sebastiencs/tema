@@ -6,6 +6,7 @@ use taffy::{
 };
 
 use crate::{
+    bluetooth::{format_passkey, BluetoothPairingKind, BluetoothPairingPrompt},
     config::{Rgba, ThemeConfig, ThemePreset},
     render::RoundedRectStyle,
     ui::{
@@ -814,6 +815,309 @@ pub(super) fn build_wifi_password_modal(
     if let Some(err) = error {
         card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
     }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(420.0 * s),
+                height: Dimension::auto(),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
+}
+
+fn passkey_badge(theme: &ThemeConfig, code: u32, s: f32, border_w: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(12.0 * s),
+                bottom: LengthPercentage::length(12.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            10.0 * s,
+            border_w,
+            theme.highlight,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            format_passkey(code),
+            theme,
+            26.0 * s,
+            true,
+            theme.highlight,
+        )]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_bluetooth_pairing_modal(
+    theme: &ThemeConfig,
+    prompt: &BluetoothPairingPrompt,
+    input: &TextInput,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let request_id = prompt.request_id;
+    hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelBluetoothPairing(request_id));
+    let mut next_hit_id = FIRST_MODAL_HIT_ID;
+
+    let mut card_children =
+        vec![setting_header(theme, "Bluetooth Pairing", Some(prompt.device_name.as_str()), s)];
+
+    let footer_buttons = match prompt.kind {
+        BluetoothPairingKind::ConfirmPasskey(code) => {
+            card_children.push(passkey_badge(theme, code, s, border_w));
+            card_children.push(text_node(
+                "Does this code match the device?",
+                theme,
+                12.0 * s,
+                false,
+                theme.secondary_text,
+            ));
+
+            let cancel_btn = pill_button(
+                theme,
+                "Cancel",
+                false,
+                Some(SettingsAction::CancelBluetoothPairing(request_id)),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let confirm_btn = pill_button(
+                theme,
+                "Confirm",
+                true,
+                Some(SettingsAction::ConfirmBluetoothPairing { request_id, pin: None }),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            vec![cancel_btn, confirm_btn]
+        }
+        BluetoothPairingKind::DisplayPasskey(code) => {
+            card_children.push(passkey_badge(theme, code, s, border_w));
+            card_children.push(text_node(
+                "Enter this code on the device",
+                theme,
+                12.0 * s,
+                false,
+                theme.secondary_text,
+            ));
+
+            let dismiss_btn = pill_button(
+                theme,
+                "Dismiss",
+                true,
+                Some(SettingsAction::CancelBluetoothPairing(request_id)),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            vec![dismiss_btn]
+        }
+        BluetoothPairingKind::RequestPinCode | BluetoothPairingKind::RequestPasskey => {
+            let hint = if matches!(prompt.kind, BluetoothPairingKind::RequestPasskey) {
+                "Enter the 6-digit numeric passkey"
+            } else {
+                "Enter the PIN code for this device"
+            };
+            card_children.push(text_node(hint, theme, 12.0 * s, false, theme.secondary_text));
+
+            let (before, after) = input.split_at_cursor();
+            let display_text = format!("{before}|{after}");
+            let input_box = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(38.0 * s),
+                    },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(12.0 * s),
+                        right: LengthPercentage::length(12.0 * s),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    border: uniform_padding(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    8.0 * s,
+                    border_w,
+                    theme.highlight,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    display_text,
+                    theme,
+                    12.5 * s,
+                    false,
+                    theme.text,
+                )]),
+            };
+            card_children.push(input_box);
+
+            let trimmed = input.text().trim();
+            let valid = if matches!(prompt.kind, BluetoothPairingKind::RequestPasskey) {
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n <= 999_999)
+                    .is_some()
+            } else {
+                !trimmed.is_empty()
+            };
+            let pair_action = valid.then(|| SettingsAction::ConfirmBluetoothPairing {
+                request_id,
+                pin: Some(trimmed.to_string()),
+            });
+
+            let cancel_btn = pill_button(
+                theme,
+                "Cancel",
+                false,
+                Some(SettingsAction::CancelBluetoothPairing(request_id)),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let pair_btn = pill_button(
+                theme,
+                "Pair",
+                pair_action.is_some(),
+                pair_action,
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            vec![cancel_btn, pair_btn]
+        }
+        BluetoothPairingKind::Authorize => {
+            card_children.push(text_node(
+                "Allow this device to pair and connect?",
+                theme,
+                12.0 * s,
+                false,
+                theme.secondary_text,
+            ));
+
+            let reject_btn = pill_button(
+                theme,
+                "Reject",
+                false,
+                Some(SettingsAction::CancelBluetoothPairing(request_id)),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let allow_btn = pill_button(
+                theme,
+                "Allow",
+                true,
+                Some(SettingsAction::ConfirmBluetoothPairing { request_id, pin: None }),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            vec![reject_btn, allow_btn]
+        }
+    };
+
+    if let Some(err) = error {
+        card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
+    }
+
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(footer_buttons),
+    };
     card_children.push(footer_row);
 
     let card = UiNode {

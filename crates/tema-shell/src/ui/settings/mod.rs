@@ -7,6 +7,7 @@ use taffy::{
 use crate::{
     about::SystemAboutInfo,
     audio::AudioState,
+    bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
         SwitcherStyle, ThemePreset,
@@ -131,6 +132,7 @@ impl SettingsPage {
 #[derive(Clone, Debug)]
 pub enum SettingsModal {
     WifiPassword { ssid: String, input: TextInput, show_password: bool, error: Option<String> },
+    BluetoothPairing { prompt: BluetoothPairingPrompt, input: TextInput, error: Option<String> },
 }
 
 /// Outcome of routing a key press through [`SettingsView::handle_key`].
@@ -283,6 +285,8 @@ pub enum SettingsAction {
     PairBluetooth(String),
     SetBluetoothTrusted { path: String, trusted: bool },
     RemoveBluetooth(String),
+    ConfirmBluetoothPairing { request_id: u64, pin: Option<String> },
+    CancelBluetoothPairing(u64),
     SetDefaultAudioSink(String),
     SetDefaultAudioSource(String),
     SetOutputVolume(u8),
@@ -401,7 +405,36 @@ impl SettingsView {
             Some(SettingsModal::WifiPassword { ssid, input, .. }) => {
                 Some((ssid.clone(), input.text().to_string()))
             }
-            None => None,
+            _ => None,
+        }
+    }
+
+    /// Synchronize the Bluetooth pairing modal with `DbusSnapshot.bluetooth.pending_pairing`.
+    pub fn sync_bluetooth_pairing_modal(
+        &mut self,
+        pending: Option<&BluetoothPairingPrompt>,
+    ) -> bool {
+        match (pending, &self.modal) {
+            (Some(p), Some(SettingsModal::BluetoothPairing { prompt, .. }))
+                if prompt.request_id == p.request_id =>
+            {
+                false
+            }
+            (Some(p), _) => {
+                self.modal = Some(SettingsModal::BluetoothPairing {
+                    prompt: p.clone(),
+                    input: TextInput::new(32),
+                    error: None,
+                });
+                self.hovered = None;
+                true
+            }
+            (None, Some(SettingsModal::BluetoothPairing { .. })) => {
+                self.modal = None;
+                self.hovered = None;
+                true
+            }
+            (None, _) => false,
         }
     }
 
@@ -417,27 +450,85 @@ impl SettingsView {
             return SettingsKeyOutcome::Unhandled;
         };
 
-        if keysym == xkbcommon::xkb::keysyms::KEY_Escape {
-            self.modal = None;
-            self.hovered = None;
-            return SettingsKeyOutcome::Redraw;
-        }
-
-        if keysym == xkbcommon::xkb::keysyms::KEY_Return
-            || keysym == xkbcommon::xkb::keysyms::KEY_KP_Enter
-        {
-            return SettingsKeyOutcome::Action(SettingsAction::SubmitWifiPassword);
-        }
+        let is_escape = keysym == xkbcommon::xkb::keysyms::KEY_Escape;
+        let is_enter = keysym == xkbcommon::xkb::keysyms::KEY_Return
+            || keysym == xkbcommon::xkb::keysyms::KEY_KP_Enter;
 
         match modal {
             SettingsModal::WifiPassword { input, error, .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitWifiPassword);
+                }
                 if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
                 }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::BluetoothPairing { prompt, input, error } => {
+                let request_id = prompt.request_id;
+                if is_escape {
+                    self.modal = None;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(
+                        request_id,
+                    ));
+                }
+                if is_enter {
+                    let action = match prompt.kind {
+                        BluetoothPairingKind::ConfirmPasskey(_)
+                        | BluetoothPairingKind::Authorize => {
+                            SettingsAction::ConfirmBluetoothPairing { request_id, pin: None }
+                        }
+                        BluetoothPairingKind::DisplayPasskey(_) => {
+                            SettingsAction::CancelBluetoothPairing(request_id)
+                        }
+                        BluetoothPairingKind::RequestPinCode => {
+                            let trimmed = input.text().trim().to_string();
+                            if trimmed.is_empty() {
+                                *error = Some("PIN cannot be empty".into());
+                                return SettingsKeyOutcome::Redraw;
+                            }
+                            SettingsAction::ConfirmBluetoothPairing {
+                                request_id,
+                                pin: Some(trimmed),
+                            }
+                        }
+                        BluetoothPairingKind::RequestPasskey => {
+                            let trimmed = input.text().trim().to_string();
+                            if trimmed
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&n| n <= 999_999)
+                                .is_none()
+                            {
+                                *error = Some("Enter a 6-digit numeric passkey".into());
+                                return SettingsKeyOutcome::Redraw;
+                            }
+                            SettingsAction::ConfirmBluetoothPairing {
+                                request_id,
+                                pin: Some(trimmed),
+                            }
+                        }
+                    };
+                    self.modal = None;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Action(action);
+                }
+                if matches!(
+                    prompt.kind,
+                    BluetoothPairingKind::RequestPinCode | BluetoothPairingKind::RequestPasskey
+                ) && input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed
+                {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
             }
         }
-
-        SettingsKeyOutcome::Redraw
     }
 
     /// Return the currently selected [`SettingsPage`].
@@ -654,6 +745,20 @@ impl SettingsView {
                         ssid,
                         input,
                         *show_password,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    )
+                }
+                SettingsModal::BluetoothPairing { prompt, input, error } => {
+                    widgets::build_bluetooth_pairing_modal(
+                        &config.theme,
+                        prompt,
+                        input,
                         error.as_deref(),
                         self.hovered.as_ref(),
                         w,
@@ -2822,5 +2927,210 @@ mod tests {
                 "missing custom keyboard text {expected:?} in {custom_texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn bluetooth_pairing_modal_renders_passkey_and_handles_confirm_cancel_keys() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let no_mods = KeyModifiers::default();
+
+        fn modal_btn_center(view: &SettingsView, action: &SettingsAction) -> (f32, f32) {
+            let hit_id = view
+                .modal_hits
+                .iter()
+                .find_map(|(id, act)| (*id != HIT_MODAL_BACKDROP && act == action).then_some(*id))
+                .unwrap_or_else(|| panic!("missing modal button hit for {action:?}"));
+            let hr = view
+                .modal_layout
+                .hit_rects
+                .iter()
+                .find(|hr| hr.id == hit_id)
+                .expect("missing modal hit rect");
+            (hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5)
+        }
+
+        // 1. ConfirmPasskey renders 6-digit passkey and handles Confirm/Cancel/Escape/Enter.
+        let confirm_prompt = BluetoothPairingPrompt {
+            request_id: 11,
+            device_path: "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+            device_name: "Keychron K2".to_string(),
+            kind: BluetoothPairingKind::ConfirmPasskey(42),
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&confirm_prompt)));
+        // Same request_id is a no-op.
+        assert!(!view.sync_bluetooth_pairing_modal(Some(&confirm_prompt)));
+
+        let dbus_confirm = DbusSnapshot {
+            bluetooth: BluetoothState {
+                pending_pairing: Some(confirm_prompt.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus_confirm,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let modal_tree = widgets::build_bluetooth_pairing_modal(
+            &config.theme,
+            &confirm_prompt,
+            &TextInput::new(32),
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut HashMap::new(),
+        );
+        let mut texts = Vec::new();
+        collect_texts(&modal_tree, &mut texts);
+        for expected in [
+            "Bluetooth Pairing",
+            "Keychron K2",
+            "000042",
+            "Does this code match the device?",
+            "Cancel",
+            "Confirm",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "missing {expected:?} in {texts:?}");
+        }
+
+        // Backdrop and buttons route to CancelBluetoothPairing / ConfirmBluetoothPairing.
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelBluetoothPairing(11)));
+        for action in [
+            SettingsAction::CancelBluetoothPairing(11),
+            SettingsAction::ConfirmBluetoothPairing { request_id: 11, pin: None },
+        ] {
+            let (cx, cy) = modal_btn_center(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+
+        // Enter confirms and closes modal.
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::ConfirmBluetoothPairing {
+                request_id: 11,
+                pin: None,
+            })
+        );
+        assert!(view.modal().is_none());
+
+        // Reopen and press Escape -> CancelBluetoothPairing and closes modal.
+        assert!(view.sync_bluetooth_pairing_modal(Some(&confirm_prompt)));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(11))
+        );
+        assert!(view.modal().is_none());
+
+        // 2. DisplayPasskey dismisses on Enter and sync(None) closes open pairing modal.
+        let display_prompt = BluetoothPairingPrompt {
+            request_id: 12,
+            device_path: "/org/bluez/hci0/dev_AA".to_string(),
+            device_name: "MX Keys".to_string(),
+            kind: BluetoothPairingKind::DisplayPasskey(7),
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&display_prompt)));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_KP_Enter, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(12))
+        );
+        assert!(view.modal().is_none());
+
+        assert!(view.sync_bluetooth_pairing_modal(Some(&display_prompt)));
+        assert!(view.sync_bluetooth_pairing_modal(None));
+        assert!(view.modal().is_none());
+        assert!(!view.sync_bluetooth_pairing_modal(None));
+
+        // 3. RequestPasskey validates numeric 6-digit input and enables Pair button.
+        let passkey_prompt = BluetoothPairingPrompt {
+            request_id: 13,
+            device_path: "/org/bluez/hci0/dev_BB".to_string(),
+            device_name: "Apple Keyboard".to_string(),
+            kind: BluetoothPairingKind::RequestPasskey,
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&passkey_prompt)));
+        // Empty Enter sets validation error and keeps modal open.
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::BluetoothPairing { error: Some(_), .. })
+        ));
+        for ch in ["1", "2", "3", "4", "5", "6"] {
+            let sym = ch.chars().next().unwrap() as u32;
+            assert_eq!(view.handle_key(sym, ch, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert!(matches!(view.modal(), Some(SettingsModal::BluetoothPairing { error: None, .. })));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus_confirm,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let pair_action = SettingsAction::ConfirmBluetoothPairing {
+            request_id: 13,
+            pin: Some("123456".to_string()),
+        };
+        let (cx, cy) = modal_btn_center(&view, &pair_action);
+        assert_eq!(view.hit_test(cx, cy), Some(pair_action.clone()));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(pair_action)
+        );
+        assert!(view.modal().is_none());
+
+        // 4. RequestPinCode rejects empty and submits non-empty PIN.
+        let pin_prompt = BluetoothPairingPrompt {
+            request_id: 14,
+            device_path: "/org/bluez/hci0/dev_CC".to_string(),
+            device_name: "Legacy Mouse".to_string(),
+            kind: BluetoothPairingKind::RequestPinCode,
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&pin_prompt)));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::BluetoothPairing { error: Some(_), .. })
+        ));
+        for ch in ["0", "0", "0", "0"] {
+            let sym = ch.chars().next().unwrap() as u32;
+            view.handle_key(sym, ch, no_mods);
+        }
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::ConfirmBluetoothPairing {
+                request_id: 14,
+                pin: Some("0000".to_string()),
+            })
+        );
     }
 }
