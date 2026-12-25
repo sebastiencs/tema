@@ -3684,6 +3684,14 @@ pub struct InFormat {
 }
 
 impl Drm {
+    pub(crate) fn renderer(&self) -> &dyn Renderer {
+        self.renderer.as_ref()
+    }
+
+    pub(crate) fn renderer_mut(&mut self) -> &mut dyn Renderer {
+        self.renderer.as_mut()
+    }
+
     pub(crate) fn bind_context(&self) {
         self.renderer.make_current();
     }

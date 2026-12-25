@@ -219,6 +219,7 @@ impl Model for Udev {
                 self.fatal_if_no_output(state)?;
             }
             UdevAction::FinalizeBackendRemoval { drm_id } => {
+                let _cancelled = crate::async_shm::cancel_drm_device(state, dispatcher, drm_id);
                 state.release_closing_snapshots_for_drm(drm_id);
                 let _ = state.drm.remove(drm_id);
                 crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(

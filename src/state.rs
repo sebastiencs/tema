@@ -1246,6 +1246,7 @@ pub struct State {
     /// Declared before `drm` so `CpuWorker` drops and joins all worker threads before any DRM
     /// device or mapped BO is torn down.
     pub(crate) cpu_worker: Option<crate::cpu_worker::CpuWorker>,
+    pub(crate) async_shm: crate::async_shm::AsyncShmDriver,
     pub drm: IndexMap<DrmId, Drm>,
     pub outputs: IndexMap<OutputId, Output>,
     pub active_output: Option<OutputId>,
@@ -1297,6 +1298,9 @@ pub struct State {
     /// Replaces the linux-dmabuf main device lookup in capture tests.
     #[cfg(test)]
     pub(crate) dmabuf_main_device_override: Option<libc::dev_t>,
+    /// Per-device mock renderers used by async SHM state-level tests.
+    #[cfg(test)]
+    pub(crate) test_async_shm_renderers: BTreeMap<DrmId, crate::render::mock::MockRenderer>,
     /// Live `zwp_idle_inhibitor_v1` objects, including ones left inert after surface destruction.
     pub idle_inhibitors: Vec<Resolved<ZwpIdleInhibitorV1Id>>,
     /// Last result of the visibility policy. Inhibitor-aware notifications follow this bit.
@@ -1492,6 +1496,7 @@ impl State {
             layer_surface_objects: Default::default(),
             inputs: Default::default(),
             cpu_worker: None,
+            async_shm: crate::async_shm::AsyncShmDriver::new(),
             drm: Default::default(),
             outputs: Default::default(),
             active_output: None,
@@ -1526,6 +1531,8 @@ impl State {
             capture_dmabuf_override: None,
             #[cfg(test)]
             dmabuf_main_device_override: None,
+            #[cfg(test)]
+            test_async_shm_renderers: BTreeMap::new(),
             idle_inhibitors: Vec::new(),
             idle_inhibitors_honored: false,
             session_lock: Default::default(),

@@ -67,15 +67,101 @@ impl Model for AsyncShmModel {
         action: Self::Action,
         dispatcher: &mut Dispatcher,
     ) -> Result<(), ModelFailure> {
-        let _ = (state, dispatcher);
         match action {
-            AsyncShmAction::SyncFileReady { .. } => {}
+            AsyncShmAction::SyncFileReady { transfer_id, ring_id, ok } => {
+                if self.stopped {
+                    return Ok(());
+                }
+                let _finished = on_sync_file_ready(state, dispatcher, transfer_id, ring_id, ok);
+            }
             AsyncShmAction::Stop => {
                 self.stopped = true;
+                state.async_shm.cancel_all_polls(dispatcher);
             }
         }
         Ok(())
     }
+}
+
+macro_rules! resolve_renderer_mut {
+    ($state:expr, $drm_id:expr) => {{
+        let drm_id = $drm_id;
+        #[cfg(test)]
+        {
+            if let Some(device) = $state.drm.try_get_mut(drm_id) {
+                Some(device.renderer_mut() as &mut dyn Renderer)
+            } else {
+                $state
+                    .test_async_shm_renderers
+                    .get_mut(&drm_id)
+                    .map(|renderer| renderer as &mut dyn Renderer)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            $state
+                .drm
+                .try_get_mut(drm_id)
+                .map(|device| device.renderer_mut() as &mut dyn Renderer)
+        }
+    }};
+}
+
+pub(crate) fn on_sync_file_ready(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    transfer_id: AsyncShmTransferId,
+    ring_id: RingId,
+    ok: bool,
+) -> Option<AsyncShmFinished> {
+    let drm_id = state.async_shm.drm_id_for_transfer(transfer_id)?;
+    let renderer = resolve_renderer_mut!(state, drm_id)?;
+    state.async_shm.handle_sync_file_ready(
+        transfer_id,
+        ring_id,
+        ok,
+        renderer,
+        state.cpu_worker.as_ref(),
+        dispatcher,
+    )
+}
+
+pub(crate) fn on_cpu_completions(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    completions: Vec<CpuJobCompletion>,
+) -> Vec<AsyncShmFinished> {
+    let mut finished = Vec::new();
+    for completion in completions {
+        let Some(drm_id) = state.async_shm.drm_id_for_cpu_job(completion.id) else {
+            continue;
+        };
+        let Some(renderer) = resolve_renderer_mut!(state, drm_id) else {
+            continue;
+        };
+        if let Some(done) = state.async_shm.handle_cpu_completion(
+            completion,
+            renderer,
+            state.cpu_worker.as_ref(),
+            dispatcher,
+        ) {
+            finished.push(done);
+        }
+    }
+    finished
+}
+
+pub(crate) fn cancel_drm_device(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    drm_id: DrmId,
+) -> Vec<AsyncShmFinished> {
+    let Some(renderer) = resolve_renderer_mut!(state, drm_id) else {
+        return Vec::new();
+    };
+    state
+        .async_shm
+        .cancel_drm_device(drm_id, renderer, state.cpu_worker.as_ref(), dispatcher)
 }
 
 struct ActiveTransfer {
@@ -1144,5 +1230,189 @@ mod tests {
         );
         assert_eq!(dst_other, src_bytes);
         assert_eq!(driver.active_count(), 0);
+    }
+
+    #[test]
+    fn model_stop_cancels_all_pending_polls_and_ignores_late_ready() {
+        let mut state = crate::test_support::state_for_tests();
+        let drm_id = DrmId::from_parts(1, 0);
+        let key = ShmTextureKey::next();
+
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let mut dispatcher = Dispatcher::default();
+        let tid = state
+            .async_shm
+            .begin_upload(
+                drm_id,
+                state.test_async_shm_renderers.get_mut(&drm_id).unwrap(),
+                None,
+                &mut dispatcher,
+                dummy_request(key),
+            )
+            .unwrap()
+            .expect("transfer should be in flight");
+        let ring_id = take_poll_id(&mut dispatcher);
+        assert_eq!(state.async_shm.active_count(), 1);
+
+        let mut model = AsyncShmModel::new();
+        let mut stop_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, AsyncShmAction::Stop, &mut stop_dispatcher)
+            .unwrap();
+        assert_poll_remove(&mut stop_dispatcher, ring_id);
+
+        // Late SyncFileReady after Stop must be ignored.
+        let mut late_dispatcher = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                AsyncShmAction::SyncFileReady { transfer_id: tid, ring_id, ok: true },
+                &mut late_dispatcher,
+            )
+            .unwrap();
+        assert!(late_dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].async_shm_events(),
+            &[(tid, "begin".to_string())]
+        );
+    }
+
+    #[test]
+    fn cpu_worker_model_wake_routes_completions_through_async_shm_driver() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+
+        let mut state = crate::test_support::state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+        let eventfd = state.cpu_worker.as_ref().unwrap().eventfd_raw();
+
+        let drm_id = DrmId::from_parts(2, 1);
+        let key = ShmTextureKey::next();
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: None,
+            cpu_job: Some(job),
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let mut cpu_model = crate::cpu_worker::CpuWorkerModel::new();
+        let mut start_dispatcher = Dispatcher::default();
+        cpu_model
+            .process(&mut state, crate::cpu_worker::CpuWorkerAction::Start, &mut start_dispatcher)
+            .unwrap();
+        assert_eq!(
+            start_dispatcher
+                .test_take_queued_actions::<IoUringAction>()
+                .len(),
+            1
+        );
+
+        let mut upload_dispatcher = Dispatcher::default();
+        let tid = state
+            .async_shm
+            .begin_upload(
+                drm_id,
+                state.test_async_shm_renderers.get_mut(&drm_id).unwrap(),
+                state.cpu_worker.as_ref(),
+                &mut upload_dispatcher,
+                dummy_request(key),
+            )
+            .unwrap()
+            .expect("transfer should be in flight");
+        assert_eq!(state.async_shm.active_count(), 1);
+
+        // Wait until worker signals eventfd, then deliver CpuWorkerAction::Wake.
+        let mut pfd = libc::pollfd { fd: eventfd, events: libc::POLLIN, revents: 0 };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            assert_eq!(rc, 1);
+            break;
+        }
+
+        let mut wake_dispatcher = Dispatcher::default();
+        cpu_model
+            .process(&mut state, crate::cpu_worker::CpuWorkerAction::Wake, &mut wake_dispatcher)
+            .unwrap();
+
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert_eq!(state.async_shm.drm_id_for_transfer(tid), None);
+        assert_eq!(dst, src_bytes);
+        assert_eq!(
+            state.test_async_shm_renderers[&drm_id].async_shm_events(),
+            &[(tid, "begin".to_string()), (tid, "cpu_completed".to_string())]
+        );
+    }
+
+    #[test]
+    fn finalize_backend_removal_cancels_and_drains_device_transfers() {
+        let src_bytes: Vec<u8> = (0..64u8).collect();
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, 64);
+
+        let mut state = crate::test_support::state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let drm_id = DrmId::from_parts(4, 2);
+        let key = ShmTextureKey::next();
+        let mut dst = vec![0u8; 64];
+        let job = make_copy_job(0, backing, 4, 4, 16, &mut dst);
+
+        let mut renderer = MockRenderer::default();
+        renderer.set_async_shm_enabled(true);
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(dummy_fd()),
+            cpu_job: Some(job),
+        }));
+        state.test_async_shm_renderers.insert(drm_id, renderer);
+
+        let mut upload_dispatcher = Dispatcher::default();
+        let tid = state
+            .async_shm
+            .begin_upload(
+                drm_id,
+                state.test_async_shm_renderers.get_mut(&drm_id).unwrap(),
+                state.cpu_worker.as_ref(),
+                &mut upload_dispatcher,
+                dummy_request(key),
+            )
+            .unwrap()
+            .expect("transfer should be in flight");
+        let ring_id = take_poll_id(&mut upload_dispatcher);
+        assert_eq!(state.async_shm.active_count(), 1);
+
+        let mut udev = crate::udev::Udev::new().expect("udev monitor");
+        let mut udev_dispatcher = Dispatcher::default();
+        udev.process(
+            &mut state,
+            crate::udev::UdevAction::FinalizeBackendRemoval { drm_id },
+            &mut udev_dispatcher,
+        )
+        .unwrap();
+
+        assert_poll_remove(&mut udev_dispatcher, ring_id);
+        assert_eq!(state.async_shm.active_count(), 0);
+        assert_eq!(state.async_shm.drm_id_for_transfer(tid), None);
+        assert!(state.test_async_shm_renderers[&drm_id]
+            .async_shm_events()
+            .contains(&(AsyncShmTransferId(0), "cancel_all".to_string())));
     }
 }

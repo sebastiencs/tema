@@ -367,7 +367,9 @@ impl Model for CpuWorkerModel {
                     return Ok(());
                 }
                 if let Some(worker) = &state.cpu_worker {
-                    let _completions = worker.drain_completions();
+                    let completions = worker.drain_completions();
+                    let _finished =
+                        crate::async_shm::on_cpu_completions(state, dispatcher, completions);
                 }
                 self.arm_read(state, dispatcher);
             }

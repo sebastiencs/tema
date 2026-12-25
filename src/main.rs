@@ -419,6 +419,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     runner.add_model(Box::new(commit_gate::CommitGateModel::new()));
     runner.add_model(Box::new(content_type_timer::ContentTypeTimer::new()));
     runner.add_model(Box::new(cpu_worker::CpuWorkerModel::new()));
+    runner.add_model(Box::new(async_shm::AsyncShmModel::new()));
     if start_session_store {
         runner.add_model(Box::new(
             session_store::model::SessionStoreModel::new().map_err(StartupError::SessionStore)?,
