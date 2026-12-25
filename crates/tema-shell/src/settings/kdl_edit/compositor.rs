@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -9,13 +9,14 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 
 use super::{
     ast::{
-        ensure_block_node, ensure_nested_block, ensure_output_block, parse_doc_v2,
-        upsert_child_scalar, write_atomic_preserving_symlink,
+        ensure_block_node, ensure_nested_block, ensure_output_block, find_or_append_top_node,
+        parse_doc_v2, upsert_child_scalar, upsert_property, write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
 
 pub const MAX_INCLUDE_DEPTH: usize = 16;
+pub const MAX_OUTPUT_COORD: i32 = 1 << 24;
 pub const MIN_NIGHT_TEMPERATURE_KELVIN: u32 = 1_000;
 pub const MAX_NIGHT_TEMPERATURE_KELVIN: u32 = 10_000;
 pub const DEFAULT_NIGHT_TEMPERATURE_KELVIN: u32 = 3_500;
@@ -72,6 +73,9 @@ pub struct CompositorSettings {
     pub mouse_accel_profile: AccelProfile,
     pub mouse_accel_speed: f32,
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
+    pub output_modes: BTreeMap<String, String>,
+    pub output_positions: BTreeMap<String, (i32, i32)>,
+    pub output_enabled: BTreeMap<String, bool>,
 }
 
 impl Default for CompositorSettings {
@@ -95,6 +99,9 @@ impl Default for CompositorSettings {
             mouse_accel_profile: AccelProfile::Adaptive,
             mouse_accel_speed: 0.0,
             output_scales: BTreeMap::new(),
+            output_modes: BTreeMap::new(),
+            output_positions: BTreeMap::new(),
+            output_enabled: BTreeMap::new(),
         }
     }
 }
@@ -120,6 +127,12 @@ pub struct CompositorSettingsPatch {
     pub mouse_accel_speed: Option<f32>,
     /// Key = connector name (e.g. `"eDP-1"`), Value = `"auto"` or numeric scale.
     pub output_scales: BTreeMap<String, OutputScaleSetting>,
+    /// Key = connector name (e.g. `"eDP-1"`), Value = mode string (e.g. `"1920x1080@60"`).
+    pub output_modes: BTreeMap<String, String>,
+    /// Key = connector name (e.g. `"eDP-1"`), Value = `(x, y)` logical coordinates.
+    pub output_positions: BTreeMap<String, (i32, i32)>,
+    /// Key = connector name (e.g. `"eDP-1"`), Value = enabled flag.
+    pub output_enabled: BTreeMap<String, bool>,
 }
 
 pub fn default_tema_config_path() -> PathBuf {
@@ -325,6 +338,91 @@ fn single_string(node: &KdlNode, field: &str) -> Result<String, SettingsEditErro
             field: field.into(),
             message: "expected string".into(),
         })
+}
+
+fn parse_output_coord(value: &KdlValue, axis: &str, field: &str) -> Result<i32, SettingsEditError> {
+    let int = value
+        .as_integer()
+        .ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("expected integer {axis}"),
+        })?;
+    let coord = i32::try_from(int).map_err(|_| SettingsEditError::InvalidValue {
+        field: field.into(),
+        message: format!("integer {int} out of range for i32"),
+    })?;
+    if !(-MAX_OUTPUT_COORD..=MAX_OUTPUT_COORD).contains(&coord) {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!(
+                "{axis} coordinate {coord} out of range (-{MAX_OUTPUT_COORD}..={MAX_OUTPUT_COORD})"
+            ),
+        });
+    }
+    Ok(coord)
+}
+
+fn parse_output_position(node: &KdlNode, field: &str) -> Result<(i32, i32), SettingsEditError> {
+    reject_children(node, field)?;
+    let pos = positional_values(node);
+    let named: Vec<_> = node
+        .entries()
+        .iter()
+        .filter_map(|e| e.name().map(|id| (id.value(), e.value())))
+        .collect();
+
+    if !pos.is_empty() && !named.is_empty() {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "cannot mix positional arguments and named properties".into(),
+        });
+    }
+
+    if !named.is_empty() {
+        let mut x = None;
+        let mut y = None;
+        let mut seen_props = BTreeSet::new();
+        for (key, value) in named {
+            if !seen_props.insert(key) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: field.into(),
+                    message: format!("duplicate property `{key}`"),
+                });
+            }
+            match key {
+                "x" => x = Some(parse_output_coord(value, "x", field)?),
+                "y" => y = Some(parse_output_coord(value, "y", field)?),
+                other => {
+                    return Err(SettingsEditError::InvalidValue {
+                        field: field.into(),
+                        message: format!("unknown property `{other}`"),
+                    });
+                }
+            }
+        }
+        let x = x.ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "missing `x` property".into(),
+        })?;
+        let y = y.ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "missing `y` property".into(),
+        })?;
+        Ok((x, y))
+    } else {
+        if pos.len() != 2 {
+            return Err(SettingsEditError::InvalidValue {
+                field: field.into(),
+                message: format!(
+                    "expected `x=<int> y=<int>` or 2 positional arguments (<x> <y>), got {}",
+                    pos.len()
+                ),
+            });
+        }
+        let x = parse_output_coord(pos[0], "x", field)?;
+        let y = parse_output_coord(pos[1], "y", field)?;
+        Ok((x, y))
+    }
 }
 
 fn parse_include_node(node: &KdlNode) -> Result<(String, bool), SettingsEditError> {
@@ -640,21 +738,46 @@ fn read_compositor_doc(
                         message: "missing child block".into(),
                     })?;
                 for child in children.nodes() {
-                    if child.name().value() == "scale" {
-                        let scale_field = format!("{ctx}.scale");
-                        let val = single_value(child, &scale_field)?;
-                        let scale = match val {
-                            KdlValue::String(s) => {
-                                let trimmed = s.trim();
-                                if trimmed.eq_ignore_ascii_case("auto") {
-                                    OutputScaleSetting::Auto
-                                } else {
-                                    let f: f64 = trimmed.parse().map_err(|_| {
-                                        SettingsEditError::InvalidValue {
-                                            field: scale_field.clone(),
-                                            message: format!("invalid output scale `{s}`"),
+                    match child.name().value() {
+                        "scale" => {
+                            let scale_field = format!("{ctx}.scale");
+                            let val = single_value(child, &scale_field)?;
+                            let scale = match val {
+                                KdlValue::String(s) => {
+                                    let trimmed = s.trim();
+                                    if trimmed.eq_ignore_ascii_case("auto") {
+                                        OutputScaleSetting::Auto
+                                    } else {
+                                        let f: f64 = trimmed.parse().map_err(|_| {
+                                            SettingsEditError::InvalidValue {
+                                                field: scale_field.clone(),
+                                                message: format!("invalid output scale `{s}`"),
+                                            }
+                                        })?;
+                                        if !f.is_finite() || f <= 0.0 {
+                                            return Err(SettingsEditError::InvalidValue {
+                                                field: scale_field,
+                                                message: format!(
+                                                    "output scale must be finite and positive, got {f}"
+                                                ),
+                                            });
                                         }
-                                    })?;
+                                        OutputScaleSetting::Factor(f)
+                                    }
+                                }
+                                KdlValue::Float(f) => {
+                                    if !f.is_finite() || *f <= 0.0 {
+                                        return Err(SettingsEditError::InvalidValue {
+                                            field: scale_field,
+                                            message: format!(
+                                                "output scale must be finite and positive, got {f}"
+                                            ),
+                                        });
+                                    }
+                                    OutputScaleSetting::Factor(*f)
+                                }
+                                KdlValue::Integer(i) => {
+                                    let f = *i as f64;
                                     if !f.is_finite() || f <= 0.0 {
                                         return Err(SettingsEditError::InvalidValue {
                                             field: scale_field,
@@ -665,38 +788,40 @@ fn read_compositor_doc(
                                     }
                                     OutputScaleSetting::Factor(f)
                                 }
-                            }
-                            KdlValue::Float(f) => {
-                                if !f.is_finite() || *f <= 0.0 {
+                                _ => {
                                     return Err(SettingsEditError::InvalidValue {
                                         field: scale_field,
-                                        message: format!(
-                                            "output scale must be finite and positive, got {f}"
-                                        ),
+                                        message: "expected string or number".into(),
                                     });
                                 }
-                                OutputScaleSetting::Factor(*f)
-                            }
-                            KdlValue::Integer(i) => {
-                                let f = *i as f64;
-                                if !f.is_finite() || f <= 0.0 {
-                                    return Err(SettingsEditError::InvalidValue {
-                                        field: scale_field,
-                                        message: format!(
-                                            "output scale must be finite and positive, got {f}"
-                                        ),
-                                    });
-                                }
-                                OutputScaleSetting::Factor(f)
-                            }
-                            _ => {
+                            };
+                            settings.output_scales.insert(connector.clone(), scale);
+                        }
+                        "mode" => {
+                            let mode_field = format!("{ctx}.mode");
+                            let raw = single_string(child, &mode_field)?;
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
                                 return Err(SettingsEditError::InvalidValue {
-                                    field: scale_field,
-                                    message: "expected string or number".into(),
+                                    field: mode_field,
+                                    message: "output mode must not be empty".into(),
                                 });
                             }
-                        };
-                        settings.output_scales.insert(connector.clone(), scale);
+                            settings
+                                .output_modes
+                                .insert(connector.clone(), trimmed.to_string());
+                        }
+                        "position" => {
+                            let pos_field = format!("{ctx}.position");
+                            let pos = parse_output_position(child, &pos_field)?;
+                            settings.output_positions.insert(connector.clone(), pos);
+                        }
+                        "enabled" => {
+                            let enabled_field = format!("{ctx}.enabled");
+                            let enabled = single_bool(child, &enabled_field)?;
+                            settings.output_enabled.insert(connector.clone(), enabled);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -797,6 +922,16 @@ fn check_readback_debug<T: PartialEq + std::fmt::Debug>(
     Ok(())
 }
 
+fn validate_output_connector(connector: &str) -> Result<(), SettingsEditError> {
+    if connector.trim().is_empty() {
+        return Err(SettingsEditError::InvalidValue {
+            field: "output".into(),
+            message: "output connector name must not be empty".into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), SettingsEditError> {
     if let Some(outer_gap) = patch.outer_gap {
         if !(0..=128).contains(&outer_gap) {
@@ -850,12 +985,7 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
         }
     }
     for (connector, scale) in &patch.output_scales {
-        if connector.trim().is_empty() {
-            return Err(SettingsEditError::InvalidValue {
-                field: "output".into(),
-                message: "output connector name must not be empty".into(),
-            });
-        }
+        validate_output_connector(connector)?;
         if let OutputScaleSetting::Factor(f) = scale {
             if !f.is_finite() || !(0.25..=4.0).contains(f) {
                 return Err(SettingsEditError::InvalidValue {
@@ -864,6 +994,31 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
                 });
             }
         }
+    }
+    for (connector, mode) in &patch.output_modes {
+        validate_output_connector(connector)?;
+        if mode.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: format!("output.{connector}.mode"),
+                message: "output mode must not be empty".into(),
+            });
+        }
+    }
+    for (connector, &(x, y)) in &patch.output_positions {
+        validate_output_connector(connector)?;
+        for (axis, coord) in [("x", x), ("y", y)] {
+            if !(-MAX_OUTPUT_COORD..=MAX_OUTPUT_COORD).contains(&coord) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: format!("output.{connector}.position"),
+                    message: format!(
+                        "{axis} coordinate {coord} out of range (-{MAX_OUTPUT_COORD}..={MAX_OUTPUT_COORD})"
+                    ),
+                });
+            }
+        }
+    }
+    for connector in patch.output_enabled.keys() {
+        validate_output_connector(connector)?;
     }
     Ok(())
 }
@@ -1023,6 +1178,21 @@ pub fn apply_compositor_patch_to_str(
         };
         upsert_child_scalar(output, "scale", value, "    ");
     }
+    for (connector, mode) in &patch.output_modes {
+        let output = ensure_output_block(&mut doc, connector);
+        upsert_child_scalar(output, "mode", KdlValue::String(mode.trim().to_string()), "    ");
+    }
+    for (connector, &(x, y)) in &patch.output_positions {
+        let output = ensure_output_block(&mut doc, connector);
+        let pos_node = find_or_append_top_node(output, "position", "    ");
+        pos_node.entries_mut().retain(|e| e.name().is_some());
+        upsert_property(pos_node, "x", KdlValue::Integer(i128::from(x)));
+        upsert_property(pos_node, "y", KdlValue::Integer(i128::from(y)));
+    }
+    for (connector, &enabled) in &patch.output_enabled {
+        let output = ensure_output_block(&mut doc, connector);
+        upsert_child_scalar(output, "enabled", KdlValue::Bool(enabled), "    ");
+    }
 
     let out = doc.to_string();
     let parsed_out = parse_doc_v2(&out)?;
@@ -1150,6 +1320,40 @@ pub fn apply_compositor_patch_to_str(
                 message: format!(
                     "readback mismatch: expected {expected:?}, got {:?}",
                     readback.output_scales.get(connector)
+                ),
+            });
+        }
+    }
+    for (connector, raw_expected) in &patch.output_modes {
+        let expected = raw_expected.trim();
+        if readback.output_modes.get(connector).map(String::as_str) != Some(expected) {
+            return Err(SettingsEditError::InvalidValue {
+                field: format!("output.{connector}.mode"),
+                message: format!(
+                    "readback mismatch: expected {expected:?}, got {:?}",
+                    readback.output_modes.get(connector)
+                ),
+            });
+        }
+    }
+    for (connector, expected) in &patch.output_positions {
+        if readback.output_positions.get(connector) != Some(expected) {
+            return Err(SettingsEditError::InvalidValue {
+                field: format!("output.{connector}.position"),
+                message: format!(
+                    "readback mismatch: expected {expected:?}, got {:?}",
+                    readback.output_positions.get(connector)
+                ),
+            });
+        }
+    }
+    for (connector, expected) in &patch.output_enabled {
+        if readback.output_enabled.get(connector) != Some(expected) {
+            return Err(SettingsEditError::InvalidValue {
+                field: format!("output.{connector}.enabled"),
+                message: format!(
+                    "readback mismatch: expected {expected:?}, got {:?}",
+                    readback.output_enabled.get(connector)
                 ),
             });
         }

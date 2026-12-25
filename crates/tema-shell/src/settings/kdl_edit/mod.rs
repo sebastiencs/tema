@@ -12,7 +12,7 @@ pub use {
         apply_compositor_patch_to_str, default_tema_config_path, edit_compositor_config_file,
         read_compositor_settings, AccelProfile, CompositorSettings, CompositorSettingsPatch,
         OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_NIGHT_TEMPERATURE_KELVIN,
-        MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS, MAX_NIGHT_TEMPERATURE_KELVIN,
+        MAX_INCLUDE_DEPTH, MAX_NIGHT_BRIGHTNESS, MAX_NIGHT_TEMPERATURE_KELVIN, MAX_OUTPUT_COORD,
         MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
     },
     shell::{
@@ -989,6 +989,125 @@ shell {
             assert!(
                 matches!(err, SettingsEditError::InvalidValue { .. }),
                 "expected InvalidValue for {bad_fmt:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compositor_patch_roundtrips_output_mode_position_and_enabled() {
+        let source = r#"// Monitor configuration
+output "DP-1" {
+    scale 1.25
+    vrr "auto"
+    position 1920 0
+}
+"#;
+
+        let patch = CompositorSettingsPatch {
+            output_modes: BTreeMap::from([
+                ("DP-1".to_string(), " 2560x1440@144 ".to_string()),
+                ("HDMI-A-1".to_string(), "1920x1080@60".to_string()),
+            ]),
+            output_positions: BTreeMap::from([
+                ("DP-1".to_string(), (0, 0)),
+                ("HDMI-A-1".to_string(), (-1920, 120)),
+            ]),
+            output_enabled: BTreeMap::from([
+                ("DP-1".to_string(), true),
+                ("HDMI-A-1".to_string(), false),
+            ]),
+            ..Default::default()
+        };
+
+        let updated = apply_compositor_patch_to_str(source, &patch).expect("apply output patch");
+        assert!(updated.contains("// Monitor configuration"));
+        assert!(updated.contains("scale 1.25"));
+        assert!(updated.contains("vrr \"auto\""));
+        assert!(!updated.contains("position 1920 0"));
+        assert!(updated.contains("position x=0 y=0"));
+        assert!(updated.contains("position x=-1920 y=120"));
+        assert!(updated.contains("mode \"2560x1440@144\""));
+        assert!(updated.contains("enabled #true"));
+        assert!(updated.contains("enabled #false"));
+
+        let dir = TempDir::new("output-roundtrip");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback output settings");
+        assert_eq!(readback.output_scales.get("DP-1"), Some(&OutputScaleSetting::Factor(1.25)));
+        assert_eq!(readback.output_modes.get("DP-1").map(String::as_str), Some("2560x1440@144"));
+        assert_eq!(readback.output_modes.get("HDMI-A-1").map(String::as_str), Some("1920x1080@60"));
+        assert_eq!(readback.output_positions.get("DP-1"), Some(&(0, 0)));
+        assert_eq!(readback.output_positions.get("HDMI-A-1"), Some(&(-1920, 120)));
+        assert_eq!(readback.output_enabled.get("DP-1"), Some(&true));
+        assert_eq!(readback.output_enabled.get("HDMI-A-1"), Some(&false));
+
+        // Reading positional `position` directly still works.
+        let positional_cfg = dir.path().join("positional.kdl");
+        fs::write(
+            &positional_cfg,
+            "output \"eDP-1\" {\n    mode \" 1920x1200@60 \"\n    position -1920 1080\n    enabled #false\n}\n",
+        )
+        .unwrap();
+        let pos_read = read_compositor_settings(&positional_cfg).expect("read positional");
+        assert_eq!(pos_read.output_modes.get("eDP-1").map(String::as_str), Some("1920x1200@60"));
+        assert_eq!(pos_read.output_positions.get("eDP-1"), Some(&(-1920, 1080)));
+        assert_eq!(pos_read.output_enabled.get("eDP-1"), Some(&false));
+
+        // Invalid patch values must return InvalidValue.
+        for bad_patch in [
+            CompositorSettingsPatch {
+                output_modes: BTreeMap::from([(String::new(), "1920x1080@60".to_string())]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_modes: BTreeMap::from([("DP-1".to_string(), "   ".to_string())]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_positions: BTreeMap::from([(String::new(), (0, 0))]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_positions: BTreeMap::from([("DP-1".to_string(), (MAX_OUTPUT_COORD + 1, 0))]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_positions: BTreeMap::from([(
+                    "DP-1".to_string(),
+                    (0, -MAX_OUTPUT_COORD - 1),
+                )]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_enabled: BTreeMap::from([(String::new(), true)]),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_compositor_patch_to_str("", &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+
+        // Invalid KDL forms must return InvalidValue.
+        let bad_kdl = dir.path().join("bad-output.kdl");
+        for bad_src in [
+            "output \"DP-1\" { mode \"   \" }\n",
+            "output \"DP-1\" { position 0 x=1 }\n",
+            "output \"DP-1\" { position x=1 }\n",
+            "output \"DP-1\" { position x=1 x=2 }\n",
+            "output \"DP-1\" { position x=1 y=2 z=3 }\n",
+            "output \"DP-1\" { position 100 }\n",
+            "output \"DP-1\" { position x=0 y=0 { child 1 } }\n",
+            "output \"DP-1\" { enabled \"yes\" }\n",
+        ] {
+            fs::write(&bad_kdl, bad_src).unwrap();
+            let err = read_compositor_settings(&bad_kdl).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue for `{bad_src}`, got {err:?}"
             );
         }
     }
