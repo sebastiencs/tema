@@ -3075,6 +3075,27 @@ pub fn reload_from_disk(
     if input_changed {
         crate::libinput::apply_input_config(state);
     }
+    if previous_config.input.keyboard.layout != state.config.input.keyboard.layout
+        || previous_config.input.keyboard.variant != state.config.input.keyboard.variant
+        || previous_config.input.keyboard.options != state.config.input.keyboard.options
+    {
+        match state.xkb.reload_names(
+            &state.config.input.keyboard.layout,
+            &state.config.input.keyboard.variant,
+            Some(&state.config.input.keyboard.options),
+        ) {
+            Ok(()) => {
+                for seat_id in state.seats.ids() {
+                    state.seats[seat_id].keyboard = state.xkb.create_keyboard_state();
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "failed to apply configured keyboard layout: {err}; keeping previous keymap"
+                );
+            }
+        }
+    }
     if fullscreen_layer_changed {
         for seat in state.seats.ids() {
             crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);

@@ -85,10 +85,16 @@ impl WlKeyboard {
     }
 
     pub fn send_repeat_info(&self, dispatcher: &mut ClientDispatcher) {
-        self.send_event(
-            wl_keyboard::Event::RepeatInfo { rate: KEY_REPEAT_RATE, delay: KEY_REPEAT_DELAY },
-            dispatcher,
-        )
+        self.send_repeat_info_values(KEY_REPEAT_RATE, KEY_REPEAT_DELAY, dispatcher);
+    }
+
+    pub fn send_repeat_info_values(
+        &self,
+        rate: i32,
+        delay: i32,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        self.send_event(wl_keyboard::Event::RepeatInfo { rate, delay }, dispatcher)
     }
 
     pub fn send_enter(

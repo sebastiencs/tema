@@ -44,17 +44,32 @@ pub struct KeyboardState {
 
 impl Xkb {
     pub fn try_new() -> Result<Self, String> {
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap =
-            xkb::Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
-                .ok_or_else(|| "failed to compile the us keymap".to_string())?;
+        Self::try_new_with_names("us", "", None)
+    }
 
-        let keymap_blob = Rc::new(KeymapBlob {
-            id: 0,
-            fd: keymap_memfd(&keymap).map_err(|error| format!("keymap memfd: {error}"))?,
-        });
+    pub fn try_new_with_names(
+        layout: &str,
+        variant: &str,
+        options: Option<&str>,
+    ) -> Result<Self, String> {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let (keymap, fd) = compile_keymap_with_names(&ctx, layout, variant, options)?;
+        let keymap_blob = Rc::new(KeymapBlob { id: 0, fd });
 
         Ok(Self { ctx, keymap, keymap_blob })
+    }
+
+    pub fn reload_names(
+        &mut self,
+        layout: &str,
+        variant: &str,
+        options: Option<&str>,
+    ) -> Result<(), String> {
+        let (keymap, fd) = compile_keymap_with_names(&self.ctx, layout, variant, options)?;
+        let id = NEXT_KEYMAP_ID.fetch_add(1, Ordering::Relaxed);
+        self.keymap = keymap;
+        self.keymap_blob = Rc::new(KeymapBlob { id, fd });
+        Ok(())
     }
 
     /// Compile a keymap string and serialize that compiled map into a new memfd.
@@ -176,6 +191,30 @@ fn serialize_modifiers(state: &xkb::State) -> KeyboardModifiers {
     }
 }
 
+fn compile_keymap_with_names(
+    ctx: &xkb::Context,
+    layout: &str,
+    variant: &str,
+    options: Option<&str>,
+) -> Result<(xkb::Keymap, MemFd), String> {
+    if layout.contains('\0') || variant.contains('\0') || options.is_some_and(|o| o.contains('\0'))
+    {
+        return Err("keyboard layout/variant/options contains an interior NUL".to_string());
+    }
+    let keymap = xkb::Keymap::new_from_names(
+        ctx,
+        "",
+        "",
+        layout,
+        variant,
+        options.filter(|o| !o.is_empty()).map(str::to_string),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| format!("failed to compile keymap for layout {layout:?}"))?;
+    let fd = keymap_memfd(&keymap).map_err(|error| format!("keymap memfd: {error}"))?;
+    Ok((keymap, fd))
+}
+
 fn keymap_memfd(keymap: &xkb::Keymap) -> std::io::Result<MemFd> {
     let s = keymap_as_cstr(keymap);
     let bytes = s.to_bytes_with_nul();
@@ -270,5 +309,24 @@ mod tests {
         keyboard.update_key(56, true);
         keyboard.update_key(59, true);
         assert_eq!(keyboard.vt_for_key(59), Some(1));
+    }
+
+    #[test]
+    fn xkb_try_new_with_names_and_reload_updates_keymap_blob_id() {
+        let mut xkb = Xkb::try_new_with_names("us", "", None).expect("us keymap");
+        let initial_id = xkb.keymap_blob().id;
+
+        xkb.reload_names("us", "", None).expect("reload us keymap");
+        let reloaded_id = xkb.keymap_blob().id;
+        assert!(reloaded_id > initial_id);
+
+        assert!(Xkb::try_new_with_names("us\0", "", None).is_err());
+        assert!(Xkb::try_new_with_names("us", "var\0", None).is_err());
+        assert!(Xkb::try_new_with_names("us", "", Some("opt\0")).is_err());
+
+        assert!(xkb.reload_names("us\0", "", None).is_err());
+        assert!(xkb.reload_names("us", "var\0", None).is_err());
+        assert!(xkb.reload_names("us", "", Some("opt\0")).is_err());
+        assert_eq!(xkb.keymap_blob().id, reloaded_id);
     }
 }

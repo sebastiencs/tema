@@ -11,10 +11,7 @@ use crate::{
         wl_keyboard, zwp_input_method_keyboard_grab_v2, WaylandId, ZwpInputMethodKeyboardGrabV2Id,
     },
     state::State,
-    wayland_objects::{
-        wl_display::WlDisplay,
-        wl_keyboard::{KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
-    },
+    wayland_objects::wl_display::WlDisplay,
     xkb::KeyboardModifiers,
 };
 
@@ -71,12 +68,9 @@ impl ZwpInputMethodKeyboardGrabV2 {
         );
     }
 
-    fn send_repeat_info(&self, dispatcher: &mut ClientDispatcher) {
+    fn send_repeat_info(&self, rate: i32, delay: i32, dispatcher: &mut ClientDispatcher) {
         self.send_event(
-            zwp_input_method_keyboard_grab_v2::Event::RepeatInfo {
-                rate: KEY_REPEAT_RATE,
-                delay: KEY_REPEAT_DELAY,
-            },
+            zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay },
             dispatcher,
         );
     }
@@ -139,6 +133,8 @@ pub(crate) fn deliver_keyboard_grab_event(
                 return;
             }
             let keymap = state.xkb.keymap_blob();
+            let repeat_rate = state.config.input.keyboard.repeat_rate;
+            let repeat_delay = state.config.input.keyboard.repeat_delay;
             let serial = state.seats[seat].next_serial();
             state.seats[seat].record_client_serial(grab.client_id(), serial);
             let Some(object) = grab.try_ref(state) else {
@@ -146,7 +142,7 @@ pub(crate) fn deliver_keyboard_grab_event(
             };
             object.send_keymap(&keymap, dispatcher);
             object.send_modifiers(serial, modifiers, dispatcher);
-            object.send_repeat_info(dispatcher);
+            object.send_repeat_info(repeat_rate, repeat_delay, dispatcher);
         }
         KeyboardGrabClientEvent::Key { serial, time, key, state: key_state } => {
             state.seats[seat].record_client_serial(grab.client_id(), serial);

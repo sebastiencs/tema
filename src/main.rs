@@ -350,9 +350,21 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
 
     // log::info!("hello");
 
-    let xkb = xkb::Xkb::try_new().map_err(StartupError::Xkb)?;
-    let keyboard = xkb.create_keyboard_state();
+    let mut xkb = xkb::Xkb::try_new().map_err(StartupError::Xkb)?;
     let (config, config_errors) = config::RuntimeConfig::load_initial_with_errors(&xkb);
+    if config.input.keyboard.layout != "us"
+        || !config.input.keyboard.variant.is_empty()
+        || !config.input.keyboard.options.is_empty()
+    {
+        if let Err(err) = xkb.reload_names(
+            &config.input.keyboard.layout,
+            &config.input.keyboard.variant,
+            Some(&config.input.keyboard.options),
+        ) {
+            log::warn!("failed to apply configured keyboard layout: {err}; falling back to us");
+        }
+    }
+    let keyboard = xkb.create_keyboard_state();
 
     let mut globals = Globals::new();
     globals.initialize();

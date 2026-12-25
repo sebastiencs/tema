@@ -142,7 +142,11 @@ impl WaylandObject for WlSeat {
                 // `repeat_info` exists since wl_keyboard version 4; v1–v3 clients (e.g. weston
                 // simple-egl with wl_seat v1) have no listener slot and libwayland aborts.
                 if version >= wl_keyboard::REPEAT_INFO_SINCE {
-                    wl_keyboard.send_repeat_info(dispatcher);
+                    wl_keyboard.send_repeat_info_values(
+                        state.config.input.keyboard.repeat_rate,
+                        state.config.input.keyboard.repeat_delay,
+                        dispatcher,
+                    );
                 }
 
                 let (keyboard, _) = client.insert_object(state, wl_keyboard);
