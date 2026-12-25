@@ -7,7 +7,8 @@ use taffy::{
 
 use crate::{
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, ThemeConfig, ThemePreset,
+        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherStyle, ThemeConfig,
+        ThemePreset,
     },
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     settings::kdl_edit::{
@@ -32,6 +33,7 @@ const HIT_SLIDER_OUTER_GAP: HitId = HitId(4);
 const HIT_SLIDER_INNER_GAP: HitId = HitId(5);
 const HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE: HitId = HitId(6);
 const HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS: HitId = HitId(7);
+const HIT_SLIDER_SWITCHER_CARD_WIDTH: HitId = HitId(8);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 
@@ -41,6 +43,8 @@ const BAR_RADIUS_MIN: u32 = 0;
 const BAR_RADIUS_MAX: u32 = 32;
 const LAUNCHER_MAX_RESULTS_MIN: u32 = 1;
 const LAUNCHER_MAX_RESULTS_MAX: u32 = 50;
+const SWITCHER_CARD_WIDTH_MIN: u32 = 140;
+const SWITCHER_CARD_WIDTH_MAX: u32 = 360;
 const GAP_MIN: u32 = 0;
 const GAP_MAX: u32 = 64;
 const NIGHT_TEMP_MIN: u32 = MIN_NIGHT_TEMPERATURE_KELVIN;
@@ -55,6 +59,7 @@ pub enum SettingsPage {
     Appearance,
     Bar,
     Launcher,
+    WindowSwitcher,
     DisplaysGaps,
     NightLightInput,
 }
@@ -65,6 +70,7 @@ impl SettingsPage {
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
+            Self::WindowSwitcher => "Window Switcher",
             Self::DisplaysGaps => "Displays & Gaps",
             Self::NightLightInput => "Night Light & Input",
         }
@@ -85,6 +91,7 @@ pub enum SettingsSlider {
     BarHeight,
     BarRadius,
     LauncherMaxResults,
+    SwitcherCardWidth,
     OuterGap,
     InnerGap,
     NightLightTemperature,
@@ -97,6 +104,7 @@ impl SettingsSlider {
             Self::BarHeight => HIT_SLIDER_BAR_HEIGHT,
             Self::BarRadius => HIT_SLIDER_BAR_RADIUS,
             Self::LauncherMaxResults => HIT_SLIDER_LAUNCHER_MAX_RESULTS,
+            Self::SwitcherCardWidth => HIT_SLIDER_SWITCHER_CARD_WIDTH,
             Self::OuterGap => HIT_SLIDER_OUTER_GAP,
             Self::InnerGap => HIT_SLIDER_INNER_GAP,
             Self::NightLightTemperature => HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE,
@@ -109,6 +117,7 @@ impl SettingsSlider {
             HIT_SLIDER_BAR_HEIGHT => Some(Self::BarHeight),
             HIT_SLIDER_BAR_RADIUS => Some(Self::BarRadius),
             HIT_SLIDER_LAUNCHER_MAX_RESULTS => Some(Self::LauncherMaxResults),
+            HIT_SLIDER_SWITCHER_CARD_WIDTH => Some(Self::SwitcherCardWidth),
             HIT_SLIDER_OUTER_GAP => Some(Self::OuterGap),
             HIT_SLIDER_INNER_GAP => Some(Self::InnerGap),
             HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE => Some(Self::NightLightTemperature),
@@ -133,6 +142,8 @@ pub enum SettingsAction {
     SetLauncherMaxResults(u32),
     SetLauncherShowActions(bool),
     SetLauncherTerminal(Option<String>),
+    SetSwitcherStyle(SwitcherStyle),
+    SetSwitcherCardWidth(u32),
     SetOuterGap(u32),
     SetInnerGap(u32),
     SetVrr(VrrMode),
@@ -458,6 +469,15 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
                 val.clamp(LAUNCHER_MAX_RESULTS_MIN, LAUNCHER_MAX_RESULTS_MAX),
             )
         }
+        SettingsSlider::SwitcherCardWidth => {
+            let val = (((SWITCHER_CARD_WIDTH_MIN as f32
+                + r * (SWITCHER_CARD_WIDTH_MAX - SWITCHER_CARD_WIDTH_MIN) as f32)
+                / 4.0)
+                .round() as u32
+                * 4)
+            .clamp(SWITCHER_CARD_WIDTH_MIN, SWITCHER_CARD_WIDTH_MAX);
+            SettingsAction::SetSwitcherCardWidth(val)
+        }
         SettingsSlider::OuterGap => {
             let val = (r * 64.0).round() as u32;
             SettingsAction::SetOuterGap(val.clamp(GAP_MIN, GAP_MAX))
@@ -699,6 +719,16 @@ fn build_chrome_tree(
             nav_pill(
                 "Launcher",
                 SettingsPage::Launcher,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "Window Switcher",
+                SettingsPage::WindowSwitcher,
                 active_page,
                 hovered,
                 theme,
@@ -1429,6 +1459,67 @@ fn build_page_content(
                     border_w,
                 ),
                 terminal_card,
+            ]
+        }
+        SettingsPage::WindowSwitcher => {
+            let style_pills = segmented_pills(
+                theme,
+                &[
+                    (
+                        "Thumbnail Strip",
+                        config.switcher.style == SwitcherStyle::Strip,
+                        SettingsAction::SetSwitcherStyle(SwitcherStyle::Strip),
+                    ),
+                    (
+                        "Icon Dock",
+                        config.switcher.style == SwitcherStyle::Dock,
+                        SettingsAction::SetSwitcherStyle(SwitcherStyle::Dock),
+                    ),
+                    (
+                        "Focus Carousel",
+                        config.switcher.style == SwitcherStyle::Carousel,
+                        SettingsAction::SetSwitcherStyle(SwitcherStyle::Carousel),
+                    ),
+                ],
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+
+            let width_ratio = ((config.switcher.card_width as f32
+                - SWITCHER_CARD_WIDTH_MIN as f32)
+                / (SWITCHER_CARD_WIDTH_MAX - SWITCHER_CARD_WIDTH_MIN) as f32)
+                .clamp(0.0, 1.0);
+            let card_width_card = slider_card(
+                theme,
+                "Strip Card Width",
+                Some("Thumbnail card width in logical pixels for Thumbnail Strip (140–360 px)"),
+                format!("{} px", config.switcher.card_width),
+                SettingsSlider::SwitcherCardWidth,
+                width_ratio,
+                hovered,
+                s,
+                border_w,
+            );
+
+            vec![
+                setting_card(
+                    theme,
+                    vec![
+                        setting_header(
+                            theme,
+                            "Switcher Layout",
+                            Some("Visual style of the Alt+Tab window switcher overlay"),
+                            s,
+                        ),
+                        style_pills,
+                    ],
+                    s,
+                    border_w,
+                ),
+                card_width_card,
             ]
         }
         SettingsPage::DisplaysGaps => {

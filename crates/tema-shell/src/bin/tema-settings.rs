@@ -377,6 +377,18 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { launcher_terminal: Some(normalized), ..Default::default() }
         }
+        SettingsAction::SetSwitcherStyle(style) => {
+            if config.switcher.style == style {
+                return false;
+            }
+            ShellSettingsPatch { switcher_style: Some(style), ..Default::default() }
+        }
+        SettingsAction::SetSwitcherCardWidth(card_width) => {
+            if config.switcher.card_width == card_width {
+                return false;
+            }
+            ShellSettingsPatch { switcher_card_width: Some(card_width), ..Default::default() }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -488,7 +500,9 @@ fn apply_compositor_action(
         | SettingsAction::SetLauncherLayout(_)
         | SettingsAction::SetLauncherMaxResults(_)
         | SettingsAction::SetLauncherShowActions(_)
-        | SettingsAction::SetLauncherTerminal(_) => return false,
+        | SettingsAction::SetLauncherTerminal(_)
+        | SettingsAction::SetSwitcherStyle(_)
+        | SettingsAction::SetSwitcherCardWidth(_) => return false,
     }
 
     if patch.night_light_enabled.is_some()

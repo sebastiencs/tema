@@ -8,7 +8,9 @@ use std::{
 
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
-use crate::config::{AnimationStyle, BarPosition, ConfigError, LauncherLayout, ThemePreset};
+use crate::config::{
+    AnimationStyle, BarPosition, ConfigError, LauncherLayout, SwitcherStyle, ThemePreset,
+};
 
 const MAX_SYMLINK_HOPS: usize = 40;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +46,8 @@ pub struct ShellSettingsPatch {
     /// `None` = leave untouched; `Some(None)` = remove `terminal` property (auto-detect);
     /// `Some(Some(cmd))` = set `terminal="<cmd>"`.
     pub launcher_terminal: Option<Option<String>>,
+    pub switcher_style: Option<SwitcherStyle>,
+    pub switcher_card_width: Option<u32>,
 }
 
 fn resolve_write_target(path: &Path) -> Result<PathBuf, SettingsEditError> {
@@ -238,6 +242,14 @@ fn launcher_layout_str(layout: LauncherLayout) -> &'static str {
     }
 }
 
+fn switcher_style_str(style: SwitcherStyle) -> &'static str {
+    match style {
+        SwitcherStyle::Strip => "strip",
+        SwitcherStyle::Dock => "dock",
+        SwitcherStyle::Carousel => "carousel",
+    }
+}
+
 fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditError> {
     if let Some(height) = patch.bar_height {
         if !(24..=96).contains(&height) {
@@ -268,6 +280,14 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             return Err(SettingsEditError::InvalidValue {
                 field: "launcher.terminal".into(),
                 message: "terminal command must not be empty".into(),
+            });
+        }
+    }
+    if let Some(card_width) = patch.switcher_card_width {
+        if !(140..=360).contains(&card_width) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "switcher.card-width".into(),
+                message: format!("expected integer in 140..=360, got {card_width}"),
             });
         }
     }
@@ -329,6 +349,16 @@ pub fn apply_shell_patch_to_str(
             if normalize_shell_key(node.name().value()) == "launcher" {
                 remove_property(node, "terminal");
             }
+        }
+    }
+
+    if patch.switcher_style.is_some() || patch.switcher_card_width.is_some() {
+        let node = find_or_append_top_node(&mut doc, "switcher");
+        if let Some(style) = patch.switcher_style {
+            upsert_property(node, "style", KdlValue::String(switcher_style_str(style).into()));
+        }
+        if let Some(card_width) = patch.switcher_card_width {
+            upsert_property(node, "card-width", KdlValue::Integer(i128::from(card_width)));
         }
     }
 
