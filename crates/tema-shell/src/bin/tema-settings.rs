@@ -17,6 +17,7 @@ use nix::{
 };
 
 use tema_shell::{
+    audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::{BluetoothCommand, BluetoothState},
     config::{self, ConfigWatcher, ShellConfig},
     dbus::{DbusRuntime, DbusSnapshot},
@@ -431,7 +432,13 @@ fn apply_shell_action(
         | SettingsAction::DisconnectBluetooth(_)
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
-        | SettingsAction::RemoveBluetooth(_) => return false,
+        | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::SetDefaultAudioSink(_)
+        | SettingsAction::SetDefaultAudioSource(_)
+        | SettingsAction::SetOutputVolume(_)
+        | SettingsAction::SetInputVolume(_)
+        | SettingsAction::SetAudioNodeVolume { .. }
+        | SettingsAction::SetAudioNodeMute { .. } => return false,
     };
 
     let edit_res = if unified {
@@ -569,7 +576,13 @@ fn apply_compositor_action(
         | SettingsAction::DisconnectBluetooth(_)
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
-        | SettingsAction::RemoveBluetooth(_) => return false,
+        | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::SetDefaultAudioSink(_)
+        | SettingsAction::SetDefaultAudioSource(_)
+        | SettingsAction::SetOutputVolume(_)
+        | SettingsAction::SetInputVolume(_)
+        | SettingsAction::SetAudioNodeVolume { .. }
+        | SettingsAction::SetAudioNodeMute { .. } => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -723,6 +736,50 @@ fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime) {
     }
 }
 
+fn handle_sound_action(
+    audio: &AudioBackend,
+    audio_snap: &AudioState,
+    action: SettingsAction,
+) -> bool {
+    match action {
+        SettingsAction::SetDefaultAudioSink(name) => {
+            audio.send(AudioCommand::SetDefaultSink { name });
+            true
+        }
+        SettingsAction::SetDefaultAudioSource(name) => {
+            audio.send(AudioCommand::SetDefaultSource { name });
+            true
+        }
+        SettingsAction::SetOutputVolume(pct) => {
+            if let Some(sink) = audio_snap.default_sink() {
+                if sink.volume_pct != pct {
+                    audio.send(AudioCommand::SetVolume { node_id: sink.id, volume_pct: pct });
+                    return true;
+                }
+            }
+            false
+        }
+        SettingsAction::SetInputVolume(pct) => {
+            if let Some(src) = audio_snap.default_source() {
+                if src.volume_pct != pct {
+                    audio.send(AudioCommand::SetVolume { node_id: src.id, volume_pct: pct });
+                    return true;
+                }
+            }
+            false
+        }
+        SettingsAction::SetAudioNodeVolume { node_id, volume_pct } => {
+            audio.send(AudioCommand::SetVolume { node_id, volume_pct });
+            true
+        }
+        SettingsAction::SetAudioNodeMute { node_id, muted } => {
+            audio.send(AudioCommand::SetMute { node_id, muted });
+            true
+        }
+        _ => false,
+    }
+}
+
 fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
     let connected = tema_ipc.is_connected();
     compositor.ipc_connected = connected;
@@ -747,6 +804,7 @@ fn present_window(
     compositor: &CompositorUiData,
     wifi: &WifiState,
     bt: &BluetoothState,
+    audio: &AudioState,
 ) -> Result<(), String> {
     let logical_w = window.logical_w.max(1);
     let logical_h = window.logical_h.max(1);
@@ -782,6 +840,7 @@ fn present_window(
             compositor,
             wifi,
             bt,
+            audio,
             &window.status,
             phys_w,
             phys_h,
@@ -908,6 +967,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let dbus = DbusRuntime::start_settings_client();
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
+    let audio = AudioBackend::start();
+    let mut audio_snap: AudioState = audio.state();
+
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
@@ -935,7 +997,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let dbus_fd = dbus
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(5);
+        let audio_fd = audio
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(6);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
@@ -947,6 +1012,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         if let Some(fd) = dbus_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = audio_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -976,6 +1044,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             let next_snap = dbus.snapshot();
             if next_snap != dbus_snap {
                 dbus_snap = next_snap;
+                window.dirty = true;
+            }
+        }
+
+        if audio.drain_wakeup() {
+            let next_snap = audio.state();
+            if next_snap != audio_snap {
+                audio_snap = next_snap;
                 window.dirty = true;
             }
         }
@@ -1088,15 +1164,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     let phys_y = y as f32 * scale;
                     if let Some(slider) = window.dragging_slider {
                         if let Some(act) = window.view.slider_value_for_x(slider, phys_x) {
-                            window.dirty |= apply_setting_action(
-                                act,
-                                &mut config,
-                                &opts.config_path,
-                                &mut compositor_ui,
-                                &opts.tema_config_path,
-                                Some(&tema_ipc),
-                                &mut window.status,
-                            );
+                            let changed = match act {
+                                act @ (SettingsAction::SetOutputVolume(_)
+                                | SettingsAction::SetInputVolume(_)) => {
+                                    handle_sound_action(&audio, &audio_snap, act)
+                                }
+                                other => apply_setting_action(
+                                    other,
+                                    &mut config,
+                                    &opts.config_path,
+                                    &mut compositor_ui,
+                                    &opts.tema_config_path,
+                                    Some(&tema_ipc),
+                                    &mut window.status,
+                                ),
+                            };
+                            window.dirty |= changed;
                         }
                     } else {
                         window.dirty |= window.view.set_hovered(phys_x, phys_y);
@@ -1114,15 +1197,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         let phys_y = y as f32 * scale;
                         if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
                             window.dragging_slider = Some(slider);
-                            window.dirty |= apply_setting_action(
-                                act,
-                                &mut config,
-                                &opts.config_path,
-                                &mut compositor_ui,
-                                &opts.tema_config_path,
-                                Some(&tema_ipc),
-                                &mut window.status,
-                            );
+                            let changed = match act {
+                                act @ (SettingsAction::SetOutputVolume(_)
+                                | SettingsAction::SetInputVolume(_)) => {
+                                    handle_sound_action(&audio, &audio_snap, act)
+                                }
+                                other => apply_setting_action(
+                                    other,
+                                    &mut config,
+                                    &opts.config_path,
+                                    &mut compositor_ui,
+                                    &opts.tema_config_path,
+                                    Some(&tema_ipc),
+                                    &mut window.status,
+                                ),
+                            };
+                            window.dirty |= changed;
                         } else if let Some(action) = window.view.hit_test(phys_x, phys_y) {
                             match action {
                                 SettingsAction::SelectPage(page) => {
@@ -1160,6 +1250,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::RemoveBluetooth(_)) => {
                                     handle_bluetooth_action(act, &dbus);
                                     window.dirty = true;
+                                }
+                                act @ (SettingsAction::SetDefaultAudioSink(_)
+                                | SettingsAction::SetDefaultAudioSource(_)
+                                | SettingsAction::SetOutputVolume(_)
+                                | SettingsAction::SetInputVolume(_)
+                                | SettingsAction::SetAudioNodeVolume { .. }
+                                | SettingsAction::SetAudioNodeMute { .. }) => {
+                                    window.dirty |= handle_sound_action(&audio, &audio_snap, act);
                                 }
                                 other => {
                                     window.dirty |= apply_setting_action(
@@ -1219,6 +1317,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &compositor_ui,
                 &dbus_snap.wifi,
                 &dbus_snap.bluetooth,
+                &audio_snap,
             ) {
                 break 'main_loop Err(err);
             }
@@ -1234,6 +1333,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let _ = client.flush();
     drop(window);
     drop(gpu);
+    drop(audio);
     drop(dbus);
     loop_result
 }

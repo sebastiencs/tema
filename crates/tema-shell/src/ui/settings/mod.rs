@@ -5,6 +5,7 @@ use taffy::{
 };
 
 use crate::{
+    audio::AudioState,
     bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
@@ -28,6 +29,7 @@ use crate::{
 mod bluetooth;
 mod chrome;
 mod pages;
+mod sound;
 mod widgets;
 mod wifi;
 use widgets::{rounded_style, uniform_padding};
@@ -45,6 +47,8 @@ const HIT_SLIDER_INNER_GAP: HitId = HitId(5);
 const HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE: HitId = HitId(6);
 const HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS: HitId = HitId(7);
 const HIT_SLIDER_SWITCHER_CARD_WIDTH: HitId = HitId(8);
+const HIT_SLIDER_OUTPUT_VOLUME: HitId = HitId(9);
+const HIT_SLIDER_INPUT_VOLUME: HitId = HitId(10);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
@@ -71,6 +75,7 @@ const TERMINAL_PRESETS: [&str; 4] = ["alacritty -e", "kitty", "foot", "wezterm s
 pub enum SettingsPage {
     Wifi,
     Bluetooth,
+    Sound,
     #[default]
     Appearance,
     Bar,
@@ -85,6 +90,7 @@ impl SettingsPage {
         match self {
             Self::Wifi => "Wi-Fi & Network",
             Self::Bluetooth => "Bluetooth",
+            Self::Sound => "Sound",
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
@@ -131,6 +137,8 @@ pub enum SettingsSlider {
     InnerGap,
     NightLightTemperature,
     NightLightBrightness,
+    OutputVolume,
+    InputVolume,
 }
 
 impl SettingsSlider {
@@ -144,6 +152,8 @@ impl SettingsSlider {
             Self::InnerGap => HIT_SLIDER_INNER_GAP,
             Self::NightLightTemperature => HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE,
             Self::NightLightBrightness => HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS,
+            Self::OutputVolume => HIT_SLIDER_OUTPUT_VOLUME,
+            Self::InputVolume => HIT_SLIDER_INPUT_VOLUME,
         }
     }
 
@@ -157,6 +167,8 @@ impl SettingsSlider {
             HIT_SLIDER_INNER_GAP => Some(Self::InnerGap),
             HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE => Some(Self::NightLightTemperature),
             HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS => Some(Self::NightLightBrightness),
+            HIT_SLIDER_OUTPUT_VOLUME => Some(Self::OutputVolume),
+            HIT_SLIDER_INPUT_VOLUME => Some(Self::InputVolume),
             _ => None,
         }
     }
@@ -203,6 +215,12 @@ pub enum SettingsAction {
     PairBluetooth(String),
     SetBluetoothTrusted { path: String, trusted: bool },
     RemoveBluetooth(String),
+    SetDefaultAudioSink(String),
+    SetDefaultAudioSource(String),
+    SetOutputVolume(u8),
+    SetInputVolume(u8),
+    SetAudioNodeVolume { node_id: u32, volume_pct: u8 },
+    SetAudioNodeMute { node_id: u32, muted: bool },
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -452,6 +470,7 @@ impl SettingsView {
         compositor: &CompositorUiData,
         wifi: &WifiState,
         bt: &BluetoothState,
+        audio: &AudioState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -499,6 +518,7 @@ impl SettingsView {
             compositor,
             wifi,
             bt,
+            audio,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -578,12 +598,13 @@ impl SettingsView {
         compositor: &CompositorUiData,
         wifi: &WifiState,
         bt: &BluetoothState,
+        audio: &AudioState,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, compositor, wifi, bt, status, phys_w, phys_h, scale);
+        self.layout(text, config, compositor, wifi, bt, audio, status, phys_w, phys_h, scale);
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -684,6 +705,14 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
                 .clamp(MIN_NIGHT_BRIGHTNESS, MAX_NIGHT_BRIGHTNESS);
             SettingsAction::SetNightLightBrightness(val)
         }
+        SettingsSlider::OutputVolume => {
+            let val = (r * 150.0).round() as u8;
+            SettingsAction::SetOutputVolume(val.min(150))
+        }
+        SettingsSlider::InputVolume => {
+            let val = (r * 150.0).round() as u8;
+            SettingsAction::SetInputVolume(val.min(150))
+        }
     }
 }
 
@@ -731,7 +760,7 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
 mod tests {
     use super::*;
 
-    use crate::{bluetooth::BluetoothDevice, network::WifiAccessPoint};
+    use crate::{audio::AudioDevice, bluetooth::BluetoothDevice, network::WifiAccessPoint};
 
     fn hit_center(view: &SettingsView, target: &SettingsAction) -> Option<(f32, f32)> {
         let hit_id = view
@@ -755,6 +784,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -763,6 +793,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -792,6 +823,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -800,6 +832,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -853,6 +886,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -861,6 +895,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -891,6 +926,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         // Small height forces scrolling so sliders can scroll above header.
@@ -900,6 +936,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             260,
@@ -913,6 +950,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             260,
@@ -956,6 +994,7 @@ mod tests {
             modes: Vec::new(),
         });
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -964,6 +1003,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1021,6 +1061,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -1029,6 +1070,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1097,6 +1139,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -1105,6 +1148,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1192,6 +1236,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -1200,6 +1245,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1243,10 +1289,12 @@ mod tests {
             "missing Wi-Fi & Network nav pill: {labels:?}"
         );
         assert!(labels.iter().any(|t| t == "Bluetooth"), "missing Bluetooth nav pill: {labels:?}");
+        assert!(labels.iter().any(|t| t == "Sound"), "missing Sound nav pill: {labels:?}");
 
         for page in [
             SettingsPage::Wifi,
             SettingsPage::Bluetooth,
+            SettingsPage::Sound,
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
             SettingsPage::Appearance,
@@ -1299,6 +1347,7 @@ mod tests {
             ],
             last_error: Some("Previous auth warning".to_string()),
         };
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         view.layout(
@@ -1307,6 +1356,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1342,6 +1392,7 @@ mod tests {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let wifi = WifiState::default();
+        let audio = AudioState::default();
         let status = SettingsStatus::default();
 
         // Lay out at small height first so Bar page has active sliders and positive max_scroll.
@@ -1351,6 +1402,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             260,
@@ -1381,6 +1433,7 @@ mod tests {
             &compositor,
             &wifi,
             &BluetoothState::default(),
+            &audio,
             &status,
             920,
             640,
@@ -1489,7 +1542,18 @@ mod tests {
         };
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &compositor, &wifi, &bt, &status, 920, 640, 1.0);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &bt,
+            &AudioState::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         for target in [
             SettingsAction::ToggleBluetooth(false),
@@ -1509,6 +1573,163 @@ mod tests {
             },
             SettingsAction::RemoveBluetooth("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string()),
             SettingsAction::PairBluetooth("/org/bluez/hci0/dev_00_11_22_33_44_55".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn sound_page_emits_device_volume_mute_and_stream_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Sound);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState::default();
+        let status = SettingsStatus::default();
+
+        // Unavailable state renders gracefully without panicking or exposing device actions.
+        let unavailable = AudioState::default();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &unavailable,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.slider_rects.is_empty());
+
+        let audio = AudioState {
+            available: true,
+            default_sink_name: Some("alsa_output.speakers".to_string()),
+            default_source_name: Some("alsa_input.mic".to_string()),
+            sinks: vec![
+                AudioDevice {
+                    id: 10,
+                    name: "alsa_output.speakers".to_string(),
+                    description: "Built-in Speakers".to_string(),
+                    is_sink: true,
+                    volume_pct: 75,
+                    muted: false,
+                    channels: 2,
+                },
+                AudioDevice {
+                    id: 11,
+                    name: "alsa_output.hdmi".to_string(),
+                    description: "HDMI Audio".to_string(),
+                    is_sink: true,
+                    volume_pct: 100,
+                    muted: false,
+                    channels: 2,
+                },
+            ],
+            sources: vec![AudioDevice {
+                id: 20,
+                name: "alsa_input.mic".to_string(),
+                description: "Internal Microphone".to_string(),
+                is_sink: false,
+                volume_pct: 80,
+                muted: true,
+                channels: 1,
+            }],
+            streams: vec![AudioDevice {
+                id: 30,
+                name: "firefox".to_string(),
+                description: "Firefox".to_string(),
+                is_sink: false,
+                volume_pct: 60,
+                muted: false,
+                channels: 2,
+            }],
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &wifi,
+            &BluetoothState::default(),
+            &audio,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetDefaultAudioSink("alsa_output.speakers".to_string()),
+            SettingsAction::SetDefaultAudioSink("alsa_output.hdmi".to_string()),
+            SettingsAction::SetDefaultAudioSource("alsa_input.mic".to_string()),
+            SettingsAction::SetAudioNodeMute { node_id: 10, muted: true },
+            SettingsAction::SetAudioNodeMute { node_id: 20, muted: false },
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        let out_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::OutputVolume).then_some(*r))
+            .expect("missing OutputVolume slider rect");
+        let out_cy = out_rect.y + out_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(out_rect.x, out_cy),
+            Some((SettingsSlider::OutputVolume, SettingsAction::SetOutputVolume(0)))
+        );
+        assert_eq!(
+            view.slider_at(out_rect.x + out_rect.width - 0.1, out_cy),
+            Some((SettingsSlider::OutputVolume, SettingsAction::SetOutputVolume(150)))
+        );
+
+        let in_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::InputVolume).then_some(*r))
+            .expect("missing InputVolume slider rect");
+        let in_cy = in_rect.y + in_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(in_rect.x, in_cy),
+            Some((SettingsSlider::InputVolume, SettingsAction::SetInputVolume(0)))
+        );
+        assert_eq!(
+            view.slider_at(in_rect.x + in_rect.width - 0.1, in_cy),
+            Some((SettingsSlider::InputVolume, SettingsAction::SetInputVolume(150)))
+        );
+
+        // Scroll to the Applications card and verify stream actions are hittable within 920x640.
+        if view.max_scroll > 0.0 {
+            assert!(view.scroll_by(view.max_scroll));
+            view.layout(
+                &mut text,
+                &config,
+                &compositor,
+                &wifi,
+                &BluetoothState::default(),
+                &audio,
+                &status,
+                920,
+                640,
+                1.0,
+            );
+        }
+
+        for target in [
+            SettingsAction::SetAudioNodeVolume { node_id: 30, volume_pct: 50 },
+            SettingsAction::SetAudioNodeVolume { node_id: 30, volume_pct: 70 },
+            SettingsAction::SetAudioNodeMute { node_id: 30, muted: true },
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));

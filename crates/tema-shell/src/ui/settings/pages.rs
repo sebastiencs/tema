@@ -6,6 +6,7 @@ use taffy::{
 };
 
 use crate::{
+    audio::AudioState,
     bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
@@ -35,6 +36,7 @@ pub(super) fn build_page_content(
     compositor: &CompositorUiData,
     wifi: &WifiState,
     bt: &BluetoothState,
+    audio: &AudioState,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -50,6 +52,15 @@ pub(super) fn build_page_content(
         SettingsPage::Bluetooth => super::bluetooth::build_bluetooth_page(
             theme,
             bt,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
+        SettingsPage::Sound => super::sound::build_sound_page(
+            theme,
+            audio,
             hovered,
             s,
             border_w,
