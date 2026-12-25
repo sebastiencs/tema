@@ -1174,6 +1174,7 @@ impl Renderer for AmdGpuRenderer {
             yuv_mode: 0,
             yuv_size: [0.0, 0.0],
             dmabuf_fds: Rc::new(Vec::new()),
+            last_gfx_use: Rc::new(std::cell::RefCell::new(None)),
         }))
     }
 
