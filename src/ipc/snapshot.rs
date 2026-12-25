@@ -18,6 +18,7 @@ pub(crate) struct IpcSnapshot {
     pub outputs: Vec<proto::Output>,
     pub night_light: proto::NightLightInfo,
     pub window_switcher: proto::WindowSwitcherState,
+    pub config_errors: Vec<String>,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -31,7 +32,12 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
             .window_switcher
             .as_ref()
             .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state()),
+        config_errors: config_errors(state),
     }
+}
+
+pub(crate) fn config_errors(state: &State) -> Vec<String> {
+    state.config_errors.clone()
 }
 
 pub(crate) fn night_light(state: &State) -> proto::NightLightInfo {
@@ -53,6 +59,9 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         }
         proto::Topic::Outputs => Some(proto::Event::Outputs { outputs: snapshot.outputs.clone() }),
         proto::Topic::NightLight => Some(proto::Event::NightLight(snapshot.night_light)),
+        proto::Topic::ConfigErrors => {
+            Some(proto::Event::ConfigErrors { errors: snapshot.config_errors.clone() })
+        }
         proto::Topic::Bell => None,
         proto::Topic::WindowSwitcher => {
             Some(proto::Event::WindowSwitcher(snapshot.window_switcher.clone()))
@@ -406,6 +415,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::NightLight),
             Some(proto::Event::NightLight(proto::NightLightInfo::default()))
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::ConfigErrors),
+            Some(proto::Event::ConfigErrors { errors: Vec::new() })
         );
         assert_eq!(topic(&snapshot, proto::Topic::Bell), None);
         assert_eq!(

@@ -334,7 +334,12 @@ impl IpcServer {
             let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
             for (id, subscribed) in &self.subscribers {
                 if (subscribed.is_empty()
-                    && !matches!(topic, proto::Topic::Windows | proto::Topic::WindowSwitcher))
+                    && !matches!(
+                        topic,
+                        proto::Topic::Windows
+                            | proto::Topic::WindowSwitcher
+                            | proto::Topic::ConfigErrors
+                    ))
                     || subscribed.contains(&topic)
                 {
                     dispatcher.dispatch_to(*id, IpcConnectionAction::Send(Rc::clone(&bytes)));
@@ -376,6 +381,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.window_switcher != next.window_switcher {
         topics.push(proto::Topic::WindowSwitcher);
+    }
+    if previous.config_errors != next.config_errors {
+        topics.push(proto::Topic::ConfigErrors);
     }
     topics
 }
@@ -977,6 +985,45 @@ mod tests {
                 .focused_window_for_seat(crate::seats::SeatId::SEAT0),
             Some(fixture.window)
         );
+    }
+
+    #[test]
+    fn config_errors_topic_reaches_explicit_subscribers_only() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::ConfigErrors]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+        server.last = snapshot::build(&state);
+
+        let mut dispatcher = Dispatcher::default();
+        state.config_errors = vec!["unknown key `foo`".to_string()];
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            sent_lines(&mut dispatcher, explicit_id),
+            vec!["{\"event\":\"config_errors\",\"errors\":[\"unknown key `foo`\"]}\n"]
+        );
+        assert!(sent_lines(&mut dispatcher, all_id).is_empty());
+
+        state.config_errors.clear();
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            sent_lines(&mut dispatcher, explicit_id),
+            vec!["{\"event\":\"config_errors\",\"errors\":[]}\n"]
+        );
+        assert!(sent_lines(&mut dispatcher, all_id).is_empty());
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

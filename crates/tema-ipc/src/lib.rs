@@ -72,6 +72,7 @@ pub enum Request {
         brightness: Option<f32>,
     },
     ToggleNightLight,
+    ConfigErrors,
 }
 
 fn default_icon_size() -> u32 {
@@ -98,6 +99,7 @@ pub enum Topic {
     Workspaces,
     Outputs,
     NightLight,
+    ConfigErrors,
     Bell,
     WindowSwitcher,
 }
@@ -122,6 +124,7 @@ pub enum Response {
     Seats(Vec<Seat>),
     WindowIcon(WindowIcon),
     NightLight(NightLightInfo),
+    ConfigErrors(Vec<String>),
     Subscribed,
     /// `set_output_power` was accepted.
     Done,
@@ -135,6 +138,7 @@ pub enum Event {
     Workspaces { workspaces: Vec<Workspace> },
     Outputs { outputs: Vec<Output> },
     NightLight(NightLightInfo),
+    ConfigErrors { errors: Vec<String> },
     Bell { window: Option<u64> },
     WindowSwitcher(WindowSwitcherState),
 }
@@ -633,6 +637,7 @@ mod tests {
                 .unwrap(),
             Request::SetNightLight { enabled: None, temperature: Some(4_000), brightness: None },
         );
+        assert_json(&Request::ConfigErrors, r#"{"request":"config_errors"}"#);
     }
 
     #[test]
@@ -714,6 +719,23 @@ mod tests {
         assert_json(
             &Event::NightLight(NightLightInfo::default()),
             r#"{"event":"night_light","enabled":false,"temperature":3500,"brightness":1.0}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Topic>(r#""config_errors""#).unwrap(),
+            Topic::ConfigErrors
+        );
+        assert_json(
+            &Reply::Ok(Response::ConfigErrors(vec!["bad key".to_string()])),
+            r#"{"ok":{"config_errors":["bad key"]}}"#,
+        );
+        assert_json(&Reply::Ok(Response::ConfigErrors(vec![])), r#"{"ok":{"config_errors":[]}}"#);
+        assert_json(
+            &Event::ConfigErrors { errors: vec!["bad key".to_string()] },
+            r#"{"event":"config_errors","errors":["bad key"]}"#,
+        );
+        assert_json(
+            &Event::ConfigErrors { errors: vec![] },
+            r#"{"event":"config_errors","errors":[]}"#,
         );
 
         let mut nulls = window();

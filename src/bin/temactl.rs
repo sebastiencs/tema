@@ -32,12 +32,13 @@ Commands:
   night-light [-j]
   night-light on|off|toggle
   night-light set [--temp K] [--brightness B]
+  config-errors [-j]
   subscribe [TOPIC...]
   waybar window [--format FMT] [--tooltip-format FMT] [--empty TEXT]
                 [--no-escape] [--once]
   -h, --help
 
-TOPIC is focused_window, windows, workspaces, outputs, night_light, window_switcher, or bell. With no topic, subscribe
+TOPIC is focused_window, windows, workspaces, outputs, night_light, window_switcher, config_errors, or bell. With no topic, subscribe
 to all of them.
 
 -j prints the ok value as one line of compact JSON.
@@ -67,6 +68,7 @@ enum Command {
     NightLightStatus { json: bool },
     NightLightToggle,
     NightLightSet { enabled: Option<bool>, temperature: Option<u32>, brightness: Option<f32> },
+    ConfigErrors { json: bool },
     Subscribe { topics: Vec<proto::Topic> },
     WaybarWindow(WaybarWindow),
 }
@@ -189,6 +191,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
             Ok(Command::NightLightSet { enabled: Some(false), temperature: None, brightness: None })
         }
         ["night-light", "set", flags @ ..] => parse_night_light_set_flags(flags),
+        ["config-errors"] => Ok(Command::ConfigErrors { json: false }),
+        ["config-errors", "-j"] => Ok(Command::ConfigErrors { json: true }),
         ["subscribe", topics @ ..] => {
             let mut parsed = Vec::with_capacity(topics.len());
             for topic in topics {
@@ -340,6 +344,12 @@ fn execute(command: Command) -> Result<(), Failure> {
                 brightness,
             })?)?;
             Ok(())
+        }
+        Command::ConfigErrors { json } => {
+            show(request(&proto::Request::ConfigErrors)?, json, |response| match response {
+                proto::Response::ConfigErrors(errors) => Some(format_config_errors(errors)),
+                _ => None,
+            })
         }
         Command::Subscribe { topics } => subscribe_at(&proto::socket_path(), &topics, emit_stdout),
         Command::WaybarWindow(opts) => run_waybar_window(&opts),
@@ -560,6 +570,18 @@ fn format_night_light(info: &proto::NightLightInfo) -> String {
         "enabled={} temperature={}K brightness={:.2}\n",
         info.enabled, info.temperature, info.brightness
     )
+}
+
+fn format_config_errors(errors: &[String]) -> String {
+    if errors.is_empty() {
+        return "No config errors\n".to_string();
+    }
+    let mut text = String::new();
+    for err in errors {
+        text.push_str(err);
+        text.push('\n');
+    }
+    text
 }
 
 fn format_window_icon(icon: &proto::WindowIcon) -> String {
@@ -1101,6 +1123,7 @@ mod tests {
             proto::Topic::Workspaces => "workspaces",
             proto::Topic::Outputs => "outputs",
             proto::Topic::NightLight => "night_light",
+            proto::Topic::ConfigErrors => "config_errors",
             proto::Topic::Bell => "bell",
             proto::Topic::WindowSwitcher => "window_switcher",
         }
@@ -1472,6 +1495,7 @@ Seat transient-1
             proto::Topic::Workspaces,
             proto::Topic::Outputs,
             proto::Topic::NightLight,
+            proto::Topic::ConfigErrors,
             proto::Topic::Bell,
             proto::Topic::WindowSwitcher,
         ] {
@@ -1529,6 +1553,25 @@ Seat transient-1
     fn format_night_light_formats_status_line() {
         let info = proto::NightLightInfo { enabled: true, temperature: 3_500, brightness: 0.8 };
         assert_eq!(format_night_light(&info), "enabled=true temperature=3500K brightness=0.80\n");
+    }
+
+    #[test]
+    fn parse_args_and_format_config_errors() {
+        assert_eq!(parse_args(["config-errors"]).unwrap(), Command::ConfigErrors { json: false });
+        assert_eq!(
+            parse_args(["config-errors", "-j"]).unwrap(),
+            Command::ConfigErrors { json: true }
+        );
+        assert!(parse_args(["config-errors", "-j", "-j"]).is_err());
+        assert_eq!(format_config_errors(&[]), "No config errors\n");
+        assert_eq!(
+            format_config_errors(&["line 1 error".to_string(), "line 2 error".to_string()]),
+            "line 1 error\nline 2 error\n"
+        );
+        assert_eq!(
+            json_line(&proto::Response::ConfigErrors(vec!["bad".to_string()])),
+            "{\"config_errors\":[\"bad\"]}\n"
+        );
     }
 
     #[test]

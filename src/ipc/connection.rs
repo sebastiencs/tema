@@ -386,6 +386,9 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::FocusWindow { .. }) => {
             Reply::Error("focus_window needs a connection".to_string())
         }
+        Ok(Request::ConfigErrors) => {
+            Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state)))
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -420,9 +423,8 @@ fn request_error(line: &str) -> String {
     match name {
         "version" | "outputs" | "workspaces" | "windows" | "focused_window" | "subscribe"
         | "window_icon" | "set_output_power" | "seats" | "move_device" | "get_night_light"
-        | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window" => {
-            "malformed request".to_string()
-        }
+        | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window"
+        | "config_errors" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -812,6 +814,33 @@ mod tests {
             &mut dispatcher,
         ));
         assert_eq!(text(&connection.take_queued()), "{\"ok\":\"subscribed\"}\n");
+    }
+
+    #[test]
+    fn config_errors_request_and_subscribe_report_state_errors() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"config_errors"}"#)),
+            "{\"ok\":{\"config_errors\":[]}}\n",
+        );
+
+        state.config_errors = vec!["bad key".to_string(), "missing include".to_string()];
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"config_errors"}"#)),
+            "{\"ok\":{\"config_errors\":[\"bad key\",\"missing include\"]}}\n",
+        );
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"subscribe\",\"events\":[\"config_errors\"]}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"ok\":\"subscribed\"}\n{\"event\":\"config_errors\",\"errors\":[\"bad key\",\"missing include\"]}\n",
+        );
     }
 
     #[test]

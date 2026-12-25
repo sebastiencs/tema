@@ -18,13 +18,14 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-const SUBSCRIBED_TOPICS: [Topic; 6] = [
+const SUBSCRIBED_TOPICS: [Topic; 7] = [
     Topic::Workspaces,
     Topic::FocusedWindow,
     Topic::Windows,
     Topic::Outputs,
     Topic::NightLight,
     Topic::WindowSwitcher,
+    Topic::ConfigErrors,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,6 +36,7 @@ pub struct TemaState {
     pub outputs: Vec<Output>,
     pub night_light: NightLightInfo,
     pub window_switcher: WindowSwitcherState,
+    pub config_errors: Vec<String>,
 }
 
 pub struct TemaIpcClient {
@@ -294,6 +296,10 @@ impl TemaIpcClient {
             Response::NightLight(info) => self.state.night_light = info,
             other => return Err(format!("unexpected GetNightLight reply: {other:?}")),
         }
+        match self.send_request(&Request::ConfigErrors)? {
+            Response::ConfigErrors(errors) => self.state.config_errors = errors,
+            other => return Err(format!("unexpected ConfigErrors reply: {other:?}")),
+        }
         Ok(())
     }
 
@@ -389,6 +395,14 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
         Event::WindowSwitcher(ws) => {
             if state.window_switcher != ws {
                 state.window_switcher = ws;
+                true
+            } else {
+                false
+            }
+        }
+        Event::ConfigErrors { errors } => {
+            if state.config_errors != errors {
+                state.config_errors = errors;
                 true
             } else {
                 false
@@ -515,8 +529,8 @@ mod tests {
                 .expect("write combined subscribe + event");
             event_stream.flush().expect("flush combined");
 
-            // 2. Snapshot connections (Workspaces, Windows, FocusedWindow, Outputs, GetNightLight).
-            for _ in 0..5 {
+            // 2. Snapshot connections (Workspaces, Windows, FocusedWindow, Outputs, GetNightLight, ConfigErrors).
+            for _ in 0..6 {
                 let (mut cmd_stream, _) = listener.accept().expect("accept snapshot cmd");
                 let req = read_json_line(&mut cmd_stream);
                 let reply = match req {
@@ -534,6 +548,7 @@ mod tests {
                     Request::GetNightLight => {
                         Reply::Ok(Response::NightLight(NightLightInfo::default()))
                     }
+                    Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(Vec::new())),
                     other => panic!("unexpected snapshot request: {other:?}"),
                 };
                 cmd_stream
@@ -688,7 +703,7 @@ mod tests {
                     .expect("write subscribed");
                 event_stream.flush().expect("flush subscribed");
 
-                for _ in 0..5 {
+                for _ in 0..6 {
                     let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
                     let req = read_json_line(&mut cmd_stream);
                     let reply = match req {
@@ -699,6 +714,7 @@ mod tests {
                         Request::GetNightLight => {
                             Reply::Ok(Response::NightLight(NightLightInfo::default()))
                         }
+                        Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(Vec::new())),
                         other => panic!("unexpected req: {other:?}"),
                     };
                     cmd_stream
@@ -781,7 +797,7 @@ mod tests {
                 .expect("write subscribed");
             event_stream.flush().expect("flush subscribed");
 
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
                 let req = read_json_line(&mut cmd_stream);
                 let reply = match req {
@@ -792,6 +808,7 @@ mod tests {
                     Request::GetNightLight => {
                         Reply::Ok(Response::NightLight(NightLightInfo::default()))
                     }
+                    Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(Vec::new())),
                     other => panic!("unexpected req: {other:?}"),
                 };
                 cmd_stream
@@ -823,6 +840,84 @@ mod tests {
         assert!(client.drain_events(Instant::now()));
         assert!(!client.is_connected());
         assert_eq!(client.state().window_switcher, WindowSwitcherState::default());
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_syncs_initial_and_live_config_errors() {
+        let dir = unique_temp_dir("ipc-config-errors");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+        let (push_tx, push_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept subscribe");
+            let sub_req = read_json_line(&mut event_stream);
+            assert_eq!(sub_req, Request::Subscribe { events: SUBSCRIBED_TOPICS.to_vec() });
+            event_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .expect("write subscribed");
+            event_stream.flush().expect("flush subscribed");
+
+            for _ in 0..6 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = match req {
+                    Request::Workspaces => Reply::Ok(Response::Workspaces(vec![])),
+                    Request::Windows => Reply::Ok(Response::Windows(vec![])),
+                    Request::FocusedWindow { .. } => Reply::Ok(Response::FocusedWindow(None)),
+                    Request::Outputs => Reply::Ok(Response::Outputs(vec![])),
+                    Request::GetNightLight => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
+                    Request::ConfigErrors => {
+                        Reply::Ok(Response::ConfigErrors(vec!["startup error".to_string()]))
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write reply");
+                cmd_stream.flush().expect("flush reply");
+            }
+
+            push_rx.recv().expect("wait for push trigger");
+            event_stream
+                .write_all(&encode_line(&Event::ConfigErrors {
+                    errors: vec!["reload error 1".to_string(), "reload error 2".to_string()],
+                }))
+                .expect("write live config_errors event");
+            event_stream
+                .flush()
+                .expect("flush live config_errors event");
+
+            push_rx.recv().expect("wait for clear trigger");
+            event_stream
+                .write_all(&encode_line(&Event::ConfigErrors { errors: Vec::new() }))
+                .expect("write cleared config_errors event");
+            event_stream
+                .flush()
+                .expect("flush cleared config_errors event");
+        });
+
+        let mut client = TemaIpcClient::new(sock_path);
+        assert!(client.try_connect(Instant::now()));
+        assert_eq!(client.state().config_errors, vec!["startup error".to_string()]);
+
+        push_tx.send(()).expect("trigger live errors");
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert_eq!(
+            client.state().config_errors,
+            vec!["reload error 1".to_string(), "reload error 2".to_string()]
+        );
+
+        push_tx.send(()).expect("trigger clear");
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert!(client.state().config_errors.is_empty());
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
