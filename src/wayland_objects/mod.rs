@@ -148,6 +148,8 @@ pub mod zwp_text_input_manager_v3;
 pub mod zwp_text_input_v3;
 pub mod zwp_virtual_keyboard_manager_v1;
 pub mod zwp_virtual_keyboard_v1;
+pub mod zwp_xwayland_keyboard_grab_manager_v1;
+pub mod zwp_xwayland_keyboard_grab_v1;
 pub mod zxdg_decoration_manager_v1;
 pub mod zxdg_output_manager_v1;
 pub mod zxdg_output_v1;
