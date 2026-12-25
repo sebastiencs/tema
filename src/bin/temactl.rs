@@ -21,6 +21,8 @@ Commands:
   version
   outputs [-j]
   output-power on|off [NAME]
+  create-output [--name NAME] WxH[@Hz] [--scale SCALE] [-j]
+  remove-output NAME
   workspaces [-j]
   workspace INDEX
   windows [-j]
@@ -57,6 +59,8 @@ enum Command {
     Version,
     Outputs { json: bool },
     OutputPower { on: bool, output: Option<String> },
+    CreateOutput(CreateOutputCommand),
+    RemoveOutput { name: String },
     Workspaces { json: bool },
     Workspace { index: u32 },
     Windows { json: bool },
@@ -71,6 +75,16 @@ enum Command {
     ConfigErrors { json: bool },
     Subscribe { topics: Vec<proto::Topic> },
     WaybarWindow(WaybarWindow),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CreateOutputCommand {
+    name: Option<String>,
+    width: i32,
+    height: i32,
+    refresh_mhz: Option<i32>,
+    scale: Option<f64>,
+    json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +163,13 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         ["output-power", "off", name] => {
             Ok(Command::OutputPower { on: false, output: Some(name.to_string()) })
         }
+        ["create-output", args @ ..] => parse_create_output_args(args),
+        ["remove-output", name] => {
+            if name.trim().is_empty() {
+                return Err(());
+            }
+            Ok(Command::RemoveOutput { name: name.to_string() })
+        }
         ["workspaces"] => Ok(Command::Workspaces { json: false }),
         ["workspaces", "-j"] => Ok(Command::Workspaces { json: true }),
         ["workspace", index] => {
@@ -203,6 +224,85 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         ["waybar", "window", flags @ ..] => Ok(Command::WaybarWindow(parse_waybar_flags(flags)?)),
         _ => Err(()),
     }
+}
+
+fn parse_create_output_args(args: &[&str]) -> Result<Command, ()> {
+    let mut name: Option<String> = None;
+    let mut scale: Option<f64> = None;
+    let mut mode: Option<(i32, i32, Option<i32>)> = None;
+    let mut json = false;
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--name" => {
+                if name.is_some() {
+                    return Err(());
+                }
+                let val = iter.next().ok_or(())?;
+                if val.trim().is_empty() {
+                    return Err(());
+                }
+                name = Some(val.to_string());
+            }
+            "--scale" => {
+                if scale.is_some() {
+                    return Err(());
+                }
+                let val: f64 = iter.next().ok_or(())?.parse().map_err(|_| ())?;
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(());
+                }
+                scale = Some(val);
+            }
+            "-j" => {
+                if json {
+                    return Err(());
+                }
+                json = true;
+            }
+            other if other.starts_with('-') => return Err(()),
+            mode_str => {
+                if mode.is_some() {
+                    return Err(());
+                }
+                mode = Some(parse_output_mode(mode_str)?);
+            }
+        }
+    }
+    let (width, height, refresh_mhz) = mode.ok_or(())?;
+    Ok(Command::CreateOutput(CreateOutputCommand { name, width, height, refresh_mhz, scale, json }))
+}
+
+fn parse_output_mode(raw: &str) -> Result<(i32, i32, Option<i32>), ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    let (dims, refresh_str) = match trimmed.split_once('@') {
+        Some((dims, hz)) => (dims, Some(hz)),
+        None => (trimmed, None),
+    };
+    let (width_str, height_str) = dims.split_once(['x', 'X']).ok_or(())?;
+    let width: i32 = width_str.parse().map_err(|_| ())?;
+    let height: i32 = height_str.parse().map_err(|_| ())?;
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return Err(());
+    }
+    let refresh_mhz = match refresh_str {
+        Some(hz_str) => {
+            let hz: f64 = hz_str.parse().map_err(|_| ())?;
+            if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
+                return Err(());
+            }
+            let mhz = (hz * 1000.0).round() as i32;
+            if mhz <= 0 {
+                return Err(());
+            }
+            Some(mhz)
+        }
+        None => None,
+    };
+    Ok((width, height, refresh_mhz))
 }
 
 fn parse_waybar_flags(flags: &[&str]) -> Result<WaybarWindow, ()> {
@@ -285,6 +385,26 @@ fn execute(command: Command) -> Result<(), Failure> {
         }
         Command::OutputPower { on, output } => {
             ok_response(request(&proto::Request::SetOutputPower { output, on })?)?;
+            Ok(())
+        }
+        Command::CreateOutput(cmd) => show(
+            request(&proto::Request::CreateVirtualOutput {
+                name: cmd.name,
+                width: cmd.width,
+                height: cmd.height,
+                refresh_mhz: cmd.refresh_mhz,
+                scale: cmd.scale,
+            })?,
+            cmd.json,
+            |response| match response {
+                proto::Response::VirtualOutputCreated { name } => {
+                    Some(format_virtual_output_created(name))
+                }
+                _ => None,
+            },
+        ),
+        Command::RemoveOutput { name } => {
+            ok_response(request(&proto::Request::RemoveVirtualOutput { name })?)?;
             Ok(())
         }
         Command::Workspaces { json } => {
@@ -573,6 +693,10 @@ fn format_night_light(info: &proto::NightLightInfo) -> String {
         "enabled={} temperature={}K brightness={:.2}\n",
         info.enabled, info.temperature, info.brightness
     )
+}
+
+fn format_virtual_output_created(name: &str) -> String {
+    format!("{name}\n")
 }
 
 fn format_config_errors(errors: &[String]) -> String {
@@ -1930,6 +2054,76 @@ Window 12: nvim — ~/src
         })
         .unwrap();
         assert_eq!(events, vec![r#"{"event":"outputs","outputs":[],"extra":1}"#.to_string()]);
+    }
+
+    #[test]
+    fn parse_args_reads_virtual_output_commands_and_rejects_bad_usage() {
+        assert_eq!(
+            parse_args(["create-output", "1920x1080"]).unwrap(),
+            Command::CreateOutput(CreateOutputCommand {
+                name: None,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: None,
+                scale: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "create-output",
+                "--name",
+                "HEADLESS-1",
+                "2560X1440@144",
+                "--scale",
+                "1.5",
+                "-j",
+            ])
+            .unwrap(),
+            Command::CreateOutput(CreateOutputCommand {
+                name: Some("HEADLESS-1".into()),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: Some(144_000),
+                scale: Some(1.5),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["create-output", "--scale", "2", "1280x720@59.94", "--name", "V1"])
+                .unwrap(),
+            Command::CreateOutput(CreateOutputCommand {
+                name: Some("V1".into()),
+                width: 1280,
+                height: 720,
+                refresh_mhz: Some(59_940),
+                scale: Some(2.0),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["remove-output", "HEADLESS-1"]).unwrap(),
+            Command::RemoveOutput { name: "HEADLESS-1".into() }
+        );
+        assert_eq!(format_virtual_output_created("HEADLESS-1"), "HEADLESS-1\n");
+
+        assert!(parse_args(["create-output"]).is_err());
+        assert!(parse_args(["create-output", "--name", "V1"]).is_err());
+        assert!(parse_args(["create-output", "--name", "", "1920x1080"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080", "1280x720"]).is_err());
+        assert!(parse_args(["create-output", "0x1080"]).is_err());
+        assert!(parse_args(["create-output", "1920x0"]).is_err());
+        assert!(parse_args(["create-output", "20000x1080"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080@0"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080@1001"]).is_err());
+        assert!(parse_args(["create-output", "bad"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080", "--scale", "0"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080", "--scale", "-1"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080", "--scale", "NaN"]).is_err());
+        assert!(parse_args(["create-output", "1920x1080", "--unknown"]).is_err());
+        assert!(parse_args(["remove-output"]).is_err());
+        assert!(parse_args(["remove-output", "   "]).is_err());
+        assert!(parse_args(["remove-output", "A", "B"]).is_err());
     }
 
     fn serve(name: &str, handler: impl FnOnce(UnixStream) + Send + 'static) -> PathBuf {

@@ -163,6 +163,29 @@ fn optional_bits(value: Option<f64>) -> Option<u64> {
     value.map(f64::to_bits)
 }
 
+#[derive(Clone, Debug)]
+pub struct VirtualOutputConfig {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_millihz: i32,
+    pub scale: Option<f64>,
+    pub position: Option<(i32, i32)>,
+}
+
+impl PartialEq for VirtualOutputConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.width == other.width
+            && self.height == other.height
+            && self.refresh_millihz == other.refresh_millihz
+            && optional_bits(self.scale) == optional_bits(other.scale)
+            && self.position == other.position
+    }
+}
+
+impl Eq for VirtualOutputConfig {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     path: PathBuf,
@@ -191,6 +214,7 @@ pub struct RuntimeConfig {
     pub input: InputConfig,
     pub seats: Vec<SeatConfig>,
     pub window_rules: Vec<WindowRule>,
+    pub virtual_outputs: Vec<VirtualOutputConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,6 +913,15 @@ pub(crate) struct ConfigFile {
     pub(crate) input: InputConfigFile,
     pub(crate) seat: Vec<SeatConfigFile>,
     pub(crate) window_rules: Vec<WindowRuleFile>,
+    pub(crate) virtual_outputs: Vec<VirtualOutputConfigFile>,
+}
+
+#[derive(Debug)]
+pub(crate) struct VirtualOutputConfigFile {
+    pub(crate) name: String,
+    pub(crate) mode: Option<String>,
+    pub(crate) scale: Option<f64>,
+    pub(crate) position: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Default)]
@@ -1237,6 +1270,36 @@ pub fn parse_output_mode_str(raw: &str) -> anyhow::Result<OutputModeConfig> {
     Ok(OutputModeConfig { width, height, refresh_mhz })
 }
 
+fn compile_virtual_output(entry: VirtualOutputConfigFile) -> anyhow::Result<VirtualOutputConfig> {
+    if entry.name.trim().is_empty() {
+        bail!("virtual-output name must not be empty");
+    }
+    let mode_str = entry.mode.as_deref().unwrap_or("1920x1080@60");
+    let mode = parse_output_mode_str(mode_str)
+        .with_context(|| format!("invalid virtual-output mode for `{}`", entry.name))?;
+    if mode.width > 16384 || mode.height > 16384 {
+        bail!(
+            "invalid virtual-output mode for `{}`: dimensions {}x{} exceed 16384",
+            entry.name,
+            mode.width,
+            mode.height
+        );
+    }
+    if let Some(scale) = entry.scale {
+        if FractionalScale::try_from_f64(scale).is_none() {
+            bail!("invalid virtual-output scale for `{}`: must be finite and positive", entry.name);
+        }
+    }
+    Ok(VirtualOutputConfig {
+        name: entry.name,
+        width: mode.width,
+        height: mode.height,
+        refresh_millihz: mode.refresh_mhz.unwrap_or(60_000),
+        scale: entry.scale,
+        position: entry.position,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct XwaylandConfigFile {
     pub(crate) enabled: bool,
@@ -1554,6 +1617,14 @@ impl RuntimeConfig {
         for rule in parsed.window_rules {
             window_rules.push(compile_window_rule(rule)?);
         }
+        let mut virtual_outputs = Vec::with_capacity(parsed.virtual_outputs.len());
+        let mut seen_virtual_outputs = BTreeSet::new();
+        for entry in parsed.virtual_outputs {
+            if !seen_virtual_outputs.insert(entry.name.clone()) {
+                bail!("duplicate virtual-output `{}`", entry.name);
+            }
+            virtual_outputs.push(compile_virtual_output(entry)?);
+        }
 
         Ok(Self {
             path,
@@ -1616,6 +1687,7 @@ impl RuntimeConfig {
             input,
             seats,
             window_rules,
+            virtual_outputs,
         })
     }
 
@@ -2013,6 +2085,18 @@ impl RuntimeConfig {
                 Err(err) => errors.push(format!("{err:#}")),
             }
         }
+        let mut virtual_outputs = Vec::with_capacity(parsed.virtual_outputs.len());
+        let mut seen_virtual_outputs = BTreeSet::new();
+        for entry in parsed.virtual_outputs {
+            if !seen_virtual_outputs.insert(entry.name.clone()) {
+                errors.push(format!("duplicate virtual-output `{}`", entry.name));
+                continue;
+            }
+            match compile_virtual_output(entry) {
+                Ok(compiled) => virtual_outputs.push(compiled),
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
 
         let mut exec_once = Vec::with_capacity(parsed.general.exec_once.len());
         for command in parsed.general.exec_once {
@@ -2097,6 +2181,7 @@ impl RuntimeConfig {
             input,
             seats,
             window_rules,
+            virtual_outputs,
         };
         (config, errors)
     }
@@ -2143,6 +2228,7 @@ impl RuntimeConfig {
             input: InputConfig::default(),
             seats: Vec::new(),
             window_rules: Vec::new(),
+            virtual_outputs: Vec::new(),
         }
     }
 

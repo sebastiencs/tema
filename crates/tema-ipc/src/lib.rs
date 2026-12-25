@@ -79,6 +79,19 @@ pub enum Request {
     },
     ToggleNightLight,
     ConfigErrors,
+    CreateVirtualOutput {
+        #[serde(default)]
+        name: Option<String>,
+        width: i32,
+        height: i32,
+        #[serde(default)]
+        refresh_mhz: Option<i32>,
+        #[serde(default)]
+        scale: Option<f64>,
+    },
+    RemoveVirtualOutput {
+        name: String,
+    },
 }
 
 fn default_icon_size() -> u32 {
@@ -135,6 +148,9 @@ pub enum Response {
     Subscribed,
     /// `set_output_power` was accepted.
     Done,
+    VirtualOutputCreated {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -708,6 +724,37 @@ mod tests {
         assert_json(&Request::ConfigErrors, r#"{"request":"config_errors"}"#);
         assert_json(&Request::WaitWindow { id: 12 }, r#"{"request":"wait_window","id":12}"#);
         assert_json(&Request::KillWindow { id: 12 }, r#"{"request":"kill_window","id":12}"#);
+        assert_json(
+            &Request::CreateVirtualOutput {
+                name: Some("HEADLESS-1".into()),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60_000),
+                scale: Some(1.5),
+            },
+            r#"{"request":"create_virtual_output","name":"HEADLESS-1","width":1920,"height":1080,"refresh_mhz":60000,"scale":1.5}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"create_virtual_output","width":1280,"height":720}"#
+            )
+            .unwrap(),
+            Request::CreateVirtualOutput {
+                name: None,
+                width: 1280,
+                height: 720,
+                refresh_mhz: None,
+                scale: None,
+            },
+        );
+        assert_json(
+            &Request::RemoveVirtualOutput { name: "HEADLESS-1".into() },
+            r#"{"request":"remove_virtual_output","name":"HEADLESS-1"}"#,
+        );
+        assert_json(
+            &Reply::Ok(Response::VirtualOutputCreated { name: "HEADLESS-1".into() }),
+            r#"{"ok":{"virtual_output_created":{"name":"HEADLESS-1"}}}"#,
+        );
     }
 
     #[test]
