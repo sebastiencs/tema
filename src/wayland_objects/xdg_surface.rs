@@ -906,34 +906,77 @@ impl Resolved<XdgSurfaceId> {
                                 &app_id,
                                 &title,
                             );
-                            if let Some(ws_index) = rule.workspace {
+                            if let Some(ws) = rule.workspace {
                                 let current_ws =
                                     state.managed_window_state(window).map(|m| m.workspace_id);
                                 if let Some(target_ws) = current_ws.and_then(|cur| {
                                     crate::window_rules::workspace_id_for_rule_index(
-                                        state, cur, ws_index,
+                                        state, cur, ws.index,
                                     )
                                 }) {
                                     state.assign_window_to_workspace(window, target_ws);
+                                    if ws.follow {
+                                        crate::window_rules::follow_workspace_for_rule(
+                                            state, dispatcher, target_ws,
+                                        );
+                                    }
                                 } else {
                                     log::debug!(
-                                        "window-rule workspace {ws_index} out of bounds for `{app_id}`"
+                                        "window-rule workspace {} out of bounds for `{app_id}`",
+                                        ws.index
                                     );
                                 }
                             }
-                            if !is_fullscreen {
-                                let want_floating = rule.floating.unwrap_or(floats_as_dialog);
-                                let can_float =
-                                    state.managed_window_state(window).is_some_and(|managed| {
-                                        managed.mode == crate::state::ManagedWindowMode::Tiled
-                                            && !managed.fullscreen
-                                    });
-                                if want_floating && can_float {
-                                    state.set_window_floating(window, true);
-                                    let want_center = rule.center.unwrap_or(true);
-                                    if want_center {
-                                        if let Some(toplevel) = id.try_ref_mut(state) {
-                                            toplevel.set_center_on_map(true);
+                            match rule.mode {
+                                Some(crate::window_rules::WindowRuleMode::Fullscreen) => {
+                                    state.set_window_fullscreen(window, true);
+                                    if let Some(toplevel) = id.try_ref_mut(state) {
+                                        toplevel.set_requested_fullscreen(true);
+                                    }
+                                }
+                                Some(crate::window_rules::WindowRuleMode::Maximized) => {
+                                    if !is_fullscreen {
+                                        state.set_window_maximized(window, true);
+                                    }
+                                }
+                                Some(crate::window_rules::WindowRuleMode::Floating) => {
+                                    if !is_fullscreen {
+                                        let can_float = state
+                                            .managed_window_state(window)
+                                            .is_some_and(|managed| {
+                                                managed.mode
+                                                    == crate::state::ManagedWindowMode::Tiled
+                                                    && !managed.fullscreen
+                                            });
+                                        if can_float {
+                                            state.set_window_floating(window, true);
+                                            if rule.center.unwrap_or(true) {
+                                                if let Some(toplevel) = id.try_ref_mut(state) {
+                                                    toplevel.set_center_on_map(true);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(crate::window_rules::WindowRuleMode::Tiled) => {
+                                    // Explicitly tiled: overrides `floats_as_dialog`.
+                                }
+                                None => {
+                                    if !is_fullscreen && floats_as_dialog {
+                                        let can_float = state
+                                            .managed_window_state(window)
+                                            .is_some_and(|managed| {
+                                                managed.mode
+                                                    == crate::state::ManagedWindowMode::Tiled
+                                                    && !managed.fullscreen
+                                            });
+                                        if can_float {
+                                            state.set_window_floating(window, true);
+                                            if rule.center.unwrap_or(true) {
+                                                if let Some(toplevel) = id.try_ref_mut(state) {
+                                                    toplevel.set_center_on_map(true);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -942,6 +985,7 @@ impl Resolved<XdgSurfaceId> {
                                 state.managed_window_state(window).is_some_and(|m| {
                                     m.mode == crate::state::ManagedWindowMode::Floating
                                         && !m.fullscreen
+                                        && !m.maximized
                                 })
                             });
                         }
@@ -1835,10 +1879,15 @@ pub mod xdg_toplevel {
 
         /// Remember the shell bits just sent to the client. A mapped toplevel copies them onto
         /// the shared capture record once the configure is queued.
-        fn note_published_shell_state(&mut self, states: &[u32]) -> Option<(WindowId, bool, bool)> {
+        fn note_published_shell_state(
+            &mut self,
+            states: &[u32],
+            compositor_maximized: bool,
+        ) -> Option<(WindowId, bool, bool)> {
             // The protocol `Maximized` bit is forced after map. Foreign toplevel and
-            // capture follow the client's request, as Hyprland's fullscreen controller does.
-            let maximized = self.requested_maximized;
+            // capture follow the client's request or compositor-driven maximize, as
+            // Hyprland's fullscreen controller does.
+            let maximized = self.requested_maximized || compositor_maximized;
             let fullscreen = states.contains(&(proto_xdg_toplevel::State::Fullscreen as u32));
             if self.published_maximized == maximized && self.published_fullscreen == fullscreen {
                 return None;
@@ -1943,7 +1992,10 @@ pub mod xdg_toplevel {
             state: &mut State,
             dispatcher: &mut ClientDispatcher,
         ) {
-            if !state.window_is_tiled(window) && !state.window_is_fullscreen(window) {
+            if !state.window_is_tiled(window)
+                && !state.window_is_fullscreen(window)
+                && !state.window_is_maximized(window)
+            {
                 return;
             }
             let Some(workspace_id) = state
@@ -2240,10 +2292,14 @@ pub mod xdg_toplevel {
             let (width, height, resizing) = self
                 .rref(state)
                 .preserved_configure_size_and_resizing(xdg_surface.rref(state));
+            let compositor_maximized = state
+                .managed_window_state(self.rref(state).window)
+                .is_some_and(|m| m.maximized);
             let (states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = self.ref_mut(state);
                 let states = toplevel_ref.shell_states(toplevel_ref.requested_fullscreen, resizing);
-                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
+                let published_shell_state =
+                    toplevel_ref.note_published_shell_state(&states, compositor_maximized);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_configure(width, height, &states, dispatcher);
                 (
@@ -2445,10 +2501,14 @@ pub mod xdg_toplevel {
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
+            let compositor_maximized = state
+                .managed_window_state(self.rref(state).window)
+                .is_some_and(|m| m.maximized);
             let (states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = self.ref_mut(state);
                 let states = toplevel_ref.layout_states(fullscreen, resizing);
-                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
+                let published_shell_state =
+                    toplevel_ref.note_published_shell_state(&states, compositor_maximized);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_event(
                     proto_xdg_toplevel::Event::Configure {
@@ -2490,6 +2550,9 @@ pub mod xdg_toplevel {
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
+            let compositor_maximized = state
+                .managed_window_state(self.rref(state).window)
+                .is_some_and(|m| m.maximized);
             let (width, height, states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = self.ref_mut(state);
                 let (width, height) = toplevel_ref.clamp_interactive_size(width, height);
@@ -2502,7 +2565,8 @@ pub mod xdg_toplevel {
                 } else {
                     states.retain(|state| *state != proto_xdg_toplevel::State::Resizing as u32);
                 }
-                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
+                let published_shell_state =
+                    toplevel_ref.note_published_shell_state(&states, compositor_maximized);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_event(
                     proto_xdg_toplevel::Event::Configure {
@@ -5481,10 +5545,13 @@ mod tests {
             .push(crate::window_rules::WindowRule {
                 app_id: Some("tema-settings".to_string()),
                 title: None,
-                floating: Some(true),
+                mode: Some(crate::window_rules::WindowRuleMode::Floating),
                 center: Some(true),
                 size: Some((900, 640)),
-                workspace: Some(2),
+                workspace: Some(crate::window_rules::WindowRuleWorkspace {
+                    index: 2,
+                    follow: false,
+                }),
             });
 
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
@@ -5554,7 +5621,7 @@ mod tests {
             .push(crate::window_rules::WindowRule {
                 app_id: Some("my-dialog".to_string()),
                 title: None,
-                floating: Some(false),
+                mode: Some(crate::window_rules::WindowRuleMode::Tiled),
                 center: None,
                 size: None,
                 workspace: None,
@@ -5644,5 +5711,120 @@ mod tests {
             crate::state::ManagedWindowMode::Tiled
         );
         assert!(!child_toplevel.rref(&state).test_center_on_map());
+    }
+
+    #[test]
+    fn window_rule_mode_maximized_fullscreen_and_workspace_follow_on_initial_commit() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(1920, 1080));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces = state.workspace_groups.get(group_id).workspaces.clone();
+        assert!(workspaces.len() >= 2);
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
+
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("monocle-app".to_string()),
+                title: None,
+                mode: Some(crate::window_rules::WindowRuleMode::Maximized),
+                center: None,
+                size: None,
+                workspace: Some(crate::window_rules::WindowRuleWorkspace {
+                    index: 2,
+                    follow: true,
+                }),
+            });
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("fullscreen-app".to_string()),
+                title: None,
+                mode: Some(crate::window_rules::WindowRuleMode::Fullscreen),
+                center: None,
+                size: None,
+                workspace: None,
+            });
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        // Maximized + workspace 2 follow=#true.
+        let (max_wl, max_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        max_wl
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let max_window = state.allocate_window_id();
+        let (max_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(12), max_xdg, 7, max_window),
+        );
+        state.insert_window(max_window, max_wl, max_toplevel.object_id());
+        max_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(max_toplevel);
+        max_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "monocle-app");
+
+        max_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit for maximized rule should succeed");
+
+        let max_managed = state.managed_window_state(max_window).unwrap();
+        assert!(max_managed.maximized);
+        assert!(!max_managed.fullscreen);
+        assert_eq!(max_managed.workspace_id, workspaces[1]);
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[1]));
+        assert_eq!(max_toplevel.rref(&state).published_shell_state(), (true, false));
+
+        // Fullscreen mode rule.
+        let (fs_wl, fs_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(20),
+            XdgSurfaceId::from(21),
+        );
+        fs_wl
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let fs_window = state.allocate_window_id();
+        let (fs_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(22), fs_xdg, 7, fs_window),
+        );
+        state.insert_window(fs_window, fs_wl, fs_toplevel.object_id());
+        fs_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(fs_toplevel);
+        fs_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "fullscreen-app");
+
+        fs_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit for fullscreen rule should succeed");
+
+        let fs_managed = state.managed_window_state(fs_window).unwrap();
+        assert!(fs_managed.fullscreen);
+        assert!(!fs_managed.maximized);
+        assert!(fs_toplevel.rref(&state).is_fullscreen());
+        assert_eq!(fs_toplevel.rref(&state).published_shell_state(), (false, true));
+        let fs_states = fs_xdg
+            .rref(&state)
+            .test_latest_toplevel_configure_states()
+            .unwrap();
+        assert!(fs_states
+            .contains(&(crate::protocol_generated::xdg_toplevel::State::Fullscreen as u32)));
     }
 }

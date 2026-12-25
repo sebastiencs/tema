@@ -21,7 +21,7 @@ use crate::{
         ShadowDecorationConfigFile, TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile,
         XwaylandConfigFile,
     },
-    window_rules::WindowRuleFile,
+    window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace},
 };
 
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -1727,6 +1727,7 @@ fn parse_action_block(node: &KdlNode, ctx: &str) -> anyhow::Result<ActionFile> {
         | "focus-previous"
         | "toggle-floating"
         | "toggle-fullscreen"
+        | "toggle-maximize"
         | "toggle-shortcuts-inhibit"
         | "power-off-outputs"
         | "power-on-outputs"
@@ -1993,9 +1994,19 @@ fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
                 rule.title = title;
                 has_match = true;
             }
-            "floating" => {
+            "mode" => {
                 mark_seen(&mut seen, name, "window-rule")?;
-                rule.floating = Some(single_bool(child, &ctx)?);
+                let value = single_string(child, &ctx)?;
+                let mode = match value.as_str() {
+                    "tiled" => WindowRuleMode::Tiled,
+                    "floating" => WindowRuleMode::Floating,
+                    "maximized" => WindowRuleMode::Maximized,
+                    "fullscreen" => WindowRuleMode::Fullscreen,
+                    other => bail!(
+                        "unknown mode `{other}` in `{ctx}`; expected `tiled`, `floating`, `maximized`, or `fullscreen`"
+                    ),
+                };
+                rule.mode = Some(mode);
             }
             "center" => {
                 mark_seen(&mut seen, name, "window-rule")?;
@@ -2030,11 +2041,41 @@ fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
             }
             "workspace" => {
                 mark_seen(&mut seen, name, "window-rule")?;
-                let ws = single_u32(child, &ctx)?;
-                if ws < 1 {
-                    bail!("`{ctx}` must be >= 1, got {ws}");
+                reject_children(child, &ctx)?;
+                let args = positional_values(child);
+                if args.len() != 1 {
+                    bail!(
+                        "expected 1 positional argument (<index>) in `{ctx}`, got {}",
+                        args.len()
+                    );
                 }
-                rule.workspace = Some(ws);
+                let int = args[0]
+                    .as_integer()
+                    .ok_or_else(|| anyhow::anyhow!("expected integer in `{ctx}`"))?;
+                let index = u32::try_from(int).map_err(|_| {
+                    anyhow::anyhow!("integer {int} out of range for u32 in `{ctx}`")
+                })?;
+                if index < 1 {
+                    bail!("`{ctx}` must be >= 1, got {index}");
+                }
+                let mut follow = false;
+                let mut seen_props = BTreeSet::new();
+                for entry in child.entries() {
+                    let Some(prop) = entry.name() else {
+                        continue;
+                    };
+                    let key = prop.value();
+                    mark_seen(&mut seen_props, key, &ctx)?;
+                    match key {
+                        "follow" => {
+                            follow = entry.value().as_bool().ok_or_else(|| {
+                                anyhow::anyhow!("expected boolean for property `follow` in `{ctx}`")
+                            })?;
+                        }
+                        other => bail!("unknown property `{other}` in `{ctx}`"),
+                    }
+                }
+                rule.workspace = Some(WindowRuleWorkspace { index, follow });
             }
             other => bail!("unknown node `{other}` in `window-rule`"),
         }
@@ -2043,13 +2084,13 @@ fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
     if !has_match {
         bail!("missing `match` in `window-rule`");
     }
-    if rule.floating.is_none()
+    if rule.mode.is_none()
         && rule.center.is_none()
         && rule.size.is_none()
         && rule.workspace.is_none()
     {
         bail!(
-            "`window-rule` must specify at least one action (`floating`, `center`, `size`, `workspace`)"
+            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`)"
         );
     }
 
@@ -3792,18 +3833,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_toggle_maximize_action() {
+        let parsed = parse_config_file("binds { Super+M { toggle-maximize; }; }")
+            .expect("toggle-maximize binding should parse");
+        let entry = parsed.bindings.get("Super+M").expect("Super+M binding");
+        assert_eq!(entry.action, "toggle-maximize");
+        assert_eq!(entry.command, None);
+        assert_eq!(entry.index, None);
+        assert_eq!(entry.brightness, None);
+
+        assert!(parse_config_file("binds { Super+M { toggle-maximize \"extra\"; }; }").is_err());
+    }
+
+    #[test]
     fn parses_window_rules_and_rejects_invalid_ones() {
         let valid_kdl = r#"
             window-rule {
                 match app-id="tema-settings"
-                floating #true
+                mode "floating"
                 center #true
                 size 900 640
-                workspace 2
+                workspace 2 follow=#true
             }
             window-rule {
                 match app-id="org.example.*" title="*Preferences*"
-                floating #false
+                mode "tiled"
+                workspace 3 follow=#false
+            }
+            window-rule {
+                match app-id="monocle-app"
+                mode "maximized"
+            }
+            window-rule {
+                match app-id="game"
+                mode "fullscreen"
             }
         "#;
 
@@ -3814,15 +3877,31 @@ mod tests {
                 WindowRuleFile {
                     app_id: Some("tema-settings".to_string()),
                     title: None,
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: Some(true),
                     size: Some((900, 640)),
-                    workspace: Some(2),
+                    workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
                 },
                 WindowRuleFile {
                     app_id: Some("org.example.*".to_string()),
                     title: Some("*Preferences*".to_string()),
-                    floating: Some(false),
+                    mode: Some(WindowRuleMode::Tiled),
+                    center: None,
+                    size: None,
+                    workspace: Some(WindowRuleWorkspace { index: 3, follow: false }),
+                },
+                WindowRuleFile {
+                    app_id: Some("monocle-app".to_string()),
+                    title: None,
+                    mode: Some(WindowRuleMode::Maximized),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+                WindowRuleFile {
+                    app_id: Some("game".to_string()),
+                    title: None,
+                    mode: Some(WindowRuleMode::Fullscreen),
                     center: None,
                     size: None,
                     workspace: None,
@@ -3832,19 +3911,29 @@ mod tests {
 
         let invalid_cases = [
             // missing `match`
-            "window-rule { floating #true; }",
+            "window-rule { mode \"floating\"; }",
             // no actions
             "window-rule { match app-id=\"foo\"; }",
+            // removed `floating` node
+            "window-rule { match app-id=\"foo\"; floating #true; }",
+            // unknown mode
+            "window-rule { match app-id=\"foo\"; mode \"bogus\"; }",
             // size 0 100
             "window-rule { match app-id=\"foo\"; size 0 100; }",
             // workspace 0
             "window-rule { match app-id=\"foo\"; workspace 0; }",
+            // unknown property on workspace
+            "window-rule { match app-id=\"foo\"; workspace 2 bogus=#true; }",
+            // non-bool follow on workspace
+            "window-rule { match app-id=\"foo\"; workspace 2 follow=\"yes\"; }",
+            // duplicate follow on workspace
+            "window-rule { match app-id=\"foo\"; workspace 2 follow=#true follow=#false; }",
             // duplicate child
-            "window-rule { match app-id=\"foo\"; floating #true; floating #false; }",
+            "window-rule { match app-id=\"foo\"; mode \"floating\"; mode \"tiled\"; }",
             // unknown property in match
-            "window-rule { match app-id=\"foo\" class=\"bar\"; floating #true; }",
+            "window-rule { match app-id=\"foo\" class=\"bar\"; mode \"floating\"; }",
             // empty app-id
-            "window-rule { match app-id=\"\"; floating #true; }",
+            "window-rule { match app-id=\"\"; mode \"floating\"; }",
         ];
 
         for bad_kdl in invalid_cases {
@@ -3856,15 +3945,15 @@ mod tests {
     fn parses_inline_window_rule_and_rejects_mixed_match() {
         let valid_kdl = r#"
             window-rule app-id="tema-settings" {
-                floating #true
+                mode "floating"
                 center #true
                 size 900 640
             }
             window-rule app-id="firefox" title="*Picture-in-Picture*" {
-                floating #true
+                mode "floating"
             }
             window-rule title="*Picture-in-Picture*" {
-                floating #true
+                mode "floating"
             }
             window-rule {
                 match app-id="org.example.*"
@@ -3879,7 +3968,7 @@ mod tests {
                 WindowRuleFile {
                     app_id: Some("tema-settings".to_string()),
                     title: None,
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: Some(true),
                     size: Some((900, 640)),
                     workspace: None,
@@ -3887,7 +3976,7 @@ mod tests {
                 WindowRuleFile {
                     app_id: Some("firefox".to_string()),
                     title: Some("*Picture-in-Picture*".to_string()),
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: None,
                     size: None,
                     workspace: None,
@@ -3895,7 +3984,7 @@ mod tests {
                 WindowRuleFile {
                     app_id: None,
                     title: Some("*Picture-in-Picture*".to_string()),
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: None,
                     size: None,
                     workspace: None,
@@ -3903,31 +3992,31 @@ mod tests {
                 WindowRuleFile {
                     app_id: Some("org.example.*".to_string()),
                     title: None,
-                    floating: None,
+                    mode: None,
                     center: None,
                     size: None,
-                    workspace: Some(3),
+                    workspace: Some(WindowRuleWorkspace { index: 3, follow: false }),
                 },
             ]
         );
 
         let invalid_cases = [
             // mixing inline app-id and child match
-            r#"window-rule app-id="tema-settings" { match title="*Foo*"; floating #true; }"#,
+            r#"window-rule app-id="tema-settings" { match title="*Foo*"; mode "floating"; }"#,
             // mixing inline title and child match
-            r#"window-rule title="*Foo*" { match app-id="tema-settings"; floating #true; }"#,
+            r#"window-rule title="*Foo*" { match app-id="tema-settings"; mode "floating"; }"#,
             // unknown inline property
-            r#"window-rule foo="bar" { floating #true; }"#,
+            r#"window-rule foo="bar" { mode "floating"; }"#,
             // empty inline app-id
-            r#"window-rule app-id="" { floating #true; }"#,
+            r#"window-rule app-id="" { mode "floating"; }"#,
             // empty inline title
-            r#"window-rule title="" { floating #true; }"#,
+            r#"window-rule title="" { mode "floating"; }"#,
             // duplicate inline property
-            r#"window-rule app-id="a" app-id="b" { floating #true; }"#,
+            r#"window-rule app-id="a" app-id="b" { mode "floating"; }"#,
             // non-string inline property
-            r#"window-rule app-id=123 { floating #true; }"#,
+            r#"window-rule app-id=123 { mode "floating"; }"#,
             // positional argument on window-rule
-            r#"window-rule "tema-settings" { floating #true; }"#,
+            r#"window-rule "tema-settings" { mode "floating"; }"#,
             // missing child block
             r#"window-rule app-id="foo""#,
         ];
@@ -3938,14 +4027,14 @@ mod tests {
 
         let permissive_kdl = r#"
             window-rule app-id="tema-settings" {
-                floating #true
+                mode "floating"
             }
             window-rule app-id="bad" {
                 match title="*Nope*"
-                floating #true
+                mode "floating"
             }
             window-rule title="*Picture-in-Picture*" {
-                floating #true
+                mode "floating"
             }
         "#;
         let (permissive_parsed, _, errors) =
@@ -3957,7 +4046,7 @@ mod tests {
                 WindowRuleFile {
                     app_id: Some("tema-settings".to_string()),
                     title: None,
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: None,
                     size: None,
                     workspace: None,
@@ -3965,7 +4054,7 @@ mod tests {
                 WindowRuleFile {
                     app_id: None,
                     title: Some("*Picture-in-Picture*".to_string()),
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: None,
                     size: None,
                     workspace: None,

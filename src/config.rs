@@ -777,6 +777,7 @@ pub enum CompositorAction {
     FocusPrevious,
     ToggleFloating,
     ToggleFullscreen,
+    ToggleMaximize,
     /// Flip the keyboard-shortcuts inhibitor of the focused surface. Never inhibited.
     ToggleShortcutsInhibit,
     /// Turn every enabled output off (DPMS). A press or pointer motion turns them back on.
@@ -3306,6 +3307,19 @@ pub fn execute_action_with_mods(
                 }
             }
         }
+        CompositorAction::ToggleMaximize => {
+            let Some(window) = require_focused_window(state, seat, "toggle-maximize") else {
+                return;
+            };
+            let maximized = state
+                .managed_window_state(window)
+                .is_some_and(|managed| managed.maximized);
+            if state.set_window_maximized(window, !maximized) {
+                if let Some(root) = state.window_root_surface(window) {
+                    finish_root_mode_change(state, dispatcher, seat, root);
+                }
+            }
+        }
         CompositorAction::ToggleShortcutsInhibit => {
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::toggle_focused(
                 state, dispatcher, seat,
@@ -3418,6 +3432,14 @@ fn compositor_action_from_file(
             brightness,
             CompositorAction::ToggleFullscreen,
         ),
+        "toggle-maximize" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ToggleMaximize,
+        ),
         "toggle-shortcuts-inhibit" => unit_action(
             description,
             &action,
@@ -3510,23 +3532,23 @@ fn compile_window_rule(file: WindowRuleFile) -> anyhow::Result<WindowRule> {
         }
     }
     if let Some(ws) = file.workspace {
-        if ws < 1 {
-            bail!("`window-rule.workspace` must be >= 1, got {ws}");
+        if ws.index < 1 {
+            bail!("`window-rule.workspace` must be >= 1, got {}", ws.index);
         }
     }
-    if file.floating.is_none()
+    if file.mode.is_none()
         && file.center.is_none()
         && file.size.is_none()
         && file.workspace.is_none()
     {
         bail!(
-            "`window-rule` must specify at least one action (`floating`, `center`, `size`, `workspace`)"
+            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`)"
         );
     }
     Ok(WindowRule {
         app_id: file.app_id,
         title: file.title,
-        floating: file.floating,
+        mode: file.mode,
         center: file.center,
         size: file.size,
         workspace: file.workspace,
@@ -3797,7 +3819,7 @@ fn cycle_focused_workspace(
     let Some(workspace) = state.workspaces.try_get(workspace_id) else {
         return;
     };
-    if workspace.layout.fullscreen.is_some() {
+    if workspace.layout.fullscreen.is_some() || workspace.layout.maximized.is_some() {
         return;
     }
     let mut tiled = workspace.layout.tiled_windows();
@@ -4342,6 +4364,7 @@ mod tests {
                 test_output_with_crtc_name,
             },
             wayland_objects::wl_surface::WlSurface,
+            window_rules::{WindowRuleMode, WindowRuleWorkspace},
         },
     };
 
@@ -7082,6 +7105,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn toggle_maximize_flips_and_restores() {
+        let mut state = state_for_tests();
+        let surface = focus_managed_root(&mut state);
+        let mut dispatcher = Dispatcher::default();
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMaximize,
+        );
+        assert!(state.managed_root_surface_state(surface).unwrap().maximized);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMaximize,
+        );
+        assert!(!state.managed_root_surface_state(surface).unwrap().maximized);
+    }
+
     fn add_root(state: &mut State, raw: u32) -> Resolved<WlSurfaceId> {
         let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
@@ -8499,7 +8544,7 @@ mod tests {
             r#"
             window-rule {
                 match app-id="tema-settings"
-                floating #true
+                mode "floating"
                 center #true
                 size 900 640
             }
@@ -8509,8 +8554,8 @@ mod tests {
             }
             window-rule {
                 match title="*Picture-in-Picture*"
-                floating #true
-                workspace 3
+                mode "floating"
+                workspace 3 follow=#true
             }
             "#,
         )
@@ -8525,7 +8570,7 @@ mod tests {
                 WindowRule {
                     app_id: Some("tema-settings".to_string()),
                     title: None,
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: Some(true),
                     size: Some((900, 640)),
                     workspace: None,
@@ -8533,10 +8578,10 @@ mod tests {
                 WindowRule {
                     app_id: None,
                     title: Some("*Picture-in-Picture*".to_string()),
-                    floating: Some(true),
+                    mode: Some(WindowRuleMode::Floating),
                     center: None,
                     size: None,
-                    workspace: Some(3),
+                    workspace: Some(WindowRuleWorkspace { index: 3, follow: true }),
                 },
             ]
         );

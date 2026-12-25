@@ -3597,10 +3597,10 @@ fn window_rule_floats_sizes_and_assigns_workspace_for_x11_window() {
         .push(crate::window_rules::WindowRule {
             app_id: Some("XTerm".to_string()),
             title: None,
-            floating: Some(true),
+            mode: Some(crate::window_rules::WindowRuleMode::Floating),
             center: None,
             size: Some((500, 300)),
-            workspace: Some(2),
+            workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 2, follow: false }),
         });
 
     let managed = manage(
@@ -3648,10 +3648,10 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
         .push(crate::window_rules::WindowRule {
             app_id: Some("Uncentered".to_string()),
             title: None,
-            floating: Some(true),
+            mode: Some(crate::window_rules::WindowRuleMode::Floating),
             center: Some(false),
             size: Some((200, 100)),
-            workspace: Some(99),
+            workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 99, follow: false }),
         });
     state
         .config
@@ -3659,7 +3659,7 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
         .push(crate::window_rules::WindowRule {
             app_id: Some("ForcedTile".to_string()),
             title: None,
-            floating: Some(false),
+            mode: Some(crate::window_rules::WindowRuleMode::Tiled),
             center: None,
             size: None,
             workspace: None,
@@ -3696,7 +3696,7 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
         Some((200, 100))
     );
 
-    // Dialog window overridden to tiled via `floating: Some(false)`.
+    // Dialog window overridden to tiled via `mode: Some(WindowRuleMode::Tiled)`.
     let forced_tile = manage_with(
         &mut wm,
         &mut state,
@@ -3715,4 +3715,99 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
         },
     );
     assert!(state.window_is_tiled(forced_tile.window));
+}
+
+#[test]
+fn window_rule_mode_maximized_fullscreen_and_workspace_follow_for_x11_window() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let output = add_output(&mut state);
+    let group_id = state.workspace_group_for_output(output).expect("group");
+    let workspaces = state
+        .workspace_groups
+        .try_get(group_id)
+        .expect("group")
+        .workspaces
+        .clone();
+    assert!(workspaces.len() >= 2);
+    assert_eq!(state.active_workspace_for_output(output), Some(workspaces[0]));
+
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("MaximizedApp".to_string()),
+            title: None,
+            mode: Some(crate::window_rules::WindowRuleMode::Maximized),
+            center: None,
+            size: None,
+            workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 2, follow: true }),
+        });
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("FullscreenApp".to_string()),
+            title: None,
+            mode: Some(crate::window_rules::WindowRuleMode::Fullscreen),
+            center: None,
+            size: None,
+            workspace: None,
+        });
+
+    // Focus an existing window on workspace 1 so we verify `follow=#true` focuses the new window.
+    let first = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "First",
+        "FirstApp",
+    );
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(first.surface)
+    );
+
+    let maximized = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x51),
+        81,
+        2,
+        "Max",
+        "MaximizedApp",
+    );
+    assert!(state.window_is_maximized(maximized.window));
+    assert!(!state.window_is_fullscreen(maximized.window));
+    assert_eq!(
+        state
+            .managed_window_state(maximized.window)
+            .expect("managed")
+            .workspace_id,
+        workspaces[1]
+    );
+    assert_eq!(state.active_workspace_for_output(output), Some(workspaces[1]));
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(maximized.surface)
+    );
+
+    let fullscreen = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x52),
+        82,
+        3,
+        "Full",
+        "FullscreenApp",
+    );
+    assert!(state.window_is_fullscreen(fullscreen.window));
+    assert!(!state.window_is_maximized(fullscreen.window));
 }

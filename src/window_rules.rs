@@ -1,14 +1,30 @@
 use crate::state::{State, WorkspaceId};
 
+/// Window placement/layout mode configured by a `window-rule`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRuleMode {
+    Tiled,
+    Floating,
+    Maximized,
+    Fullscreen,
+}
+
+/// Workspace assignment configured by a `window-rule`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRuleWorkspace {
+    pub index: u32,
+    pub follow: bool,
+}
+
 /// Raw parsed `window-rule` block from `config.kdl`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowRuleFile {
     pub app_id: Option<String>,
     pub title: Option<String>,
-    pub floating: Option<bool>,
+    pub mode: Option<WindowRuleMode>,
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
-    pub workspace: Option<u32>,
+    pub workspace: Option<WindowRuleWorkspace>,
 }
 
 /// Validated `window-rule` stored in `RuntimeConfig`.
@@ -16,19 +32,19 @@ pub struct WindowRuleFile {
 pub struct WindowRule {
     pub app_id: Option<String>,
     pub title: Option<String>,
-    pub floating: Option<bool>,
+    pub mode: Option<WindowRuleMode>,
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
-    pub workspace: Option<u32>,
+    pub workspace: Option<WindowRuleWorkspace>,
 }
 
 /// Merged result of all `WindowRule`s matching a window's `(app_id, title)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedWindowRule {
-    pub floating: Option<bool>,
+    pub mode: Option<WindowRuleMode>,
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
-    pub workspace: Option<u32>,
+    pub workspace: Option<WindowRuleWorkspace>,
 }
 
 /// Iterative glob matcher supporting `*` (0+ chars) and `?` (any 1 char).
@@ -83,8 +99,8 @@ pub fn resolve_window_rules(rules: &[WindowRule], app_id: &str, title: &str) -> 
         if !rule.matches(app_id, title) {
             continue;
         }
-        if rule.floating.is_some() {
-            resolved.floating = rule.floating;
+        if rule.mode.is_some() {
+            resolved.mode = rule.mode;
         }
         if rule.center.is_some() {
             resolved.center = rule.center;
@@ -113,6 +129,28 @@ pub(crate) fn workspace_id_for_rule_index(
         .workspaces
         .get(zero_based)
         .copied()
+}
+
+pub(crate) fn follow_workspace_for_rule(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    workspace_id: WorkspaceId,
+) -> bool {
+    if !state.activate_workspace(workspace_id) {
+        return false;
+    }
+    for seat in state.seats.ids() {
+        crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
+    }
+    let outputs = state
+        .workspaces
+        .try_get(workspace_id)
+        .and_then(|workspace| workspace.group)
+        .map(|group_id| state.workspace_group_output_ids(group_id))
+        .unwrap_or_else(|| state.workspace_output_ids(workspace_id));
+    state.schedule_workspace_publish(dispatcher, outputs);
+    crate::drm::kick_visual_animation_pump(dispatcher);
+    true
 }
 
 #[cfg(test)]
@@ -148,26 +186,26 @@ mod tests {
             WindowRule {
                 app_id: Some("org.example.*".to_string()),
                 title: None,
-                floating: Some(true),
+                mode: Some(WindowRuleMode::Floating),
                 center: Some(true),
                 size: Some((800, 600)),
-                workspace: Some(2),
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
             },
             WindowRule {
                 app_id: Some("org.example.App".to_string()),
                 title: Some("Preferences*".to_string()),
-                floating: None,
+                mode: Some(WindowRuleMode::Maximized),
                 center: Some(false),
                 size: Some((500, 400)),
-                workspace: None,
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
             },
             WindowRule {
                 app_id: None,
                 title: Some("*Unmatched*".to_string()),
-                floating: Some(false),
+                mode: Some(WindowRuleMode::Tiled),
                 center: None,
                 size: None,
-                workspace: Some(5),
+                workspace: Some(WindowRuleWorkspace { index: 5, follow: false }),
             },
         ];
 
@@ -176,22 +214,22 @@ mod tests {
         assert_eq!(
             main_win,
             ResolvedWindowRule {
-                floating: Some(true),
+                mode: Some(WindowRuleMode::Floating),
                 center: Some(true),
                 size: Some((800, 600)),
-                workspace: Some(2),
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
             }
         );
 
-        // Matches rule 1 and rule 2; rule 2 overrides center and size while preserving floating/workspace.
+        // Matches rule 1 and rule 2; rule 2 overrides mode, center, size, and workspace.follow.
         let prefs_win = resolve_window_rules(&rules, "org.example.App", "Preferences - General");
         assert_eq!(
             prefs_win,
             ResolvedWindowRule {
-                floating: Some(true),
+                mode: Some(WindowRuleMode::Maximized),
                 center: Some(false),
                 size: Some((500, 400)),
-                workspace: Some(2),
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
             }
         );
 

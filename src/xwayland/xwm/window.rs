@@ -686,7 +686,8 @@ impl Wm {
         let geometry = window.geometry;
         let before = managed.configured;
         let floating = !ctx.state.window_is_tiled(managed.window)
-            && !ctx.state.window_is_fullscreen(managed.window);
+            && !ctx.state.window_is_fullscreen(managed.window)
+            && !ctx.state.window_is_maximized(managed.window);
         if floating && (width.is_some() || height.is_some()) {
             if let Some((width, height)) =
                 self.requested_floating_size(event.window, width, height, ctx)
@@ -923,24 +924,31 @@ impl Wm {
             &app_id,
             &title,
         );
-        if let Some(ws_index) = rule.workspace {
+        let mut followed_workspace = false;
+        if let Some(ws) = rule.workspace {
             let current_ws = ctx
                 .state
                 .managed_window_state(window_id)
                 .map(|m| m.workspace_id);
             if let Some(target_ws) = current_ws.and_then(|cur| {
-                crate::window_rules::workspace_id_for_rule_index(ctx.state, cur, ws_index)
+                crate::window_rules::workspace_id_for_rule_index(ctx.state, cur, ws.index)
             }) {
                 ctx.state.assign_window_to_workspace(window_id, target_ws);
+                if ws.follow {
+                    followed_workspace = crate::window_rules::follow_workspace_for_rule(
+                        ctx.state,
+                        ctx.dispatcher,
+                        target_ws,
+                    );
+                }
             } else {
-                log::debug!("window-rule workspace {ws_index} out of bounds for `{app_id}`");
+                log::debug!("window-rule workspace {} out of bounds for `{app_id}`", ws.index);
             }
         }
         let default_floating = match &self.phase {
             WmPhase::Ready(ready) => props::wants_floating(&props, &ready.atoms),
             _ => false,
         };
-        let floating = rule.floating.unwrap_or(default_floating);
         let fullscreen = props.fullscreen;
         if let Some(window) = self.windows.get_mut(&id) {
             window.shown = true;
@@ -957,11 +965,38 @@ impl Wm {
                 commits_blocked: false,
             });
         }
-        if floating && !fullscreen {
-            ctx.state.set_window_floating(window_id, true);
-            self.place_floating(id, ctx, rule.size, rule.center.unwrap_or(true));
-        } else if fullscreen {
-            ctx.state.set_window_fullscreen(window_id, true);
+        match rule.mode {
+            Some(crate::window_rules::WindowRuleMode::Fullscreen) => {
+                ctx.state.set_window_fullscreen(window_id, true);
+            }
+            Some(crate::window_rules::WindowRuleMode::Maximized) => {
+                if !fullscreen {
+                    ctx.state.set_window_maximized(window_id, true);
+                } else {
+                    ctx.state.set_window_fullscreen(window_id, true);
+                }
+            }
+            Some(crate::window_rules::WindowRuleMode::Floating) => {
+                if !fullscreen {
+                    ctx.state.set_window_floating(window_id, true);
+                    self.place_floating(id, ctx, rule.size, rule.center.unwrap_or(true));
+                } else {
+                    ctx.state.set_window_fullscreen(window_id, true);
+                }
+            }
+            Some(crate::window_rules::WindowRuleMode::Tiled) => {
+                if fullscreen {
+                    ctx.state.set_window_fullscreen(window_id, true);
+                }
+            }
+            None => {
+                if fullscreen {
+                    ctx.state.set_window_fullscreen(window_id, true);
+                } else if default_floating {
+                    ctx.state.set_window_floating(window_id, true);
+                    self.place_floating(id, ctx, rule.size, rule.center.unwrap_or(true));
+                }
+            }
         }
         self.publish_layout_for(window_id, ctx);
         if surface
@@ -973,11 +1008,12 @@ impl Wm {
             crate::capture::sync_activated_from_keyboard_focus(ctx.state, ctx.dispatcher);
         }
         if ctx.state.window_is_mapped(window_id)
-            && crate::wayland_objects::wl_surface::should_focus_new_toplevel_on_map(
-                ctx.state,
-                crate::seats::SeatId::SEAT0,
-                surface,
-            )
+            && (followed_workspace
+                || crate::wayland_objects::wl_surface::should_focus_new_toplevel_on_map(
+                    ctx.state,
+                    crate::seats::SeatId::SEAT0,
+                    surface,
+                ))
         {
             crate::input::set_keyboard_focus(
                 ctx.state,
@@ -1204,7 +1240,9 @@ impl Wm {
         crate::capture::reapp_window(ctx.state, ctx.dispatcher, window_id, app_id);
         crate::capture::note_window_parent(ctx.state, ctx.dispatcher, window_id, parent_window);
         if minimum_changed
-            && (ctx.state.window_is_tiled(window_id) || ctx.state.window_is_fullscreen(window_id))
+            && (ctx.state.window_is_tiled(window_id)
+                || ctx.state.window_is_fullscreen(window_id)
+                || ctx.state.window_is_maximized(window_id))
         {
             let workspace_id = ctx
                 .state
