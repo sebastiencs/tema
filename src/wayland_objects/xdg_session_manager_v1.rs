@@ -373,6 +373,7 @@ mod tests {
                 workspace_id: WorkspaceId::from_parts(1, 1),
                 mode: ManagedWindowMode::Tiled,
                 fullscreen: false,
+                maximized: false,
                 mapped: true,
                 awaiting_initial_layout: false,
                 remembered_floating_state: None,

@@ -134,6 +134,11 @@ pub struct FullscreenState {
     pub window: WindowId,
 }
 
+#[derive(Clone, Debug)]
+pub struct MaximizedState {
+    pub window: WindowId,
+}
+
 /// Boundary between `children[first]` and `children[first + 1]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitRef {
@@ -226,6 +231,7 @@ pub struct WorkspaceLayout {
     pub window_leaves: BTreeMap<WindowId, LayoutNodeId>,
     pub floating: FloatingState,
     pub fullscreen: Option<FullscreenState>,
+    pub maximized: Option<MaximizedState>,
     pub focused_leaf: Option<LayoutNodeId>,
     pub dirty: bool,
     pub split_handles: Vec<SplitHandle>,
@@ -244,6 +250,10 @@ impl WorkspaceLayout {
                 .fullscreen
                 .as_ref()
                 .is_some_and(|fullscreen| fullscreen.window == window)
+            || self
+                .maximized
+                .as_ref()
+                .is_some_and(|maximized| maximized.window == window)
     }
 
     pub fn is_tiled_window(&self, window: WindowId) -> bool {
@@ -561,6 +571,15 @@ impl WorkspaceLayout {
             removed = true;
         }
 
+        if self
+            .maximized
+            .as_ref()
+            .is_some_and(|maximized| maximized.window == window)
+        {
+            self.maximized = None;
+            removed = true;
+        }
+
         if let Some(leaf_id) = self.window_leaves.remove(&window) {
             self.remove_leaf(leaf_id);
             removed = true;
@@ -602,6 +621,16 @@ impl WorkspaceLayout {
             != next.as_ref().map(|fullscreen| fullscreen.window);
         if changed {
             self.fullscreen = next;
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    pub fn set_maximized(&mut self, maximized_window: Option<WindowId>) -> bool {
+        let next = maximized_window.map(|window| MaximizedState { window });
+        let changed = self.maximized.as_ref().map(|m| m.window) != next.as_ref().map(|m| m.window);
+        if changed {
+            self.maximized = next;
             self.mark_dirty();
         }
         changed
@@ -1223,6 +1252,12 @@ pub fn initial_root_geometry_for_surface(
             .is_some_and(|managed| managed.fullscreen && candidate_set.contains(object_id))
             .then_some(*object_id)
     });
+    let maximized_surface = workspace_surface_ids.iter().find_map(|object_id| {
+        state
+            .managed_root_surface_state(*object_id)
+            .is_some_and(|managed| managed.maximized && candidate_set.contains(object_id))
+            .then_some(*object_id)
+    });
     let usable_bounds = workspace_usable_bounds(state, workspace_id, None)?;
     let tiling_base = {
         let (width, height) =
@@ -1258,13 +1293,20 @@ pub fn initial_root_geometry_for_surface(
     );
     decoration_insets.insert(surface_object_id, surface_decoration_insets);
     let mut predictive_layout = state.workspaces.try_get(workspace_id)?.layout.clone();
-    let (candidate_windows, candidate_window_modes, fullscreen_window) =
-        layout_candidates(state, &candidate_surfaces, &candidate_modes, fullscreen_surface);
+    let (candidate_windows, candidate_window_modes, fullscreen_window, maximized_window) =
+        layout_candidates(
+            state,
+            &candidate_surfaces,
+            &candidate_modes,
+            fullscreen_surface,
+            maximized_surface,
+        );
     sync_workspace_layout_candidates(
         &mut predictive_layout,
         &candidate_windows,
         &candidate_window_modes,
         fullscreen_window,
+        maximized_window,
     );
     apply_workspace_layout(
         &mut predictive_layout,
@@ -1284,6 +1326,17 @@ pub fn initial_root_geometry_for_surface(
             frame_rect: fullscreen_bounds,
             tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
             fullscreen: true,
+        })
+        .or_else(|| {
+            predictive_layout
+                .maximized
+                .as_ref()
+                .is_some_and(|maximized| maximized.window == window)
+                .then_some(LayoutAllocation {
+                    frame_rect: tiling_bounds,
+                    tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
+                    fullscreen: false,
+                })
         })
         .or_else(|| {
             predictive_layout
@@ -1325,6 +1378,23 @@ pub fn layout_allocation_for_surface(
             frame_rect,
             tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
             fullscreen: true,
+        });
+    }
+    if let Some(frame_rect) = workspace
+        .layout
+        .maximized
+        .as_ref()
+        .is_some_and(|maximized| maximized.window == window)
+        .then(|| {
+            workspace_usable_bounds(state, workspace_id, Some(snapshot))
+                .map(|usable| workspace_tiling_bounds(state, workspace_id, usable))
+        })
+        .flatten()
+    {
+        return Some(LayoutAllocation {
+            frame_rect,
+            tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
+            fullscreen: false,
         });
     }
     workspace
@@ -1544,7 +1614,9 @@ pub fn relayout_dirty_workspaces_with_motion(
             state.refresh_tiled_content_basis(root);
         }
         for surface in &workspace_surface_ids {
-            if !state.is_tiled_root_surface(*surface) && !state.root_surface_is_fullscreen(*surface)
+            if !state.is_tiled_root_surface(*surface)
+                && !state.root_surface_is_fullscreen(*surface)
+                && !state.root_surface_is_maximized(*surface)
             {
                 state.mark_root_geometry_dirty(*surface);
                 state.sync_floating_root_position(*surface);
@@ -1755,9 +1827,21 @@ fn sync_workspace_layout(
             .is_some_and(|managed| managed.fullscreen && managed.mapped)
             .then_some(*object_id)
     });
+    let maximized_surface = workspace_surface_ids.iter().find_map(|object_id| {
+        state
+            .managed_root_surface_state(*object_id)
+            .is_some_and(|managed| managed.maximized && managed.mapped)
+            .then_some(*object_id)
+    });
 
-    let (candidate_windows, candidate_window_modes, fullscreen_window) =
-        layout_candidates(state, &candidate_surfaces, &candidate_modes, fullscreen_surface);
+    let (candidate_windows, candidate_window_modes, fullscreen_window, maximized_window) =
+        layout_candidates(
+            state,
+            &candidate_surfaces,
+            &candidate_modes,
+            fullscreen_surface,
+            maximized_surface,
+        );
     let Some(workspace) = state.workspaces.try_get_mut(workspace_id) else {
         return opened;
     };
@@ -1767,6 +1851,7 @@ fn sync_workspace_layout(
         &candidate_windows,
         &candidate_window_modes,
         fullscreen_window,
+        maximized_window,
     );
     opened
 }
@@ -1776,7 +1861,8 @@ fn layout_candidates(
     candidate_surfaces: &[Resolved<WlSurfaceId>],
     candidate_modes: &BTreeMap<Resolved<WlSurfaceId>, ManagedWindowMode>,
     fullscreen_surface: Option<Resolved<WlSurfaceId>>,
-) -> (Vec<WindowId>, BTreeMap<WindowId, ManagedWindowMode>, Option<WindowId>) {
+    maximized_surface: Option<Resolved<WlSurfaceId>>,
+) -> (Vec<WindowId>, BTreeMap<WindowId, ManagedWindowMode>, Option<WindowId>, Option<WindowId>) {
     let windows = candidate_surfaces
         .iter()
         .filter_map(|root| state.window_for_root(*root))
@@ -1795,7 +1881,8 @@ fn layout_candidates(
         })
         .collect();
     let fullscreen = fullscreen_surface.and_then(|root| state.window_for_root(root));
-    (windows, modes, fullscreen)
+    let maximized = maximized_surface.and_then(|root| state.window_for_root(root));
+    (windows, modes, fullscreen, maximized)
 }
 
 fn sync_workspace_layout_candidates(
@@ -1803,6 +1890,7 @@ fn sync_workspace_layout_candidates(
     candidates: &[WindowId],
     candidate_modes: &BTreeMap<WindowId, ManagedWindowMode>,
     fullscreen: Option<WindowId>,
+    maximized: Option<WindowId>,
 ) {
     let candidate_windows = candidates.iter().copied().collect::<BTreeSet<_>>();
     let current_windows = layout
@@ -1839,6 +1927,7 @@ fn sync_workspace_layout_candidates(
         }
     }
     layout.set_fullscreen(fullscreen);
+    layout.set_maximized(maximized);
 }
 
 /// Hit-test split handles. One split per axis; a nearby perpendicular handle
@@ -1962,7 +2051,7 @@ fn chebyshev_distance_to_rect(rect: RectI, point: (f64, f64)) -> f64 {
 
 fn rebuild_split_handles(layout: &mut WorkspaceLayout, params: SplitHandleParams) {
     let mut handles = Vec::new();
-    if layout.fullscreen.is_none() {
+    if layout.fullscreen.is_none() && layout.maximized.is_none() {
         if let Some(root_id) = layout.root {
             collect_split_handles(layout, root_id, params, &mut handles);
         }
@@ -2082,6 +2171,26 @@ fn apply_workspace_layout(
                 frame_rect: fullscreen_bounds,
                 tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
                 fullscreen: true,
+            },
+        });
+        layout.split_handles.clear();
+        layout.dirty = false;
+        return operations;
+    }
+
+    if let Some(maximized) = layout.maximized.as_ref() {
+        if let Some(&leaf_id) = layout.window_leaves.get(&maximized.window) {
+            if let Some(LayoutNode::Leaf(leaf)) = layout.nodes.get_mut(&leaf_id) {
+                leaf.last_applied_rect = Some(tiling_bounds);
+                leaf.tiled_edges = EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT;
+            }
+        }
+        operations.push(LayoutOperation {
+            window: maximized.window,
+            allocation: LayoutAllocation {
+                frame_rect: tiling_bounds,
+                tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
+                fullscreen: false,
             },
         });
         layout.split_handles.clear();
@@ -5718,5 +5827,82 @@ mod tests {
         assert_ne!(layout.nodes[&layout.window_leaves[&second]].parent(), Some(first_parent));
         assert_eq!(layout.nodes[&first_parent].parent(), Some(layout.root.unwrap()));
         assert_tree_links(&layout);
+    }
+
+    #[test]
+    fn maximized_layout_fills_tiling_bounds_and_clears_split_handles() {
+        let mut layout = WorkspaceLayout::default();
+        let first = WindowId::for_tests(50);
+        let second = WindowId::for_tests(51);
+        assert!(layout.insert_tiled(first));
+        assert!(layout.insert_tiled(second));
+
+        let gap_policy = GapPolicy { outer_gap: 12, inner_gap: 8 };
+        let fullscreen_bounds = RectI { x: 0, y: 0, width: 800, height: 600 };
+        let tiling_bounds = outer_gapped_bounds(fullscreen_bounds, gap_policy);
+        let handle_params = SplitHandleParams { border: 2, grab_extent: 8 };
+
+        assert!(layout.set_maximized(Some(first)));
+        let operations = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].window, first);
+        assert_eq!(operations[0].allocation.frame_rect, tiling_bounds);
+        assert!(!operations[0].allocation.fullscreen);
+        assert_eq!(
+            operations[0].allocation.tiled_edges,
+            EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT
+        );
+        assert!(layout.split_handles.is_empty());
+
+        assert!(layout.set_maximized(None));
+        let restored = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(restored.len(), 2);
+        assert!(!layout.split_handles.is_empty());
+    }
+
+    #[test]
+    fn fullscreen_takes_precedence_over_maximized_in_apply_workspace_layout() {
+        let mut layout = WorkspaceLayout::default();
+        let maximized_win = WindowId::for_tests(52);
+        let fullscreen_win = WindowId::for_tests(53);
+        assert!(layout.insert_tiled(maximized_win));
+        assert!(layout.insert_tiled(fullscreen_win));
+
+        assert!(layout.set_maximized(Some(maximized_win)));
+        assert!(layout.set_fullscreen(Some(fullscreen_win)));
+
+        let tiling_bounds = RectI { x: 10, y: 10, width: 780, height: 580 };
+        let fullscreen_bounds = RectI { x: 0, y: 0, width: 800, height: 600 };
+        let operations = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            GapPolicy { outer_gap: 10, inner_gap: 6 },
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            SplitHandleParams { border: 2, grab_extent: 8 },
+        );
+
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].window, fullscreen_win);
+        assert_eq!(operations[0].allocation.frame_rect, fullscreen_bounds);
+        assert!(operations[0].allocation.fullscreen);
+        assert!(layout.split_handles.is_empty());
     }
 }

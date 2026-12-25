@@ -2843,15 +2843,21 @@ pub(crate) fn note_window_state(
     crate::ipc::mark_dirty(state, dispatcher);
 }
 
-/// Copy the layout's fullscreen bit onto a window whose role publishes no configure.
+/// Copy the layout's maximized and fullscreen bits onto a window whose role publishes no configure.
 ///
-/// The maximized bit stays clear. An unchanged record queues nothing.
+/// An unchanged record queues nothing.
 pub(crate) fn sync_layout_shell_state(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     window: WindowId,
 ) {
-    note_window_state(state, dispatcher, window, false, state.window_is_fullscreen(window));
+    note_window_state(
+        state,
+        dispatcher,
+        window,
+        state.window_is_maximized(window),
+        state.window_is_fullscreen(window),
+    );
 }
 
 pub(crate) fn note_window_parent(

@@ -717,6 +717,7 @@ pub struct ManagedWindowState {
     pub workspace_id: WorkspaceId,
     pub mode: ManagedWindowMode,
     pub fullscreen: bool,
+    pub maximized: bool,
     pub mapped: bool,
     pub awaiting_initial_layout: bool,
     pub remembered_floating_state: Option<RememberedFloatingState>,
@@ -1803,6 +1804,7 @@ impl State {
             workspace_id,
             mode: ManagedWindowMode::Tiled,
             fullscreen: false,
+            maximized: false,
             mapped: false,
             awaiting_initial_layout: true,
             remembered_floating_state: None,
@@ -1907,7 +1909,9 @@ impl State {
         let Some(managed) = self.managed_window_state_mut(window) else {
             return false;
         };
-        if (managed.mode != ManagedWindowMode::Tiled && !managed.fullscreen) || managed.mapped {
+        if (managed.mode != ManagedWindowMode::Tiled && !managed.fullscreen && !managed.maximized)
+            || managed.mapped
+        {
             return false;
         }
         if managed.awaiting_initial_layout {
@@ -2519,6 +2523,14 @@ impl State {
                     {
                         previous_workspace.layout.set_fullscreen(None);
                     }
+                    if previous_workspace
+                        .layout
+                        .maximized
+                        .as_ref()
+                        .is_some_and(|maximized| maximized.window == window)
+                    {
+                        previous_workspace.layout.set_maximized(None);
+                    }
                 }
             }
             tiling::mark_workspace_dirty(self, previous_workspace_id);
@@ -2935,6 +2947,7 @@ impl State {
         };
         if managed.mode != ManagedWindowMode::Floating
             || managed.fullscreen
+            || managed.maximized
             || managed.hold_floating_layout
         {
             return false;
@@ -3017,7 +3030,7 @@ impl State {
     /// `floating_frame_origin`. X11 windows keep root-origin positioning.
     pub(crate) fn is_frame_positioned_root(&self, root: Resolved<WlSurfaceId>) -> bool {
         let floating = self.managed_window(root).is_some_and(|managed| {
-            managed.mode == ManagedWindowMode::Floating && !managed.fullscreen
+            managed.mode == ManagedWindowMode::Floating && !managed.fullscreen && !managed.maximized
         });
         floating
             && root
@@ -3233,6 +3246,7 @@ impl State {
         let managed = self.managed_window_state(window)?;
         if !managed.hold_floating_layout
             || managed.fullscreen
+            || managed.maximized
             || managed.mode != ManagedWindowMode::Floating
         {
             return None;
@@ -3961,6 +3975,7 @@ impl State {
                     && !geometry_active
                     && managed.mode == ManagedWindowMode::Floating
                     && !managed.fullscreen
+                    && !managed.maximized
                     && !managed.hold_floating_layout;
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
@@ -4650,6 +4665,28 @@ impl State {
             .is_some_and(|window| self.window_is_fullscreen(window))
     }
 
+    pub fn window_is_maximized(&self, window: WindowId) -> bool {
+        let Some(workspace_id) = self
+            .managed_window_state(window)
+            .map(|managed| managed.workspace_id)
+        else {
+            return false;
+        };
+        let Some(workspace) = self.workspaces.try_get(workspace_id) else {
+            return false;
+        };
+        workspace
+            .layout
+            .maximized
+            .as_ref()
+            .is_some_and(|maximized| maximized.window == window)
+    }
+
+    pub fn root_surface_is_maximized(&self, surface: Resolved<WlSurfaceId>) -> bool {
+        self.window_for_root(surface)
+            .is_some_and(|window| self.window_is_maximized(window))
+    }
+
     pub fn window_is_tiled(&self, window: WindowId) -> bool {
         tiling::window_is_tiled(self, window)
     }
@@ -4790,9 +4827,11 @@ impl State {
         // Entering floating does not read this. Sampling it would try_ref the xdg
         // surface, which is grabbed for the whole initial commit.
         let leaving_floating = !floating
-            && self
-                .managed_window_state(window)
-                .is_some_and(|managed| managed.mode == ManagedWindowMode::Floating);
+            && self.managed_window_state(window).is_some_and(|managed| {
+                managed.mode == ManagedWindowMode::Floating
+                    && !managed.fullscreen
+                    && !managed.maximized
+            });
         let current_state = leaving_floating
             .then(|| self.current_root_surface_remembered_floating_state(root))
             .flatten();
@@ -4825,6 +4864,7 @@ impl State {
         managed.hold_floating_layout = restore_floating;
         if floating {
             managed.fullscreen = false;
+            managed.maximized = false;
             if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
                 if workspace
                     .layout
@@ -4834,6 +4874,15 @@ impl State {
                 {
                     changed = true;
                     workspace.layout.set_fullscreen(None);
+                }
+                if workspace
+                    .layout
+                    .maximized
+                    .as_ref()
+                    .is_some_and(|maximized| maximized.window == window)
+                {
+                    changed = true;
+                    workspace.layout.set_maximized(None);
                 }
             }
         }
@@ -4879,6 +4928,7 @@ impl State {
         };
         managed.mode = ManagedWindowMode::TiledDragPreview { frame };
         managed.fullscreen = false;
+        managed.maximized = false;
         managed.tiled_content_basis = None;
         managed.floating_frame_origin = None;
         managed.restore_floating_state_on_next_configure = false;
@@ -4891,6 +4941,14 @@ impl State {
                 .is_some_and(|fullscreen| fullscreen.window == window)
             {
                 workspace.layout.set_fullscreen(None);
+            }
+            if workspace
+                .layout
+                .maximized
+                .as_ref()
+                .is_some_and(|maximized| maximized.window == window)
+            {
+                workspace.layout.set_maximized(None);
             }
         }
         tiling::mark_workspace_dirty(self, workspace_id);
@@ -4959,7 +5017,9 @@ impl State {
             let Some(managed) = self.managed_window_state_mut(window) else {
                 return false;
             };
-            if !managed.fullscreen && managed.mode == ManagedWindowMode::Floating {
+            let was_maximized = managed.maximized;
+            if !managed.fullscreen && !was_maximized && managed.mode == ManagedWindowMode::Floating
+            {
                 if let Some(remembered_state) = current_state {
                     managed.remembered_floating_state = Some(remembered_state);
                 }
@@ -4970,9 +5030,20 @@ impl State {
             managed.restore_floating_state_on_next_configure = false;
             managed.hold_floating_layout = false;
             managed.fullscreen = true;
+            managed.maximized = false;
             managed.resize_anchor = None;
             managed.floating_frame_origin = None;
             managed.tiled_content_basis = None;
+            if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
+                if workspace
+                    .layout
+                    .maximized
+                    .as_ref()
+                    .is_some_and(|maximized| maximized.window == window)
+                {
+                    workspace.layout.set_maximized(None);
+                }
+            }
         } else {
             {
                 let Some(managed) = self.managed_window_state_mut(window) else {
@@ -5009,6 +5080,123 @@ impl State {
     ) -> bool {
         self.window_for_root(surface)
             .is_some_and(|window| self.set_window_fullscreen(window, fullscreen))
+    }
+
+    pub fn set_window_maximized(&mut self, window: WindowId, maximized: bool) -> bool {
+        let Some(root) = self.window_root_surface(window) else {
+            return false;
+        };
+        let Some(workspace_id) = self
+            .managed_window_state(window)
+            .map(|managed| managed.workspace_id)
+            .or_else(|| self.root_surface_workspace(root))
+        else {
+            return false;
+        };
+        let current_state = self.current_root_surface_remembered_floating_state(root);
+        let mut restore_state = None;
+        let mut displaced_restores: Vec<(Resolved<WlSurfaceId>, RememberedFloatingState)> =
+            Vec::new();
+        if maximized {
+            let managed_ids = self
+                .managed_window_states()
+                .filter_map(|(candidate, managed)| {
+                    (managed.workspace_id == workspace_id && managed.maximized).then_some(candidate)
+                })
+                .collect::<Vec<_>>();
+            for candidate in managed_ids {
+                if candidate == window {
+                    continue;
+                }
+                let mut displaced_floating = None;
+                if let Some(managed) = self.managed_window_state_mut(candidate) {
+                    if managed.mode == ManagedWindowMode::Floating {
+                        let restore = managed.remembered_floating_state.is_some();
+                        managed.restore_floating_state_on_next_configure = restore;
+                        managed.hold_floating_layout = restore;
+                        displaced_floating = managed.remembered_floating_state;
+                    }
+                    managed.maximized = false;
+                }
+                if let (Some(candidate_root), Some(remembered)) =
+                    (self.window_root_surface(candidate), displaced_floating)
+                {
+                    displaced_restores.push((candidate_root, remembered));
+                }
+            }
+            let was_fullscreen = self
+                .managed_window_state(window)
+                .is_some_and(|managed| managed.fullscreen);
+            if was_fullscreen {
+                if let Some(managed) = self.managed_window_state_mut(window) {
+                    managed.fullscreen = false;
+                }
+                if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
+                    if workspace
+                        .layout
+                        .fullscreen
+                        .as_ref()
+                        .is_some_and(|fullscreen| fullscreen.window == window)
+                    {
+                        workspace.layout.set_fullscreen(None);
+                    }
+                }
+                self.sync_root_surface_requested_fullscreen(root, false);
+            }
+            let Some(managed) = self.managed_window_state_mut(window) else {
+                return false;
+            };
+            if !managed.maximized && !was_fullscreen && managed.mode == ManagedWindowMode::Floating
+            {
+                if let Some(remembered_state) = current_state {
+                    managed.remembered_floating_state = Some(remembered_state);
+                }
+            }
+            if matches!(managed.mode, ManagedWindowMode::TiledDragPreview { .. }) {
+                managed.mode = ManagedWindowMode::Tiled;
+            }
+            managed.restore_floating_state_on_next_configure = false;
+            managed.hold_floating_layout = false;
+            managed.maximized = true;
+            managed.resize_anchor = None;
+            managed.floating_frame_origin = None;
+            managed.tiled_content_basis = None;
+        } else {
+            let Some(managed) = self.managed_window_state_mut(window) else {
+                return false;
+            };
+            if !managed.maximized {
+                return false;
+            }
+            managed.maximized = false;
+            if managed.mode == ManagedWindowMode::Floating {
+                restore_state = managed.remembered_floating_state;
+                let restore = restore_state.is_some();
+                managed.restore_floating_state_on_next_configure = restore;
+                managed.hold_floating_layout = restore;
+            } else {
+                managed.restore_floating_state_on_next_configure = false;
+                managed.hold_floating_layout = false;
+            }
+        }
+        tiling::mark_workspace_dirty(self, workspace_id);
+        self.relayout_dirty_workspaces();
+        for (candidate_root, remembered) in displaced_restores {
+            self.restore_root_surface_floating_state(candidate_root, remembered);
+        }
+        if let Some(remembered_state) = restore_state {
+            self.restore_root_surface_floating_state(root, remembered_state);
+        }
+        true
+    }
+
+    pub fn set_root_surface_maximized(
+        &mut self,
+        surface: Resolved<WlSurfaceId>,
+        maximized: bool,
+    ) -> bool {
+        self.window_for_root(surface)
+            .is_some_and(|window| self.set_window_maximized(window, maximized))
     }
 
     pub fn resize_tiled_window(&mut self, window: WindowId, edges: u32, dx: i32, dy: i32) -> bool {
@@ -9812,5 +10000,181 @@ mod tests {
         assert_eq!(state.night_light, initial_nl);
         assert_eq!(state.dim_brightness, None);
         assert_eq!(state.effective_night_light_ctm(), Some(base_ctm));
+    }
+
+    #[test]
+    fn set_window_maximized_mutual_exclusion_and_floating_restore() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces = state.workspace_groups[group_id].workspaces.clone();
+        let ws0 = workspaces[0];
+        let ws1 = workspaces[1];
+
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(21);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let insert_mapped_toplevel =
+            |state: &mut State,
+             client: &mut crate::clients::Client,
+             client_dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+             base_id: u32,
+             rect: (i32, i32, i32, i32)|
+             -> (ObjectId, Resolved<WlSurfaceId>, WindowId) {
+                let (surface, _) = client.insert_object(
+                    state,
+                    WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+                );
+                let object_id = surface.object_id();
+                {
+                    let wl = state
+                        .objects
+                        .try_ref_object_mut::<WlSurface>(object_id)
+                        .unwrap();
+                    assert!(wl.set_role(Role::XdgSurface, client_dispatcher).is_ok());
+                    wl.test_map(ObjectId::from(1usize), rect.0, rect.1, rect.2, rect.3);
+                }
+                state.register_root_surface(surface);
+                let (xdg, _) = client.insert_object(
+                    state,
+                    XdgSurface::new(
+                        XdgSurfaceId::from(base_id + 1),
+                        Resolved::new(
+                            client.client_id(),
+                            XdgWmBaseId::from(1u32),
+                            ObjectId::from(1usize),
+                        ),
+                        surface,
+                        7,
+                    ),
+                );
+                state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(object_id)
+                    .unwrap()
+                    .set_xdg_surface_impl(xdg);
+                let window = state.allocate_window_id();
+                let (toplevel, _) = client.insert_object(
+                    state,
+                    XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+                );
+                state.insert_window(window, surface, toplevel.object_id());
+                state.assign_root_surface_to_workspace(surface, ws0);
+                state.confirm_window_mapped(window);
+                state.relayout_dirty_workspaces();
+                (object_id, surface, window)
+            };
+
+        let (_first_id, _first_root, first_win) = insert_mapped_toplevel(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            210,
+            (0, 0, 300, 200),
+        );
+        let (_second_id, _second_root, second_win) = insert_mapped_toplevel(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            220,
+            (0, 0, 300, 200),
+        );
+
+        // Maximizing a tiled window sets window_is_maximized; maximizing a second clears the first.
+        assert!(state.set_window_maximized(first_win, true));
+        assert!(state.window_is_maximized(first_win));
+        assert!(state.managed_window_state(first_win).unwrap().maximized);
+
+        assert!(state.set_window_maximized(second_win, true));
+        assert!(!state.window_is_maximized(first_win));
+        assert!(!state.managed_window_state(first_win).unwrap().maximized);
+        assert!(state.window_is_maximized(second_win));
+        assert!(state.managed_window_state(second_win).unwrap().maximized);
+
+        // Transitioning maximized -> fullscreen clears maximized; fullscreen -> maximized clears fullscreen.
+        assert!(state.set_window_fullscreen(second_win, true));
+        assert!(state.window_is_fullscreen(second_win));
+        assert!(!state.window_is_maximized(second_win));
+        assert!(!state.managed_window_state(second_win).unwrap().maximized);
+
+        assert!(state.set_window_maximized(second_win, true));
+        assert!(state.window_is_maximized(second_win));
+        assert!(!state.window_is_fullscreen(second_win));
+        assert!(!state.managed_window_state(second_win).unwrap().fullscreen);
+
+        // Floating a maximized window clears maximized.
+        assert!(state.set_window_floating(second_win, true));
+        assert!(!state.window_is_maximized(second_win));
+        assert!(!state.managed_window_state(second_win).unwrap().maximized);
+        assert!(state.window_is_floating(second_win));
+
+        // Maximizing then unmaximizing a floating window restores its remembered_floating_state.
+        let (third_id, third_root, third_win) = insert_mapped_toplevel(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            230,
+            (30, 40, 160, 120),
+        );
+        assert!(state.set_window_floating(third_win, true));
+        assert!(state.set_root_surface_position(third_root, (320, 240)));
+        state.mark_root_geometry_dirty(third_root);
+        let floating_rect = state
+            .committed_root_geometry(third_root)
+            .unwrap()
+            .layout_rect_global;
+
+        assert!(state.set_window_maximized(third_win, true));
+        assert!(state.window_is_maximized(third_win));
+        {
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(third_id)
+                .unwrap();
+            surface.test_map(ObjectId::from(1usize), 0, 0, 1280, 720);
+        }
+        state.mark_root_geometry_dirty(third_root);
+        assert!(state.set_window_maximized(third_win, false));
+
+        let surface = state.objects.try_ref_object::<WlSurface>(third_id).unwrap();
+        assert_eq!(surface.root_position(), (320, 240));
+        let managed = state.managed_window_state(third_win).unwrap();
+        assert!(!managed.maximized);
+        assert_eq!(managed.mode, ManagedWindowMode::Floating);
+        assert_eq!(managed.geometry_animation.goal_rect(), Some(floating_rect));
+        assert_eq!(managed.remembered_floating_state.map(|s| s.layout_rect), Some(floating_rect));
+        assert!(managed.restore_floating_state_on_next_configure);
+
+        // Moving a maximized window to another workspace clears previous_workspace.layout.maximized.
+        assert!(state.set_window_maximized(third_win, true));
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(ws0)
+                .unwrap()
+                .layout
+                .maximized
+                .as_ref()
+                .map(|m| m.window),
+            Some(third_win)
+        );
+        assert!(state.assign_window_to_workspace(third_win, ws1));
+        assert!(state
+            .workspaces
+            .try_get(ws0)
+            .unwrap()
+            .layout
+            .maximized
+            .is_none());
     }
 }
