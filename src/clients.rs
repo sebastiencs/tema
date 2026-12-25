@@ -27,13 +27,13 @@ use crate::{
         IdToObject, Object, Parser, ParserError, RequestResult, WaylandObject,
     },
     protocol_generated::{
-        wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
-        ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, WaylandId, WlCallbackId, WlDataOfferId,
-        WlDataSourceId, WlOutputId, WlRegistryId, WlSurfaceId, WpPresentationFeedbackId,
-        XdgPopupId, XdgToplevelId, ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id,
-        ZwlrLayerSurfaceV1Id, ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id,
-        ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id,
-        ZwpTextInputV3Id, ZxdgOutputV1Id,
+        wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, xdg_wm_base,
+        Array, Constants, ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, WaylandId,
+        WlCallbackId, WlDataOfferId, WlDataSourceId, WlOutputId, WlRegistryId, WlSurfaceId,
+        WpPresentationFeedbackId, XdgPopupId, XdgToplevelId, XdgWmBaseId,
+        ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
+        ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id,
+        ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id, ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
     runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Phase, Redispatcher},
@@ -947,6 +947,18 @@ impl ProcessInfo {
     pub(crate) fn command(&self) -> &str {
         &self.command
     }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.cred.pid.try_into().ok().filter(|&p| p > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(command: &str, pid: libc::pid_t) -> Self {
+        Self {
+            command: Rc::from(command),
+            cred: libc::ucred { pid, uid: 0, gid: 0 },
+        }
+    }
 }
 
 const MIN_SERVER_ID: u32 = 0xff00_0000;
@@ -1218,6 +1230,10 @@ pub enum ClientAction {
     },
     RequestToplevelClose {
         toplevel: Resolved<crate::protocol_generated::XdgToplevelId>,
+    },
+    SendWmBasePing {
+        wm_base: Resolved<XdgWmBaseId>,
+        serial: u32,
     },
     RefreshDataDeviceSelection {
         seat: crate::seats::SeatId,
@@ -4456,6 +4472,11 @@ impl Model for Client {
             RequestToplevelClose { toplevel } => {
                 if let Some(toplevel) = toplevel.try_ref(state) {
                     toplevel.send_close(&mut dispatcher);
+                }
+            }
+            SendWmBasePing { wm_base, serial } => {
+                if let Some(wm_base) = wm_base.try_ref(state) {
+                    wm_base.send_event(xdg_wm_base::Event::Ping { serial }, &mut dispatcher);
                 }
             }
             RefreshDataDeviceSelection { seat } => {

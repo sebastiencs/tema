@@ -168,6 +168,8 @@ use crate::{
 };
 
 mod animation_config;
+mod anr;
+mod anr_timer;
 mod buffer_content;
 mod capture;
 mod capture_dmabuf;
@@ -413,6 +415,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     runner.add_model(Box::new(scheduler::IdleScheduler::new()));
     runner.add_model(Box::new(commit_gate::CommitGateModel::new()));
     runner.add_model(Box::new(content_type_timer::ContentTypeTimer::new()));
+    runner.add_model(Box::new(anr_timer::AnrTimer::new()));
     if start_session_store {
         runner.add_model(Box::new(
             session_store::model::SessionStoreModel::new().map_err(StartupError::SessionStore)?,

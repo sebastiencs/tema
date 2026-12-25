@@ -1,0 +1,518 @@
+//! Compositor-side Application Not Responding (ANR) ping/pong tracker.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    anr_timer::AnrTimerAction,
+    clients::{ClientAction, ClientId, ProcessInfo},
+    runner::Dispatcher,
+    state::State,
+    window::WindowId,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnrWindowInfo {
+    pub window_id: WindowId,
+    pub app_id: String,
+    pub title: String,
+    pub pid: Option<u32>,
+    pub xwayland: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPing {
+    serial: u32,
+    deadline: Instant,
+}
+
+#[derive(Default, Debug)]
+pub struct AnrState {
+    pending: BTreeMap<WindowId, PendingPing>,
+    /// Retains the ping serial so a late pong still clears unresponsive state.
+    unresponsive: BTreeMap<WindowId, u32>,
+    snoozed_until: BTreeMap<WindowId, Instant>,
+    next_serial: u32,
+}
+
+impl AnrState {
+    fn allocate_serial(&mut self) -> u32 {
+        let mut serial = self.next_serial.wrapping_add(1);
+        if serial == 0 {
+            serial = 1;
+        }
+        self.next_serial = serial;
+        serial
+    }
+
+    fn earliest_deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|ping| ping.deadline).min()
+    }
+}
+
+fn sync_timer(state: &State, dispatcher: &mut Dispatcher) {
+    if let Some(at) = state.anr.earliest_deadline() {
+        dispatcher.dispatch(AnrTimerAction::Arm { at });
+    } else {
+        dispatcher.dispatch(AnrTimerAction::Disarm);
+    }
+}
+
+/// Ping `window` if ANR detection is enabled and `window` is not already in flight,
+/// unresponsive, or snoozed.
+pub(crate) fn ping_window(
+    state: &mut State,
+    window: WindowId,
+    now: Instant,
+    dispatcher: &mut Dispatcher,
+) {
+    let timeout_ms = state.config.general.anr_timeout_ms;
+    if timeout_ms == 0 {
+        return;
+    }
+    if state.anr.pending.contains_key(&window) || state.anr.unresponsive.contains_key(&window) {
+        return;
+    }
+    if let Some(&until) = state.anr.snoozed_until.get(&window) {
+        if until > now {
+            return;
+        }
+        state.anr.snoozed_until.remove(&window);
+    }
+
+    let Some(xdg_toplevel) = state.window_xdg_toplevel(window) else {
+        return;
+    };
+    let Some(xdg_surface) = xdg_toplevel
+        .try_ref(state)
+        .map(|toplevel| toplevel.xdg_surface())
+    else {
+        return;
+    };
+    let Some(wm_base) = xdg_surface
+        .try_ref(state)
+        .map(|surface| surface.xdg_wm_base())
+    else {
+        return;
+    };
+
+    let serial = state.anr.allocate_serial();
+    let deadline = now + Duration::from_millis(u64::from(timeout_ms));
+    state
+        .anr
+        .pending
+        .insert(window, PendingPing { serial, deadline });
+    dispatcher.dispatch_to(wm_base.client_id(), ClientAction::SendWmBasePing { wm_base, serial });
+    sync_timer(state, dispatcher);
+}
+
+/// Clear any pending or unresponsive entry whose `serial` matches for windows of `client_id`.
+pub(crate) fn on_wayland_pong(
+    state: &mut State,
+    client_id: ClientId,
+    serial: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let matching_pending: Vec<WindowId> = state
+        .anr
+        .pending
+        .iter()
+        .filter(|(&window, ping)| {
+            ping.serial == serial
+                && state
+                    .window_root_surface(window)
+                    .is_some_and(|root| root.client_id() == client_id)
+        })
+        .map(|(&window, _)| window)
+        .collect();
+    let pending_changed = !matching_pending.is_empty();
+    for window in matching_pending {
+        state.anr.pending.remove(&window);
+    }
+
+    let matching_unresponsive: Vec<WindowId> = state
+        .anr
+        .unresponsive
+        .iter()
+        .filter(|(&window, &unresp_serial)| {
+            unresp_serial == serial
+                && state
+                    .window_root_surface(window)
+                    .is_some_and(|root| root.client_id() == client_id)
+        })
+        .map(|(&window, _)| window)
+        .collect();
+    let unresponsive_changed = !matching_unresponsive.is_empty();
+    for window in matching_unresponsive {
+        state.anr.unresponsive.remove(&window);
+    }
+
+    if pending_changed {
+        sync_timer(state, dispatcher);
+    }
+    if unresponsive_changed {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
+}
+
+/// Promote expired pending pings into `unresponsive` and re-arm or disarm `AnrTimer`.
+pub(crate) fn on_timer_fired(state: &mut State, now: Instant, dispatcher: &mut Dispatcher) {
+    let expired: Vec<(WindowId, u32)> = state
+        .anr
+        .pending
+        .iter()
+        .filter(|(_, ping)| ping.deadline <= now)
+        .map(|(&window, ping)| (window, ping.serial))
+        .collect();
+
+    let mut moved_any = false;
+    for (window, serial) in expired {
+        state.anr.pending.remove(&window);
+        if state.windows.contains_key(&window) {
+            state.anr.unresponsive.insert(window, serial);
+            moved_any = true;
+        }
+    }
+
+    if moved_any {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
+    sync_timer(state, dispatcher);
+}
+
+/// Dismiss ANR state for `window` and snooze future pings for one timeout period.
+pub(crate) fn wait_window(
+    state: &mut State,
+    window: WindowId,
+    now: Instant,
+    dispatcher: &mut Dispatcher,
+) {
+    let pending_removed = state.anr.pending.remove(&window).is_some();
+    let unresponsive_removed = state.anr.unresponsive.remove(&window).is_some();
+    let timeout_ms = state.config.general.anr_timeout_ms;
+    if timeout_ms > 0 {
+        state
+            .anr
+            .snoozed_until
+            .insert(window, now + Duration::from_millis(u64::from(timeout_ms)));
+    } else {
+        state.anr.snoozed_until.remove(&window);
+    }
+    if pending_removed {
+        sync_timer(state, dispatcher);
+    }
+    if unresponsive_removed {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
+}
+
+/// Remove all ANR tracking state for `window`. Returns `true` if it was unresponsive.
+pub(crate) fn remove_window(state: &mut State, window: WindowId) -> bool {
+    state.anr.pending.remove(&window);
+    state.anr.snoozed_until.remove(&window);
+    state.anr.unresponsive.remove(&window).is_some()
+}
+
+pub(crate) fn has_unresponsive(state: &State) -> bool {
+    !state.anr.unresponsive.is_empty()
+}
+
+/// Live unresponsive windows visible to IPC/shell (hidden while session lock gates input).
+pub(crate) fn active_unresponsive(state: &State) -> Vec<AnrWindowInfo> {
+    if state.session_lock.input_gated() {
+        return Vec::new();
+    }
+    state
+        .anr
+        .unresponsive
+        .keys()
+        .filter_map(|&window| {
+            let toplevel = state.toplevel(window)?;
+            let root_surface = state.window_root_surface(window)?;
+            let pid = state
+                .client_process_info
+                .get(&root_surface.client_id())
+                .and_then(|info| info.as_deref())
+                .and_then(ProcessInfo::pid);
+            Some(AnrWindowInfo {
+                window_id: window,
+                app_id: toplevel.app_id().to_string(),
+                title: toplevel.title().to_string(),
+                pid,
+                xwayland: false,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use {
+        super::*,
+        crate::{
+            clients::{Client, ClientAction, ClientId, ProcessInfo, Resolved},
+            object::WaylandObject,
+            protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            runner::Dispatcher,
+            session_lock::SessionLockPhase,
+            state::State,
+            test_support::{raw_request_from_event, state_for_tests},
+            wayland_objects::{
+                wl_surface::{Role, WlSurface},
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+                xdg_wm_base::XdgWmBase,
+            },
+        },
+    };
+
+    fn insert_wayland_window(
+        state: &mut State,
+        client_id: ClientId,
+        wm_base_raw: u32,
+        surface_raw: u32,
+        app_id: &str,
+        title: &str,
+        pid: Option<libc::pid_t>,
+    ) -> (WindowId, Resolved<XdgWmBaseId>) {
+        if let Some(pid) = pid {
+            state.set_client_process_info(
+                client_id,
+                Some(Rc::new(ProcessInfo::for_tests(app_id, pid))),
+            );
+        }
+
+        let wm_base_id = XdgWmBaseId::from(wm_base_raw);
+        let wm_base_oid = state.insert_object(XdgWmBase::new(wm_base_id));
+        let wm_base = Resolved::new(client_id, wm_base_id, wm_base_oid);
+
+        let wl_id = WlSurfaceId::from(surface_raw);
+        let wl_oid = state.insert_object(WlSurface::new(wl_id, client_id, 6));
+        let wl_surface = Resolved::new(client_id, wl_id, wl_oid);
+        state.register_root_surface(wl_surface);
+
+        let client = Client::new_for_tests(client_id);
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        wl_surface
+            .ref_mut(state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+
+        let xdg_id = XdgSurfaceId::from(surface_raw + 100);
+        let xdg_oid = state.insert_object(XdgSurface::new(xdg_id, wm_base, wl_surface, 7));
+        let xdg_surface = Resolved::new(client_id, xdg_id, xdg_oid);
+        wl_surface.ref_mut(state).set_xdg_surface_impl(xdg_surface);
+
+        let window = state.allocate_window_id();
+        let toplevel_id = XdgToplevelId::from(surface_raw + 200);
+        let toplevel_obj = XdgToplevel::new(toplevel_id, xdg_surface, 7, window);
+        let toplevel_oid = state.insert_object(toplevel_obj);
+        let toplevel = Resolved::new(client_id, toplevel_id, toplevel_oid);
+        toplevel.ref_mut(state).bind_object_id(toplevel_oid);
+        xdg_surface
+            .ref_mut(state)
+            .test_assign_toplevel_role(toplevel);
+        state.insert_window(window, wl_surface, toplevel_oid);
+
+        let mut client_for_toplevel = Client::new_for_tests(client_id);
+        let dispatcher_client = Client::new_for_tests(client_id);
+        let mut toplevel_cd = dispatcher_client.test_dispatcher(&mut dispatcher);
+
+        let mut title_raw = crate::clients::RawEvent::new(toplevel.wayland_id().into(), 2, 1);
+        title_raw.string(title);
+        XdgToplevel::on(
+            toplevel,
+            &mut client_for_toplevel,
+            state,
+            raw_request_from_event(title_raw),
+            &mut toplevel_cd,
+        )
+        .unwrap();
+
+        let mut app_id_raw = crate::clients::RawEvent::new(toplevel.wayland_id().into(), 3, 1);
+        app_id_raw.string(app_id);
+        XdgToplevel::on(
+            toplevel,
+            &mut client_for_toplevel,
+            state,
+            raw_request_from_event(app_id_raw),
+            &mut toplevel_cd,
+        )
+        .unwrap();
+
+        (window, wm_base)
+    }
+
+    fn queued_pings(
+        dispatcher: &Dispatcher,
+        client_id: ClientId,
+    ) -> Vec<(Resolved<XdgWmBaseId>, u32)> {
+        let mut pings = Vec::new();
+        dispatcher.test_matching_actions_for::<ClientAction, ClientId>(client_id, |action| {
+            if let ClientAction::SendWmBasePing { wm_base, serial } = action {
+                pings.push((*wm_base, *serial));
+            }
+        });
+        pings
+    }
+
+    #[test]
+    fn ping_times_out_into_unresponsive_and_clears_on_late_pong() {
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let client_id = ClientId::from_raw(1);
+        let (window, wm_base) =
+            insert_wayland_window(&mut state, client_id, 10, 20, "foot", "Terminal", Some(4242));
+
+        let t0 = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        ping_window(&mut state, window, t0, &mut dispatcher);
+
+        let pings = queued_pings(&dispatcher, client_id);
+        assert_eq!(pings.len(), 1);
+        assert_eq!(pings[0].0, wm_base);
+        let serial = pings[0].1;
+        assert_ne!(serial, 0);
+        assert!(dispatcher.test_has_queued_action::<AnrTimerAction>(|action| {
+            matches!(action, AnrTimerAction::Arm { at } if *at == t0 + Duration::from_millis(5000))
+        }));
+
+        // Duplicate ping while in flight is ignored.
+        let mut dispatcher2 = Dispatcher::default();
+        ping_window(&mut state, window, t0 + Duration::from_millis(100), &mut dispatcher2);
+        assert!(queued_pings(&dispatcher2, client_id).is_empty());
+
+        // Not due yet at 4999ms.
+        let mut dispatcher3 = Dispatcher::default();
+        on_timer_fired(&mut state, t0 + Duration::from_millis(4999), &mut dispatcher3);
+        assert!(!has_unresponsive(&state));
+        assert!(active_unresponsive(&state).is_empty());
+
+        // Expires at 5000ms.
+        let mut dispatcher4 = Dispatcher::default();
+        on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher4);
+        assert!(has_unresponsive(&state));
+        assert!(state.ipc_dirty);
+        assert_eq!(
+            active_unresponsive(&state),
+            vec![AnrWindowInfo {
+                window_id: window,
+                app_id: "foot".to_string(),
+                title: "Terminal".to_string(),
+                pid: Some(4242),
+                xwayland: false,
+            }]
+        );
+        assert!(dispatcher4.test_has_queued_action::<AnrTimerAction>(|action| {
+            matches!(action, AnrTimerAction::Disarm)
+        }));
+
+        // Wrong client or wrong serial does not clear unresponsive state.
+        state.ipc_dirty = false;
+        let mut dispatcher5 = Dispatcher::default();
+        on_wayland_pong(&mut state, ClientId::from_raw(99), serial, &mut dispatcher5);
+        on_wayland_pong(&mut state, client_id, serial.wrapping_add(1), &mut dispatcher5);
+        assert!(has_unresponsive(&state));
+        assert!(!state.ipc_dirty);
+
+        // Matching late pong via xdg_wm_base request handler clears unresponsive state.
+        let client = Client::new_for_tests(client_id);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher5);
+        let mut raw = crate::clients::RawEvent::new(wm_base.wayland_id().into(), 3, 1);
+        raw.uint(serial);
+        let req = raw_request_from_event(raw);
+        XdgWmBase::on(
+            wm_base,
+            &mut Client::new_for_tests(client_id),
+            &mut state,
+            req,
+            &mut client_dispatcher,
+        )
+        .unwrap();
+        assert!(!has_unresponsive(&state));
+        assert!(active_unresponsive(&state).is_empty());
+        assert!(state.ipc_dirty);
+    }
+
+    #[test]
+    fn wait_window_snoozes_and_clears_unresponsive() {
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let client_id = ClientId::from_raw(2);
+        let (window, _) =
+            insert_wayland_window(&mut state, client_id, 11, 21, "firefox", "Browser", Some(9001));
+
+        let t0 = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        ping_window(&mut state, window, t0, &mut dispatcher);
+        on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+        assert!(has_unresponsive(&state));
+
+        state.ipc_dirty = false;
+        let t1 = t0 + Duration::from_millis(6000);
+        let mut wait_dispatcher = Dispatcher::default();
+        wait_window(&mut state, window, t1, &mut wait_dispatcher);
+        assert!(!has_unresponsive(&state));
+        assert!(active_unresponsive(&state).is_empty());
+        assert!(state.ipc_dirty);
+
+        // Snoozed for one timeout period (5000ms).
+        let mut during_snooze = Dispatcher::default();
+        ping_window(&mut state, window, t1 + Duration::from_millis(4999), &mut during_snooze);
+        assert!(queued_pings(&during_snooze, client_id).is_empty());
+
+        // Snooze expires at t1 + 5000ms.
+        let mut after_snooze = Dispatcher::default();
+        ping_window(&mut state, window, t1 + Duration::from_millis(5000), &mut after_snooze);
+        assert_eq!(queued_pings(&after_snooze, client_id).len(), 1);
+    }
+
+    #[test]
+    fn anr_timeout_zero_disables_pinging() {
+        let mut state = state_for_tests();
+        state.config.general.anr_timeout_ms = 0;
+        let client_id = ClientId::from_raw(3);
+        let (window, _) =
+            insert_wayland_window(&mut state, client_id, 12, 22, "kitty", "Shell", None);
+
+        let mut dispatcher = Dispatcher::default();
+        ping_window(&mut state, window, Instant::now(), &mut dispatcher);
+
+        assert!(queued_pings(&dispatcher, client_id).is_empty());
+        assert!(!dispatcher.test_has_queued_action::<AnrTimerAction>(|_| true));
+        assert!(!has_unresponsive(&state));
+    }
+
+    #[test]
+    fn active_unresponsive_hidden_while_session_locked() {
+        let mut state = state_for_tests();
+        let client_id = ClientId::from_raw(4);
+        let (window, _) =
+            insert_wayland_window(&mut state, client_id, 13, 23, "gedit", "Notes", Some(77));
+
+        let t0 = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        ping_window(&mut state, window, t0, &mut dispatcher);
+        on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+
+        assert_eq!(active_unresponsive(&state).len(), 1);
+
+        state
+            .session_lock
+            .set_phase_for_tests(SessionLockPhase::Locked);
+        assert!(has_unresponsive(&state));
+        assert!(active_unresponsive(&state).is_empty());
+
+        state
+            .session_lock
+            .set_phase_for_tests(SessionLockPhase::Unlocked);
+        assert_eq!(active_unresponsive(&state).len(), 1);
+    }
+}
