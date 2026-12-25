@@ -3004,6 +3004,18 @@ pub fn reload_from_disk(
     if session_management_changed {
         crate::session::sync_session_manager_global(state, dispatcher);
     }
+    let output_requests =
+        build_output_head_requests_from_config(state, &previous_config, &state.config);
+    if !output_requests.is_empty() {
+        if let Err(err) = crate::output_management::apply_configuration(
+            state,
+            dispatcher,
+            &output_requests,
+            crate::output_management::ApplyKind::Apply,
+        ) {
+            log::warn!("failed to apply configured output layout: {err:?}");
+        }
+    }
     apply_output_settings(state, dispatcher);
     if workspaces_changed {
         let changed_groups = state.sync_output_workspaces_with_config();
@@ -3101,6 +3113,65 @@ pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
         dispatch_cursor_environment(&general, dispatcher);
         dispatcher.dispatch(crate::xwayland::XwaylandAction::RefreshHints);
     }
+}
+
+fn build_output_head_requests_from_config(
+    state: &State,
+    prev: &RuntimeConfig,
+    next: &RuntimeConfig,
+) -> Vec<crate::output_management::HeadRequest> {
+    let any_changed = state.outputs.iter().any(|(_, o)| {
+        next.output_mode(&o.name) != prev.output_mode(&o.name)
+            || next.output_position(&o.name) != prev.output_position(&o.name)
+            || next.output_enabled(&o.name) != prev.output_enabled(&o.name)
+    });
+    if !any_changed {
+        return Vec::new();
+    }
+
+    state
+        .outputs
+        .iter()
+        .map(|(output_id, o)| {
+            let enabled = if next.output_enabled(&o.name) != prev.output_enabled(&o.name) {
+                let wanted = next.output_enabled(&o.name).unwrap_or(o.enabled);
+                if wanted && !o.enabled && !o.management.disabled {
+                    false
+                } else {
+                    wanted
+                }
+            } else {
+                o.enabled
+            };
+            let mode = if enabled && next.output_mode(&o.name) != prev.output_mode(&o.name) {
+                next.output_mode(&o.name)
+                    .map(|m| crate::output_management::ModeRequest::Custom {
+                        width: m.width,
+                        height: m.height,
+                        refresh_millihz: m.refresh_mhz.unwrap_or(0),
+                    })
+            } else {
+                None
+            };
+            let position =
+                if enabled && next.output_position(&o.name) != prev.output_position(&o.name) {
+                    next.output_position(&o.name)
+                } else {
+                    None
+                };
+            crate::output_management::HeadRequest {
+                output_id,
+                enabled,
+                settings: crate::output_management::HeadSettings {
+                    mode,
+                    position,
+                    transform: None,
+                    scale: None,
+                    adaptive_sync: None,
+                },
+            }
+        })
+        .collect()
 }
 
 pub fn apply_output_settings(state: &mut State, dispatcher: &mut Dispatcher) {
@@ -8625,5 +8696,170 @@ mod tests {
         );
         assert_eq!(perm_cfg.output_position("HDMI-A-1"), Some((2560, 0)));
         assert_eq!(perm_cfg.output_enabled("HDMI-A-1"), None);
+    }
+
+    #[test]
+    fn build_output_head_requests_from_config_skips_unchanged_and_targets_changed_outputs() {
+        use crate::{
+            output_management::{HeadRequest, HeadSettings, ModeRequest},
+            state::{BackendOutputRef, DrmId},
+            test_support::test_output,
+        };
+
+        let xkb = Xkb::new();
+        let initial_kdl = r#"
+            output "DP-1" {
+                mode "1920x1080@60"
+                position 0 0
+                enabled #true
+            }
+            output "HDMI-A-1" {
+                mode "2560x1440@144"
+                position 1920 0
+                enabled #true
+            }
+        "#;
+        let prev = RuntimeConfig::parse_for_test(initial_kdl, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(prev.clone());
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+
+        // 1. Unchanged config produces empty requests (preserving runtime overrides).
+        let same_next = RuntimeConfig::parse_for_test(initial_kdl, &xkb).unwrap();
+        assert!(build_output_head_requests_from_config(&state, &prev, &same_next).is_empty());
+
+        // 2. Changing mode / position / enabled on DP-1 targets DP-1 with scale/VRR/transform = None,
+        //    while unchanged HDMI-A-1 keeps mode: None, position: None, enabled: o.enabled.
+        let changed_dp_kdl = r#"
+            output "DP-1" {
+                mode "2560x1440"
+                position 2560 0
+                enabled #true
+            }
+            output "HDMI-A-1" {
+                mode "2560x1440@144"
+                position 1920 0
+                enabled #true
+            }
+        "#;
+        let next = RuntimeConfig::parse_for_test(changed_dp_kdl, &xkb).unwrap();
+        let requests = build_output_head_requests_from_config(&state, &prev, &next);
+        assert_eq!(
+            requests,
+            vec![
+                HeadRequest {
+                    output_id: dp,
+                    enabled: true,
+                    settings: HeadSettings {
+                        mode: Some(ModeRequest::Custom {
+                            width: 2560,
+                            height: 1440,
+                            refresh_millihz: 0,
+                        }),
+                        position: Some((2560, 0)),
+                        transform: None,
+                        scale: None,
+                        adaptive_sync: None,
+                    },
+                },
+                HeadRequest {
+                    output_id: hdmi,
+                    enabled: true,
+                    settings: HeadSettings {
+                        mode: None,
+                        position: None,
+                        transform: None,
+                        scale: None,
+                        adaptive_sync: None,
+                    },
+                },
+            ]
+        );
+
+        // Changing enabled to #false on DP-1 sets enabled: false and leaves mode/position as None.
+        let disable_dp_kdl = r#"
+            output "DP-1" {
+                mode "1920x1080@60"
+                position 0 0
+                enabled #false
+            }
+            output "HDMI-A-1" {
+                mode "2560x1440@144"
+                position 1920 0
+                enabled #true
+            }
+        "#;
+        let disable_next = RuntimeConfig::parse_for_test(disable_dp_kdl, &xkb).unwrap();
+        let disable_requests = build_output_head_requests_from_config(&state, &prev, &disable_next);
+        assert_eq!(
+            disable_requests[0],
+            HeadRequest {
+                output_id: dp,
+                enabled: false,
+                settings: HeadSettings {
+                    mode: None,
+                    position: None,
+                    transform: None,
+                    scale: None,
+                    adaptive_sync: None,
+                },
+            }
+        );
+
+        // 3. Setting `enabled #true` on a disconnected output (`!enabled && !management.disabled`)
+        //    keeps `enabled: false`.
+        let dp3 = state.insert_output(test_output(backend, 3, 0, 0, 1920, 1080, "DP-3"));
+        state.outputs[dp3].enabled = false;
+        state.outputs[dp3].management.disabled = false;
+        let enable_dp3_kdl = r#"
+            output "DP-1" {
+                mode "1920x1080@60"
+                position 0 0
+                enabled #true
+            }
+            output "HDMI-A-1" {
+                mode "2560x1440@144"
+                position 1920 0
+                enabled #true
+            }
+            output "DP-3" {
+                mode "1920x1080@60"
+                position 0 0
+                enabled #true
+            }
+        "#;
+        let enable_dp3_next = RuntimeConfig::parse_for_test(enable_dp3_kdl, &xkb).unwrap();
+        let dp3_requests = build_output_head_requests_from_config(&state, &prev, &enable_dp3_next);
+        let dp3_req = dp3_requests
+            .iter()
+            .find(|r| r.output_id == dp3)
+            .expect("DP-3 request");
+        assert!(!dp3_req.enabled);
+        assert_eq!(dp3_req.settings, HeadSettings::default());
+
+        // Contrast: a client-disabled output (`!enabled && management.disabled`) can be re-enabled.
+        state.outputs[dp3].management.disabled = true;
+        let dp3_reenable_requests =
+            build_output_head_requests_from_config(&state, &prev, &enable_dp3_next);
+        let dp3_reenable_req = dp3_reenable_requests
+            .iter()
+            .find(|r| r.output_id == dp3)
+            .expect("DP-3 request");
+        assert!(dp3_reenable_req.enabled);
+        assert_eq!(
+            dp3_reenable_req.settings,
+            HeadSettings {
+                mode: Some(ModeRequest::Custom {
+                    width: 1920,
+                    height: 1080,
+                    refresh_millihz: 60_000,
+                }),
+                position: Some((0, 0)),
+                transform: None,
+                scale: None,
+                adaptive_sync: None,
+            }
+        );
     }
 }
