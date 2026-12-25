@@ -226,6 +226,10 @@ fn apply_doc(
                 let children = require_block(node, "idle")?;
                 parse_idle(children, &mut config.idle)?;
             }
+            "shell" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let _ = require_block(node, "shell")?;
+            }
             other => bail!("unknown top-level config section `{other}`"),
         }
     }
@@ -2942,5 +2946,37 @@ mod tests {
         assert!(parse_config_file("binds { \"Alt+Tab\" { window-switcher-next 1; } }").is_err());
         assert!(parse_config_file("binds { \"Alt+Shift+Tab\" { window-switcher-prev \"x\"; } }")
             .is_err());
+    }
+
+    #[test]
+    fn accepts_top_level_shell_block_and_ignores_its_children() {
+        let kdl = r#"
+            general {
+                outer-gap 8
+            }
+
+            shell {
+                theme preset="tokyo_night"
+                bar position="top" height=40
+                switcher style="dock"
+            }
+
+            binds {
+                Super+Q { close; }
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("top-level shell block should be accepted");
+        assert_eq!(parsed.general.outer_gap, 8);
+        assert!(parsed.bindings.contains_key("Super+Q"));
+    }
+
+    #[test]
+    fn rejects_duplicate_or_non_block_shell_section() {
+        for bad_kdl in
+            ["shell preset=\"clear_navy\"", "shell", "shell \"arg\" {}", "shell {}\nshell {}"]
+        {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
     }
 }
