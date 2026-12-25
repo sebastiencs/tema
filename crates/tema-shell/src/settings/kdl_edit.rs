@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -353,6 +354,914 @@ pub fn edit_shell_config_file(
     Ok(updated)
 }
 
+pub const MAX_INCLUDE_DEPTH: usize = 16;
+pub const MIN_NIGHT_TEMPERATURE_KELVIN: u32 = 1_000;
+pub const MAX_NIGHT_TEMPERATURE_KELVIN: u32 = 10_000;
+pub const DEFAULT_NIGHT_TEMPERATURE_KELVIN: u32 = 3_500;
+pub const MIN_NIGHT_BRIGHTNESS: f32 = 0.1;
+pub const MAX_NIGHT_BRIGHTNESS: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VrrMode {
+    Off,
+    #[default]
+    On,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutputScaleSetting {
+    Auto,
+    Factor(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompositorSettings {
+    pub outer_gap: u32,
+    pub inner_gap: u32,
+    pub vrr: VrrMode,
+    pub night_light_enabled: bool,
+    pub night_light_temperature: u32,
+    pub night_light_brightness: f32,
+    pub touchpad_natural_scroll: bool,
+    pub output_scales: BTreeMap<String, OutputScaleSetting>,
+}
+
+impl Default for CompositorSettings {
+    fn default() -> Self {
+        Self {
+            outer_gap: 0,
+            inner_gap: 0,
+            vrr: VrrMode::On,
+            night_light_enabled: false,
+            night_light_temperature: DEFAULT_NIGHT_TEMPERATURE_KELVIN,
+            night_light_brightness: 1.0,
+            touchpad_natural_scroll: false,
+            output_scales: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompositorSettingsPatch {
+    pub outer_gap: Option<u32>,
+    pub inner_gap: Option<u32>,
+    pub vrr: Option<VrrMode>,
+    pub night_light_enabled: Option<bool>,
+    pub night_light_temperature: Option<u32>,
+    pub night_light_brightness: Option<f32>,
+    pub touchpad_natural_scroll: Option<bool>,
+    /// Key = connector name (e.g. `"eDP-1"`), Value = `"auto"` or numeric scale.
+    pub output_scales: BTreeMap<String, OutputScaleSetting>,
+}
+
+pub fn default_tema_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+                .unwrap_or_else(|| PathBuf::from(".config"))
+        });
+    base.join("tema").join("config.kdl")
+}
+
+fn vrr_mode_str(mode: VrrMode) -> &'static str {
+    match mode {
+        VrrMode::Off => "off",
+        VrrMode::On => "on",
+        VrrMode::Auto => "auto",
+    }
+}
+
+enum IncludeMode<'a> {
+    Follow { base_file: &'a Path, depth: usize, active_stack: &'a mut Vec<PathBuf> },
+    Ignore,
+}
+
+fn positional_values(node: &KdlNode) -> Vec<&KdlValue> {
+    node.entries()
+        .iter()
+        .filter(|e| e.name().is_none())
+        .map(|e| e.value())
+        .collect()
+}
+
+fn reject_properties(node: &KdlNode, field: &str) -> Result<(), SettingsEditError> {
+    if let Some(entry) = node.entries().iter().find(|e| e.name().is_some()) {
+        let prop = entry.name().map(|id| id.value()).unwrap_or("<unknown>");
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("unexpected property `{prop}`"),
+        });
+    }
+    Ok(())
+}
+
+fn reject_args(node: &KdlNode, field: &str) -> Result<(), SettingsEditError> {
+    if node.entries().iter().any(|e| e.name().is_none()) {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "unexpected positional argument".into(),
+        });
+    }
+    Ok(())
+}
+
+fn reject_children(node: &KdlNode, field: &str) -> Result<(), SettingsEditError> {
+    if node.children().is_some() {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "unexpected child block".into(),
+        });
+    }
+    Ok(())
+}
+
+fn require_block<'a>(node: &'a KdlNode, field: &str) -> Result<&'a KdlDocument, SettingsEditError> {
+    reject_args(node, field)?;
+    reject_properties(node, field)?;
+    node.children()
+        .ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "missing child block".into(),
+        })
+}
+
+fn single_value<'a>(node: &'a KdlNode, field: &str) -> Result<&'a KdlValue, SettingsEditError> {
+    reject_properties(node, field)?;
+    reject_children(node, field)?;
+    let args = positional_values(node);
+    if args.len() != 1 {
+        return Err(SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: format!("expected exactly 1 positional argument, got {}", args.len()),
+        });
+    }
+    Ok(args[0])
+}
+
+fn single_bool(node: &KdlNode, field: &str) -> Result<bool, SettingsEditError> {
+    let value = single_value(node, field)?;
+    value
+        .as_bool()
+        .ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "expected boolean (#true or #false)".into(),
+        })
+}
+
+fn single_string(node: &KdlNode, field: &str) -> Result<String, SettingsEditError> {
+    let value = single_value(node, field)?;
+    value
+        .as_string()
+        .map(str::to_string)
+        .ok_or_else(|| SettingsEditError::InvalidValue {
+            field: field.into(),
+            message: "expected string".into(),
+        })
+}
+
+fn parse_include_node(node: &KdlNode) -> Result<(String, bool), SettingsEditError> {
+    if node.children().is_some() {
+        return Err(SettingsEditError::Include("unexpected child block in `include`".into()));
+    }
+    let args = positional_values(node);
+    if args.len() != 1 {
+        return Err(SettingsEditError::Include(format!(
+            "expected exactly 1 positional argument in `include`, got {}",
+            args.len()
+        )));
+    }
+    let raw_path = args[0]
+        .as_string()
+        .ok_or_else(|| SettingsEditError::Include("expected string in `include`".into()))?;
+    if raw_path.is_empty() {
+        return Err(SettingsEditError::Include("`include` path must not be empty".into()));
+    }
+
+    let mut optional = false;
+    let mut seen_optional = false;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        match key {
+            "optional" => {
+                if seen_optional {
+                    return Err(SettingsEditError::Include(
+                        "duplicate `optional` property in `include`".into(),
+                    ));
+                }
+                seen_optional = true;
+                optional = entry.value().as_bool().ok_or_else(|| {
+                    SettingsEditError::Include(
+                        "expected boolean (#true or #false) for property `optional` in `include`"
+                            .into(),
+                    )
+                })?;
+            }
+            other => {
+                return Err(SettingsEditError::Include(format!(
+                    "unknown property `{other}` in `include`"
+                )));
+            }
+        }
+    }
+
+    Ok((raw_path.to_string(), optional))
+}
+
+fn resolve_include_path(base_file: &Path, raw: &str) -> Result<PathBuf, SettingsEditError> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| {
+                SettingsEditError::Include(format!(
+                    "cannot expand `~` in include `{raw}`: HOME is not set"
+                ))
+            })?;
+        let home_path = Path::new(&home);
+        if raw == "~" {
+            Ok(home_path.to_path_buf())
+        } else {
+            Ok(home_path.join(&raw[2..]))
+        }
+    } else if Path::new(raw).is_absolute() {
+        Ok(PathBuf::from(raw))
+    } else {
+        Ok(base_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw))
+    }
+}
+
+fn read_compositor_doc(
+    doc: &KdlDocument,
+    settings: &mut CompositorSettings,
+    mut include_mode: IncludeMode<'_>,
+) -> Result<(), SettingsEditError> {
+    for node in doc.nodes() {
+        match node.name().value() {
+            "include" => match &mut include_mode {
+                IncludeMode::Ignore => continue,
+                IncludeMode::Follow { base_file, depth, active_stack } => {
+                    let (raw_path, optional) = parse_include_node(node)?;
+                    let target_path = resolve_include_path(base_file, &raw_path)?;
+                    let child_input = match fs::read_to_string(&target_path) {
+                        Ok(contents) => contents,
+                        Err(err) if err.kind() == ErrorKind::NotFound && optional => continue,
+                        Err(err) => {
+                            return Err(SettingsEditError::Include(format!(
+                                "failed to read config include `{}` (included from `{}`): {err}",
+                                target_path.display(),
+                                base_file.display()
+                            )));
+                        }
+                    };
+                    read_compositor_file_recursive(
+                        &target_path,
+                        &child_input,
+                        *depth + 1,
+                        active_stack,
+                        settings,
+                    )?;
+                }
+            },
+            "general" => {
+                let children = require_block(node, "general")?;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "outer-gap" => {
+                            let val = single_value(child, "general.outer-gap")?;
+                            let int = val.as_integer().ok_or_else(|| {
+                                SettingsEditError::InvalidValue {
+                                    field: "general.outer-gap".into(),
+                                    message: "expected integer".into(),
+                                }
+                            })?;
+                            let clamped = i32::try_from(int).map_err(|_| {
+                                SettingsEditError::InvalidValue {
+                                    field: "general.outer-gap".into(),
+                                    message: format!("integer {int} out of range for i32"),
+                                }
+                            })?;
+                            settings.outer_gap = clamped.max(0) as u32;
+                        }
+                        "inner-gap" => {
+                            let val = single_value(child, "general.inner-gap")?;
+                            let int = val.as_integer().ok_or_else(|| {
+                                SettingsEditError::InvalidValue {
+                                    field: "general.inner-gap".into(),
+                                    message: "expected integer".into(),
+                                }
+                            })?;
+                            let clamped = i32::try_from(int).map_err(|_| {
+                                SettingsEditError::InvalidValue {
+                                    field: "general.inner-gap".into(),
+                                    message: format!("integer {int} out of range for i32"),
+                                }
+                            })?;
+                            settings.inner_gap = clamped.max(0) as u32;
+                        }
+                        "vrr" => {
+                            let s = single_string(child, "general.vrr")?;
+                            settings.vrr = match s.trim().to_ascii_lowercase().as_str() {
+                                "off" => VrrMode::Off,
+                                "on" => VrrMode::On,
+                                "auto" => VrrMode::Auto,
+                                _ => {
+                                    return Err(SettingsEditError::InvalidValue {
+                                        field: "general.vrr".into(),
+                                        message: format!(
+                                            "expected \"off\", \"on\", or \"auto\", got `{s}`"
+                                        ),
+                                    });
+                                }
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "night-light" => {
+                let children = require_block(node, "night-light")?;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "enabled" => {
+                            settings.night_light_enabled =
+                                single_bool(child, "night-light.enabled")?;
+                        }
+                        "temperature" => {
+                            let val = single_value(child, "night-light.temperature")?;
+                            let int = val.as_integer().ok_or_else(|| {
+                                SettingsEditError::InvalidValue {
+                                    field: "night-light.temperature".into(),
+                                    message: "expected integer".into(),
+                                }
+                            })?;
+                            let temp = u32::try_from(int).map_err(|_| {
+                                SettingsEditError::InvalidValue {
+                                    field: "night-light.temperature".into(),
+                                    message: format!("integer {int} out of range for u32"),
+                                }
+                            })?;
+                            if !(MIN_NIGHT_TEMPERATURE_KELVIN..=MAX_NIGHT_TEMPERATURE_KELVIN)
+                                .contains(&temp)
+                            {
+                                return Err(SettingsEditError::InvalidValue {
+                                    field: "night-light.temperature".into(),
+                                    message: format!(
+                                        "expected integer in {MIN_NIGHT_TEMPERATURE_KELVIN}..={MAX_NIGHT_TEMPERATURE_KELVIN}, got {temp}"
+                                    ),
+                                });
+                            }
+                            settings.night_light_temperature = temp;
+                        }
+                        "night-brightness" => {
+                            let val = single_value(child, "night-light.night-brightness")?;
+                            let num_f64 = match val {
+                                KdlValue::Float(f) => *f,
+                                KdlValue::Integer(i) => *i as f64,
+                                _ => {
+                                    return Err(SettingsEditError::InvalidValue {
+                                        field: "night-light.night-brightness".into(),
+                                        message: "expected number".into(),
+                                    });
+                                }
+                            };
+                            let cast = num_f64 as f32;
+                            if !cast.is_finite()
+                                || !(MIN_NIGHT_BRIGHTNESS..=MAX_NIGHT_BRIGHTNESS).contains(&cast)
+                            {
+                                return Err(SettingsEditError::InvalidValue {
+                                    field: "night-light.night-brightness".into(),
+                                    message: format!(
+                                        "expected finite number in {MIN_NIGHT_BRIGHTNESS}..={MAX_NIGHT_BRIGHTNESS}, got {num_f64}"
+                                    ),
+                                });
+                            }
+                            settings.night_light_brightness = cast;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "input" => {
+                let children = require_block(node, "input")?;
+                for child in children.nodes() {
+                    if child.name().value() == "touchpad" {
+                        let tp_children = require_block(child, "input.touchpad")?;
+                        for tp_node in tp_children.nodes() {
+                            if tp_node.name().value() == "natural-scroll" {
+                                settings.touchpad_natural_scroll =
+                                    single_bool(tp_node, "input.touchpad.natural-scroll")?;
+                            }
+                        }
+                    }
+                }
+            }
+            "output" => {
+                reject_properties(node, "output")?;
+                let args = positional_values(node);
+                if args.len() != 1 {
+                    return Err(SettingsEditError::InvalidValue {
+                        field: "output".into(),
+                        message: format!(
+                            "expected exactly 1 positional connector argument, got {}",
+                            args.len()
+                        ),
+                    });
+                }
+                let connector = args[0]
+                    .as_string()
+                    .ok_or_else(|| SettingsEditError::InvalidValue {
+                        field: "output".into(),
+                        message: "expected connector name string".into(),
+                    })?
+                    .to_string();
+                let ctx = format!("output.{connector}");
+                let children = node
+                    .children()
+                    .ok_or_else(|| SettingsEditError::InvalidValue {
+                        field: ctx.clone(),
+                        message: "missing child block".into(),
+                    })?;
+                for child in children.nodes() {
+                    if child.name().value() == "scale" {
+                        let scale_field = format!("{ctx}.scale");
+                        let val = single_value(child, &scale_field)?;
+                        let scale = match val {
+                            KdlValue::String(s) => {
+                                let trimmed = s.trim();
+                                if trimmed.eq_ignore_ascii_case("auto") {
+                                    OutputScaleSetting::Auto
+                                } else {
+                                    let f: f64 = trimmed.parse().map_err(|_| {
+                                        SettingsEditError::InvalidValue {
+                                            field: scale_field.clone(),
+                                            message: format!("invalid output scale `{s}`"),
+                                        }
+                                    })?;
+                                    if !f.is_finite() || f <= 0.0 {
+                                        return Err(SettingsEditError::InvalidValue {
+                                            field: scale_field,
+                                            message: format!(
+                                                "output scale must be finite and positive, got {f}"
+                                            ),
+                                        });
+                                    }
+                                    OutputScaleSetting::Factor(f)
+                                }
+                            }
+                            KdlValue::Float(f) => {
+                                if !f.is_finite() || *f <= 0.0 {
+                                    return Err(SettingsEditError::InvalidValue {
+                                        field: scale_field,
+                                        message: format!(
+                                            "output scale must be finite and positive, got {f}"
+                                        ),
+                                    });
+                                }
+                                OutputScaleSetting::Factor(*f)
+                            }
+                            KdlValue::Integer(i) => {
+                                let f = *i as f64;
+                                if !f.is_finite() || f <= 0.0 {
+                                    return Err(SettingsEditError::InvalidValue {
+                                        field: scale_field,
+                                        message: format!(
+                                            "output scale must be finite and positive, got {f}"
+                                        ),
+                                    });
+                                }
+                                OutputScaleSetting::Factor(f)
+                            }
+                            _ => {
+                                return Err(SettingsEditError::InvalidValue {
+                                    field: scale_field,
+                                    message: "expected string or number".into(),
+                                });
+                            }
+                        };
+                        settings.output_scales.insert(connector.clone(), scale);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn read_compositor_file_recursive(
+    path: &Path,
+    input: &str,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    settings: &mut CompositorSettings,
+) -> Result<(), SettingsEditError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(SettingsEditError::Include(format!(
+            "include depth exceeded maximum ({MAX_INCLUDE_DEPTH})"
+        )));
+    }
+
+    let canonical_key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if active_stack.contains(&canonical_key) {
+        return Err(SettingsEditError::Include(format!(
+            "circular config include detected: `{}`",
+            path.display()
+        )));
+    }
+
+    active_stack.push(canonical_key);
+    let result = (|| {
+        let doc = parse_doc_v2(input)?;
+        read_compositor_doc(
+            &doc,
+            settings,
+            IncludeMode::Follow { base_file: path, depth, active_stack },
+        )
+    })();
+    active_stack.pop();
+    result
+}
+
+pub fn read_compositor_settings(path: &Path) -> Result<CompositorSettings, SettingsEditError> {
+    let input = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(CompositorSettings::default()),
+        Err(source) => {
+            return Err(SettingsEditError::Io { path: path.to_path_buf(), source });
+        }
+    };
+
+    let mut settings = CompositorSettings::default();
+    let mut active_stack = Vec::new();
+    read_compositor_file_recursive(path, &input, 0, &mut active_stack, &mut settings)?;
+    Ok(settings)
+}
+
+fn new_block_node(name: &str, positional_arg: Option<&str>, indent: &str) -> KdlNode {
+    let mut node = KdlNode::new(name);
+    if let Some(arg) = positional_arg {
+        node.entries_mut()
+            .push(KdlEntry::new(KdlValue::String(arg.into())));
+    }
+    node.set_children(KdlDocument::new());
+    node.set_format(KdlNodeFormat {
+        leading: indent.into(),
+        before_children: " ".into(),
+        terminator: "\n".into(),
+        ..Default::default()
+    });
+    node
+}
+
+fn ensure_node_children<'a>(node: &'a mut KdlNode) -> &'a mut KdlDocument {
+    if node.children().is_none() {
+        if let Some(fmt) = node.format_mut() {
+            if fmt.before_children.is_empty() {
+                fmt.before_children = " ".into();
+            }
+        }
+    }
+    node.ensure_children()
+}
+
+fn ensure_block_node<'a>(doc: &'a mut KdlDocument, name: &str) -> &'a mut KdlDocument {
+    if let Some(idx) = doc.nodes().iter().rposition(|n| n.name().value() == name) {
+        return ensure_node_children(&mut doc.nodes_mut()[idx]);
+    }
+
+    ensure_last_node_terminated(doc);
+    doc.nodes_mut().push(new_block_node(name, None, ""));
+    let last = doc.nodes_mut().last_mut().expect("just pushed block node");
+    ensure_node_children(last)
+}
+
+fn first_positional_string(node: &KdlNode) -> Option<&str> {
+    node.entries()
+        .iter()
+        .find(|e| e.name().is_none())
+        .and_then(|e| e.value().as_string())
+}
+
+fn ensure_output_block<'a>(doc: &'a mut KdlDocument, connector: &str) -> &'a mut KdlDocument {
+    if let Some(idx) = doc.nodes().iter().rposition(|n| {
+        n.name().value() == "output" && first_positional_string(n) == Some(connector)
+    }) {
+        return ensure_node_children(&mut doc.nodes_mut()[idx]);
+    }
+
+    ensure_last_node_terminated(doc);
+    doc.nodes_mut()
+        .push(new_block_node("output", Some(connector), ""));
+    let last = doc
+        .nodes_mut()
+        .last_mut()
+        .expect("just pushed output block");
+    ensure_node_children(last)
+}
+
+fn ensure_nested_block<'a>(
+    parent: &'a mut KdlDocument,
+    name: &str,
+    indent: &str,
+) -> &'a mut KdlDocument {
+    if let Some(idx) = parent
+        .nodes()
+        .iter()
+        .rposition(|n| n.name().value() == name)
+    {
+        return ensure_node_children(&mut parent.nodes_mut()[idx]);
+    }
+
+    ensure_last_node_terminated(parent);
+    parent.nodes_mut().push(new_block_node(name, None, indent));
+    let last = parent
+        .nodes_mut()
+        .last_mut()
+        .expect("just pushed nested block");
+    ensure_node_children(last)
+}
+
+fn upsert_child_scalar(block: &mut KdlDocument, key: &str, value: KdlValue, indent: &str) {
+    if let Some(node) = block
+        .nodes_mut()
+        .iter_mut()
+        .rev()
+        .find(|n| n.name().value() == key)
+    {
+        if let Some(entry) = node.entries_mut().iter_mut().find(|e| e.name().is_none()) {
+            set_entry_value_preserving_format(entry, value);
+        } else {
+            node.entries_mut().push(KdlEntry::new(value));
+        }
+        return;
+    }
+
+    ensure_last_node_terminated(block);
+    let mut child = KdlNode::new(key);
+    child.entries_mut().push(KdlEntry::new(value));
+    child.set_format(KdlNodeFormat {
+        leading: indent.into(),
+        terminator: "\n".into(),
+        ..Default::default()
+    });
+    block.nodes_mut().push(child);
+}
+
+fn round_night_brightness_per_mille(v: f32) -> f64 {
+    (f64::from(v) * 1000.0).round() / 1000.0
+}
+
+fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), SettingsEditError> {
+    if let Some(outer_gap) = patch.outer_gap {
+        if !(0..=128).contains(&outer_gap) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "general.outer-gap".into(),
+                message: format!("expected integer in 0..=128, got {outer_gap}"),
+            });
+        }
+    }
+    if let Some(inner_gap) = patch.inner_gap {
+        if !(0..=128).contains(&inner_gap) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "general.inner-gap".into(),
+                message: format!("expected integer in 0..=128, got {inner_gap}"),
+            });
+        }
+    }
+    if let Some(temp) = patch.night_light_temperature {
+        if !(MIN_NIGHT_TEMPERATURE_KELVIN..=MAX_NIGHT_TEMPERATURE_KELVIN).contains(&temp) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "night-light.temperature".into(),
+                message: format!(
+                    "expected integer in {MIN_NIGHT_TEMPERATURE_KELVIN}..={MAX_NIGHT_TEMPERATURE_KELVIN}, got {temp}"
+                ),
+            });
+        }
+    }
+    if let Some(brightness) = patch.night_light_brightness {
+        if !brightness.is_finite()
+            || !(MIN_NIGHT_BRIGHTNESS..=MAX_NIGHT_BRIGHTNESS).contains(&brightness)
+        {
+            return Err(SettingsEditError::InvalidValue {
+                field: "night-light.night-brightness".into(),
+                message: format!(
+                    "expected finite number in {MIN_NIGHT_BRIGHTNESS}..={MAX_NIGHT_BRIGHTNESS}, got {brightness}"
+                ),
+            });
+        }
+    }
+    for (connector, scale) in &patch.output_scales {
+        if connector.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "output".into(),
+                message: "output connector name must not be empty".into(),
+            });
+        }
+        if let OutputScaleSetting::Factor(f) = scale {
+            if !f.is_finite() || !(0.25..=4.0).contains(f) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: format!("output.{connector}.scale"),
+                    message: format!("expected finite scale in 0.25..=4.0, got {f}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_compositor_patch_to_str(
+    source: &str,
+    patch: &CompositorSettingsPatch,
+) -> Result<String, SettingsEditError> {
+    validate_compositor_patch(patch)?;
+    let mut doc = parse_doc_v2(source)?;
+
+    if patch.outer_gap.is_some() || patch.inner_gap.is_some() || patch.vrr.is_some() {
+        let general = ensure_block_node(&mut doc, "general");
+        if let Some(outer_gap) = patch.outer_gap {
+            upsert_child_scalar(
+                general,
+                "outer-gap",
+                KdlValue::Integer(i128::from(outer_gap)),
+                "    ",
+            );
+        }
+        if let Some(inner_gap) = patch.inner_gap {
+            upsert_child_scalar(
+                general,
+                "inner-gap",
+                KdlValue::Integer(i128::from(inner_gap)),
+                "    ",
+            );
+        }
+        if let Some(vrr) = patch.vrr {
+            upsert_child_scalar(general, "vrr", KdlValue::String(vrr_mode_str(vrr).into()), "    ");
+        }
+    }
+
+    if patch.night_light_enabled.is_some()
+        || patch.night_light_temperature.is_some()
+        || patch.night_light_brightness.is_some()
+    {
+        let night_light = ensure_block_node(&mut doc, "night-light");
+        if let Some(enabled) = patch.night_light_enabled {
+            upsert_child_scalar(night_light, "enabled", KdlValue::Bool(enabled), "    ");
+        }
+        if let Some(temp) = patch.night_light_temperature {
+            upsert_child_scalar(
+                night_light,
+                "temperature",
+                KdlValue::Integer(i128::from(temp)),
+                "    ",
+            );
+        }
+        if let Some(brightness) = patch.night_light_brightness {
+            let rounded = round_night_brightness_per_mille(brightness);
+            upsert_child_scalar(night_light, "night-brightness", KdlValue::Float(rounded), "    ");
+        }
+    }
+
+    if let Some(natural_scroll) = patch.touchpad_natural_scroll {
+        let input = ensure_block_node(&mut doc, "input");
+        let touchpad = ensure_nested_block(input, "touchpad", "    ");
+        upsert_child_scalar(touchpad, "natural-scroll", KdlValue::Bool(natural_scroll), "        ");
+    }
+
+    for (connector, scale) in &patch.output_scales {
+        let output = ensure_output_block(&mut doc, connector);
+        let value = match scale {
+            OutputScaleSetting::Auto => KdlValue::String("auto".into()),
+            OutputScaleSetting::Factor(f) => KdlValue::Float(*f),
+        };
+        upsert_child_scalar(output, "scale", value, "    ");
+    }
+
+    let out = doc.to_string();
+    let parsed_out = parse_doc_v2(&out)?;
+    let mut readback = CompositorSettings::default();
+    read_compositor_doc(&parsed_out, &mut readback, IncludeMode::Ignore)?;
+
+    if let Some(expected) = patch.outer_gap {
+        if readback.outer_gap != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "general.outer-gap".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.outer_gap
+                ),
+            });
+        }
+    }
+    if let Some(expected) = patch.inner_gap {
+        if readback.inner_gap != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "general.inner-gap".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.inner_gap
+                ),
+            });
+        }
+    }
+    if let Some(expected) = patch.vrr {
+        if readback.vrr != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "general.vrr".into(),
+                message: format!(
+                    "readback mismatch: expected {expected:?}, got {:?}",
+                    readback.vrr
+                ),
+            });
+        }
+    }
+    if let Some(expected) = patch.night_light_enabled {
+        if readback.night_light_enabled != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "night-light.enabled".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.night_light_enabled
+                ),
+            });
+        }
+    }
+    if let Some(expected) = patch.night_light_temperature {
+        if readback.night_light_temperature != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "night-light.temperature".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.night_light_temperature
+                ),
+            });
+        }
+    }
+    if let Some(raw_expected) = patch.night_light_brightness {
+        let expected = round_night_brightness_per_mille(raw_expected) as f32;
+        if readback.night_light_brightness != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "night-light.night-brightness".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.night_light_brightness
+                ),
+            });
+        }
+    }
+    if let Some(expected) = patch.touchpad_natural_scroll {
+        if readback.touchpad_natural_scroll != expected {
+            return Err(SettingsEditError::InvalidValue {
+                field: "input.touchpad.natural-scroll".into(),
+                message: format!(
+                    "readback mismatch: expected {expected}, got {}",
+                    readback.touchpad_natural_scroll
+                ),
+            });
+        }
+    }
+    for (connector, expected) in &patch.output_scales {
+        if readback.output_scales.get(connector) != Some(expected) {
+            return Err(SettingsEditError::InvalidValue {
+                field: format!("output.{connector}.scale"),
+                message: format!(
+                    "readback mismatch: expected {expected:?}, got {:?}",
+                    readback.output_scales.get(connector)
+                ),
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn edit_compositor_config_file(
+    path: &Path,
+    patch: &CompositorSettingsPatch,
+) -> Result<String, SettingsEditError> {
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(SettingsEditError::Io { path: path.to_path_buf(), source });
+        }
+    };
+
+    let updated = apply_compositor_patch_to_str(&existing, patch)?;
+    write_atomic_preserving_symlink(path, &updated)?;
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -603,5 +1512,245 @@ bar position="bottom" height=38 radius=8 {
         let err =
             write_atomic_preserving_symlink(&loop_a, "theme preset=\"clear_navy\"\n").unwrap_err();
         assert!(matches!(err, SettingsEditError::Io { .. }), "expected Io error, got {err:?}");
+    }
+
+    #[test]
+    fn compositor_patch_preserves_comments_binds_and_untouched_sections() {
+        let source = r#"// Compositor config header
+general {
+    // Keep existing cursor settings
+    cursor-theme "Adwaita"
+    outer-gap 4
+    inner-gap 4
+    vrr "on"
+}
+
+night-light {
+    enabled #false
+    temperature 4000
+    night-brightness 0.8
+}
+
+input {
+    touchpad {
+        tap #true
+        natural-scroll #false
+    }
+}
+
+output "DP-1" {
+    scale 1.25
+    vrr "auto"
+}
+
+binds {
+    Super+Return { spawn "kitty" }
+}
+"#;
+
+        let mut output_scales = BTreeMap::new();
+        output_scales.insert("DP-1".to_string(), OutputScaleSetting::Factor(1.5));
+
+        let patch = CompositorSettingsPatch {
+            outer_gap: Some(12),
+            vrr: Some(VrrMode::Auto),
+            night_light_enabled: Some(true),
+            night_light_temperature: Some(3200),
+            night_light_brightness: Some(0.7_f32),
+            touchpad_natural_scroll: Some(true),
+            output_scales,
+            ..Default::default()
+        };
+
+        let updated =
+            apply_compositor_patch_to_str(source, &patch).expect("apply compositor patch");
+
+        assert!(updated.contains("// Compositor config header"));
+        assert!(updated.contains("// Keep existing cursor settings"));
+        assert!(updated.contains(r#"cursor-theme "Adwaita""#));
+        assert!(updated.contains("tap #true"));
+        assert!(updated.contains("night-brightness 0.7\n"));
+        assert!(updated.contains("binds {\n    Super+Return { spawn \"kitty\" }\n}"));
+
+        let dir = TempDir::new("compositor-preserve");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &updated).unwrap();
+        let readback = read_compositor_settings(&cfg_path).expect("readback");
+        assert_eq!(readback.outer_gap, 12);
+        assert_eq!(readback.inner_gap, 4);
+        assert_eq!(readback.vrr, VrrMode::Auto);
+        assert!(readback.night_light_enabled);
+        assert_eq!(readback.night_light_temperature, 3200);
+        assert_eq!(readback.night_light_brightness, 0.7);
+        assert!(readback.touchpad_natural_scroll);
+        assert_eq!(readback.output_scales.get("DP-1"), Some(&OutputScaleSetting::Factor(1.5)));
+    }
+
+    #[test]
+    fn compositor_patch_supports_auto_and_numeric_output_scale() {
+        let initial = r#"output "eDP-1" {
+    scale 1.5
+}
+"#;
+        let to_auto = CompositorSettingsPatch {
+            output_scales: BTreeMap::from([("eDP-1".to_string(), OutputScaleSetting::Auto)]),
+            ..Default::default()
+        };
+        let auto_str = apply_compositor_patch_to_str(initial, &to_auto).expect("set auto");
+        let dir = TempDir::new("scale");
+        let cfg_path = dir.path().join("config.kdl");
+        fs::write(&cfg_path, &auto_str).unwrap();
+        assert_eq!(
+            read_compositor_settings(&cfg_path)
+                .unwrap()
+                .output_scales
+                .get("eDP-1"),
+            Some(&OutputScaleSetting::Auto)
+        );
+
+        let to_numeric = CompositorSettingsPatch {
+            output_scales: BTreeMap::from([("eDP-1".to_string(), OutputScaleSetting::Factor(2.0))]),
+            ..Default::default()
+        };
+        let numeric_str = apply_compositor_patch_to_str(&auto_str, &to_numeric).expect("set 2.0");
+        fs::write(&cfg_path, &numeric_str).unwrap();
+        assert_eq!(
+            read_compositor_settings(&cfg_path)
+                .unwrap()
+                .output_scales
+                .get("eDP-1"),
+            Some(&OutputScaleSetting::Factor(2.0))
+        );
+    }
+
+    #[test]
+    fn compositor_reader_follows_includes_later_overrides_earlier() {
+        let dir = TempDir::new("includes");
+        let base_path = dir.path().join("base.kdl");
+        let root_path = dir.path().join("config.kdl");
+
+        fs::write(
+            &base_path,
+            r#"general {
+    outer-gap 16
+    inner-gap 8
+    vrr "off"
+}
+night-light {
+    enabled #false
+    temperature 4500
+    night-brightness 0.5
+}
+output "eDP-1" {
+    scale "1.25"
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &root_path,
+            r#"include "base.kdl"
+include "missing.kdl" optional=#true
+
+general {
+    inner-gap 6
+}
+"#,
+        )
+        .unwrap();
+
+        let initial = read_compositor_settings(&root_path).expect("read with includes");
+        assert_eq!(initial.outer_gap, 16);
+        assert_eq!(initial.inner_gap, 6);
+        assert_eq!(initial.vrr, VrrMode::Off);
+        assert!(!initial.night_light_enabled);
+        assert_eq!(initial.night_light_temperature, 4500);
+        assert_eq!(initial.night_light_brightness, 0.5);
+        assert_eq!(initial.output_scales.get("eDP-1"), Some(&OutputScaleSetting::Factor(1.25)));
+
+        let patch = CompositorSettingsPatch {
+            night_light_enabled: Some(true),
+            touchpad_natural_scroll: Some(true),
+            ..Default::default()
+        };
+        let updated = edit_compositor_config_file(&root_path, &patch).expect("patch root");
+        let include_pos = updated.find(r#"include "base.kdl""#).unwrap();
+        let night_pos = updated.find("night-light {").unwrap();
+        assert!(night_pos > include_pos);
+
+        let after = read_compositor_settings(&root_path).expect("re-read with includes");
+        assert!(after.night_light_enabled);
+        assert_eq!(after.night_light_temperature, 4500);
+        assert!(after.touchpad_natural_scroll);
+        assert_eq!(after.outer_gap, 16);
+        assert_eq!(after.inner_gap, 6);
+    }
+
+    #[test]
+    fn compositor_reader_detects_include_cycle() {
+        let dir = TempDir::new("cycle");
+        let a = dir.path().join("a.kdl");
+        let b = dir.path().join("b.kdl");
+        fs::write(&a, "include \"b.kdl\"\n").unwrap();
+        fs::write(&b, "include \"a.kdl\"\n").unwrap();
+
+        let err = read_compositor_settings(&a).unwrap_err();
+        assert!(
+            matches!(err, SettingsEditError::Include(_)),
+            "expected Include cycle error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn compositor_patch_rejects_invalid_bounds() {
+        let cases = [
+            CompositorSettingsPatch { outer_gap: Some(200), ..Default::default() },
+            CompositorSettingsPatch { inner_gap: Some(129), ..Default::default() },
+            CompositorSettingsPatch { night_light_temperature: Some(500), ..Default::default() },
+            CompositorSettingsPatch { night_light_brightness: Some(0.05), ..Default::default() },
+            CompositorSettingsPatch {
+                night_light_brightness: Some(f32::NAN),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_scales: BTreeMap::from([(
+                    "DP-1".to_string(),
+                    OutputScaleSetting::Factor(0.1),
+                )]),
+                ..Default::default()
+            },
+            CompositorSettingsPatch {
+                output_scales: BTreeMap::from([(String::new(), OutputScaleSetting::Auto)]),
+                ..Default::default()
+            },
+        ];
+
+        for patch in cases {
+            let err = apply_compositor_patch_to_str("", &patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compositor_reader_handles_gap_clamping_and_i128_overflow() {
+        let dir = TempDir::new("gaps");
+        let cfg = dir.path().join("config.kdl");
+        fs::write(&cfg, "general {\n    outer-gap -5\n    inner-gap 10\n    vrr \" AUTO \"\n}\n")
+            .unwrap();
+        let settings = read_compositor_settings(&cfg).expect("clamped gaps");
+        assert_eq!(settings.outer_gap, 0);
+        assert_eq!(settings.inner_gap, 10);
+        assert_eq!(settings.vrr, VrrMode::Auto);
+
+        fs::write(&cfg, "general {\n    outer-gap 99999999999999999999\n}\n").unwrap();
+        let err = read_compositor_settings(&cfg).unwrap_err();
+        assert!(
+            matches!(err, SettingsEditError::InvalidValue { .. }),
+            "expected InvalidValue on i128 overflow, got {err:?}"
+        );
     }
 }
