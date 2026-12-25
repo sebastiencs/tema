@@ -7,12 +7,11 @@ use taffy::{
 use crate::{
     about::SystemAboutInfo,
     audio::AudioState,
-    bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
         SwitcherStyle, ThemePreset,
     },
-    network::WifiState,
+    dbus::DbusSnapshot,
     render::{GlesRenderer, RectF, TextEngine},
     settings::kdl_edit::{
         AccelProfile, CompositorSettings, OutputScaleSetting, ScrollMethod, VrrMode,
@@ -32,6 +31,7 @@ mod bluetooth;
 mod chrome;
 mod input;
 mod pages;
+mod power;
 mod sound;
 mod widgets;
 mod wifi;
@@ -54,6 +54,7 @@ const HIT_SLIDER_OUTPUT_VOLUME: HitId = HitId(9);
 const HIT_SLIDER_INPUT_VOLUME: HitId = HitId(10);
 const HIT_SLIDER_TOUCHPAD_ACCEL_SPEED: HitId = HitId(11);
 const HIT_SLIDER_MOUSE_ACCEL_SPEED: HitId = HitId(12);
+const HIT_SLIDER_BRIGHTNESS: HitId = HitId(13);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
@@ -81,6 +82,7 @@ pub enum SettingsPage {
     Wifi,
     Bluetooth,
     Sound,
+    Power,
     #[default]
     Appearance,
     Bar,
@@ -98,6 +100,7 @@ impl SettingsPage {
             Self::Wifi => "Wi-Fi & Network",
             Self::Bluetooth => "Bluetooth",
             Self::Sound => "Sound",
+            Self::Power => "Power & Brightness",
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
@@ -150,6 +153,7 @@ pub enum SettingsSlider {
     InputVolume,
     TouchpadAccelSpeed,
     MouseAccelSpeed,
+    Brightness,
 }
 
 impl SettingsSlider {
@@ -167,6 +171,7 @@ impl SettingsSlider {
             Self::InputVolume => HIT_SLIDER_INPUT_VOLUME,
             Self::TouchpadAccelSpeed => HIT_SLIDER_TOUCHPAD_ACCEL_SPEED,
             Self::MouseAccelSpeed => HIT_SLIDER_MOUSE_ACCEL_SPEED,
+            Self::Brightness => HIT_SLIDER_BRIGHTNESS,
         }
     }
 
@@ -184,6 +189,7 @@ impl SettingsSlider {
             HIT_SLIDER_INPUT_VOLUME => Some(Self::InputVolume),
             HIT_SLIDER_TOUCHPAD_ACCEL_SPEED => Some(Self::TouchpadAccelSpeed),
             HIT_SLIDER_MOUSE_ACCEL_SPEED => Some(Self::MouseAccelSpeed),
+            HIT_SLIDER_BRIGHTNESS => Some(Self::Brightness),
             _ => None,
         }
     }
@@ -246,6 +252,8 @@ pub enum SettingsAction {
     SetInputVolume(u8),
     SetAudioNodeVolume { node_id: u32, volume_pct: u8 },
     SetAudioNodeMute { node_id: u32, muted: bool },
+    SetBrightnessPct(u8),
+    SetPowerProfile(String),
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -493,8 +501,7 @@ impl SettingsView {
         text: &mut TextEngine,
         config: &ShellConfig,
         compositor: &CompositorUiData,
-        wifi: &WifiState,
-        bt: &BluetoothState,
+        dbus: &DbusSnapshot,
         audio: &AudioState,
         about: &SystemAboutInfo,
         status: &SettingsStatus,
@@ -542,8 +549,7 @@ impl SettingsView {
             self.active_page,
             config,
             compositor,
-            wifi,
-            bt,
+            dbus,
             audio,
             about,
             self.hovered.as_ref(),
@@ -623,8 +629,7 @@ impl SettingsView {
         text: &mut TextEngine,
         config: &ShellConfig,
         compositor: &CompositorUiData,
-        wifi: &WifiState,
-        bt: &BluetoothState,
+        dbus: &DbusSnapshot,
         audio: &AudioState,
         about: &SystemAboutInfo,
         status: &SettingsStatus,
@@ -632,9 +637,7 @@ impl SettingsView {
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(
-            text, config, compositor, wifi, bt, audio, about, status, phys_w, phys_h, scale,
-        );
+        self.layout(text, config, compositor, dbus, audio, about, status, phys_w, phys_h, scale);
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -749,6 +752,10 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
         SettingsSlider::MouseAccelSpeed => {
             SettingsAction::SetMouseAccelSpeed(accel_speed_from_ratio(r))
         }
+        SettingsSlider::Brightness => {
+            let val = (5.0 + r * 95.0).round() as u8;
+            SettingsAction::SetBrightnessPct(val.clamp(5, 100))
+        }
     }
 }
 
@@ -805,7 +812,13 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
 mod tests {
     use super::*;
 
-    use crate::{audio::AudioDevice, bluetooth::BluetoothDevice, network::WifiAccessPoint};
+    use crate::{
+        audio::AudioDevice,
+        battery::{BatteryState, BatteryStatus},
+        bluetooth::{BluetoothDevice, BluetoothState},
+        network::{WifiAccessPoint, WifiState},
+        system::{BrightnessState, PowerProfileState},
+    };
 
     fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
         match &node.content {
@@ -839,7 +852,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -847,8 +860,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -879,7 +891,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -887,8 +899,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -943,7 +954,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -951,8 +962,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -984,7 +994,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -993,8 +1003,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1008,8 +1017,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1054,7 +1062,7 @@ mod tests {
             powered: true,
             modes: Vec::new(),
         });
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1062,8 +1070,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1122,7 +1129,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1130,8 +1137,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1206,8 +1212,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &WifiState::default(),
-            &BluetoothState::default(),
+            &DbusSnapshot::default(),
             &AudioState::default(),
             &SystemAboutInfo::default(),
             &status,
@@ -1271,7 +1276,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1279,8 +1284,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1369,7 +1373,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1377,8 +1381,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1417,6 +1420,10 @@ mod tests {
         assert!(labels.iter().any(|t| t == "Bluetooth"), "missing Bluetooth nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Sound"), "missing Sound nav pill: {labels:?}");
         assert!(
+            labels.iter().any(|t| t == "Power & Brightness"),
+            "missing Power & Brightness nav pill: {labels:?}"
+        );
+        assert!(
             labels.iter().any(|t| t == "Night Light"),
             "missing Night Light nav pill: {labels:?}"
         );
@@ -1433,6 +1440,7 @@ mod tests {
             SettingsPage::Wifi,
             SettingsPage::Bluetooth,
             SettingsPage::Sound,
+            SettingsPage::Power,
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
             SettingsPage::MouseTouchpad,
@@ -1487,6 +1495,7 @@ mod tests {
             ],
             last_error: Some("Previous auth warning".to_string()),
         };
+        let dbus = DbusSnapshot { wifi, ..Default::default() };
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1494,8 +1503,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1532,7 +1540,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -1541,8 +1549,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1573,8 +1580,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1643,7 +1649,6 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
         let bt = BluetoothState {
             available: true,
             powered: true,
@@ -1683,14 +1688,14 @@ mod tests {
             ],
             last_error: Some("Pairing warning".to_string()),
         };
+        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
         let status = SettingsStatus::default();
 
         view.layout(
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &bt,
+            &dbus,
             &AudioState::default(),
             &SystemAboutInfo::default(),
             &status,
@@ -1733,7 +1738,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
+        let dbus = DbusSnapshot::default();
         let status = SettingsStatus::default();
 
         // Unavailable state renders gracefully without panicking or exposing device actions.
@@ -1742,8 +1747,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &unavailable,
             &SystemAboutInfo::default(),
             &status,
@@ -1801,8 +1805,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &wifi,
-            &BluetoothState::default(),
+            &dbus,
             &audio,
             &SystemAboutInfo::default(),
             &status,
@@ -1862,8 +1865,7 @@ mod tests {
                 &mut text,
                 &config,
                 &compositor,
-                &wifi,
-                &BluetoothState::default(),
+                &dbus,
                 &audio,
                 &SystemAboutInfo::default(),
                 &status,
@@ -1890,8 +1892,7 @@ mod tests {
     fn users_about_page_renders_user_and_system_info() {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let wifi = WifiState::default();
-        let bt = BluetoothState::default();
+        let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let about = SystemAboutInfo {
             username: "alice".to_string(),
@@ -1909,8 +1910,7 @@ mod tests {
             SettingsPage::UsersAbout,
             &config,
             &compositor,
-            &wifi,
-            &bt,
+            &dbus,
             &audio,
             &about,
             None,
@@ -1969,23 +1969,110 @@ mod tests {
         view.set_active_page(SettingsPage::UsersAbout);
         let mut text = TextEngine::new();
         let status = SettingsStatus::default();
-        view.layout(
-            &mut text,
-            &config,
-            &compositor,
-            &wifi,
-            &bt,
-            &audio,
-            &about,
-            &status,
-            920,
-            640,
-            1.0,
-        );
+        view.layout(&mut text, &config, &compositor, &dbus, &audio, &about, &status, 920, 640, 1.0);
         assert!(view
             .content_layout
             .draw_ops
             .iter()
             .any(|op| matches!(op, DrawOp::Text { .. })));
+    }
+
+    #[test]
+    fn power_page_emits_brightness_slider_and_power_profile_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Power);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        // Empty/unavailable state renders fallback card cleanly with no sliders or hits.
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &audio,
+            &SystemAboutInfo::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.slider_rects.is_empty());
+        assert!(view.content_hits.is_empty());
+
+        let dbus = DbusSnapshot {
+            battery: BatteryState {
+                is_present: true,
+                percentage: 72.4,
+                status: BatteryStatus::Discharging,
+                time_to_empty_secs: 5400,
+                time_to_full_secs: 0,
+            },
+            brightness: BrightnessState {
+                device: Some("intel_backlight".to_string()),
+                current: 500,
+                max: 1000,
+            },
+            power_profile: PowerProfileState {
+                available: true,
+                active: "balanced".to_string(),
+                profiles: vec![
+                    "power-saver".to_string(),
+                    "balanced".to_string(),
+                    "performance".to_string(),
+                ],
+            },
+            ..Default::default()
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let brightness_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::Brightness).then_some(*r))
+            .expect("missing Brightness slider rect");
+        let brightness_cy = brightness_rect.y + brightness_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(brightness_rect.x, brightness_cy),
+            Some((SettingsSlider::Brightness, SettingsAction::SetBrightnessPct(5)))
+        );
+        assert_eq!(
+            view.slider_at(brightness_rect.x + brightness_rect.width - 0.1, brightness_cy),
+            Some((SettingsSlider::Brightness, SettingsAction::SetBrightnessPct(100)))
+        );
+        assert_eq!(
+            view.slider_value_for_x(
+                SettingsSlider::Brightness,
+                brightness_rect.x + brightness_rect.width * 0.5
+            ),
+            Some(SettingsAction::SetBrightnessPct(53))
+        );
+
+        for target in [
+            SettingsAction::SetPowerProfile("power-saver".to_string()),
+            SettingsAction::SetPowerProfile("balanced".to_string()),
+            SettingsAction::SetPowerProfile("performance".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
     }
 }

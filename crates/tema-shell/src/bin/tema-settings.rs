@@ -19,11 +19,11 @@ use nix::{
 use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
-    bluetooth::{BluetoothCommand, BluetoothState},
+    bluetooth::BluetoothCommand,
     config::{self, ConfigWatcher, ShellConfig},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
-    network::{NetworkCommand, WifiState},
+    network::NetworkCommand,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
         TextEngine,
@@ -33,6 +33,7 @@ use tema_shell::{
         edit_unified_shell_config_file, read_compositor_settings, CompositorSettings,
         CompositorSettingsPatch, OutputScaleSetting, ShellSettingsPatch,
     },
+    system::SystemCommand,
     ui::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
@@ -449,7 +450,9 @@ fn apply_shell_action(
         | SettingsAction::SetOutputVolume(_)
         | SettingsAction::SetInputVolume(_)
         | SettingsAction::SetAudioNodeVolume { .. }
-        | SettingsAction::SetAudioNodeMute { .. } => return false,
+        | SettingsAction::SetAudioNodeMute { .. }
+        | SettingsAction::SetBrightnessPct(_)
+        | SettingsAction::SetPowerProfile(_) => return false,
     };
 
     let edit_res = if unified {
@@ -653,7 +656,9 @@ fn apply_compositor_action(
         | SettingsAction::SetOutputVolume(_)
         | SettingsAction::SetInputVolume(_)
         | SettingsAction::SetAudioNodeVolume { .. }
-        | SettingsAction::SetAudioNodeMute { .. } => return false,
+        | SettingsAction::SetAudioNodeMute { .. }
+        | SettingsAction::SetBrightnessPct(_)
+        | SettingsAction::SetPowerProfile(_) => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -891,6 +896,30 @@ fn handle_sound_action(
     }
 }
 
+fn handle_power_action(
+    dbus: &DbusRuntime,
+    dbus_snap: &DbusSnapshot,
+    action: SettingsAction,
+) -> bool {
+    match action {
+        SettingsAction::SetBrightnessPct(pct) => {
+            if dbus_snap.brightness.percent() != pct {
+                dbus.send_system(SystemCommand::SetBrightnessPct(pct));
+                return true;
+            }
+            false
+        }
+        SettingsAction::SetPowerProfile(profile) => {
+            if dbus_snap.power_profile.active != profile {
+                dbus.send_system(SystemCommand::SetPowerProfile(profile));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
     let connected = tema_ipc.is_connected();
     compositor.ipc_connected = connected;
@@ -913,8 +942,7 @@ fn present_window(
     window: &mut WindowState,
     config: &ShellConfig,
     compositor: &CompositorUiData,
-    wifi: &WifiState,
-    bt: &BluetoothState,
+    dbus: &DbusSnapshot,
     audio: &AudioState,
     about: &SystemAboutInfo,
 ) -> Result<(), String> {
@@ -950,8 +978,7 @@ fn present_window(
             &mut gpu.text,
             config,
             compositor,
-            wifi,
-            bt,
+            dbus,
             audio,
             about,
             &window.status,
@@ -1283,6 +1310,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetInputVolume(_)) => {
                                     handle_sound_action(&audio, &audio_snap, act)
                                 }
+                                act @ SettingsAction::SetBrightnessPct(_) => {
+                                    handle_power_action(&dbus, &dbus_snap, act)
+                                }
                                 other => apply_setting_action(
                                     other,
                                     &mut config,
@@ -1316,6 +1346,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetInputVolume(_)) => {
                                     handle_sound_action(&audio, &audio_snap, act)
                                 }
+                                act @ SettingsAction::SetBrightnessPct(_) => {
+                                    handle_power_action(&dbus, &dbus_snap, act)
+                                }
                                 other => apply_setting_action(
                                     other,
                                     &mut config,
@@ -1335,6 +1368,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_network(NetworkCommand::Refresh);
                                     } else if page == SettingsPage::Bluetooth {
                                         dbus.send_bluetooth(BluetoothCommand::Refresh);
+                                    } else if page == SettingsPage::Power {
+                                        dbus.send_system(SystemCommand::RefreshBrightness);
+                                        dbus.send_system(SystemCommand::RefreshPowerProfile);
                                     }
                                     window.dirty = true;
                                 }
@@ -1372,6 +1408,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetAudioNodeVolume { .. }
                                 | SettingsAction::SetAudioNodeMute { .. }) => {
                                     window.dirty |= handle_sound_action(&audio, &audio_snap, act);
+                                }
+                                act @ (SettingsAction::SetBrightnessPct(_)
+                                | SettingsAction::SetPowerProfile(_)) => {
+                                    window.dirty |= handle_power_action(&dbus, &dbus_snap, act);
                                 }
                                 other => {
                                     window.dirty |= apply_setting_action(
@@ -1429,8 +1469,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 &mut window,
                 &config,
                 &compositor_ui,
-                &dbus_snap.wifi,
-                &dbus_snap.bluetooth,
+                &dbus_snap,
                 &audio_snap,
                 &about_info,
             ) {

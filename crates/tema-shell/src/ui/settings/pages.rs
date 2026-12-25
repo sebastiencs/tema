@@ -8,12 +8,11 @@ use taffy::{
 use crate::{
     about::SystemAboutInfo,
     audio::AudioState,
-    bluetooth::BluetoothState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
         ThemePreset,
     },
-    network::WifiState,
+    dbus::DbusSnapshot,
     settings::kdl_edit::{OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS, MIN_NIGHT_BRIGHTNESS},
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
@@ -35,8 +34,7 @@ pub(super) fn build_page_content(
     page: SettingsPage,
     config: &ShellConfig,
     compositor: &CompositorUiData,
-    wifi: &WifiState,
-    bt: &BluetoothState,
+    dbus: &DbusSnapshot,
     audio: &AudioState,
     about: &SystemAboutInfo,
     hovered: Option<&HoverTarget>,
@@ -48,12 +46,18 @@ pub(super) fn build_page_content(
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
     match page {
-        SettingsPage::Wifi => {
-            super::wifi::build_wifi_page(theme, wifi, hovered, s, border_w, &mut next_hit_id, hits)
-        }
+        SettingsPage::Wifi => super::wifi::build_wifi_page(
+            theme,
+            &dbus.wifi,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::Bluetooth => super::bluetooth::build_bluetooth_page(
             theme,
-            bt,
+            &dbus.bluetooth,
             hovered,
             s,
             border_w,
@@ -63,6 +67,17 @@ pub(super) fn build_page_content(
         SettingsPage::Sound => super::sound::build_sound_page(
             theme,
             audio,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
+        SettingsPage::Power => super::power::build_power_page(
+            theme,
+            &dbus.battery,
+            &dbus.brightness,
+            &dbus.power_profile,
             hovered,
             s,
             border_w,
