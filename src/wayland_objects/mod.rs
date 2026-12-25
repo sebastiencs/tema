@@ -59,6 +59,10 @@ pub mod wp_content_type_manager_v1;
 pub mod wp_content_type_v1;
 pub mod wp_cursor_shape_device_v1;
 pub mod wp_cursor_shape_manager_v1;
+pub mod wp_drm_lease_connector_v1;
+pub mod wp_drm_lease_device_v1;
+pub mod wp_drm_lease_request_v1;
+pub mod wp_drm_lease_v1;
 pub mod wp_fifo_manager_v1;
 pub mod wp_fifo_v1;
 pub mod wp_fractional_scale_manager_v1;
@@ -231,10 +235,6 @@ fake_obj! {
     // { xdg_surface, XdgSurface },
     // { xdg_toplevel, XdgToplevel },
     // { xdg_popup, XdgPopup },
-    { wp_drm_lease_device_v1, WpDrmLeaseDeviceV1 },
-    { wp_drm_lease_connector_v1, WpDrmLeaseConnectorV1 },
-    { wp_drm_lease_request_v1, WpDrmLeaseRequestV1 },
-    { wp_drm_lease_v1, WpDrmLeaseV1 },
     // { xdg_activation_v1, XdgActivationV1 },
     { zwp_linux_buffer_release_v1, ZwpLinuxBufferReleaseV1 },
     { zwp_linux_explicit_synchronization_v1, ZwpLinuxExplicitSynchronizationV1 },

@@ -191,6 +191,7 @@ mod tests {
             "ext_workspace_manager_v1",
             "xwayland_shell_v1",
             "wp_security_context_manager_v1",
+            "wp_drm_lease_device_v1",
         ] {
             assert!(!sandbox_may_see(interface), "{interface} must be hidden");
         }
@@ -198,7 +199,6 @@ mod tests {
 
     #[test]
     fn an_unknown_interface_is_hidden() {
-        assert!(!sandbox_may_see("wp_drm_lease_device_v1"));
         assert!(!sandbox_may_see("some_future_global_v1"));
     }
 

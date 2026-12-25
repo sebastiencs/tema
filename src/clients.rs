@@ -27,13 +27,14 @@ use crate::{
         IdToObject, Object, Parser, ParserError, RequestResult, WaylandObject,
     },
     protocol_generated::{
-        wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
-        ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, WaylandId, WlCallbackId, WlDataOfferId,
-        WlDataSourceId, WlOutputId, WlRegistryId, WlSurfaceId, WpPresentationFeedbackId,
-        XdgPopupId, XdgToplevelId, ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id,
-        ZwlrLayerSurfaceV1Id, ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id,
-        ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id,
-        ZwpTextInputV3Id, ZxdgOutputV1Id,
+        wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer,
+        wp_drm_lease_device_v1, Array, Constants, ExtDataControlSourceV1Id,
+        ExtWorkspaceManagerV1Id, WaylandId, WlCallbackId, WlDataOfferId, WlDataSourceId,
+        WlOutputId, WlRegistryId, WlSurfaceId, WpDrmLeaseDeviceV1Id, WpDrmLeaseV1Id,
+        WpPresentationFeedbackId, XdgPopupId, XdgToplevelId, ZwlrDataControlSourceV1Id,
+        ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id, ZwlrOutputManagerV1Id,
+        ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id,
+        ZwpPrimarySelectionSourceV1Id, ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
     runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Phase, Redispatcher},
@@ -51,6 +52,8 @@ use crate::{
         wl_data_offer::WlDataOffer,
         wl_display::WlDisplay,
         wl_output::WlOutput,
+        wp_drm_lease_device_v1::WpDrmLeaseDeviceV1,
+        wp_drm_lease_v1::WpDrmLeaseV1,
         wp_presentation_feedback::WpPresentationFeedback,
         zwlr_data_control_offer_v1::{
             create_data_control_offer, create_data_control_primary_offer, inert_data_control_offer,
@@ -1413,6 +1416,14 @@ pub enum ClientAction {
     /// or its handle named no export.
     XdgImportedDestroyed {
         imported: crate::wayland_objects::xdg_foreign::ImportedRef,
+    },
+    DrmLeaseDeviceSync {
+        device: Resolved<WpDrmLeaseDeviceV1Id>,
+        added: Vec<crate::drm::lease::LeaseableConnector>,
+        removed: Vec<crate::kms::ConnectorId>,
+    },
+    DrmLeaseFinished {
+        lease: Resolved<WpDrmLeaseV1Id>,
     },
 }
 
@@ -4805,6 +4816,35 @@ impl Model for Client {
                     state,
                     &mut dispatcher,
                 );
+            }
+            DrmLeaseDeviceSync { device, added, removed } => {
+                if device.client_id() != self.id {
+                    return Ok(());
+                }
+                let withdrew = WpDrmLeaseDeviceV1::withdraw_connectors(
+                    device,
+                    state,
+                    &removed,
+                    &mut dispatcher,
+                );
+                let announced = WpDrmLeaseDeviceV1::announce_connectors(
+                    device,
+                    self,
+                    state,
+                    &added,
+                    &mut dispatcher,
+                );
+                if withdrew || announced {
+                    if let Some(dev) = device.try_ref(state) {
+                        dev.send_event(wp_drm_lease_device_v1::Event::Done, &mut dispatcher);
+                    }
+                }
+            }
+            DrmLeaseFinished { lease } => {
+                if lease.client_id() != self.id {
+                    return Ok(());
+                }
+                WpDrmLeaseV1::send_finished(lease, state, &mut dispatcher);
             }
             SendDmabufFeedback { id } => {
                 let Some(resolved) = self.resolve(id, state) else {
