@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    collections::VecDeque,
     fs,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
@@ -8,12 +9,14 @@ use std::{
 };
 
 use crate::{
+    cpu_worker::CpuJobOutcome,
     dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
     drm::{Modifier, ARGB8888},
     kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
-        BoundedLruCache, FrameElement, FramePhase, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
+        AsyncShmEvent, AsyncShmStep, AsyncShmTransferId, AsyncShmUploadRequest, BoundedLruCache,
+        FrameElement, FramePhase, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
         RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
         RendererCapabilities, RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
         TextureElement, TextureMask, TextureSource, MAX_SHM_CACHE_ENTRIES,
@@ -88,6 +91,9 @@ pub(crate) struct MockRenderer {
     dmabuf_invalidations: Vec<DmaBufId>,
     shm_invalidations: Vec<ShmTextureKey>,
     shm_upload_log: Vec<(ShmTextureKey, u64, usize)>,
+    async_shm_enabled: bool,
+    async_shm_script: VecDeque<AsyncShmStep>,
+    async_shm_events: Vec<(AsyncShmTransferId, String)>,
 }
 
 impl Default for MockRenderer {
@@ -111,6 +117,9 @@ impl Default for MockRenderer {
             dmabuf_invalidations: Vec::new(),
             shm_invalidations: Vec::new(),
             shm_upload_log: Vec::new(),
+            async_shm_enabled: false,
+            async_shm_script: VecDeque::new(),
+            async_shm_events: Vec::new(),
         }
     }
 }
@@ -191,6 +200,18 @@ impl MockRenderer {
 
     pub(crate) fn dmabuf_invalidations(&self) -> &[DmaBufId] {
         &self.dmabuf_invalidations
+    }
+
+    pub(crate) fn set_async_shm_enabled(&mut self, enabled: bool) {
+        self.async_shm_enabled = enabled;
+    }
+
+    pub(crate) fn push_async_shm_step(&mut self, step: AsyncShmStep) {
+        self.async_shm_script.push_back(step);
+    }
+
+    pub(crate) fn async_shm_events(&self) -> &[(AsyncShmTransferId, String)] {
+        &self.async_shm_events
     }
 }
 
@@ -355,6 +376,61 @@ impl Renderer for MockRenderer {
     fn wait_fence(&mut self, _fence: OwnedFd) -> Result<(), RendererError> {
         Ok(())
     }
+
+    fn supports_async_shm(&self) -> bool {
+        self.async_shm_enabled
+    }
+
+    fn begin_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        _request: AsyncShmUploadRequest,
+    ) -> AsyncShmStep {
+        self.async_shm_events
+            .push((transfer_id, "begin".to_string()));
+        self.async_shm_script
+            .pop_front()
+            .unwrap_or(AsyncShmStep::Ready)
+    }
+
+    fn advance_async_shm_upload(
+        &mut self,
+        transfer_id: AsyncShmTransferId,
+        event: AsyncShmEvent,
+    ) -> AsyncShmStep {
+        let label = match event {
+            AsyncShmEvent::SyncFileReady { ok: true } => "sync_file_ok",
+            AsyncShmEvent::SyncFileReady { ok: false } => "sync_file_err",
+            AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed) => "cpu_completed",
+            AsyncShmEvent::CpuJobDone(CpuJobOutcome::Cancelled) => "cpu_cancelled",
+            AsyncShmEvent::CpuJobDone(CpuJobOutcome::Failed(_)) => "cpu_failed",
+        };
+        self.async_shm_events.push((transfer_id, label.to_string()));
+        self.async_shm_script
+            .pop_front()
+            .unwrap_or(AsyncShmStep::Ready)
+    }
+
+    fn cancel_async_shm_upload(&mut self, transfer_id: AsyncShmTransferId) {
+        self.async_shm_events
+            .push((transfer_id, "cancel".to_string()));
+    }
+
+    fn commit_async_shm_front(
+        &mut self,
+        _key: ShmTextureKey,
+        _revision: u64,
+        _applied_damage: &[RectI],
+        _full_damage: bool,
+    ) {
+        self.async_shm_events
+            .push((AsyncShmTransferId(0), "commit_front".to_string()));
+    }
+
+    fn cancel_all_async_shm(&mut self) {
+        self.async_shm_events
+            .push((AsyncShmTransferId(0), "cancel_all".to_string()));
+    }
 }
 
 /// One fake DRM device for linux-dmabuf create tests. `render_dev` is the
@@ -511,5 +587,112 @@ fn collect_sources(dir: &Path, files: &mut Vec<PathBuf>) {
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             files.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, os::fd::OwnedFd, sync::Arc};
+
+    use {
+        super::*,
+        crate::{
+            buffer_content::ShmReadDesc,
+            cpu_worker::ShmCopyError,
+            render::{AsyncShmDamage, AsyncShmError, AsyncShmPending},
+            wayland_objects::wl_shm_pool::ShmReadBacking,
+        },
+    };
+
+    fn dummy_request(key: ShmTextureKey) -> AsyncShmUploadRequest {
+        let fd = Arc::new(OwnedFd::from(File::open("/dev/null").expect("dev null")));
+        AsyncShmUploadRequest {
+            key,
+            tag: 42,
+            desc: ShmReadDesc {
+                backing: ShmReadBacking::Fd { fd, offset: 0, length: 4 },
+                width: 1,
+                height: 1,
+                stride: 4,
+                bpp: 4,
+            },
+            fourcc: DrmFourcc::Argb8888,
+            damage: AsyncShmDamage::Full,
+        }
+    }
+
+    #[test]
+    fn mock_renderer_async_shm_script_records_lifecycle() {
+        let mut renderer = MockRenderer::default();
+        assert!(!renderer.supports_async_shm());
+        renderer.set_async_shm_enabled(true);
+        assert!(renderer.supports_async_shm());
+
+        let sync_fd = OwnedFd::from(File::open("/dev/null").expect("dev null"));
+        renderer.push_async_shm_step(AsyncShmStep::Pending(AsyncShmPending {
+            sync_file: Some(sync_fd),
+            cpu_job: None,
+        }));
+        renderer.push_async_shm_step(AsyncShmStep::Waiting);
+        renderer.push_async_shm_step(AsyncShmStep::Ready);
+        renderer.push_async_shm_step(AsyncShmStep::Failed(AsyncShmError::Truncated));
+
+        let id1 = AsyncShmTransferId(1);
+        let id2 = AsyncShmTransferId(2);
+        let key = ShmTextureKey::next();
+
+        assert!(matches!(
+            renderer.begin_async_shm_upload(id1, dummy_request(key)),
+            AsyncShmStep::Pending(_)
+        ));
+        assert!(matches!(
+            renderer.advance_async_shm_upload(id1, AsyncShmEvent::SyncFileReady { ok: true }),
+            AsyncShmStep::Waiting
+        ));
+        assert!(matches!(
+            renderer
+                .advance_async_shm_upload(id1, AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed)),
+            AsyncShmStep::Ready
+        ));
+        renderer.commit_async_shm_front(key, 1, &[], true);
+
+        assert!(matches!(
+            renderer.begin_async_shm_upload(id2, dummy_request(key)),
+            AsyncShmStep::Failed(AsyncShmError::Truncated)
+        ));
+        assert!(matches!(
+            renderer.advance_async_shm_upload(id2, AsyncShmEvent::SyncFileReady { ok: false }),
+            AsyncShmStep::Ready
+        ));
+        assert!(matches!(
+            renderer
+                .advance_async_shm_upload(id2, AsyncShmEvent::CpuJobDone(CpuJobOutcome::Cancelled)),
+            AsyncShmStep::Ready
+        ));
+        assert!(matches!(
+            renderer.advance_async_shm_upload(
+                id2,
+                AsyncShmEvent::CpuJobDone(CpuJobOutcome::Failed(ShmCopyError::Io(libc::EIO))),
+            ),
+            AsyncShmStep::Ready
+        ));
+        renderer.cancel_async_shm_upload(id2);
+        renderer.cancel_all_async_shm();
+
+        assert_eq!(
+            renderer.async_shm_events(),
+            &[
+                (id1, "begin".to_string()),
+                (id1, "sync_file_ok".to_string()),
+                (id1, "cpu_completed".to_string()),
+                (AsyncShmTransferId(0), "commit_front".to_string()),
+                (id2, "begin".to_string()),
+                (id2, "sync_file_err".to_string()),
+                (id2, "cpu_cancelled".to_string()),
+                (id2, "cpu_failed".to_string()),
+                (id2, "cancel".to_string()),
+                (AsyncShmTransferId(0), "cancel_all".to_string()),
+            ]
+        );
     }
 }
