@@ -15,6 +15,14 @@ impl Drop for MmapGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
 pub struct ClientXkb {
     ctx: xkb::Context,
     state: Option<xkb::State>,
@@ -87,12 +95,24 @@ impl ClientXkb {
         let utf8 = state.key_get_utf8(keycode);
         (keysym, utf8)
     }
+
+    pub fn modifiers(&self) -> KeyModifiers {
+        let Some(state) = &self.state else {
+            return KeyModifiers::default();
+        };
+        KeyModifiers {
+            ctrl: state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+            alt: state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
+            shift: state.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
+            logo: state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use {
-        super::ClientXkb,
+        super::{ClientXkb, KeyModifiers},
         nix::sys::memfd::{memfd_create, MFdFlags},
         std::{
             ffi::CStr,
@@ -159,5 +179,52 @@ mod tests {
         let empty_fd = memfd_with_bytes(b"");
         let empty_err = client_xkb.load_keymap_fd(empty_fd, 0).unwrap_err();
         assert!(empty_err.contains("empty"));
+    }
+
+    #[test]
+    fn xkb_tracks_ctrl_alt_shift_and_logo_modifiers() {
+        let mut client_xkb = ClientXkb::new();
+        assert_eq!(client_xkb.modifiers(), KeyModifiers::default());
+
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap =
+            xkb::Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+                .unwrap();
+        let mut keymap_bytes = keymap
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        keymap_bytes.push(0);
+
+        let fd = memfd_with_bytes(&keymap_bytes);
+        client_xkb
+            .load_keymap_fd(fd, u32::try_from(keymap_bytes.len()).unwrap())
+            .unwrap();
+        assert_eq!(client_xkb.modifiers(), KeyModifiers::default());
+
+        let shift_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+        let ctrl_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_CTRL);
+        let alt_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_ALT);
+        let logo_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_LOGO);
+
+        client_xkb.update_modifiers(shift_bit, 0, 0, 0);
+        assert_eq!(client_xkb.modifiers(), KeyModifiers { shift: true, ..KeyModifiers::default() });
+
+        client_xkb.update_modifiers(ctrl_bit, 0, 0, 0);
+        assert_eq!(client_xkb.modifiers(), KeyModifiers { ctrl: true, ..KeyModifiers::default() });
+
+        client_xkb.update_modifiers(alt_bit, 0, 0, 0);
+        assert_eq!(client_xkb.modifiers(), KeyModifiers { alt: true, ..KeyModifiers::default() });
+
+        client_xkb.update_modifiers(logo_bit, 0, 0, 0);
+        assert_eq!(client_xkb.modifiers(), KeyModifiers { logo: true, ..KeyModifiers::default() });
+
+        client_xkb.update_modifiers(ctrl_bit | shift_bit, alt_bit, logo_bit, 0);
+        assert_eq!(
+            client_xkb.modifiers(),
+            KeyModifiers { ctrl: true, alt: true, shift: true, logo: true }
+        );
+
+        client_xkb.update_modifiers(0, 0, 0, 0);
+        assert_eq!(client_xkb.modifiers(), KeyModifiers::default());
     }
 }

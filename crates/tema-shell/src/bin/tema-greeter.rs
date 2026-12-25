@@ -1258,7 +1258,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                         }
                     }
                 }
-                ShellEvent::Key { keysym, utf8, pressed } => {
+                ShellEvent::Key { keysym, utf8, pressed, .. } => {
                     if !pressed {
                         continue;
                     }
@@ -1366,7 +1366,9 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                 | ShellEvent::CaptureConstraints { .. }
                 | ShellEvent::CaptureFrameReady { .. }
                 | ShellEvent::CaptureFrameFailed { .. }
-                | ShellEvent::CaptureSessionStopped { .. } => {}
+                | ShellEvent::CaptureSessionStopped { .. }
+                | ShellEvent::KeyboardLeave
+                | ShellEvent::KeyboardRepeatInfo { .. } => {}
             }
         }
 

@@ -8,6 +8,7 @@ pub mod dbus;
 pub mod greetd;
 pub mod icons;
 pub mod ipc;
+pub mod launcher;
 pub mod media_art;
 pub mod mpris;
 pub mod network;

@@ -1002,7 +1002,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         }
                     }
                 }
-                ShellEvent::Key { keysym, utf8, pressed } => {
+                ShellEvent::Key { keysym, utf8, pressed, .. } => {
                     match password.handle_key(keysym, &utf8, pressed) {
                         PasswordEvent::Changed | PasswordEvent::Cleared => {
                             if let Err(err) = redraw_configured_surfaces(
@@ -1054,7 +1054,9 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 | ShellEvent::CaptureConstraints { .. }
                 | ShellEvent::CaptureFrameReady { .. }
                 | ShellEvent::CaptureFrameFailed { .. }
-                | ShellEvent::CaptureSessionStopped { .. } => {}
+                | ShellEvent::CaptureSessionStopped { .. }
+                | ShellEvent::KeyboardLeave
+                | ShellEvent::KeyboardRepeatInfo { .. } => {}
             }
         }
 

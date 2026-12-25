@@ -18,6 +18,16 @@ const MAX_REQUEST_LINE_BYTES: u64 = 4096;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LauncherMode {
+    #[default]
+    All,
+    Apps,
+    Windows,
+    Calc,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum CtlRequest {
@@ -25,6 +35,10 @@ pub enum CtlRequest {
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
+    ToggleLauncher {
+        #[serde(default)]
+        mode: LauncherMode,
+    },
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -53,9 +67,10 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
+        "toggle-launcher" => Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All }),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, screenshot, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, quit)"
         )),
     }
 }
@@ -63,9 +78,27 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, screenshot, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, quit)".to_string(),
         );
     };
+
+    if cmd == "toggle-launcher" {
+        if let Some(extra) = args.get(2) {
+            return Err(format!("unexpected argument after toggle-launcher mode: {extra}"));
+        }
+        let mode = match args.get(1).map(String::as_str) {
+            None | Some("all") => LauncherMode::All,
+            Some("apps") => LauncherMode::Apps,
+            Some("windows") => LauncherMode::Windows,
+            Some("calc") => LauncherMode::Calc,
+            Some(other) => {
+                return Err(format!(
+                    "unknown launcher mode '{other}' (expected one of: all, apps, windows, calc)"
+                ));
+            }
+        };
+        return Ok(CtlRequest::ToggleLauncher { mode });
+    }
 
     if cmd != "screenshot" {
         if let Some(extra) = args.get(1) {
@@ -405,5 +438,53 @@ mod tests {
         let req: CtlRequest = serde_json::from_str(r#"{"command":"screenshot","mode":"zone"}"#)
             .expect("deserialize screenshot without delay_secs");
         assert_eq!(req, CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0 });
+    }
+
+    #[test]
+    fn toggle_launcher_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_arg("toggle-launcher"),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-launcher"])),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-launcher", "all"])),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-launcher", "apps"])),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::Apps })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-launcher", "windows"])),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::Windows })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-launcher", "calc"])),
+            Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::Calc })
+        );
+
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-launcher", "bogus"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-launcher", "apps", "extra"])).is_err());
+
+        let omitted: CtlRequest = serde_json::from_str(r#"{"command":"toggle-launcher"}"#)
+            .expect("deserialize toggle-launcher without mode");
+        assert_eq!(omitted, CtlRequest::ToggleLauncher { mode: LauncherMode::All });
+
+        for mode in
+            [LauncherMode::All, LauncherMode::Apps, LauncherMode::Windows, LauncherMode::Calc]
+        {
+            let req = CtlRequest::ToggleLauncher { mode };
+            let json = serde_json::to_string(&req).expect("serialize toggle-launcher");
+            let decoded: CtlRequest =
+                serde_json::from_str(&json).expect("deserialize toggle-launcher");
+            assert_eq!(decoded, req);
+        }
     }
 }

@@ -210,6 +210,34 @@ pub struct AnimationsConfig {
     pub style: AnimationStyle,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LauncherLayout {
+    #[default]
+    Palette,
+    Split,
+    Bento,
+    Minimal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LauncherConfig {
+    pub layout: LauncherLayout,
+    pub terminal: String,
+    pub max_results: u32,
+    pub show_actions: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            layout: LauncherLayout::Palette,
+            terminal: "ghostty -e".to_string(),
+            max_results: 8,
+            show_actions: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -217,6 +245,7 @@ pub struct ShellConfig {
     pub wallpaper: WallpaperMode,
     pub outputs: Vec<OutputOverride>,
     pub animations: AnimationsConfig,
+    pub launcher: LauncherConfig,
 }
 
 impl ShellConfig {
@@ -325,6 +354,7 @@ pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
             "wallpaper" => config.wallpaper = parse_wallpaper_node(node)?,
             "output" => config.outputs.push(parse_output_node(node)?),
             "animations" => parse_animations_node(node, &mut config.animations)?,
+            "launcher" => parse_launcher_node(node, &mut config.launcher)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1067,6 +1097,62 @@ fn parse_animations_node(
     Ok(())
 }
 
+fn parse_launcher_node(node: &KdlNode, launcher: &mut LauncherConfig) -> Result<(), ConfigError> {
+    ensure_no_children(node, "launcher")?;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("launcher", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "layout" => {
+                let s = expect_string("launcher.layout", entry.value())?;
+                launcher.layout = match s.trim().to_ascii_lowercase().as_str() {
+                    "palette" => LauncherLayout::Palette,
+                    "split" => LauncherLayout::Split,
+                    "bento" => LauncherLayout::Bento,
+                    "minimal" => LauncherLayout::Minimal,
+                    _ => {
+                        return Err(invalid(
+                            "launcher.layout",
+                            format!(
+                                "expected \"palette\", \"split\", \"bento\", or \"minimal\", got `{s}`"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "terminal" => {
+                let s = expect_string("launcher.terminal", entry.value())?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid("launcher.terminal", "terminal command must not be empty"));
+                }
+                launcher.terminal = trimmed.to_string();
+            }
+            "max_results" => {
+                let v = expect_u32("launcher.max_results", entry.value())?;
+                if !(1..=50).contains(&v) {
+                    return Err(invalid(
+                        "launcher.max_results",
+                        format!("expected integer in 1..=50, got {v}"),
+                    ));
+                }
+                launcher.max_results = v;
+            }
+            "show_actions" => {
+                launcher.show_actions = expect_bool("launcher.show_actions", entry.value())?;
+            }
+            other => {
+                return Err(invalid(
+                    format!("launcher.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -1357,5 +1443,84 @@ mod tests {
         let unknown_cfg =
             parse_kdl(r#"animations style="elastic""#).expect("unknown style falls back");
         assert_eq!(unknown_cfg.animations.style, AnimationStyle::Smooth);
+    }
+
+    #[test]
+    fn launcher_defaults_when_omitted() {
+        let cfg = ShellConfig::default();
+        assert_eq!(
+            cfg.launcher,
+            LauncherConfig {
+                layout: LauncherLayout::Palette,
+                terminal: "ghostty -e".to_string(),
+                max_results: 8,
+                show_actions: true,
+            }
+        );
+
+        let parsed = parse_kdl("").expect("empty KDL");
+        assert_eq!(parsed.launcher, LauncherConfig::default());
+    }
+
+    #[test]
+    fn launcher_parses_all_layouts_and_properties() {
+        for (raw, expected) in [
+            ("palette", LauncherLayout::Palette),
+            ("Split", LauncherLayout::Split),
+            (" bento ", LauncherLayout::Bento),
+            ("MINIMAL", LauncherLayout::Minimal),
+        ] {
+            let kdl = format!("launcher layout=\"{raw}\"");
+            let cfg = parse_kdl(&kdl).expect("valid launcher layout");
+            assert_eq!(cfg.launcher.layout, expected);
+        }
+
+        let kdl = r#"
+            launcher layout="bento" terminal="  alacritty -e  " max-results=12 show-actions=#false
+        "#;
+        let cfg = parse_kdl(kdl).expect("valid launcher config");
+        assert_eq!(cfg.launcher.layout, LauncherLayout::Bento);
+        assert_eq!(cfg.launcher.terminal, "alacritty -e");
+        assert_eq!(cfg.launcher.max_results, 12);
+        assert!(!cfg.launcher.show_actions);
+
+        let snake_kdl = r#"
+            launcher max_results=50 show_actions=#true
+        "#;
+        let snake_cfg = parse_kdl(snake_kdl).expect("valid snake_case launcher config");
+        assert_eq!(snake_cfg.launcher.max_results, 50);
+        assert!(snake_cfg.launcher.show_actions);
+    }
+
+    #[test]
+    fn launcher_rejects_invalid_layout_bounds_empty_terminal_and_children() {
+        assert!(matches!(
+            parse_kdl(r#"launcher layout="grid""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.layout"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"launcher max-results=0"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.max_results"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"launcher max-results=51"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.max_results"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"launcher terminal="   ""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.terminal"
+        ));
+        assert!(matches!(
+            parse_kdl("launcher {\n foo\n}"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"launcher "positional""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"launcher unknown-prop=#true"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "launcher.unknown_prop"
+        ));
     }
 }
