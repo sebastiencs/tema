@@ -3550,4 +3550,37 @@ mod tests {
             assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
         }
     }
+
+    #[test]
+    fn permissive_parse_handles_shell_block_includes_and_reports_invalid_shell() {
+        let dir = crate::test_support::Temp::new_dir().unwrap();
+        let inc_path = dir.to_path_buf().join("shell.kdl");
+        let root_path = dir.to_path_buf().join("config.kdl");
+
+        // 1. Valid `shell` in both included and root files produces 0 errors.
+        std::fs::write(&inc_path, "shell {\n    theme preset=\"graphite_ice\"\n}\n").unwrap();
+        let valid_root = r#"
+            include "shell.kdl"
+            general { outer-gap 10 }
+            shell { bar position="top" height=40 }
+        "#;
+        std::fs::write(&root_path, valid_root).unwrap();
+        let (parsed, included, errors) =
+            parse_config_file_with_base_permissive(&root_path, valid_root).unwrap();
+        assert!(included.contains(&inc_path));
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+        assert_eq!(parsed.general.outer_gap, 10);
+
+        // 2. Duplicate / non-block `shell` reports errors while recovering sibling sections.
+        let invalid_root = r#"
+            general { outer-gap 12 }
+            shell preset="clear_navy"
+            shell {}
+        "#;
+        let (parsed_bad, _, bad_errors) =
+            parse_config_file_with_base_permissive(&root_path, invalid_root).unwrap();
+        assert_eq!(parsed_bad.general.outer_gap, 12);
+        assert!(bad_errors.iter().any(|e| e.contains("shell")), "got: {bad_errors:?}");
+        assert!(bad_errors.iter().any(|e| e.contains("duplicate `shell`")), "got: {bad_errors:?}");
+    }
 }

@@ -803,8 +803,16 @@ fn perform_unlock(
 }
 
 fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), String> {
-    let config =
-        config::load_from_path(&opts.config_path).map_err(|e| format!("config error: {e}"))?;
+    let config = match config::load_from_path(&opts.config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::warn!(
+                "failed to load config {}: {err}; starting with defaults",
+                opts.config_path.display()
+            );
+            ShellConfig::default()
+        }
+    };
     let username = pam::current_username();
     let (wakeup_read, wakeup_write) = create_wakeup_pipe()?;
 

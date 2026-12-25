@@ -7274,8 +7274,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     init_logger();
     install_signal_handlers()?;
 
-    let mut config =
-        config::load_from_path(&config_path).map_err(|e| format!("config error: {e}"))?;
+    let mut config = match config::load_from_path(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::warn!(
+                "failed to load config {}: {err}; starting with defaults",
+                config_path.display()
+            );
+            ShellConfig::default()
+        }
+    };
     let mut watcher =
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
     let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())

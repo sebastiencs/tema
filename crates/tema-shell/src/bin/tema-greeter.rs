@@ -965,8 +965,16 @@ fn spawn_power_action(action: &str) -> Result<(), String> {
 }
 
 fn run_greeter(opts: CliOptions) -> Result<(), String> {
-    let config =
-        config::load_from_path(&opts.config_path).map_err(|e| format!("config error: {e}"))?;
+    let config = match config::load_from_path(&opts.config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::warn!(
+                "failed to load config {}: {err}; starting with defaults",
+                opts.config_path.display()
+            );
+            ShellConfig::default()
+        }
+    };
     let users = greetd::discover_users();
     let sessions = greetd::discover_sessions();
     let mut selected_user = 0usize;
