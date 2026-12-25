@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kdl::{KdlDocument, KdlNode, KdlValue};
+use kdl::{KdlDocument, KdlIdentifier, KdlNode, KdlValue};
 
 use super::{
     ast::{
@@ -70,6 +70,12 @@ pub enum OutputScaleSetting {
     Factor(f64),
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KeyBindingEntry {
+    pub combo: String,
+    pub action: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositorSettings {
     pub outer_gap: u32,
@@ -101,6 +107,7 @@ pub struct CompositorSettings {
     pub idle_screen_blank_secs: Option<u64>,
     pub idle_lock_secs: Option<u64>,
     pub idle_suspend_secs: Option<u64>,
+    pub bindings: Vec<KeyBindingEntry>,
 }
 
 impl Default for CompositorSettings {
@@ -135,6 +142,7 @@ impl Default for CompositorSettings {
             idle_screen_blank_secs: None,
             idle_lock_secs: None,
             idle_suspend_secs: None,
+            bindings: Vec::new(),
         }
     }
 }
@@ -174,6 +182,7 @@ pub struct CompositorSettingsPatch {
     pub idle_screen_blank_secs: Option<Option<u64>>,
     pub idle_lock_secs: Option<Option<u64>>,
     pub idle_suspend_secs: Option<Option<u64>>,
+    pub rebind: Option<(String, String)>,
 }
 
 pub fn default_tema_config_path() -> PathBuf {
@@ -701,6 +710,29 @@ fn upsert_managed_idle_timeout(
     Ok(())
 }
 
+fn is_null_unbind(node: &KdlNode) -> bool {
+    node.children().is_none()
+        && node.entries().iter().all(|e| e.name().is_none())
+        && matches!(positional_values(node).as_slice(), [KdlValue::Null])
+}
+
+fn summarize_binding_action(node: &KdlNode) -> String {
+    let Some(action) = node.children().and_then(|c| c.nodes().first()) else {
+        return "(empty)".to_string();
+    };
+    let mut parts = vec![action.name().value().to_string()];
+    for val in positional_values(action) {
+        match val {
+            KdlValue::String(s) => parts.push(format!("\"{s}\"")),
+            KdlValue::Integer(i) => parts.push(i.to_string()),
+            KdlValue::Float(f) => parts.push(f.to_string()),
+            KdlValue::Bool(b) => parts.push(b.to_string()),
+            other => parts.push(other.to_string()),
+        }
+    }
+    parts.join(" ")
+}
+
 fn read_compositor_doc(
     doc: &KdlDocument,
     settings: &mut CompositorSettings,
@@ -1098,6 +1130,24 @@ fn read_compositor_doc(
                     }
                 }
             }
+            "binds" => {
+                let children = require_block(node, "binds")?;
+                for child in children.nodes() {
+                    let combo = child.name().value().to_string();
+                    if is_null_unbind(child) {
+                        settings.bindings.retain(|b| b.combo != combo);
+                    } else {
+                        let action = summarize_binding_action(child);
+                        if let Some(existing) =
+                            settings.bindings.iter_mut().find(|b| b.combo == combo)
+                        {
+                            existing.action = action;
+                        } else {
+                            settings.bindings.push(KeyBindingEntry { combo, action });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1328,6 +1378,23 @@ fn validate_compositor_patch(patch: &CompositorSettingsPatch) -> Result<(), Sett
                 field: field.into(),
                 message: "idle timeout must be at least 1 second".into(),
             });
+        }
+    }
+    if let Some((old, new)) = &patch.rebind {
+        for (label, raw) in [("source shortcut", old), ("target shortcut", new)] {
+            let trimmed = raw.trim();
+            if trimmed.contains('\0') {
+                return Err(SettingsEditError::InvalidValue {
+                    field: "binds".into(),
+                    message: format!("{label} must not contain NUL bytes"),
+                });
+            }
+            if trimmed.is_empty() {
+                return Err(SettingsEditError::InvalidValue {
+                    field: "binds".into(),
+                    message: format!("{label} must not be empty"),
+                });
+            }
         }
     }
     Ok(())
@@ -1566,6 +1633,53 @@ pub fn apply_compositor_patch_to_str(
         }
     }
 
+    if let Some((old_combo, new_combo)) = &patch.rebind {
+        let old = old_combo.trim();
+        let new = new_combo.trim();
+        if old != new {
+            let binds_children = doc
+                .nodes_mut()
+                .iter_mut()
+                .rev()
+                .filter(|n| n.name().value() == "binds")
+                .find_map(|binds_node| {
+                    let has_old = binds_node.children().is_some_and(|c| {
+                        c.nodes()
+                            .iter()
+                            .any(|child| !is_null_unbind(child) && child.name().value() == old)
+                    });
+                    if has_old {
+                        binds_node.children_mut().as_mut()
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| SettingsEditError::InvalidValue {
+                    field: "binds".into(),
+                    message: format!("binding `{old}` not found in config"),
+                })?;
+
+            if binds_children
+                .nodes()
+                .iter()
+                .any(|child| child.name().value() == new)
+            {
+                return Err(SettingsEditError::InvalidValue {
+                    field: "binds".into(),
+                    message: format!("shortcut `{new}` is already bound"),
+                });
+            }
+
+            let target = binds_children
+                .nodes_mut()
+                .iter_mut()
+                .rev()
+                .find(|child| !is_null_unbind(child) && child.name().value() == old)
+                .expect("checked has_old");
+            target.set_name(KdlIdentifier::from(new));
+        }
+    }
+
     let out = doc.to_string();
     let parsed_out = parse_doc_v2(&out)?;
     let mut readback = CompositorSettings::default();
@@ -1765,6 +1879,16 @@ pub fn apply_compositor_patch_to_str(
     }
     if let Some(expected) = patch.idle_suspend_secs {
         check_readback_debug("idle.suspend", expected, readback.idle_suspend_secs)?;
+    }
+    if let Some((old_combo, new_combo)) = &patch.rebind {
+        let old = old_combo.trim();
+        let new = new_combo.trim();
+        if old != new && !readback.bindings.iter().any(|b| b.combo == new) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "binds".into(),
+                message: format!("readback mismatch: expected binding `{new}`"),
+            });
+        }
     }
 
     Ok(out)

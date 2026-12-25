@@ -11,7 +11,7 @@ pub use {
     compositor::{
         apply_compositor_patch_to_str, default_tema_config_path, edit_compositor_config_file,
         read_compositor_settings, AccelProfile, CompositorSettings, CompositorSettingsPatch,
-        OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_KEYBOARD_REPEAT_DELAY,
+        KeyBindingEntry, OutputScaleSetting, ScrollMethod, VrrMode, DEFAULT_KEYBOARD_REPEAT_DELAY,
         DEFAULT_KEYBOARD_REPEAT_RATE, DEFAULT_NIGHT_TEMPERATURE_KELVIN, MAX_INCLUDE_DEPTH,
         MAX_KEYBOARD_REPEAT_DELAY, MAX_KEYBOARD_REPEAT_RATE, MAX_NIGHT_BRIGHTNESS,
         MAX_NIGHT_TEMPERATURE_KELVIN, MAX_OUTPUT_COORD, MIN_KEYBOARD_REPEAT_DELAY,
@@ -1423,6 +1423,119 @@ idle {
                 }
                 other => panic!("expected InvalidValue for `{bad_src}`, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn compositor_patch_rebinds_shortcut_preserving_action_and_comments() {
+        let dir = TempDir::new("binds-rebind");
+        let base_path = dir.path().join("base.kdl");
+        let root_path = dir.path().join("config.kdl");
+
+        // 1. Reading `binds` across includes, including float arg `dim 0.5` and `#null` unbind.
+        fs::write(
+            &base_path,
+            r#"binds {
+    Super+Return { spawn "xterm"; }
+    Super+Space { close; }
+}
+"#,
+        )
+        .unwrap();
+        let root_src = r#"include "base.kdl"
+
+// Key bindings section
+binds {
+    // Launch terminal
+    Super+Return { spawn "alacritty"; }
+    Super+Q { close; }
+    Super+D { dim 0.5; }
+    Super+Space #null
+}
+"#;
+        fs::write(&root_path, root_src).unwrap();
+
+        let initial = read_compositor_settings(&root_path).expect("read binds with includes");
+        assert_eq!(
+            initial.bindings,
+            vec![
+                KeyBindingEntry {
+                    combo: "Super+Return".into(),
+                    action: "spawn \"alacritty\"".into(),
+                },
+                KeyBindingEntry { combo: "Super+Q".into(), action: "close".into() },
+                KeyBindingEntry { combo: "Super+D".into(), action: "dim 0.5".into() },
+            ]
+        );
+
+        // 2. Rebind `"Super+Return"` -> `"Super+Shift+Return"` preserving `{ spawn "alacritty"; }`
+        //    and surrounding comments.
+        let updated = apply_compositor_patch_to_str(
+            root_src,
+            &CompositorSettingsPatch {
+                rebind: Some(("Super+Return".into(), "Super+Shift+Return".into())),
+                ..Default::default()
+            },
+        )
+        .expect("rebind Super+Return");
+        assert!(updated.contains("// Key bindings section"));
+        assert!(updated.contains("// Launch terminal"));
+        assert!(updated.contains("Super+Shift+Return { spawn \"alacritty\"; }"));
+        assert!(updated.contains("Super+Q { close; }"));
+        assert!(updated.contains("Super+D { dim 0.5; }"));
+        assert!(updated.contains("Super+Space #null"));
+        assert!(!updated.contains("Super+Return {"));
+
+        fs::write(&root_path, &updated).unwrap();
+        let after = read_compositor_settings(&root_path).expect("readback rebound binds");
+        assert_eq!(
+            after.bindings,
+            vec![
+                KeyBindingEntry {
+                    combo: "Super+Return".into(),
+                    action: "spawn \"xterm\"".into(),
+                },
+                KeyBindingEntry {
+                    combo: "Super+Shift+Return".into(),
+                    action: "spawn \"alacritty\"".into(),
+                },
+                KeyBindingEntry { combo: "Super+Q".into(), action: "close".into() },
+                KeyBindingEntry { combo: "Super+D".into(), action: "dim 0.5".into() },
+            ]
+        );
+
+        // 3. `old == new` is a no-op (even if not present in root doc, e.g. with whitespace).
+        let noop = apply_compositor_patch_to_str(
+            &updated,
+            &CompositorSettingsPatch {
+                rebind: Some((" Super+Q ".into(), "Super+Q".into())),
+                ..Default::default()
+            },
+        )
+        .expect("old == new noop");
+        assert_eq!(noop, updated);
+
+        // 4. Reject duplicate target `"Super+Q"`, missing source, `#null`-only source, and invalid strings.
+        for bad_rebind in [
+            ("Super+Shift+Return", "Super+Q"),
+            ("Super+Missing", "Super+M"),
+            ("Super+Space", "Super+S"),
+            ("", "Super+X"),
+            ("Super+Q", "   "),
+            ("Super+Q", "Super+\0X"),
+        ] {
+            let err = apply_compositor_patch_to_str(
+                &updated,
+                &CompositorSettingsPatch {
+                    rebind: Some((bad_rebind.0.into(), bad_rebind.1.into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field == "binds"),
+                "expected InvalidValue on binds for {bad_rebind:?}, got {err:?}"
+            );
         }
     }
 }
