@@ -65,6 +65,7 @@ use crate::{
 
 pub(crate) mod edid_cta;
 mod kms_submit;
+pub(crate) mod lease;
 pub(crate) mod node;
 mod output_pipeline;
 mod render_planner;
@@ -648,10 +649,12 @@ pub struct Drm {
     /// and cleared on `PauseDevice`, `SwitchTo` error, or in-place restore. Prevents
     /// new KMS frame commits during the `SwitchTo` → `PauseDevice` window.
     vt_switch_pending: bool,
+    leases: lease::DrmLeaseManager,
 }
 
 impl Drop for Drm {
     fn drop(&mut self) {
+        self.revoke_all_leases();
         // Output buffers drop while the renderer and GBM device are still alive:
         // GPU target, then DRM framebuffer, then GBM BO. Field order then drops
         // the renderer before `gbm`, so EGL terminates before the render-node
@@ -2781,6 +2784,18 @@ impl DrmFd {
             .create_lease(&[], libc::O_CLOEXEC as u32)
             .map(DrmFd::from_owned)
     }
+
+    pub(crate) fn create_lease_with_objects(
+        &self,
+        objects: &[u32],
+    ) -> std::io::Result<crate::kms::device::CreatedLease> {
+        self.kms()
+            .create_lease_with_id(objects, libc::O_CLOEXEC as u32)
+    }
+
+    pub(crate) fn revoke_lease(&self, lessee_id: u32) -> std::io::Result<()> {
+        self.kms().revoke_lease(lessee_id)
+    }
 }
 
 fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -4391,12 +4406,14 @@ impl Drm {
 
         let gbm = GbmDevice::new(&drm).map_err(|error| format!("gbm: {error}"))?;
         let mut renderer = create_renderer(selection, &gbm)?;
+        let leases = lease::DrmLeaseManager::default();
         let outputs = Self::init_drm_outputs(
             &drm,
             renderer.as_mut(),
             &gbm,
             &mut resources,
             &BTreeMap::new(),
+            &leases,
             &color,
         );
         if outputs.is_empty() {
@@ -4435,6 +4452,7 @@ impl Drm {
             scanout_feedback_dirty: false,
             device_lost: false,
             vt_switch_pending: false,
+            leases,
         };
         let drm_output_ids = drm_backend.outputs.keys().copied().collect::<Vec<_>>();
         for drm_output_id in drm_output_ids {
@@ -4453,6 +4471,99 @@ impl Drm {
 
     pub fn fd(&self) -> DrmFd {
         self.fd.clone()
+    }
+
+    fn desktop_claimed_resources(&self) -> (BTreeSet<CrtcId>, BTreeSet<PlaneId>) {
+        let mut crtcs = BTreeSet::new();
+        let mut planes = BTreeSet::new();
+        for output in self.outputs.values() {
+            crtcs.insert(output.in_use.crtc.handle);
+            planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
+            if let Some(cursor) = output.in_use.cursor_plane() {
+                planes.insert(cursor.handle);
+            }
+        }
+        (crtcs, planes)
+    }
+
+    fn revoke_kms_lease(fd: &DrmFd, lessee_id: u32) {
+        if let Err(err) = fd.revoke_lease(lessee_id) {
+            match err.raw_os_error() {
+                Some(code)
+                    if code == libc::ENOENT || code == libc::EACCES || code == libc::ENODEV =>
+                {
+                    log::debug!("ignoring expected error revoking DRM lessee {lessee_id}: {err}");
+                }
+                _ => {
+                    log::warn!("failed to revoke DRM lessee {lessee_id}: {err}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_lease_connectors(&mut self) -> lease::ConnectorDiff {
+        self.leases.sync_connectors(&self.resources)
+    }
+
+    pub(crate) fn available_lease_connectors(&self) -> Vec<lease::LeaseableConnector> {
+        self.leases.available_connectors()
+    }
+
+    pub(crate) fn create_drm_lease(
+        &mut self,
+        requested: &[ConnectorId],
+    ) -> Result<(u64, OwnedFd, Vec<ConnectorId>), lease::LeaseAllocError> {
+        let (desktop_crtcs, desktop_planes) = self.desktop_claimed_resources();
+        let (crtcs, planes, objects) = self.leases.allocate_objects(
+            &self.resources,
+            &desktop_crtcs,
+            &desktop_planes,
+            requested,
+        )?;
+        let created = self.fd.create_lease_with_objects(&objects)?;
+        let connectors = requested.to_vec();
+        let lease_id =
+            self.leases
+                .record_lease(created.lessee_id, connectors.clone(), crtcs, planes);
+        Ok((lease_id, created.fd, connectors))
+    }
+
+    pub(crate) fn revoke_drm_lease(&mut self, lease_id: u64) -> Vec<lease::LeaseableConnector> {
+        let Some(lease) = self.leases.remove_lease(lease_id) else {
+            return Vec::new();
+        };
+        Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+        self.leases.reavailable_connectors(&lease.connectors)
+    }
+
+    pub(crate) fn revoke_leases_for_connector(
+        &mut self,
+        connector_id: ConnectorId,
+    ) -> (Vec<u64>, Vec<lease::LeaseableConnector>) {
+        let removed = self.leases.remove_leases_for_connector(connector_id);
+        let mut revoked_ids = Vec::with_capacity(removed.len());
+        let mut candidate_connectors = Vec::new();
+        for lease in removed {
+            Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+            revoked_ids.push(lease.lease_id);
+            for cid in lease.connectors {
+                if cid != connector_id && !candidate_connectors.contains(&cid) {
+                    candidate_connectors.push(cid);
+                }
+            }
+        }
+        let surviving = self.leases.reavailable_connectors(&candidate_connectors);
+        (revoked_ids, surviving)
+    }
+
+    pub(crate) fn revoke_all_leases(&mut self) -> Vec<u64> {
+        let removed = self.leases.drain_all_leases();
+        let mut revoked_ids = Vec::with_capacity(removed.len());
+        for lease in removed {
+            Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+            revoked_ids.push(lease.lease_id);
+        }
+        revoked_ids
     }
 
     /// File description used for renderer timelines. This is the GBM allocator,
@@ -4641,6 +4752,7 @@ impl Drm {
             &self.gbm,
             &mut self.resources,
             &self.outputs,
+            &self.leases,
             &color,
         );
         let crtc_ids: Vec<u32> = added.keys().copied().collect();
@@ -7267,8 +7379,11 @@ impl Drm {
         gbm: &GbmDevice,
         drm_resources: &mut DrmResources,
         existing: &BTreeMap<u32, DrmOutput>,
+        leases: &lease::DrmLeaseManager,
         color_for: &impl Fn(&str) -> crate::config::OutputColorConfig,
     ) -> BTreeMap<u32, DrmOutput> {
+        let leased_crtcs = leases.leased_crtcs();
+        let leased_planes = leases.leased_planes();
         // Startup has no output yet. A hotplug leaves the outputs that exist alone:
         // their connectors are not candidates and their CRTCs are not free.
         let connectors: BTreeMap<_, _> = drm_resources
@@ -7285,13 +7400,14 @@ impl Drm {
             .crtcs
             .iter()
             .filter(|(handle, _)| {
-                !existing
-                    .values()
-                    .any(|output| output.in_use.crtc.handle == **handle)
+                !leased_crtcs.contains(handle)
+                    && !existing
+                        .values()
+                        .any(|output| output.in_use.crtc.handle == **handle)
             })
             .map(|(handle, crtc)| (*handle, crtc.clone()))
             .collect();
-        let mut claimed_planes: HashSet<PlaneId> = HashSet::new();
+        let mut claimed_planes: HashSet<PlaneId> = leased_planes.into_iter().collect();
         for output in existing.values() {
             claimed_planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
             if let Some(cursor) = output.in_use.cursor_plane() {

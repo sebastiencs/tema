@@ -371,6 +371,12 @@ pub struct drm_mode_create_lease {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
+pub struct drm_mode_revoke_lease {
+    pub lessee_id: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct drm_mode_create_dumb {
     pub height: u32,
     pub width: u32,
@@ -567,6 +573,7 @@ nix::ioctl_readwrite!(drm_ioctl_syncobj_destroy, DRM_IOCTL_BASE, 0xc0, drm_synco
 nix::ioctl_readwrite!(drm_ioctl_syncobj_handle_to_fd, DRM_IOCTL_BASE, 0xc1, drm_syncobj_handle);
 nix::ioctl_readwrite!(drm_ioctl_syncobj_fd_to_handle, DRM_IOCTL_BASE, 0xc2, drm_syncobj_handle);
 nix::ioctl_readwrite!(drm_ioctl_mode_create_lease, DRM_IOCTL_BASE, 0xc6, drm_mode_create_lease);
+nix::ioctl_readwrite!(drm_ioctl_mode_revoke_lease, DRM_IOCTL_BASE, 0xc9, drm_mode_revoke_lease);
 nix::ioctl_readwrite!(
     drm_ioctl_syncobj_timeline_wait,
     DRM_IOCTL_BASE,
@@ -643,6 +650,10 @@ mod tests {
         assert_eq!(
             (size_of::<drm_mode_create_lease>(), align_of::<drm_mode_create_lease>()),
             (24, 8)
+        );
+        assert_eq!(
+            (size_of::<drm_mode_revoke_lease>(), align_of::<drm_mode_revoke_lease>()),
+            (4, 4)
         );
         assert_eq!(
             (size_of::<drm_mode_create_dumb>(), align_of::<drm_mode_create_dumb>()),
@@ -830,6 +841,11 @@ mod tests {
             nix::request_code_readwrite!(DRM_IOCTL_BASE, 0xc6, size_of::<drm_mode_create_lease>())
                 as u32,
             0xc018_64c6
+        );
+        assert_eq!(
+            nix::request_code_readwrite!(DRM_IOCTL_BASE, 0xc9, size_of::<drm_mode_revoke_lease>())
+                as u32,
+            0xc004_64c9
         );
         assert_eq!(
             nix::request_code_readwrite!(
