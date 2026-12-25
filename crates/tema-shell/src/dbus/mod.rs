@@ -66,11 +66,30 @@ enum RuntimeCommand {
 
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
-    SniReg(Result<(String, String), async_channel::RecvError>),
+    SniReg(Option<(String, String)>),
     PolkitHelper(Result<(String, Result<(), String>), async_channel::RecvError>),
     Upower(Option<zbus::fdo::PropertiesChanged>),
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
+}
+
+/// Operating mode for [`DbusRuntime`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DbusMode {
+    /// Full shell daemon mode (owns Notifications, StatusNotifierWatcher, Polkit agent,
+    /// and tracks MPRIS players in addition to hardware backends).
+    Daemon,
+    /// Lightweight settings client mode (connects only to system hardware backends:
+    /// UPower, login1 backlight, NetworkManager, BlueZ — never claims daemon-only names).
+    SettingsClient,
+}
+
+impl DbusMode {
+    /// Returns `true` when this mode owns daemon-only session services
+    /// (Notifications, StatusNotifierWatcher, Polkit agent, MPRIS).
+    pub fn owns_daemon_services(self) -> bool {
+        matches!(self, Self::Daemon)
+    }
 }
 
 /// Shared single-thread `zbus` async D-Bus runtime with a non-blocking `poll()` wakeup pipe.
@@ -83,8 +102,18 @@ pub struct DbusRuntime {
 }
 
 impl DbusRuntime {
-    /// Start the background D-Bus runtime thread and wakeup pipe.
+    /// Start the background D-Bus runtime in full daemon mode (used by `tema-shell`).
     pub fn start() -> Self {
+        Self::start_with_mode(DbusMode::Daemon)
+    }
+
+    /// Start the background D-Bus runtime in lightweight settings client mode
+    /// (used by `tema-settings`, skipping Notifications/Tray/Polkit/MPRIS ownership).
+    pub fn start_settings_client() -> Self {
+        Self::start_with_mode(DbusMode::SettingsClient)
+    }
+
+    fn start_with_mode(mode: DbusMode) -> Self {
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
             Ok((r, w)) => (Some(r), Some(Arc::new(w))),
@@ -95,15 +124,19 @@ impl DbusRuntime {
         };
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
 
+        let thread_name = match mode {
+            DbusMode::Daemon => "tema-dbus",
+            DbusMode::SettingsClient => "tema-settings-dbus",
+        };
         let snap_bg = Arc::clone(&snapshot);
         let thread = match thread::Builder::new()
-            .name("tema-dbus".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
-                zbus::block_on(run_dbus_loop(snap_bg, wakeup_write_fd, cmd_rx));
+                zbus::block_on(run_dbus_loop(mode, snap_bg, wakeup_write_fd, cmd_rx));
             }) {
             Ok(handle) => Some(handle),
             Err(err) => {
-                log::warn!("failed to spawn tema-dbus thread: {err}");
+                log::warn!("failed to spawn {thread_name} thread: {err}");
                 None
             }
         };
@@ -257,11 +290,21 @@ where
     }
 }
 
+async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
+    match rx.as_ref() {
+        Some(rx) => rx.recv().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_dbus_loop(
+    mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd_rx: async_channel::Receiver<RuntimeCommand>,
 ) {
+    let daemon = mode.owns_daemon_services();
+
     let system_conn = match Connection::system().await {
         Ok(conn) => Some(conn),
         Err(err) => {
@@ -269,28 +312,43 @@ async fn run_dbus_loop(
             None
         }
     };
-    let session_conn = match Connection::session().await {
-        Ok(conn) => Some(conn),
-        Err(err) => {
-            log::debug!("session D-Bus unavailable: {err}");
-            None
+    let session_conn = if daemon {
+        match Connection::session().await {
+            Ok(conn) => Some(conn),
+            Err(err) => {
+                log::debug!("session D-Bus unavailable: {err}");
+                None
+            }
         }
+    } else {
+        None
     };
 
-    if let Some(conn) = session_conn.as_ref() {
-        notifications::setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
+    if daemon {
+        if let Some(conn) = session_conn.as_ref() {
+            notifications::setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
+        }
     }
 
     let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
     let (polkit_helper_tx, polkit_helper_rx) =
         async_channel::unbounded::<(String, Result<(), String>)>();
 
-    let polkit_session_id = match system_conn.as_ref() {
-        Some(conn) => {
-            polkit::setup_polkit_agent(conn, &snapshot, wakeup_write_fd.clone(), &polkit_pending)
+    let polkit_session_id = if daemon {
+        match system_conn.as_ref() {
+            Some(conn) => {
+                polkit::setup_polkit_agent(
+                    conn,
+                    &snapshot,
+                    wakeup_write_fd.clone(),
+                    &polkit_pending,
+                )
                 .await
+            }
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
 
     let mut upower_stream = match system_conn.as_ref() {
@@ -298,23 +356,35 @@ async fn run_dbus_loop(
         None => None,
     };
 
-    let dbus_proxy = match session_conn.as_ref() {
-        Some(conn) => DBusProxy::new(conn).await.ok(),
-        None => None,
+    let dbus_proxy = if daemon {
+        match session_conn.as_ref() {
+            Some(conn) => DBusProxy::new(conn).await.ok(),
+            None => None,
+        }
+    } else {
+        None
     };
-    let mut name_owner_stream: Option<NameOwnerChangedStream> = match dbus_proxy.as_ref() {
-        Some(proxy) => proxy.receive_name_owner_changed().await.ok(),
-        None => None,
+    let mut name_owner_stream: Option<NameOwnerChangedStream> = if daemon {
+        match dbus_proxy.as_ref() {
+            Some(proxy) => proxy.receive_name_owner_changed().await.ok(),
+            None => None,
+        }
+    } else {
+        None
     };
 
-    let sni_reg_rx = match session_conn.as_ref() {
-        Some(conn) => tray::setup_status_notifier_watcher(conn, &snapshot).await,
-        None => async_channel::unbounded().1,
+    let mut sni_reg_rx = if daemon {
+        match session_conn.as_ref() {
+            Some(conn) => Some(tray::setup_status_notifier_watcher(conn, &snapshot).await),
+            None => None,
+        }
+    } else {
+        None
     };
     let mut tray_owner_senders: HashMap<(String, String), String> = HashMap::new();
 
     let mut preferred_player: Option<String> = None;
-    let mut mpris_stream: Option<PropertiesChangedStream> =
+    let mut mpris_stream: Option<PropertiesChangedStream> = if daemon {
         match (session_conn.as_ref(), dbus_proxy.as_ref()) {
             (Some(conn), Some(proxy)) => {
                 let (initial_media, stream) =
@@ -330,7 +400,10 @@ async fn run_dbus_loop(
                 stream
             }
             _ => None,
-        };
+        }
+    } else {
+        None
+    };
 
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
@@ -341,43 +414,59 @@ async fn run_dbus_loop(
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
                 RuntimeCommand::Media(media_cmd) => {
-                    mpris::handle_media_command(
-                        session_conn.as_ref(),
-                        dbus_proxy.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut preferred_player,
-                        &mut mpris_stream,
-                        media_cmd,
-                    )
-                    .await;
+                    if !daemon {
+                        log::debug!("ignoring media command in settings-client mode");
+                    } else {
+                        mpris::handle_media_command(
+                            session_conn.as_ref(),
+                            dbus_proxy.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &mut preferred_player,
+                            &mut mpris_stream,
+                            media_cmd,
+                        )
+                        .await;
+                    }
                 }
                 RuntimeCommand::Tray(tray_cmd) => {
-                    tray::handle_tray_command(
-                        session_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        tray_cmd,
-                    )
-                    .await;
+                    if !daemon {
+                        log::debug!("ignoring tray command in settings-client mode");
+                    } else {
+                        tray::handle_tray_command(
+                            session_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            tray_cmd,
+                        )
+                        .await;
+                    }
                 }
                 RuntimeCommand::Notifications(notif_cmd) => {
-                    notifications::handle_notification_command(
-                        session_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        notif_cmd,
-                    )
-                    .await;
+                    if !daemon {
+                        log::debug!("ignoring notification command in settings-client mode");
+                    } else {
+                        notifications::handle_notification_command(
+                            session_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            notif_cmd,
+                        )
+                        .await;
+                    }
                 }
                 RuntimeCommand::Polkit(mut polkit_cmd) => {
-                    polkit::handle_polkit_command(
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &polkit_pending,
-                        &polkit_helper_tx,
-                        &mut polkit_cmd,
-                    );
+                    if !daemon {
+                        log::debug!("ignoring polkit command in settings-client mode");
+                    } else {
+                        polkit::handle_polkit_command(
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &polkit_pending,
+                            &polkit_helper_tx,
+                            &mut polkit_cmd,
+                        );
+                    }
                 }
                 RuntimeCommand::System(sys_cmd) => {
                     system::handle_system_command(
@@ -408,17 +497,19 @@ async fn run_dbus_loop(
                 }
             }
         }
-        while let Ok((sender, service)) = sni_reg_rx.try_recv() {
-            if let Some(conn) = session_conn.as_ref() {
-                tray::handle_sni_registration(
-                    conn,
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &mut tray_owner_senders,
-                    sender,
-                    service,
-                )
-                .await;
+        if let Some(rx) = sni_reg_rx.as_ref() {
+            while let Ok((sender, service)) = rx.try_recv() {
+                if let Some(conn) = session_conn.as_ref() {
+                    tray::handle_sni_registration(
+                        conn,
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &mut tray_owner_senders,
+                        sender,
+                        service,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -435,7 +526,7 @@ async fn run_dbus_loop(
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
-                async { LoopEvent::SniReg(sni_reg_rx.recv().await) },
+                async { LoopEvent::SniReg(recv_opt(&sni_reg_rx).await) },
                 future::or(
                     async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
                     future::or(
@@ -453,27 +544,35 @@ async fn run_dbus_loop(
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
             LoopEvent::Cmd(Ok(RuntimeCommand::Media(media_cmd))) => {
-                mpris::handle_media_command(
-                    session_conn.as_ref(),
-                    dbus_proxy.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &mut preferred_player,
-                    &mut mpris_stream,
-                    media_cmd,
-                )
-                .await;
+                if !daemon {
+                    log::debug!("ignoring media command in settings-client mode");
+                } else {
+                    mpris::handle_media_command(
+                        session_conn.as_ref(),
+                        dbus_proxy.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &mut preferred_player,
+                        &mut mpris_stream,
+                        media_cmd,
+                    )
+                    .await;
+                }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Tray(tray_cmd))) => {
-                tray::handle_tray_command(
-                    session_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    tray_cmd,
-                )
-                .await;
+                if !daemon {
+                    log::debug!("ignoring tray command in settings-client mode");
+                } else {
+                    tray::handle_tray_command(
+                        session_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        tray_cmd,
+                    )
+                    .await;
+                }
             }
-            LoopEvent::SniReg(Ok((sender, service))) => {
+            LoopEvent::SniReg(Some((sender, service))) => {
                 if let Some(conn) = session_conn.as_ref() {
                     tray::handle_sni_registration(
                         conn,
@@ -486,24 +585,34 @@ async fn run_dbus_loop(
                     .await;
                 }
             }
-            LoopEvent::SniReg(Err(_)) => {}
+            LoopEvent::SniReg(None) => {
+                sni_reg_rx = None;
+            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Notifications(notif_cmd))) => {
-                notifications::handle_notification_command(
-                    session_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    notif_cmd,
-                )
-                .await;
+                if !daemon {
+                    log::debug!("ignoring notification command in settings-client mode");
+                } else {
+                    notifications::handle_notification_command(
+                        session_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        notif_cmd,
+                    )
+                    .await;
+                }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
-                polkit::handle_polkit_command(
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &polkit_pending,
-                    &polkit_helper_tx,
-                    &mut polkit_cmd,
-                );
+                if !daemon {
+                    log::debug!("ignoring polkit command in settings-client mode");
+                } else {
+                    polkit::handle_polkit_command(
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &polkit_pending,
+                        &polkit_helper_tx,
+                        &mut polkit_cmd,
+                    );
+                }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
                 system::handle_system_command(
@@ -997,5 +1106,12 @@ mod tests {
 
         // Empty candidates yields default.
         assert_eq!(assemble_selected_mpris_state(Vec::new(), None), MediaState::default());
+    }
+
+    #[test]
+    fn dbus_mode_settings_client_distinguishes_daemon_features() {
+        assert_ne!(DbusMode::Daemon, DbusMode::SettingsClient);
+        assert!(DbusMode::Daemon.owns_daemon_services());
+        assert!(!DbusMode::SettingsClient.owns_daemon_services());
     }
 }
