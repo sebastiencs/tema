@@ -34,6 +34,9 @@ const FIRST_BUTTON_HIT_ID: u64 = 10;
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
+/// Duration to hold the optimistic slider value after release or scroll while
+/// PipeWire / D-Bus confirms the new value asynchronously (prevents snap-back flicker).
+pub const SLIDER_SETTLE_HOLD: Duration = Duration::from_millis(150);
 const MAX_AUDIO_SINKS: usize = 3;
 const MAX_AUDIO_SOURCES: usize = 2;
 const MAX_WIFI_APS: usize = 3;
@@ -47,6 +50,21 @@ pub enum ControlCenterDrawer {
     Bluetooth,
     Audio,
     Screenshot,
+}
+
+/// Interactive slider inside the Control Center.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlCenterSlider {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SliderOverride {
+    slider: ControlCenterSlider,
+    pct: u8,
+    /// `None` while actively dragging; `Some(deadline)` while holding optimistically after release/scroll.
+    expires_at: Option<Instant>,
 }
 
 /// Interactive action emitted when clicking inside [`ControlCenterView`].
@@ -84,6 +102,7 @@ pub struct ControlCenterView {
     hit_actions: HashMap<HitId, ControlCenterAction>,
     volume_track_rect: Option<RectF>,
     brightness_track_rect: Option<RectF>,
+    slider_override: Option<SliderOverride>,
 }
 
 impl Default for ControlCenterView {
@@ -104,6 +123,7 @@ impl ControlCenterView {
             hit_actions: HashMap::new(),
             volume_track_rect: None,
             brightness_track_rect: None,
+            slider_override: None,
         }
     }
 
@@ -305,6 +325,7 @@ impl ControlCenterView {
             audio,
             dbus,
             self.expanded == Some(ControlCenterDrawer::Audio),
+            self.slider_override.map(|o| (o.slider, o.pct)),
             &mut next_hit_id,
             &mut self.hit_actions,
             s,
@@ -425,6 +446,117 @@ impl ControlCenterView {
     /// Physical pixel rectangle of the brightness slider track, if laid out.
     pub fn brightness_track_rect(&self) -> Option<RectF> {
         self.brightness_track_rect
+    }
+
+    /// Begin dragging `slider` at initial clamped percentage `pct`.
+    pub fn begin_slider_drag(&mut self, slider: ControlCenterSlider, pct: u8) {
+        self.slider_override = Some(SliderOverride { slider, pct: pct.min(100), expires_at: None });
+    }
+
+    /// Update the active slider drag from pointer physical X coordinate.
+    /// Clamps to `0..=100` against the slider's laid-out track rect (ignoring Y so
+    /// vertical pointer drift keeps sliding smoothly). Returns `Some((slider, pct))`
+    /// only when the percentage changed.
+    pub fn update_slider_drag(&mut self, phys_x: f32) -> Option<(ControlCenterSlider, u8)> {
+        let ov = self
+            .slider_override
+            .as_mut()
+            .filter(|o| o.expires_at.is_none())?;
+        let track_rect = match ov.slider {
+            ControlCenterSlider::Volume => self.volume_track_rect?,
+            ControlCenterSlider::Brightness => self.brightness_track_rect?,
+        };
+        let next_pct = slider_pct_for_x(track_rect, phys_x)?;
+        if next_pct == ov.pct {
+            return None;
+        }
+        ov.pct = next_pct;
+        Some((ov.slider, next_pct))
+    }
+
+    /// End any active slider drag, transitioning its optimistic display into a
+    /// `SLIDER_SETTLE_HOLD` hold until `now + SLIDER_SETTLE_HOLD` so the thumb does
+    /// not snap back before PipeWire / D-Bus confirms the final value.
+    /// Returns the final `(slider, pct)` if a drag was active.
+    pub fn end_slider_drag(&mut self, now: Instant) -> Option<(ControlCenterSlider, u8)> {
+        let ov = self
+            .slider_override
+            .as_mut()
+            .filter(|o| o.expires_at.is_none())?;
+        ov.expires_at = Some(now + SLIDER_SETTLE_HOLD);
+        Some((ov.slider, ov.pct))
+    }
+
+    /// Hold an optimistic value for `slider` until `now + SLIDER_SETTLE_HOLD`
+    /// (used by scroll-wheel brightness stepping so rapid detents accumulate cleanly).
+    pub fn set_slider_optimistic(&mut self, slider: ControlCenterSlider, pct: u8, now: Instant) {
+        self.slider_override = Some(SliderOverride {
+            slider,
+            pct: pct.min(100),
+            expires_at: Some(now + SLIDER_SETTLE_HOLD),
+        });
+    }
+
+    /// Clear any optimistic slider override if it matches `slider`.
+    pub fn clear_slider_override(&mut self, slider: ControlCenterSlider) {
+        if self.slider_override.is_some_and(|ov| ov.slider == slider) {
+            self.slider_override = None;
+        }
+    }
+
+    /// Expire any post-release/scroll settle hold that has reached its deadline
+    /// (or already matches `actual_vol` / `actual_brightness`). Returns `true` if cleared.
+    pub fn expire_slider_override(
+        &mut self,
+        now: Instant,
+        actual_vol: u8,
+        actual_brightness: u8,
+    ) -> bool {
+        if let Some(ov) = self.slider_override {
+            if let Some(exp) = ov.expires_at {
+                let confirmed = match ov.slider {
+                    ControlCenterSlider::Volume => actual_vol == ov.pct,
+                    ControlCenterSlider::Brightness => actual_brightness == ov.pct,
+                };
+                if confirmed || now >= exp {
+                    self.slider_override = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Deadline of any active post-release/scroll settle hold (for poll timeout), if any.
+    pub fn slider_override_deadline(&self) -> Option<Instant> {
+        self.slider_override.and_then(|o| o.expires_at)
+    }
+
+    /// Displayed brightness percentage (optimistic override if active for `Brightness`, else `actual`).
+    pub fn displayed_brightness_pct(&self, actual: u8) -> u8 {
+        match self.slider_override {
+            Some(ov) if ov.slider == ControlCenterSlider::Brightness => ov.pct,
+            _ => actual,
+        }
+    }
+
+    /// Currently dragged slider, if any (`expires_at.is_none()`).
+    pub fn dragging_slider(&self) -> Option<ControlCenterSlider> {
+        self.slider_override
+            .filter(|o| o.expires_at.is_none())
+            .map(|o| o.slider)
+    }
+
+    /// Identify which slider track contains physical coordinates `(phys_x, phys_y)`, if any.
+    pub fn slider_at(&self, phys_x: f32, phys_y: f32) -> Option<ControlCenterSlider> {
+        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        if id == HIT_VOLUME_SLIDER {
+            Some(ControlCenterSlider::Volume)
+        } else if id == HIT_BRIGHTNESS_SLIDER {
+            Some(ControlCenterSlider::Brightness)
+        } else {
+            None
+        }
     }
 }
 
@@ -1872,13 +2004,17 @@ fn build_sliders_card(
     audio: &AudioState,
     dbus: &DbusSnapshot,
     audio_expanded: bool,
+    slider_override: Option<(ControlCenterSlider, u8)>,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
     let default_sink = audio.default_sink();
-    let vol_pct = default_sink.map(|d| d.volume_pct).unwrap_or(0);
+    let vol_pct = match slider_override {
+        Some((ControlCenterSlider::Volume, pct)) => pct,
+        _ => default_sink.map(|d| d.volume_pct).unwrap_or(0),
+    };
     let muted = default_sink.map(|d| d.muted).unwrap_or(false);
 
     let mute_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleMute);
@@ -1965,7 +2101,10 @@ fn build_sliders_card(
     }
 
     if dbus.brightness.device.is_some() {
-        let pct = dbus.brightness.percent();
+        let pct = match slider_override {
+            Some((ControlCenterSlider::Brightness, pct)) => pct,
+            _ => dbus.brightness.percent(),
+        };
         let display_header = UiNode {
             style: Style {
                 display: Display::Flex,
@@ -2960,5 +3099,162 @@ mod tests {
             &mut text,
         );
         assert_all_ops_in_bounds(&view, phys_w * 2.0, (expanded_h * 2) as f32);
+    }
+
+    fn collect_node_texts(node: &UiNode, out: &mut Vec<String>) {
+        match &node.content {
+            UiContent::Text(spec) => out.push(spec.text.clone()),
+            UiContent::Container(children) => {
+                for child in children {
+                    collect_node_texts(child, out);
+                }
+            }
+        }
+    }
+
+    fn sliders_card_texts(
+        view: &ControlCenterView,
+        config: &ShellConfig,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+    ) -> Vec<String> {
+        let mut next_hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hit_actions = HashMap::new();
+        let node = build_sliders_card(
+            &config.theme,
+            audio,
+            dbus,
+            false,
+            view.slider_override.map(|o| (o.slider, o.pct)),
+            &mut next_hit_id,
+            &mut hit_actions,
+            1.0,
+            1.0,
+        );
+        let mut texts = Vec::new();
+        collect_node_texts(&node, &mut texts);
+        texts
+    }
+
+    fn rounded_rects(view: &ControlCenterView) -> Vec<(f32, f32, f32, f32)> {
+        view.last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { rect, .. } => Some((rect.x, rect.y, rect.width, rect.height)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn slider_drag_clamps_deduplicates_and_overrides_rendered_value() {
+        let config = ShellConfig::default();
+        let mut audio = sample_audio();
+        audio.sinks[0].volume_pct = 50;
+        let dbus = sample_dbus(true, false);
+        assert_eq!(dbus.brightness.percent(), 40);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+
+        let vol_rect = view.volume_track_rect().expect("volume track rect");
+        let bri_rect = view.brightness_track_rect().expect("brightness track rect");
+
+        // slider_at identifies Volume, Brightness, and None outside tracks.
+        assert_eq!(
+            view.slider_at(vol_rect.x + vol_rect.width * 0.5, vol_rect.y + vol_rect.height * 0.5),
+            Some(ControlCenterSlider::Volume)
+        );
+        assert_eq!(
+            view.slider_at(bri_rect.x + bri_rect.width * 0.5, bri_rect.y + bri_rect.height * 0.5),
+            Some(ControlCenterSlider::Brightness)
+        );
+        assert_eq!(view.slider_at(phys_w + 10.0, 10.0), None);
+        assert_eq!(view.slider_at(2.0, 2.0), None);
+
+        // Dragging clamps to 0..=100, deduplicates identical percentages, and ignores Y drift.
+        view.begin_slider_drag(ControlCenterSlider::Volume, 50);
+        assert_eq!(view.dragging_slider(), Some(ControlCenterSlider::Volume));
+        assert_eq!(view.slider_override_deadline(), None);
+        assert_eq!(view.update_slider_drag(vol_rect.x + vol_rect.width * 0.5), None);
+        assert_eq!(
+            view.update_slider_drag(vol_rect.x - 100.0),
+            Some((ControlCenterSlider::Volume, 0))
+        );
+        assert_eq!(
+            view.update_slider_drag(vol_rect.x + vol_rect.width + 100.0),
+            Some((ControlCenterSlider::Volume, 100))
+        );
+        assert_eq!(
+            view.update_slider_drag(vol_rect.x + vol_rect.width * 0.5),
+            Some((ControlCenterSlider::Volume, 50))
+        );
+        assert_eq!(
+            view.update_slider_drag(vol_rect.x + vol_rect.width * 0.73),
+            Some((ControlCenterSlider::Volume, 73))
+        );
+
+        // Re-running layout while dragging at 73 renders "73%" even though AudioState is 50%.
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        assert!(texts.iter().any(|t| t == "73%"), "expected 73% in {texts:?}");
+        assert!(!texts.iter().any(|t| t == "50%"), "unexpected 50% in {texts:?}");
+
+        let mut ref_audio_73 = audio.clone();
+        ref_audio_73.sinks[0].volume_pct = 73;
+        let mut ref_view_73 = ControlCenterView::new();
+        ref_view_73.layout(&config, &ref_audio_73, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_73));
+
+        // Ending drag enters SLIDER_SETTLE_HOLD without snapping back before deadline.
+        let t0 = Instant::now();
+        assert_eq!(view.end_slider_drag(t0), Some((ControlCenterSlider::Volume, 73)));
+        assert_eq!(view.dragging_slider(), None);
+        assert_eq!(view.slider_override_deadline(), Some(t0 + SLIDER_SETTLE_HOLD));
+        assert!(!view.expire_slider_override(t0 + Duration::from_millis(50), 50, 40));
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let hold_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        assert!(hold_texts.iter().any(|t| t == "73%"), "expected 73% hold in {hold_texts:?}");
+        assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_73));
+
+        // Deadline expiry reverts rendered value to 50%.
+        assert!(view.expire_slider_override(t0 + SLIDER_SETTLE_HOLD, 50, 40));
+        assert_eq!(view.slider_override_deadline(), None);
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let reverted_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        assert!(reverted_texts.iter().any(|t| t == "50%"), "expected 50% in {reverted_texts:?}");
+
+        // Early confirmation clears override as soon as actual matches override pct.
+        view.begin_slider_drag(ControlCenterSlider::Volume, 73);
+        assert_eq!(view.end_slider_drag(t0), Some((ControlCenterSlider::Volume, 73)));
+        assert!(view.expire_slider_override(t0 + Duration::from_millis(10), 73, 40));
+        assert_eq!(view.slider_override_deadline(), None);
+
+        // clear_slider_override only clears matching slider.
+        view.set_slider_optimistic(ControlCenterSlider::Volume, 65, t0);
+        view.clear_slider_override(ControlCenterSlider::Brightness);
+        assert_eq!(view.slider_override_deadline(), Some(t0 + SLIDER_SETTLE_HOLD));
+        view.clear_slider_override(ControlCenterSlider::Volume);
+        assert_eq!(view.slider_override_deadline(), None);
+
+        // Optimistic Brightness override updates displayed_brightness_pct and renders "45%".
+        view.set_slider_optimistic(ControlCenterSlider::Brightness, 45, t0);
+        assert_eq!(view.displayed_brightness_pct(40), 45);
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let bri_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        assert!(bri_texts.iter().any(|t| t == "45%"), "expected 45% in {bri_texts:?}");
+        assert!(!bri_texts.iter().any(|t| t == "40%"), "unexpected 40% in {bri_texts:?}");
+
+        let mut ref_dbus_45 = sample_dbus(true, false);
+        ref_dbus_45.brightness.current = 450;
+        let mut ref_view_45 = ControlCenterView::new();
+        ref_view_45.layout(&config, &audio, &ref_dbus_45, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_45));
     }
 }

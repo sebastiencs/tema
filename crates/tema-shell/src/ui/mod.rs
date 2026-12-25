@@ -19,7 +19,8 @@ pub use {
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
     control_center::{
-        ControlCenterAction, ControlCenterDrawer, ControlCenterView, CC_LOGICAL_H, CC_LOGICAL_W,
+        ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
+        CC_LOGICAL_H, CC_LOGICAL_W, SLIDER_SETTLE_HOLD,
     },
     layout::{
         compute_layout, fade_rgba, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground,
