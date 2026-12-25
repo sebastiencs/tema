@@ -10457,6 +10457,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     log::info!("ctl toggle-dnd requested");
                     dbus.send_notification(NotificationCommand::ToggleDnd);
                 }
+                CtlRequest::ToggleLauncher { mode } => {
+                    log::debug!("ctl toggle-launcher ({mode:?}) not yet wired (M15b)");
+                }
                 CtlRequest::ToggleControlCenter => {
                     if polkit_modal.is_some() {
                         log::debug!(

@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -152,13 +153,43 @@ pub fn load_icon(name: &str, size_px: u32, extra_dir: Option<&Path>) -> Option<D
 }
 
 fn xdg_icon_base_dirs() -> Vec<PathBuf> {
+    xdg_icon_base_dirs_from(
+        env::var_os("XDG_DATA_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+        env::var_os("XDG_DATA_DIRS").as_deref(),
+    )
+}
+
+fn xdg_icon_base_dirs_from(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    xdg_data_dirs: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(xdg_data_home).join("icons"));
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".local/share/icons"));
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+
+    if let Some(data_home) = xdg_data_home.filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(data_home).join("icons"));
+    } else if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(home_dir).join(".local/share/icons"));
     }
-    dirs.push(PathBuf::from("/usr/share/icons"));
+
+    if let Some(data_dirs) = xdg_data_dirs.filter(|v| !v.is_empty()) {
+        for dir in env::split_paths(data_dirs) {
+            if !dir.as_os_str().is_empty() {
+                push_unique(dir.join("icons"));
+            }
+        }
+    } else {
+        push_unique(PathBuf::from("/usr/local/share/icons"));
+        push_unique(PathBuf::from("/usr/share/icons"));
+    }
+
+    push_unique(PathBuf::from("/usr/share/icons"));
     dirs
 }
 
@@ -312,5 +343,53 @@ mod tests {
         assert_eq!(&loaded_png.rgba[0..4], &[10, 20, 30, 255]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn xdg_icon_base_dirs_includes_xdg_data_dirs_and_deduplicates() {
+        let default_dirs = xdg_icon_base_dirs_from(None, Some(OsStr::new("/home/alice")), None);
+        assert_eq!(
+            default_dirs,
+            vec![
+                PathBuf::from("/home/alice/.local/share/icons"),
+                PathBuf::from("/usr/local/share/icons"),
+                PathBuf::from("/usr/share/icons"),
+            ]
+        );
+
+        let custom_dirs = xdg_icon_base_dirs_from(
+            Some(OsStr::new("/custom/data")),
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new(
+                "/custom/data:/var/lib/flatpak/exports/share::/nix/store/share:/var/lib/flatpak/exports/share",
+            )),
+        );
+        assert_eq!(
+            custom_dirs,
+            vec![
+                PathBuf::from("/custom/data/icons"),
+                PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+                PathBuf::from("/nix/store/share/icons"),
+                PathBuf::from("/usr/share/icons"),
+            ]
+        );
+
+        // Empty XDG_DATA_DIRS falls back to defaults and empty segments don't drop /usr/share/icons.
+        let empty_dirs = xdg_icon_base_dirs_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("")),
+        );
+        assert_eq!(empty_dirs, default_dirs);
+
+        let colons_only =
+            xdg_icon_base_dirs_from(None, Some(OsStr::new("/home/alice")), Some(OsStr::new("::")));
+        assert_eq!(
+            colons_only,
+            vec![
+                PathBuf::from("/home/alice/.local/share/icons"),
+                PathBuf::from("/usr/share/icons"),
+            ]
+        );
     }
 }
