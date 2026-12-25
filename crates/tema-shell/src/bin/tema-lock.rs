@@ -343,6 +343,8 @@ struct LockSurface {
     configured: Option<(u32, u32)>,
     pending_serial: Option<u32>,
     scale_120: u32,
+    needs_redraw: bool,
+    frame_pending: bool,
     shm_buffers: Vec<ShmBuffer>,
     // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
     targets: Vec<Option<EglRenderTarget>>,
@@ -444,6 +446,8 @@ fn map_lock_surface_for_output(
         configured: None,
         pending_serial: None,
         scale_120: 120,
+        needs_redraw: false,
+        frame_pending: false,
         shm_buffers: Vec::new(),
         targets: Vec::new(),
         swapchain,
@@ -717,6 +721,7 @@ fn present_lock_surface(
         )?
         else {
             surface.pending_serial = serial;
+            surface.needs_redraw = true;
             return Ok(());
         };
 
@@ -744,6 +749,10 @@ fn present_lock_surface(
         layout.paint(&mut gpu.renderer, &mut gpu.text);
         gpu.renderer.end_frame();
 
+        if password.is_animating() && !surface.frame_pending {
+            client.request_frame(surface.ids.surface_id);
+            surface.frame_pending = true;
+        }
         let wl_buffer_id = surface.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_lock_buffer(
             &surface.ids,
@@ -754,7 +763,12 @@ fn present_lock_surface(
             phys_w,
             phys_h,
         );
+        surface.needs_redraw = false;
     } else {
+        if password.is_animating() && !surface.frame_pending {
+            client.request_frame(surface.ids.surface_id);
+            surface.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_lock_solid(
                 &surface.ids,
@@ -766,6 +780,7 @@ fn present_lock_surface(
             )
             .map_err(|e| format!("present solid lock surface: {e}"))?;
         surface.shm_buffers.push(buf);
+        surface.needs_redraw = false;
     }
 
     Ok(())
@@ -857,7 +872,10 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         let wake_fd = unsafe { BorrowedFd::borrow_raw(wakeup_read.as_raw_fd()) };
         let mut pollfds = [PollFd::new(wl_fd, wl_events), PollFd::new(wake_fd, PollFlags::POLLIN)];
 
-        let timeout = if password.is_animating() {
+        let any_frame_pending = surfaces
+            .iter()
+            .any(|s| s.configured.is_some() && s.frame_pending);
+        let timeout = if password.is_animating() && !any_frame_pending {
             PollTimeout::from(16u16)
         } else {
             PollTimeout::from(millis_until_next_minute())
@@ -881,6 +899,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             Err(err) => break 'main_loop Err(format!("Wayland dispatch: {err}")),
         };
 
+        let mut frame_done_received = false;
         for event in events {
             match event {
                 ShellEvent::SessionLocked => {
@@ -972,7 +991,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                     if gpu.is_some() {
                         for (idx, surface) in surfaces.iter_mut().enumerate() {
                             if surface.swapchain.mark_released(buffer_id) {
-                                if surface.pending_serial.is_some() {
+                                if surface.needs_redraw || surface.pending_serial.is_some() {
                                     retry_idx = Some(idx);
                                 }
                                 break;
@@ -987,7 +1006,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                             {
                                 surface.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
-                                if surface.pending_serial.is_some() {
+                                if surface.needs_redraw || surface.pending_serial.is_some() {
                                     retry_idx = Some(idx);
                                 }
                                 break;
@@ -1050,13 +1069,20 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 ShellEvent::PointerEnter { serial, .. } => {
                     client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                 }
+                ShellEvent::FrameDone { surface_id } => {
+                    if let Some(surface) =
+                        surfaces.iter_mut().find(|s| s.ids.surface_id == surface_id)
+                    {
+                        surface.frame_pending = false;
+                        frame_done_received = true;
+                    }
+                }
                 ShellEvent::PointerLeave { .. }
                 | ShellEvent::PointerMotion { .. }
                 | ShellEvent::PointerButton { .. }
                 | ShellEvent::PointerAxis { .. }
                 | ShellEvent::LayerConfigured { .. }
                 | ShellEvent::LayerClosed { .. }
-                | ShellEvent::FrameDone { .. }
                 | ShellEvent::ToplevelUpdated(_)
                 | ShellEvent::ToplevelClosed { .. }
                 | ShellEvent::CaptureConstraints { .. }
@@ -1121,28 +1147,34 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             }
         }
 
-        let mut need_redraw = false;
+        let any_frame_pending = surfaces
+            .iter()
+            .any(|s| s.configured.is_some() && s.frame_pending);
+        let mut anim_redraw = false;
         if password.is_animating() {
-            let now = Instant::now();
-            let dt = now
-                .saturating_duration_since(last_anim_tick)
-                .as_secs_f32()
-                .min(MAX_ANIM_DT_SECS);
-            last_anim_tick = now;
-            if dt > 0.0 && password.step_animation(dt) {
-                need_redraw = true;
+            if frame_done_received || !any_frame_pending {
+                let now = Instant::now();
+                let dt = now
+                    .saturating_duration_since(last_anim_tick)
+                    .as_secs_f32()
+                    .min(MAX_ANIM_DT_SECS);
+                last_anim_tick = now;
+                if dt > 0.0 && password.step_animation(dt) {
+                    anim_redraw = true;
+                }
             }
         } else {
             last_anim_tick = Instant::now();
         }
 
+        let mut clock_redraw = false;
         let current_clock_minute = format_local_time(b"%H:%M\0");
         if current_clock_minute != last_clock_minute {
             last_clock_minute = current_clock_minute;
-            need_redraw = true;
+            clock_redraw = true;
         }
 
-        if need_redraw {
+        if clock_redraw {
             if let Err(err) = redraw_configured_surfaces(
                 &mut client,
                 gpu.as_mut(),
@@ -1152,6 +1184,31 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 &password,
             ) {
                 break 'main_loop Err(err);
+            }
+        } else {
+            if anim_redraw {
+                for surface in surfaces.iter_mut() {
+                    if surface.configured.is_some() && surface.frame_pending {
+                        surface.needs_redraw = true;
+                    }
+                }
+            }
+            for surface in surfaces.iter_mut() {
+                if surface.configured.is_some()
+                    && !surface.frame_pending
+                    && (anim_redraw || surface.needs_redraw)
+                {
+                    if let Err(err) = present_lock_surface(
+                        &mut client,
+                        gpu.as_mut(),
+                        surface,
+                        &config,
+                        &username,
+                        &password,
+                    ) {
+                        break 'main_loop Err(err);
+                    }
+                }
             }
         }
     };

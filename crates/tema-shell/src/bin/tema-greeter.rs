@@ -296,6 +296,7 @@ struct GreeterSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     needs_redraw: bool,
+    frame_pending: bool,
     shm_buffers: Vec<ShmBuffer>,
     // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
     targets: Vec<Option<EglRenderTarget>>,
@@ -418,6 +419,7 @@ fn map_greeter_surface_for_output(
         pointer_enter_serial: None,
         last_cursor_shape: None,
         needs_redraw: false,
+        frame_pending: false,
         shm_buffers: Vec::new(),
         targets: Vec::new(),
         swapchain,
@@ -887,6 +889,10 @@ fn present_greeter_surface(
         surface.layout = layout;
         surface.needs_redraw = false;
 
+        if password.is_animating() && !surface.frame_pending {
+            client.request_frame(surface.ids.surface_id);
+            surface.frame_pending = true;
+        }
         let wl_buffer_id = surface.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(
             &surface.ids,
@@ -898,6 +904,10 @@ fn present_greeter_surface(
             phys_h,
         );
     } else {
+        if password.is_animating() && !surface.frame_pending {
+            client.request_frame(surface.ids.surface_id);
+            surface.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &surface.ids,
@@ -1017,7 +1027,10 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
         let wake_fd = unsafe { BorrowedFd::borrow_raw(wakeup_read.as_raw_fd()) };
         let mut pollfds = [PollFd::new(wl_fd, wl_events), PollFd::new(wake_fd, PollFlags::POLLIN)];
 
-        let timeout = if password.is_animating() {
+        let any_frame_pending = surfaces
+            .iter()
+            .any(|s| s.configured.is_some() && s.frame_pending);
+        let timeout = if password.is_animating() && !any_frame_pending {
             PollTimeout::from(16u16)
         } else {
             PollTimeout::from(millis_until_next_minute())
@@ -1041,6 +1054,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
             Err(err) => break 'main_loop Err(format!("Wayland dispatch: {err}")),
         };
 
+        let mut frame_done_received = false;
         for event in events {
             match event {
                 ShellEvent::OutputReady(info) => {
@@ -1364,11 +1378,18 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                         }
                     }
                 }
+                ShellEvent::FrameDone { surface_id } => {
+                    if let Some(surface) =
+                        surfaces.iter_mut().find(|s| s.ids.surface_id == surface_id)
+                    {
+                        surface.frame_pending = false;
+                        frame_done_received = true;
+                    }
+                }
                 ShellEvent::PointerAxis { .. }
                 | ShellEvent::LockSurfaceConfigured { .. }
                 | ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
-                | ShellEvent::FrameDone { .. }
                 | ShellEvent::ToplevelUpdated(_)
                 | ShellEvent::ToplevelClosed { .. }
                 | ShellEvent::CaptureConstraints { .. }
@@ -1433,28 +1454,34 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
             }
         }
 
-        let mut need_redraw = false;
+        let any_frame_pending = surfaces
+            .iter()
+            .any(|s| s.configured.is_some() && s.frame_pending);
+        let mut anim_redraw = false;
         if password.is_animating() {
-            let now = Instant::now();
-            let dt = now
-                .saturating_duration_since(last_anim_tick)
-                .as_secs_f32()
-                .min(MAX_ANIM_DT_SECS);
-            last_anim_tick = now;
-            if dt > 0.0 && password.step_animation(dt) {
-                need_redraw = true;
+            if frame_done_received || !any_frame_pending {
+                let now = Instant::now();
+                let dt = now
+                    .saturating_duration_since(last_anim_tick)
+                    .as_secs_f32()
+                    .min(MAX_ANIM_DT_SECS);
+                last_anim_tick = now;
+                if dt > 0.0 && password.step_animation(dt) {
+                    anim_redraw = true;
+                }
             }
         } else {
             last_anim_tick = Instant::now();
         }
 
+        let mut clock_redraw = false;
         let current_clock_minute = format_local_time(b"%H:%M\0");
         if current_clock_minute != last_clock_minute {
             last_clock_minute = current_clock_minute;
-            need_redraw = true;
+            clock_redraw = true;
         }
 
-        if need_redraw {
+        if clock_redraw {
             let username = &users[selected_user];
             let session_name = &sessions[selected_session].name;
             if let Err(err) = redraw_configured_surfaces(
@@ -1467,6 +1494,34 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                 &password,
             ) {
                 break 'main_loop Err(err);
+            }
+        } else {
+            if anim_redraw {
+                for surface in surfaces.iter_mut() {
+                    if surface.configured.is_some() && surface.frame_pending {
+                        surface.needs_redraw = true;
+                    }
+                }
+            }
+            let username = &users[selected_user];
+            let session_name = &sessions[selected_session].name;
+            for surface in surfaces.iter_mut() {
+                if surface.configured.is_some()
+                    && !surface.frame_pending
+                    && (anim_redraw || surface.needs_redraw)
+                {
+                    if let Err(err) = present_greeter_surface(
+                        &mut client,
+                        gpu.as_mut(),
+                        surface,
+                        &config,
+                        username,
+                        session_name,
+                        &password,
+                    ) {
+                        break 'main_loop Err(err);
+                    }
+                }
             }
         }
     };
