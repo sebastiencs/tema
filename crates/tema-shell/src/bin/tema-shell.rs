@@ -12712,7 +12712,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
                 | ShellEvent::LockSurfaceConfigured { .. }
-                | ShellEvent::ToplevelUpdated(_) => {}
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::XdgToplevelConfigured { .. }
+                | ShellEvent::XdgToplevelClosed { .. } => {}
             }
         }
 
