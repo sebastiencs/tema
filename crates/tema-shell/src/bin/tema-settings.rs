@@ -453,6 +453,8 @@ fn apply_shell_action(
         | SettingsAction::ConnectWifi { .. }
         | SettingsAction::DisconnectWifi
         | SettingsAction::ForgetWifi(_)
+        | SettingsAction::ConnectVpn(_)
+        | SettingsAction::DisconnectVpn(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -822,6 +824,8 @@ fn apply_compositor_action(
         | SettingsAction::ConnectWifi { .. }
         | SettingsAction::DisconnectWifi
         | SettingsAction::ForgetWifi(_)
+        | SettingsAction::ConnectVpn(_)
+        | SettingsAction::DisconnectVpn(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1013,6 +1017,12 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         SettingsAction::ForgetWifi(ssid) => {
             dbus.send_network(NetworkCommand::ForgetSsid(ssid));
+        }
+        SettingsAction::ConnectVpn(path) => {
+            dbus.send_network(NetworkCommand::ConnectVpn(path));
+        }
+        SettingsAction::DisconnectVpn(path) => {
+            dbus.send_network(NetworkCommand::DisconnectVpn(path));
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -1618,6 +1628,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::ConnectWifi { .. }
                                 | SettingsAction::DisconnectWifi
                                 | SettingsAction::ForgetWifi(_)
+                                | SettingsAction::ConnectVpn(_)
+                                | SettingsAction::DisconnectVpn(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {

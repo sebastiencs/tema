@@ -263,6 +263,8 @@ pub enum SettingsAction {
     ConnectWifi { ssid: String, secured: bool, saved: bool },
     DisconnectWifi,
     ForgetWifi(String),
+    ConnectVpn(String),
+    DisconnectVpn(String),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -1685,6 +1687,118 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn wifi_page_shows_active_details_wired_and_vpn_actions() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        // Wired-only / no-Wi-Fi desktop with error, active details, wired interface, and VPNs.
+        let wifi = WifiState {
+            available: false,
+            enabled: false,
+            last_error: Some("VPN gateway unreachable".to_string()),
+            active_details: Some(crate::network::ActiveNetworkDetails {
+                ipv4: Some("10.0.0.42/24".to_string()),
+                gateway: Some("10.0.0.1".to_string()),
+                dns: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+                mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            }),
+            wired: crate::network::WiredState {
+                available: true,
+                connected: true,
+                device_name: Some("enp3s0".to_string()),
+                ipv4: Some("10.0.0.42/24".to_string()),
+                mac: Some("11:22:33:44:55:66".to_string()),
+            },
+            vpns: vec![
+                crate::network::VpnConnection {
+                    name: "Work VPN".to_string(),
+                    uuid: "uuid-work".to_string(),
+                    active: true,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/99".to_string(),
+                    ),
+                },
+                crate::network::VpnConnection {
+                    name: "Home WireGuard".to_string(),
+                    uuid: "uuid-home".to_string(),
+                    active: false,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                    active_path: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut direct_hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        for expected in [
+            "Wi-Fi Unavailable",
+            "Network Error",
+            "VPN gateway unreachable",
+            "Active Connection Details",
+            "10.0.0.42/24",
+            "10.0.0.1",
+            "1.1.1.1, 8.8.8.8",
+            "AA:BB:CC:DD:EE:FF",
+            "Wired Ethernet",
+            "enp3s0",
+            "11:22:33:44:55:66",
+            "VPN Connections",
+            "Work VPN",
+            "Home WireGuard",
+        ] {
+            assert!(labels.iter().any(|t| t == expected), "missing label {expected:?}: {labels:?}");
+        }
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            900,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::DisconnectVpn(
+                "/org/freedesktop/NetworkManager/ActiveConnection/99".to_string(),
+            ),
+            SettingsAction::ConnectVpn("/org/freedesktop/NetworkManager/Settings/11".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 900.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
     }

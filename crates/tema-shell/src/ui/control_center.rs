@@ -89,6 +89,7 @@ pub enum ControlCenterAction {
     SetBrightnessPct(u8),
     SetScreenshotDelay(u8),
     TakeScreenshot { mode: ScreenshotMode, delay_secs: u8 },
+    OpenSettings,
     Power(PowerAction),
 }
 
@@ -2341,14 +2342,14 @@ fn build_notifications_section(
 fn build_power_button(
     theme: &ThemeConfig,
     icon: &str,
-    action: PowerAction,
+    action: ControlCenterAction,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let hit_id = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::Power(action));
-    let is_poweroff = action == PowerAction::PowerOff;
+    let is_poweroff = action == ControlCenterAction::Power(PowerAction::PowerOff);
+    let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
     let (fill, border, icon_color) = if is_poweroff {
         (with_alpha(theme.danger, 35), theme.danger, theme.danger)
     } else {
@@ -2385,10 +2386,11 @@ fn build_power_footer(
     border_w: f32,
 ) -> UiNode {
     let buttons = [
-        ("\u{f023}", PowerAction::Lock),
-        ("\u{f186}", PowerAction::Suspend),
-        ("\u{f0709}", PowerAction::Reboot),
-        ("\u{f011}", PowerAction::PowerOff),
+        ("\u{f0493}", ControlCenterAction::OpenSettings),
+        ("\u{f023}", ControlCenterAction::Power(PowerAction::Lock)),
+        ("\u{f186}", ControlCenterAction::Power(PowerAction::Suspend)),
+        ("\u{f0709}", ControlCenterAction::Power(PowerAction::Reboot)),
+        ("\u{f011}", ControlCenterAction::Power(PowerAction::PowerOff)),
     ]
     .into_iter()
     .map(|(icon, action)| {
@@ -2719,6 +2721,7 @@ mod tests {
             ControlCenterAction::ToggleMute,
             ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Audio),
             ControlCenterAction::ClearNotifications,
+            ControlCenterAction::OpenSettings,
             ControlCenterAction::Power(PowerAction::Lock),
             ControlCenterAction::Power(PowerAction::Suspend),
             ControlCenterAction::Power(PowerAction::Reboot),

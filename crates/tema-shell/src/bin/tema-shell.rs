@@ -3234,6 +3234,29 @@ fn spawn_lock_screen() {
     }
 }
 
+fn spawn_settings() {
+    let settings_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tema-settings")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("tema-settings"));
+    match Command::new(&settings_bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::error!("failed to spawn {}: {err}", settings_bin.display());
+        }
+    }
+}
+
 fn effective_scale(ids: &LayerSurfaceIds, scale_120: u32) -> f32 {
     if ids.viewport_id.is_some() {
         scale_120.max(1) as f32 / 120.0
@@ -12500,6 +12523,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     click_now,
                                                 )?;
+                                            }
+                                            ControlCenterAction::OpenSettings => {
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &mut client,
+                                                    &dbus,
+                                                );
+                                                spawn_settings();
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(
