@@ -388,6 +388,12 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { switcher_style: Some(style), ..Default::default() }
         }
+        SettingsAction::SetSwitcherAnimation(animation) => {
+            if config.switcher.animation == animation {
+                return false;
+            }
+            ShellSettingsPatch { switcher_animation: Some(animation), ..Default::default() }
+        }
         SettingsAction::SetSwitcherCardWidth(card_width) => {
             if config.switcher.card_width == card_width {
                 return false;
@@ -526,6 +532,7 @@ fn apply_compositor_action(
         | SettingsAction::SetLauncherShowActions(_)
         | SettingsAction::SetLauncherTerminal(_)
         | SettingsAction::SetSwitcherStyle(_)
+        | SettingsAction::SetSwitcherAnimation(_)
         | SettingsAction::SetSwitcherCardWidth(_) => return false,
     }
 

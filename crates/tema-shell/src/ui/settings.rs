@@ -7,8 +7,8 @@ use taffy::{
 
 use crate::{
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherStyle, ThemeConfig,
-        ThemePreset,
+        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
+        SwitcherStyle, ThemeConfig, ThemePreset,
     },
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     settings::kdl_edit::{
@@ -143,6 +143,7 @@ pub enum SettingsAction {
     SetLauncherShowActions(bool),
     SetLauncherTerminal(Option<String>),
     SetSwitcherStyle(SwitcherStyle),
+    SetSwitcherAnimation(SwitcherAnimation),
     SetSwitcherCardWidth(u32),
     SetOuterGap(u32),
     SetInnerGap(u32),
@@ -1488,6 +1489,32 @@ fn build_page_content(
                 hits,
             );
 
+            let animation_pills = segmented_pills(
+                theme,
+                &[
+                    (
+                        "Lift & Pop",
+                        config.switcher.animation == SwitcherAnimation::Lift,
+                        SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Lift),
+                    ),
+                    (
+                        "Gliding Frame",
+                        config.switcher.animation == SwitcherAnimation::Glide,
+                        SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Glide),
+                    ),
+                    (
+                        "Lift + Glide",
+                        config.switcher.animation == SwitcherAnimation::Both,
+                        SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Both),
+                    ),
+                ],
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+
             let width_ratio = ((config.switcher.card_width as f32
                 - SWITCHER_CARD_WIDTH_MIN as f32)
                 / (SWITCHER_CARD_WIDTH_MAX - SWITCHER_CARD_WIDTH_MIN) as f32)
@@ -1515,6 +1542,20 @@ fn build_page_content(
                             s,
                         ),
                         style_pills,
+                    ],
+                    s,
+                    border_w,
+                ),
+                setting_card(
+                    theme,
+                    vec![
+                        setting_header(
+                            theme,
+                            "Selection Animation",
+                            Some("Transition style when cycling windows in Thumbnail Strip"),
+                            s,
+                        ),
+                        animation_pills,
                     ],
                     s,
                     border_w,
@@ -2682,5 +2723,29 @@ mod tests {
                 SettingsAction::SetNightLightBrightness(1.0)
             ))
         );
+    }
+
+    #[test]
+    fn window_switcher_page_emits_set_switcher_animation_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::WindowSwitcher);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+
+        for target in [
+            SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Lift),
+            SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Glide),
+            SettingsAction::SetSwitcherAnimation(SwitcherAnimation::Both),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
     }
 }
