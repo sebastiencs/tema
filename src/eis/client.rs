@@ -32,6 +32,7 @@ use crate::{
     },
     seats::SeatId,
     state::State,
+    xkb::KeyboardModifiers,
 };
 
 use super::{
@@ -48,6 +49,12 @@ pub(crate) enum EisClientAction {
     Start,
     PollIn(io::Result<PollCompleted>),
     PollOut(io::Result<PollCompleted>),
+    StartEmulating { sequence: u32 },
+    StopEmulating,
+    ForwardMotion { dx: f64, dy: f64, time_usec: u64 },
+    ForwardButton { button: u32, pressed: bool, time_usec: u64 },
+    ForwardScroll { frame: PointerScrollFrame },
+    ForwardKey { key: u32, pressed: bool, mods: Option<KeyboardModifiers>, time_usec: u64 },
     Stop,
 }
 
@@ -172,6 +179,7 @@ struct ConnectedState {
     device_pointer_absolute: Option<EisDevice>,
     device_keyboard: Option<EisDevice>,
     abs_region_origin: (i32, i32),
+    emulating_sequence: Option<u32>,
 }
 
 enum ClientPhase {
@@ -411,6 +419,11 @@ impl EisClient {
                 |_| {},
             );
             device.resumed();
+            if self.mode == EisSessionMode::Receiver {
+                if let Some(sequence) = connected.emulating_sequence {
+                    device.start_emulating(sequence);
+                }
+            }
             connected.device_pointer = Some(device);
         }
 
@@ -457,6 +470,11 @@ impl EisClient {
                 },
             );
             device.resumed();
+            if self.mode == EisSessionMode::Receiver {
+                if let Some(sequence) = connected.emulating_sequence {
+                    device.start_emulating(sequence);
+                }
+            }
             connected.device_pointer_absolute = Some(device);
         }
 
@@ -476,6 +494,11 @@ impl EisClient {
                 },
             );
             device.resumed();
+            if self.mode == EisSessionMode::Receiver {
+                if let Some(sequence) = connected.emulating_sequence {
+                    device.start_emulating(sequence);
+                }
+            }
             connected.device_keyboard = Some(device);
         }
 
@@ -766,6 +789,7 @@ impl EisClient {
                             device_pointer_absolute: None,
                             device_keyboard: None,
                             abs_region_origin: (0, 0),
+                            emulating_sequence: None,
                         });
                     }
                     ClientPhase::Connected(connected) => {
@@ -825,12 +849,250 @@ impl EisClient {
         true
     }
 
+    fn start_emulating(&mut self, dispatcher: &mut Dispatcher, sequence: u32) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &mut self.phase else {
+            return true;
+        };
+        connected.emulating_sequence = Some(sequence);
+        for device in [
+            connected.device_pointer.as_ref(),
+            connected.device_pointer_absolute.as_ref(),
+            connected.device_keyboard.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.start_emulating(sequence);
+        }
+        self.flush_context(dispatcher)
+    }
+
+    fn stop_emulating(&mut self, dispatcher: &mut Dispatcher) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &mut self.phase else {
+            return true;
+        };
+        if connected.emulating_sequence.take().is_none() {
+            return true;
+        }
+        for device in [
+            connected.device_pointer.as_ref(),
+            connected.device_pointer_absolute.as_ref(),
+            connected.device_keyboard.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.stop_emulating();
+        }
+        self.flush_context(dispatcher)
+    }
+
+    fn forward_motion(
+        &mut self,
+        dispatcher: &mut Dispatcher,
+        dx: f64,
+        dy: f64,
+        time_usec: u64,
+    ) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &self.phase else {
+            return true;
+        };
+        if connected.emulating_sequence.is_none() {
+            return true;
+        }
+        let Some(device) = connected.device_pointer.as_ref() else {
+            return true;
+        };
+        let Some(ei_ptr) = device.interface::<eis::Pointer>() else {
+            return true;
+        };
+        ei_ptr.motion_relative(dx as f32, dy as f32);
+        device.frame(time_usec);
+        self.flush_context(dispatcher)
+    }
+
+    fn forward_button(
+        &mut self,
+        dispatcher: &mut Dispatcher,
+        button: u32,
+        pressed: bool,
+        time_usec: u64,
+    ) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &self.phase else {
+            return true;
+        };
+        if connected.emulating_sequence.is_none() {
+            return true;
+        }
+        let Some(device) = connected
+            .device_pointer
+            .as_ref()
+            .filter(|dev| dev.has_capability(DeviceCapability::Button))
+            .or_else(|| {
+                connected
+                    .device_pointer_absolute
+                    .as_ref()
+                    .filter(|dev| dev.has_capability(DeviceCapability::Button))
+            })
+        else {
+            return true;
+        };
+        let Some(ei_btn) = device.interface::<eis::Button>() else {
+            return true;
+        };
+        let state = if pressed {
+            eis::button::ButtonState::Press
+        } else {
+            eis::button::ButtonState::Released
+        };
+        ei_btn.button(button, state);
+        device.frame(time_usec);
+        self.flush_context(dispatcher)
+    }
+
+    fn forward_scroll(&mut self, dispatcher: &mut Dispatcher, frame: &PointerScrollFrame) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &self.phase else {
+            return true;
+        };
+        if connected.emulating_sequence.is_none() {
+            return true;
+        }
+        let Some(device) = connected
+            .device_pointer
+            .as_ref()
+            .filter(|dev| dev.has_capability(DeviceCapability::Scroll))
+            .or_else(|| {
+                connected
+                    .device_pointer_absolute
+                    .as_ref()
+                    .filter(|dev| dev.has_capability(DeviceCapability::Scroll))
+            })
+        else {
+            return true;
+        };
+        let Some(ei_scroll) = device.interface::<eis::Scroll>() else {
+            return true;
+        };
+
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        let (mut dx120, mut dy120) = (0i32, 0i32);
+        let (mut has_continuous, mut has_discrete) = (false, false);
+        let (mut stop_x, mut stop_y) = (0u32, 0u32);
+
+        if let Some(change) = frame.horizontal {
+            match change {
+                PointerAxisChange::Stop => stop_x = 1,
+                PointerAxisChange::Scroll { value, discrete, value120, .. } => {
+                    if let Some(v120) = value120.or_else(|| discrete.map(|d| d.saturating_mul(120)))
+                    {
+                        dx120 = v120;
+                        has_discrete = true;
+                    } else {
+                        dx = value;
+                        has_continuous = true;
+                    }
+                }
+            }
+        }
+        if let Some(change) = frame.vertical {
+            match change {
+                PointerAxisChange::Stop => stop_y = 1,
+                PointerAxisChange::Scroll { value, discrete, value120, .. } => {
+                    if let Some(v120) = value120.or_else(|| discrete.map(|d| d.saturating_mul(120)))
+                    {
+                        dy120 = v120;
+                        has_discrete = true;
+                    } else {
+                        dy = value;
+                        has_continuous = true;
+                    }
+                }
+            }
+        }
+
+        if has_discrete {
+            ei_scroll.scroll_discrete(dx120, dy120);
+        }
+        if has_continuous {
+            ei_scroll.scroll(dx, dy);
+        }
+        if stop_x != 0 || stop_y != 0 {
+            ei_scroll.scroll_stop(stop_x, stop_y, 0);
+        }
+        if !has_discrete && !has_continuous && stop_x == 0 && stop_y == 0 {
+            return true;
+        }
+        device.frame(frame.time.usec());
+        self.flush_context(dispatcher)
+    }
+
+    fn forward_key(
+        &mut self,
+        dispatcher: &mut Dispatcher,
+        key: u32,
+        pressed: bool,
+        mods: Option<KeyboardModifiers>,
+        time_usec: u64,
+    ) -> bool {
+        if self.mode != EisSessionMode::Receiver {
+            return true;
+        }
+        let ClientPhase::Connected(connected) = &self.phase else {
+            return true;
+        };
+        if connected.emulating_sequence.is_none() {
+            return true;
+        }
+        let Some(device) = connected.device_keyboard.as_ref() else {
+            return true;
+        };
+        let Some(ei_kbd) = device.interface::<eis::Keyboard>() else {
+            return true;
+        };
+        let key_state = if pressed {
+            eis::keyboard::KeyState::Press
+        } else {
+            eis::keyboard::KeyState::Released
+        };
+        ei_kbd.key(key, key_state);
+        device.frame(time_usec);
+        if let Some(mods) = mods {
+            // `ei_keyboard.modifiers` puts `locked` before `latched`.
+            connected.converter.handle().with_next_serial(|serial| {
+                ei_kbd.modifiers(
+                    serial,
+                    mods.mods_depressed,
+                    mods.mods_locked,
+                    mods.mods_latched,
+                    mods.group,
+                );
+            });
+        }
+        self.flush_context(dispatcher)
+    }
+
     fn cleanup(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         if self.closing {
             return;
         }
         self.closing = true;
         self.cancel_polls(dispatcher);
+        crate::eis::barriers::unregister_session(state, self.session_id, dispatcher);
         self.release_held_buttons(state, dispatcher);
         self.release_held_keys(state, dispatcher);
         if self.pointer_registered {
@@ -929,6 +1191,36 @@ impl Model for EisClient {
                 if !self.flush_context(dispatcher) {
                     self.disconnect(state, dispatcher);
                     return Ok(());
+                }
+            }
+            EisClientAction::StartEmulating { sequence } => {
+                if !self.closing && !self.start_emulating(dispatcher, sequence) {
+                    self.disconnect(state, dispatcher);
+                }
+            }
+            EisClientAction::StopEmulating => {
+                if !self.closing && !self.stop_emulating(dispatcher) {
+                    self.disconnect(state, dispatcher);
+                }
+            }
+            EisClientAction::ForwardMotion { dx, dy, time_usec } => {
+                if !self.closing && !self.forward_motion(dispatcher, dx, dy, time_usec) {
+                    self.disconnect(state, dispatcher);
+                }
+            }
+            EisClientAction::ForwardButton { button, pressed, time_usec } => {
+                if !self.closing && !self.forward_button(dispatcher, button, pressed, time_usec) {
+                    self.disconnect(state, dispatcher);
+                }
+            }
+            EisClientAction::ForwardScroll { frame } => {
+                if !self.closing && !self.forward_scroll(dispatcher, &frame) {
+                    self.disconnect(state, dispatcher);
+                }
+            }
+            EisClientAction::ForwardKey { key, pressed, mods, time_usec } => {
+                if !self.closing && !self.forward_key(dispatcher, key, pressed, mods, time_usec) {
+                    self.disconnect(state, dispatcher);
                 }
             }
             EisClientAction::Stop => {
@@ -1297,5 +1589,128 @@ mod tests {
             .process(&mut state, EisClientAction::Stop, &mut dispatcher)
             .unwrap();
         assert!(!state.seats.contains(seat_id));
+    }
+
+    #[test]
+    fn receiver_forwards_motion_button_scroll_and_keyboard_with_modifiers() {
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(1920, 1080));
+        let mut dispatcher = Dispatcher::default();
+
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let mut eis_client = EisClient::new(
+            EisClientId::from(100),
+            100,
+            EisControlConnId::from(1),
+            EisSessionMode::Receiver,
+            true,
+            true,
+            SeatId::SEAT0,
+            false,
+            server_stream,
+        )
+        .unwrap();
+
+        let bind_caps = DeviceCapability::Pointer
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll
+            | DeviceCapability::Keyboard;
+        let mut peer = TestEiPeer::connect(
+            &mut eis_client,
+            client_stream,
+            &mut state,
+            &mut dispatcher,
+            ei::handshake::ContextType::Receiver,
+            bind_caps,
+        );
+
+        eis_client
+            .process(&mut state, EisClientAction::StartEmulating { sequence: 7 }, &mut dispatcher)
+            .unwrap();
+        eis_client
+            .process(
+                &mut state,
+                EisClientAction::ForwardMotion { dx: 12.5, dy: -3.5, time_usec: 1000 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        eis_client
+            .process(
+                &mut state,
+                EisClientAction::ForwardButton { button: 272, pressed: true, time_usec: 2000 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        eis_client
+            .process(
+                &mut state,
+                EisClientAction::ForwardScroll {
+                    frame: PointerScrollFrame {
+                        time: InputTime::from_usec(3000),
+                        source: PointerScrollSource::Wheel,
+                        vertical: Some(PointerAxisChange::Scroll {
+                            value: 15.0,
+                            discrete: Some(1),
+                            value120: Some(120),
+                            relative_direction: Some(PointerScrollDirection::Identical),
+                        }),
+                        horizontal: Some(PointerAxisChange::Stop),
+                    },
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        eis_client
+            .process(
+                &mut state,
+                EisClientAction::ForwardKey {
+                    key: 29,
+                    pressed: true,
+                    mods: Some(KeyboardModifiers {
+                        mods_depressed: 4,
+                        mods_latched: 1,
+                        mods_locked: 2,
+                        group: 3,
+                    }),
+                    time_usec: 4000,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        eis_client
+            .process(&mut state, EisClientAction::StopEmulating, &mut dispatcher)
+            .unwrap();
+
+        let events = peer.pump_events();
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EiEvent::DeviceStartEmulating(s) if s.sequence == 7)));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EiEvent::PointerMotion(m) if m.dx == 12.5 && m.dy == -3.5)));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EiEvent::Button(b) if b.button == 272 && b.state == ei::button::ButtonState::Press
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EiEvent::ScrollDiscrete(s) if s.discrete_dx == 0 && s.discrete_dy == 120
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EiEvent::ScrollStop(s) if s.x && !s.y
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EiEvent::KeyboardKey(k) if k.key == 29 && k.state == ei::keyboard::KeyState::Press
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EiEvent::KeyboardModifiers(m)
+                if m.depressed == 4 && m.locked == 2 && m.latched == 1 && m.group == 3
+        )));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EiEvent::DeviceStopEmulating(_))));
     }
 }

@@ -1346,6 +1346,7 @@ pub struct State {
     pub dim_brightness: Option<crate::night_light::NightBrightness>,
     pub(crate) idle_policy: crate::idle_policy::IdlePolicyState,
     pub(crate) window_switcher: Option<crate::window_switcher::WindowSwitcherSession>,
+    pub eis_barriers: crate::eis::barriers::EisBarrierState,
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = crate::config::DEFAULT_WORKSPACES_PER_OUTPUT;
@@ -1556,6 +1557,7 @@ impl State {
             dim_brightness: None,
             idle_policy: crate::idle_policy::IdlePolicyState::default(),
             window_switcher: None,
+            eis_barriers: Default::default(),
         }
     }
 

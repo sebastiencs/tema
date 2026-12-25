@@ -400,13 +400,56 @@ impl EisControlConn {
                 );
             }
             EisControlRequest::CloseSession { session_id } => {
-                self.handle_close_session(session_id, dispatcher);
+                self.handle_close_session(state, session_id, dispatcher);
             }
-            EisControlRequest::SetBarriers { .. }
-            | EisControlRequest::EnableCapture { .. }
-            | EisControlRequest::DisableCapture { .. }
-            | EisControlRequest::ReleaseCapture { .. } => {
-                let reply = EisControlReply::Error { message: "not wired yet".to_string() };
+            EisControlRequest::SetBarriers { session_id, barriers } => {
+                let reply = if !self.sessions.contains_key(&session_id) {
+                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                } else {
+                    match crate::eis::barriers::set_barriers(state, session_id, &barriers) {
+                        Ok(()) => EisControlReply::Ok,
+                        Err(message) => EisControlReply::Error { message },
+                    }
+                };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            }
+            EisControlRequest::EnableCapture { session_id } => {
+                let reply = if !self.sessions.contains_key(&session_id) {
+                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                } else {
+                    match crate::eis::barriers::enable_capture(state, session_id) {
+                        Ok(()) => EisControlReply::Ok,
+                        Err(message) => EisControlReply::Error { message },
+                    }
+                };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            }
+            EisControlRequest::DisableCapture { session_id } => {
+                let reply = if !self.sessions.contains_key(&session_id) {
+                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                } else {
+                    match crate::eis::barriers::disable_capture(state, session_id, dispatcher) {
+                        Ok(()) => EisControlReply::Ok,
+                        Err(message) => EisControlReply::Error { message },
+                    }
+                };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            }
+            EisControlRequest::ReleaseCapture { session_id, cursor_pos } => {
+                let reply = if !self.sessions.contains_key(&session_id) {
+                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                } else if !crate::eis::barriers::is_receiver_session(state, session_id) {
+                    EisControlReply::Error {
+                        message: format!("EIS session {session_id} is not a receiver"),
+                    }
+                } else if cursor_pos.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
+                    EisControlReply::Error { message: "non-finite cursor_pos".to_string() }
+                } else {
+                    crate::eis::barriers::release_capture(
+                        state, session_id, cursor_pos, dispatcher,
+                    );
+                    EisControlReply::Ok
+                };
                 self.enqueue_reply(&reply, Vec::new(), dispatcher);
             }
         }
@@ -485,6 +528,9 @@ impl EisControlConn {
         };
 
         self.sessions.insert(session_id, client_id);
+        crate::eis::barriers::register_session(
+            state, session_id, self.id, client_id, seat_id, mode,
+        );
         dispatcher.start_model(client_id, eis_client);
         let peer_fd = Rc::new(OwnedFd::from(client_stream));
         self.enqueue_reply(
@@ -494,8 +540,14 @@ impl EisControlConn {
         );
     }
 
-    fn handle_close_session(&mut self, session_id: u64, dispatcher: &mut Dispatcher) {
+    fn handle_close_session(
+        &mut self,
+        state: &mut State,
+        session_id: u64,
+        dispatcher: &mut Dispatcher,
+    ) {
         let reply = if let Some(client_id) = self.sessions.remove(&session_id) {
+            crate::eis::barriers::unregister_session(state, session_id, dispatcher);
             dispatcher.stop_model(client_id);
             EisControlReply::Ok
         } else {
@@ -504,22 +556,23 @@ impl EisControlConn {
         self.enqueue_reply(&reply, Vec::new(), dispatcher);
     }
 
-    fn close(&mut self, dispatcher: &mut Dispatcher) {
+    fn close(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         let notify = !self.closing;
-        self.halt(dispatcher);
+        self.halt(state, dispatcher);
         if notify {
             dispatcher.dispatch(EisControlServerAction::ConnectionClosed { id: self.id });
         }
     }
 
-    fn halt(&mut self, dispatcher: &mut Dispatcher) {
+    fn halt(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         self.closing = true;
         self.outgoing.clear();
         self.send_in_flight = false;
         if let Some(recvmsg_op_id) = self.recvmsg_op_id.take() {
             dispatcher.dispatch(IoUringAction::Cancel { target: recvmsg_op_id });
         }
-        for (_, client_id) in std::mem::take(&mut self.sessions) {
+        for (session_id, client_id) in std::mem::take(&mut self.sessions) {
+            crate::eis::barriers::unregister_session(state, session_id, dispatcher);
             dispatcher.stop_model(client_id);
         }
     }
@@ -548,17 +601,17 @@ impl Model for EisControlConn {
                     Ok(completed) => completed,
                     Err(error) => {
                         log::warn!("eis control connection {:?} recv failed: {error}", self.id);
-                        self.close(dispatcher);
+                        self.close(state, dispatcher);
                         return Ok(());
                     }
                 };
                 if completed.buffer.is_empty() {
                     log::debug!("eis control connection {:?} closed", self.id);
-                    self.close(dispatcher);
+                    self.close(state, dispatcher);
                     return Ok(());
                 }
                 if !self.ingest(state, &completed.buffer, dispatcher) {
-                    self.close(dispatcher);
+                    self.close(state, dispatcher);
                     return Ok(());
                 }
                 self.arm_recv(dispatcher);
@@ -570,7 +623,7 @@ impl Model for EisControlConn {
                 }
                 if let Err(error) = result {
                     log::warn!("eis control connection {:?} send failed: {error}", self.id);
-                    self.close(dispatcher);
+                    self.close(state, dispatcher);
                     return Ok(());
                 }
                 if let Some(outgoing) = self.outgoing.pop_front() {
@@ -582,8 +635,9 @@ impl Model for EisControlConn {
             }
             EisControlConnAction::SessionClosed { session_id } => {
                 self.sessions.remove(&session_id);
+                crate::eis::barriers::unregister_session(state, session_id, dispatcher);
             }
-            EisControlConnAction::Stop => self.halt(dispatcher),
+            EisControlConnAction::Stop => self.halt(state, dispatcher),
         }
         Ok(())
     }
@@ -895,5 +949,110 @@ mod tests {
         .unwrap();
         assert!(conn.closing);
         assert!(conn.sessions.is_empty());
+    }
+
+    #[test]
+    fn control_barrier_commands_wire_into_state_and_release_capture() {
+        let mut state = state_for_tests();
+        state.insert_output(crate::test_support::test_output_drm0_wh(1920, 1080));
+        let mut dispatcher = Dispatcher::default();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let fd: OwnedFd = a.into();
+        let raw_fd = fd.as_raw_fd();
+        let mut conn = EisControlConn::new(EisControlConnId::from(9), fd);
+
+        let create = encode_line(&EisControlRequest::CreateSession {
+            mode: EisSessionMode::Receiver,
+            pointer: true,
+            keyboard: true,
+            transient_seat: false,
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: create.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        conn.process(
+            &mut state,
+            EisControlConnAction::Sent(Ok(SendmsgCompleted { fd: raw_fd })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        let session_id = *conn.sessions.keys().next().unwrap();
+
+        let set_barriers = encode_line(&EisControlRequest::SetBarriers {
+            session_id,
+            barriers: vec![BarrierSpec { id: 1, x1: 0, y1: 0, x2: 0, y2: 1080 }],
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: set_barriers.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        conn.process(
+            &mut state,
+            EisControlConnAction::Sent(Ok(SendmsgCompleted { fd: raw_fd })),
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        let enable = encode_line(&EisControlRequest::EnableCapture { session_id });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: enable.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        conn.process(
+            &mut state,
+            EisControlConnAction::Sent(Ok(SendmsgCompleted { fd: raw_fd })),
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        state.seats[SeatId::SEAT0].pointer_pos = (5.0, 400.0);
+        crate::seat::handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            -10.0,
+            0.0,
+            -10.0,
+            0.0,
+            1,
+            1000,
+        );
+        assert!(crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+
+        let release = encode_line(&EisControlRequest::ReleaseCapture {
+            session_id,
+            cursor_pos: Some((150.0, 250.0)),
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: release.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        assert_eq!(state.seats[SeatId::SEAT0].pointer_position(), (150.0, 250.0));
     }
 }
