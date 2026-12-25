@@ -331,7 +331,8 @@ impl IpcServer {
             let event = snapshot::topic(&self.last, topic).expect("bell is not a snapshot topic");
             let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
             for (id, subscribed) in &self.subscribers {
-                if (subscribed.is_empty() && topic != proto::Topic::Windows)
+                if (subscribed.is_empty()
+                    && !matches!(topic, proto::Topic::Windows | proto::Topic::WindowSwitcher))
                     || subscribed.contains(&topic)
                 {
                     dispatcher.dispatch_to(*id, IpcConnectionAction::Send(Rc::clone(&bytes)));
@@ -370,6 +371,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.windows != next.windows {
         topics.push(proto::Topic::Windows);
+    }
+    if previous.window_switcher != next.window_switcher {
+        topics.push(proto::Topic::WindowSwitcher);
     }
     topics
 }
@@ -654,7 +658,7 @@ mod tests {
     ) {
         let expected = super::changed_topics(before, after)
             .into_iter()
-            .filter(|topic| *topic != proto::Topic::Windows)
+            .filter(|topic| !matches!(topic, proto::Topic::Windows | proto::Topic::WindowSwitcher))
             .map(|topic| encoded_event(after, topic))
             .collect::<Vec<_>>();
         assert_eq!(sent_lines(dispatcher, id), expected);
@@ -888,6 +892,52 @@ mod tests {
         assert!(!all_unmapped
             .iter()
             .any(|line| line.contains("\"event\":\"windows\"")));
+    }
+
+    #[test]
+    fn window_switcher_topic_reaches_explicit_subscribers_only() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut manager = ClientManager::bind(dir.path.join("wl")).unwrap();
+        let mut fixture = open_toplevel();
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        fixture.state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::WindowSwitcher]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+        server.last = snapshot::build(&fixture.state);
+
+        fixture.state.window_switcher = Some(crate::window_switcher::WindowSwitcherSession {
+            seat: crate::seats::SeatId::SEAT0,
+            trigger_mods: 8,
+            window_ids: vec![fixture.window],
+            selected: 0,
+            output: Some("DP-1".to_string()),
+        });
+        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        let active = snapshot::build(&fixture.state);
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&active, proto::Topic::WindowSwitcher)]
+        );
+        assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
+
+        fixture.state.window_switcher = None;
+        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        let inactive = snapshot::build(&fixture.state);
+        assert_eq!(
+            sent_lines(&mut fixture.dispatcher, explicit_id),
+            vec![encoded_event(&inactive, proto::Topic::WindowSwitcher)]
+        );
+        assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

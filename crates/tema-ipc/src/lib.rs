@@ -99,6 +99,7 @@ pub enum Topic {
     Outputs,
     NightLight,
     Bell,
+    WindowSwitcher,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +136,18 @@ pub enum Event {
     Outputs { outputs: Vec<Output> },
     NightLight(NightLightInfo),
     Bell { window: Option<u64> },
+    WindowSwitcher(WindowSwitcherState),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSwitcherState {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_id: Option<u64>,
+    #[serde(default)]
+    pub window_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -935,5 +948,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(without_rect.rect, None);
+    }
+
+    #[test]
+    fn window_switcher_topic_and_event_round_trip() {
+        assert_json(&Topic::WindowSwitcher, r#""window_switcher""#);
+        assert_json(
+            &Event::WindowSwitcher(WindowSwitcherState::default()),
+            r#"{"event":"window_switcher","active":false,"window_ids":[]}"#,
+        );
+        let active = WindowSwitcherState {
+            active: true,
+            selected_id: Some(42),
+            window_ids: vec![12, 42, 7],
+            output: Some("DP-1".to_string()),
+        };
+        assert_json(
+            &Event::WindowSwitcher(active.clone()),
+            r#"{"event":"window_switcher","active":true,"selected_id":42,"window_ids":[12,42,7],"output":"DP-1"}"#,
+        );
+        let minimal: WindowSwitcherState = serde_json::from_str(r#"{"active":false}"#).unwrap();
+        assert_eq!(minimal, WindowSwitcherState::default());
+        assert_eq!(
+            serde_json::from_str::<WindowSwitcherState>(
+                r#"{"active":true,"selected_id":42,"window_ids":[12,42,7],"output":"DP-1"}"#
+            )
+            .unwrap(),
+            active
+        );
     }
 }

@@ -17,6 +17,7 @@ pub(crate) struct IpcSnapshot {
     pub workspaces: Vec<proto::Workspace>,
     pub outputs: Vec<proto::Output>,
     pub night_light: proto::NightLightInfo,
+    pub window_switcher: proto::WindowSwitcherState,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -26,6 +27,10 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
         workspaces: workspaces(state),
         outputs: outputs(state),
         night_light: night_light(state),
+        window_switcher: state
+            .window_switcher
+            .as_ref()
+            .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state()),
     }
 }
 
@@ -49,6 +54,9 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::Outputs => Some(proto::Event::Outputs { outputs: snapshot.outputs.clone() }),
         proto::Topic::NightLight => Some(proto::Event::NightLight(snapshot.night_light)),
         proto::Topic::Bell => None,
+        proto::Topic::WindowSwitcher => {
+            Some(proto::Event::WindowSwitcher(snapshot.window_switcher.clone()))
+        }
     }
 }
 
@@ -400,7 +408,37 @@ mod tests {
             Some(proto::Event::NightLight(proto::NightLightInfo::default()))
         );
         assert_eq!(topic(&snapshot, proto::Topic::Bell), None);
+        assert_eq!(
+            topic(&snapshot, proto::Topic::WindowSwitcher),
+            Some(proto::Event::WindowSwitcher(proto::WindowSwitcherState::default()))
+        );
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());
+    }
+
+    #[test]
+    fn active_window_switcher_populates_snapshot_and_topic() {
+        let mut state = state_for_tests();
+        let w1 = WindowId::for_tests(10);
+        let w2 = WindowId::for_tests(20);
+        state.window_switcher = Some(crate::window_switcher::WindowSwitcherSession {
+            seat: crate::seats::SeatId::SEAT0,
+            trigger_mods: 8,
+            window_ids: vec![w1, w2],
+            selected: 1,
+            output: Some("DP-1".to_string()),
+        });
+        let snapshot = build(&state);
+        let expected = proto::WindowSwitcherState {
+            active: true,
+            selected_id: Some(w2.as_u64()),
+            window_ids: vec![w1.as_u64(), w2.as_u64()],
+            output: Some("DP-1".to_string()),
+        };
+        assert_eq!(snapshot.window_switcher, expected);
+        assert_eq!(
+            topic(&snapshot, proto::Topic::WindowSwitcher),
+            Some(proto::Event::WindowSwitcher(expected))
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ Commands:
                 [--no-escape] [--once]
   -h, --help
 
-TOPIC is focused_window, windows, workspaces, outputs, night_light, or bell. With no topic, subscribe
+TOPIC is focused_window, windows, workspaces, outputs, night_light, window_switcher, or bell. With no topic, subscribe
 to all of them.
 
 -j prints the ok value as one line of compact JSON.
@@ -1102,6 +1102,7 @@ mod tests {
             proto::Topic::Outputs => "outputs",
             proto::Topic::NightLight => "night_light",
             proto::Topic::Bell => "bell",
+            proto::Topic::WindowSwitcher => "window_switcher",
         }
     }
 
@@ -1472,6 +1473,7 @@ Seat transient-1
             proto::Topic::Outputs,
             proto::Topic::NightLight,
             proto::Topic::Bell,
+            proto::Topic::WindowSwitcher,
         ] {
             let name = protocol_name(topic);
             assert_eq!(serde_json::to_value(topic).unwrap(), name);
