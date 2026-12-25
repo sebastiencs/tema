@@ -417,7 +417,17 @@ fn apply_shell_action(
         | SettingsAction::SetNightLightEnabled(_)
         | SettingsAction::SetNightLightTemperature(_)
         | SettingsAction::SetNightLightBrightness(_)
+        | SettingsAction::SetTouchpadTap(_)
         | SettingsAction::SetTouchpadNaturalScroll(_)
+        | SettingsAction::SetTouchpadDwt(_)
+        | SettingsAction::SetTouchpadLeftHanded(_)
+        | SettingsAction::SetTouchpadScrollMethod(_)
+        | SettingsAction::SetTouchpadAccelProfile(_)
+        | SettingsAction::SetTouchpadAccelSpeed(_)
+        | SettingsAction::SetMouseNaturalScroll(_)
+        | SettingsAction::SetMouseLeftHanded(_)
+        | SettingsAction::SetMouseAccelProfile(_)
+        | SettingsAction::SetMouseAccelSpeed(_)
         | SettingsAction::ToggleWifi(_)
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
@@ -541,11 +551,71 @@ fn apply_compositor_action(
             }
             patch.night_light_brightness = Some(brightness);
         }
+        SettingsAction::SetTouchpadTap(tap) => {
+            if compositor.settings.touchpad_tap == tap {
+                return false;
+            }
+            patch.touchpad_tap = Some(tap);
+        }
         SettingsAction::SetTouchpadNaturalScroll(natural_scroll) => {
             if compositor.settings.touchpad_natural_scroll == natural_scroll {
                 return false;
             }
             patch.touchpad_natural_scroll = Some(natural_scroll);
+        }
+        SettingsAction::SetTouchpadDwt(dwt) => {
+            if compositor.settings.touchpad_dwt == dwt {
+                return false;
+            }
+            patch.touchpad_dwt = Some(dwt);
+        }
+        SettingsAction::SetTouchpadLeftHanded(left_handed) => {
+            if compositor.settings.touchpad_left_handed == left_handed {
+                return false;
+            }
+            patch.touchpad_left_handed = Some(left_handed);
+        }
+        SettingsAction::SetTouchpadScrollMethod(method) => {
+            if compositor.settings.touchpad_scroll_method == method {
+                return false;
+            }
+            patch.touchpad_scroll_method = Some(method);
+        }
+        SettingsAction::SetTouchpadAccelProfile(profile) => {
+            if compositor.settings.touchpad_accel_profile == profile {
+                return false;
+            }
+            patch.touchpad_accel_profile = Some(profile);
+        }
+        SettingsAction::SetTouchpadAccelSpeed(speed) => {
+            if (compositor.settings.touchpad_accel_speed - speed).abs() < 1e-3 {
+                return false;
+            }
+            patch.touchpad_accel_speed = Some(speed);
+        }
+        SettingsAction::SetMouseNaturalScroll(natural_scroll) => {
+            if compositor.settings.mouse_natural_scroll == natural_scroll {
+                return false;
+            }
+            patch.mouse_natural_scroll = Some(natural_scroll);
+        }
+        SettingsAction::SetMouseLeftHanded(left_handed) => {
+            if compositor.settings.mouse_left_handed == left_handed {
+                return false;
+            }
+            patch.mouse_left_handed = Some(left_handed);
+        }
+        SettingsAction::SetMouseAccelProfile(profile) => {
+            if compositor.settings.mouse_accel_profile == profile {
+                return false;
+            }
+            patch.mouse_accel_profile = Some(profile);
+        }
+        SettingsAction::SetMouseAccelSpeed(speed) => {
+            if (compositor.settings.mouse_accel_speed - speed).abs() < 1e-3 {
+                return false;
+            }
+            patch.mouse_accel_speed = Some(speed);
         }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
@@ -618,8 +688,38 @@ fn apply_compositor_action(
             if let Some(v) = patch.night_light_brightness {
                 compositor.settings.night_light_brightness = v;
             }
+            if let Some(v) = patch.touchpad_tap {
+                compositor.settings.touchpad_tap = v;
+            }
             if let Some(v) = patch.touchpad_natural_scroll {
                 compositor.settings.touchpad_natural_scroll = v;
+            }
+            if let Some(v) = patch.touchpad_dwt {
+                compositor.settings.touchpad_dwt = v;
+            }
+            if let Some(v) = patch.touchpad_left_handed {
+                compositor.settings.touchpad_left_handed = v;
+            }
+            if let Some(v) = patch.touchpad_scroll_method {
+                compositor.settings.touchpad_scroll_method = v;
+            }
+            if let Some(v) = patch.touchpad_accel_profile {
+                compositor.settings.touchpad_accel_profile = v;
+            }
+            if let Some(v) = patch.touchpad_accel_speed {
+                compositor.settings.touchpad_accel_speed = v;
+            }
+            if let Some(v) = patch.mouse_natural_scroll {
+                compositor.settings.mouse_natural_scroll = v;
+            }
+            if let Some(v) = patch.mouse_left_handed {
+                compositor.settings.mouse_left_handed = v;
+            }
+            if let Some(v) = patch.mouse_accel_profile {
+                compositor.settings.mouse_accel_profile = v;
+            }
+            if let Some(v) = patch.mouse_accel_speed {
+                compositor.settings.mouse_accel_speed = v;
             }
             for (conn, scale) in patch.output_scales {
                 compositor.settings.output_scales.insert(conn, scale);
@@ -652,7 +752,17 @@ fn apply_setting_action(
         | SettingsAction::SetNightLightEnabled(_)
         | SettingsAction::SetNightLightTemperature(_)
         | SettingsAction::SetNightLightBrightness(_)
-        | SettingsAction::SetTouchpadNaturalScroll(_) => {
+        | SettingsAction::SetTouchpadTap(_)
+        | SettingsAction::SetTouchpadNaturalScroll(_)
+        | SettingsAction::SetTouchpadDwt(_)
+        | SettingsAction::SetTouchpadLeftHanded(_)
+        | SettingsAction::SetTouchpadScrollMethod(_)
+        | SettingsAction::SetTouchpadAccelProfile(_)
+        | SettingsAction::SetTouchpadAccelSpeed(_)
+        | SettingsAction::SetMouseNaturalScroll(_)
+        | SettingsAction::SetMouseLeftHanded(_)
+        | SettingsAction::SetMouseAccelProfile(_)
+        | SettingsAction::SetMouseAccelSpeed(_) => {
             apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
         }
         _ => apply_shell_action(
@@ -1369,7 +1479,10 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use tema_shell::{config::ThemePreset, settings::kdl_edit::VrrMode};
+    use tema_shell::{
+        config::ThemePreset,
+        settings::kdl_edit::{AccelProfile, ScrollMethod, VrrMode},
+    };
 
     use super::*;
 
@@ -1635,6 +1748,76 @@ mod tests {
         );
 
         let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config.kdl");
+        assert_eq!(reloaded, compositor.settings);
+    }
+
+    #[test]
+    fn apply_setting_action_updates_touchpad_and_mouse_kdl() {
+        let dir = TempDir::new("apply-input");
+        let config_path = dir.path().join("shell.kdl");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed shell config");
+        fs::write(&tema_config_path, "general {\n    outer-gap 4\n}\n").expect("seed tema config");
+
+        let mut config = config::load_from_path(&config_path).expect("load shell config");
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+        };
+        let mut status = SettingsStatus::default();
+
+        for action in [
+            SettingsAction::SetTouchpadTap(false),
+            SettingsAction::SetTouchpadDwt(false),
+            SettingsAction::SetTouchpadLeftHanded(true),
+            SettingsAction::SetTouchpadScrollMethod(ScrollMethod::Edge),
+            SettingsAction::SetTouchpadAccelProfile(AccelProfile::Flat),
+            SettingsAction::SetTouchpadAccelSpeed(-0.35),
+            SettingsAction::SetMouseNaturalScroll(true),
+            SettingsAction::SetMouseLeftHanded(true),
+            SettingsAction::SetMouseAccelProfile(AccelProfile::Flat),
+            SettingsAction::SetMouseAccelSpeed(0.45),
+        ] {
+            assert!(
+                apply_setting_action(
+                    action.clone(),
+                    &mut config,
+                    &config_path,
+                    &mut compositor,
+                    &tema_config_path,
+                    None,
+                    &mut status,
+                ),
+                "expected {action:?} to apply"
+            );
+            assert!(!status.is_error, "unexpected error status for {action:?}: {status:?}");
+            assert_eq!(status.message.as_deref(), Some("Saved"));
+        }
+
+        // Epsilon no-op check on accel speed.
+        assert!(!apply_setting_action(
+            SettingsAction::SetMouseAccelSpeed(0.4502),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+
+        assert!(!compositor.settings.touchpad_tap);
+        assert!(!compositor.settings.touchpad_dwt);
+        assert!(compositor.settings.touchpad_left_handed);
+        assert_eq!(compositor.settings.touchpad_scroll_method, ScrollMethod::Edge);
+        assert_eq!(compositor.settings.touchpad_accel_profile, AccelProfile::Flat);
+        assert!((compositor.settings.touchpad_accel_speed - (-0.35)).abs() < 1e-4);
+        assert!(compositor.settings.mouse_natural_scroll);
+        assert!(compositor.settings.mouse_left_handed);
+        assert_eq!(compositor.settings.mouse_accel_profile, AccelProfile::Flat);
+        assert!((compositor.settings.mouse_accel_speed - 0.45).abs() < 1e-4);
+
+        let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config");
         assert_eq!(reloaded, compositor.settings);
     }
 

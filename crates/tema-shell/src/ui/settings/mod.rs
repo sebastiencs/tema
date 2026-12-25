@@ -14,8 +14,8 @@ use crate::{
     network::WifiState,
     render::{GlesRenderer, RectF, TextEngine},
     settings::kdl_edit::{
-        CompositorSettings, OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS,
-        MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+        AccelProfile, CompositorSettings, OutputScaleSetting, ScrollMethod, VrrMode,
+        MAX_NIGHT_BRIGHTNESS, MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
     },
     ui::{
         layout::{
@@ -28,6 +28,7 @@ use crate::{
 
 mod bluetooth;
 mod chrome;
+mod input;
 mod pages;
 mod sound;
 mod widgets;
@@ -49,6 +50,8 @@ const HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS: HitId = HitId(7);
 const HIT_SLIDER_SWITCHER_CARD_WIDTH: HitId = HitId(8);
 const HIT_SLIDER_OUTPUT_VOLUME: HitId = HitId(9);
 const HIT_SLIDER_INPUT_VOLUME: HitId = HitId(10);
+const HIT_SLIDER_TOUCHPAD_ACCEL_SPEED: HitId = HitId(11);
+const HIT_SLIDER_MOUSE_ACCEL_SPEED: HitId = HitId(12);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
@@ -83,6 +86,7 @@ pub enum SettingsPage {
     WindowSwitcher,
     DisplaysGaps,
     NightLightInput,
+    MouseTouchpad,
 }
 
 impl SettingsPage {
@@ -96,7 +100,8 @@ impl SettingsPage {
             Self::Launcher => "Launcher",
             Self::WindowSwitcher => "Window Switcher",
             Self::DisplaysGaps => "Displays & Gaps",
-            Self::NightLightInput => "Night Light & Input",
+            Self::NightLightInput => "Night Light",
+            Self::MouseTouchpad => "Mouse & Touchpad",
         }
     }
 }
@@ -139,6 +144,8 @@ pub enum SettingsSlider {
     NightLightBrightness,
     OutputVolume,
     InputVolume,
+    TouchpadAccelSpeed,
+    MouseAccelSpeed,
 }
 
 impl SettingsSlider {
@@ -154,6 +161,8 @@ impl SettingsSlider {
             Self::NightLightBrightness => HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS,
             Self::OutputVolume => HIT_SLIDER_OUTPUT_VOLUME,
             Self::InputVolume => HIT_SLIDER_INPUT_VOLUME,
+            Self::TouchpadAccelSpeed => HIT_SLIDER_TOUCHPAD_ACCEL_SPEED,
+            Self::MouseAccelSpeed => HIT_SLIDER_MOUSE_ACCEL_SPEED,
         }
     }
 
@@ -169,6 +178,8 @@ impl SettingsSlider {
             HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS => Some(Self::NightLightBrightness),
             HIT_SLIDER_OUTPUT_VOLUME => Some(Self::OutputVolume),
             HIT_SLIDER_INPUT_VOLUME => Some(Self::InputVolume),
+            HIT_SLIDER_TOUCHPAD_ACCEL_SPEED => Some(Self::TouchpadAccelSpeed),
+            HIT_SLIDER_MOUSE_ACCEL_SPEED => Some(Self::MouseAccelSpeed),
             _ => None,
         }
     }
@@ -199,7 +210,17 @@ pub enum SettingsAction {
     SetNightLightEnabled(bool),
     SetNightLightTemperature(u32),
     SetNightLightBrightness(f32),
+    SetTouchpadTap(bool),
     SetTouchpadNaturalScroll(bool),
+    SetTouchpadDwt(bool),
+    SetTouchpadLeftHanded(bool),
+    SetTouchpadScrollMethod(ScrollMethod),
+    SetTouchpadAccelProfile(AccelProfile),
+    SetTouchpadAccelSpeed(f32),
+    SetMouseNaturalScroll(bool),
+    SetMouseLeftHanded(bool),
+    SetMouseAccelProfile(AccelProfile),
+    SetMouseAccelSpeed(f32),
     ToggleWifi(bool),
     ScanWifi,
     ConnectWifi { ssid: String, secured: bool, saved: bool },
@@ -713,6 +734,21 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
             let val = (r * 150.0).round() as u8;
             SettingsAction::SetInputVolume(val.min(150))
         }
+        SettingsSlider::TouchpadAccelSpeed => {
+            SettingsAction::SetTouchpadAccelSpeed(accel_speed_from_ratio(r))
+        }
+        SettingsSlider::MouseAccelSpeed => {
+            SettingsAction::SetMouseAccelSpeed(accel_speed_from_ratio(r))
+        }
+    }
+}
+
+fn accel_speed_from_ratio(r: f32) -> f32 {
+    let v = ((r.clamp(0.0, 1.0) * 2.0 - 1.0) * 20.0).round() / 20.0;
+    if v == 0.0 {
+        0.0
+    } else {
+        v.clamp(-1.0, 1.0)
     }
 }
 
@@ -1077,10 +1113,9 @@ mod tests {
             1.0,
         );
 
-        for target in [
-            SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
-            SettingsAction::SetTouchpadNaturalScroll(!compositor.settings.touchpad_natural_scroll),
-        ] {
+        for target in
+            [SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled)]
+        {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
@@ -1129,6 +1164,76 @@ mod tests {
                 SettingsAction::SetNightLightBrightness(1.0)
             ))
         );
+    }
+
+    #[test]
+    fn mouse_touchpad_page_emits_touchpad_and_mouse_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::MouseTouchpad);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &WifiState::default(),
+            &BluetoothState::default(),
+            &AudioState::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetTouchpadTap(!compositor.settings.touchpad_tap),
+            SettingsAction::SetTouchpadNaturalScroll(!compositor.settings.touchpad_natural_scroll),
+            SettingsAction::SetTouchpadDwt(!compositor.settings.touchpad_dwt),
+            SettingsAction::SetTouchpadLeftHanded(!compositor.settings.touchpad_left_handed),
+            SettingsAction::SetTouchpadScrollMethod(ScrollMethod::TwoFinger),
+            SettingsAction::SetTouchpadScrollMethod(ScrollMethod::Edge),
+            SettingsAction::SetTouchpadScrollMethod(ScrollMethod::NoScroll),
+            SettingsAction::SetTouchpadAccelProfile(AccelProfile::Adaptive),
+            SettingsAction::SetTouchpadAccelProfile(AccelProfile::Flat),
+            SettingsAction::SetMouseNaturalScroll(!compositor.settings.mouse_natural_scroll),
+            SettingsAction::SetMouseLeftHanded(!compositor.settings.mouse_left_handed),
+            SettingsAction::SetMouseAccelProfile(AccelProfile::Adaptive),
+            SettingsAction::SetMouseAccelProfile(AccelProfile::Flat),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1200.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        for (slider, expected_min, expected_mid, expected_max) in [
+            (
+                SettingsSlider::TouchpadAccelSpeed,
+                SettingsAction::SetTouchpadAccelSpeed(-1.0),
+                SettingsAction::SetTouchpadAccelSpeed(0.0),
+                SettingsAction::SetTouchpadAccelSpeed(1.0),
+            ),
+            (
+                SettingsSlider::MouseAccelSpeed,
+                SettingsAction::SetMouseAccelSpeed(-1.0),
+                SettingsAction::SetMouseAccelSpeed(0.0),
+                SettingsAction::SetMouseAccelSpeed(1.0),
+            ),
+        ] {
+            let rect = view
+                .slider_rects
+                .iter()
+                .find_map(|(s, r)| (*s == slider).then_some(*r))
+                .unwrap_or_else(|| panic!("missing {slider:?} slider rect"));
+            let cy = rect.y + rect.height * 0.5;
+            assert_eq!(view.slider_at(rect.x, cy), Some((slider, expected_min)));
+            assert_eq!(view.slider_at(rect.x + rect.width * 0.5, cy), Some((slider, expected_mid)));
+            assert_eq!(view.slider_at(rect.x + rect.width - 0.1, cy), Some((slider, expected_max)));
+        }
     }
 
     #[test]
@@ -1290,6 +1395,14 @@ mod tests {
         );
         assert!(labels.iter().any(|t| t == "Bluetooth"), "missing Bluetooth nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Sound"), "missing Sound nav pill: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "Night Light"),
+            "missing Night Light nav pill: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Mouse & Touchpad"),
+            "missing Mouse & Touchpad nav pill: {labels:?}"
+        );
 
         for page in [
             SettingsPage::Wifi,
@@ -1297,6 +1410,7 @@ mod tests {
             SettingsPage::Sound,
             SettingsPage::DisplaysGaps,
             SettingsPage::NightLightInput,
+            SettingsPage::MouseTouchpad,
             SettingsPage::Appearance,
             SettingsPage::Bar,
             SettingsPage::Launcher,

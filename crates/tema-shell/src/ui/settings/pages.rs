@@ -791,29 +791,17 @@ pub(super) fn build_page_content(
             let night_light_card =
                 setting_card(theme, vec![nl_header, temp_block, brightness_block], s, border_w);
 
-            let tp_toggle = toggle_switch(
-                theme,
-                compositor.settings.touchpad_natural_scroll,
-                SettingsAction::SetTouchpadNaturalScroll(
-                    !compositor.settings.touchpad_natural_scroll,
-                ),
-                hovered,
-                s,
-                border_w,
-                &mut next_hit_id,
-                hits,
-            );
-            let touchpad_card = setting_row_card(
-                theme,
-                "Touchpad Natural Scroll",
-                Some("Invert vertical and horizontal touchpad scrolling direction"),
-                tp_toggle,
-                s,
-                border_w,
-            );
-
-            vec![night_light_card, touchpad_card]
+            vec![night_light_card]
         }
+        SettingsPage::MouseTouchpad => super::input::build_input_page(
+            theme,
+            compositor,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
     }
 }
 
