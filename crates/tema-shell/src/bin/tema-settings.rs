@@ -18,6 +18,7 @@ use nix::{
 
 use tema_shell::{
     config::{self, ConfigWatcher, ShellConfig},
+    dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
@@ -793,6 +794,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut gpu = init_gpu(&client);
     let mut window = WindowState::new();
 
+    let dbus = DbusRuntime::start_settings_client();
+    let mut dbus_snap: DbusSnapshot = dbus.snapshot();
+
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
@@ -817,7 +821,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let ipc_fd = tema_ipc
             .as_raw_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(4);
+        let dbus_fd = dbus
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(5);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
@@ -826,6 +833,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         if let Some(fd) = ipc_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = dbus_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -849,6 +859,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
             sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
             window.dirty = true;
+        }
+
+        if dbus.drain_wakeup() {
+            let next_snap = dbus.snapshot();
+            if next_snap != dbus_snap {
+                dbus_snap = next_snap;
+                window.dirty = true;
+            }
         }
 
         if let Some(watcher) = shell_watcher.as_mut() {
@@ -1068,6 +1086,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let _ = client.flush();
     drop(window);
     drop(gpu);
+    drop(dbus);
     loop_result
 }
 
