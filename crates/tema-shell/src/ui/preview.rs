@@ -11,7 +11,7 @@ use taffy::{
 
 use crate::{
     config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
-    render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
+    render::{cover_uv_rect, GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
         layout::{
@@ -26,9 +26,12 @@ const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const GLIDE_DURATION: Duration = Duration::from_millis(160);
 const MAX_PREVIEW_CARDS: usize = 5;
 const THUMB_HEIGHT_LOGICAL: u32 = 200;
-const MIN_THUMB_WIDTH_LOGICAL: u32 = 136;
+const MIN_THUMB_HEIGHT_LOGICAL: u32 = 90;
+const MIN_THUMB_WIDTH_LOGICAL: u32 = 90;
 const MAX_THUMB_WIDTH_LOGICAL: u32 = 400;
 const DEFAULT_THUMB_WIDTH_LOGICAL: u32 = 250;
+const MIN_CARD_ASPECT: f32 = 0.45;
+const MAX_CARD_ASPECT: f32 = 3.0;
 const OUTER_PAD_LOGICAL: u32 = 14;
 const HEADER_HEIGHT_LOGICAL: u32 = 18;
 const HEADER_GAP_LOGICAL: u32 = 8;
@@ -281,9 +284,9 @@ impl WorkspacePreviewView {
             self.base_hit_actions.clear();
             self.base_thumb_rects.clear();
 
-            let pad = OUTER_PAD_LOGICAL as f32 * s;
-            let gap = HEADER_GAP_LOGICAL as f32 * s;
             let border_w = (1.0 * s).max(1.0);
+            let pad = (OUTER_PAD_LOGICAL as f32 * s - border_w).max(0.0);
+            let gap = HEADER_GAP_LOGICAL as f32 * s;
             let theme = &config.theme;
 
             let header = build_header(theme, workspace_index, cards.len(), s);
@@ -292,21 +295,24 @@ impl WorkspacePreviewView {
             let body = if visible_cards.is_empty() {
                 build_empty_state(theme, s)
             } else {
-                let thumb_h = THUMB_HEIGHT_LOGICAL as f32 * s;
+                let slot_h = THUMB_HEIGHT_LOGICAL as f32 * s;
                 let mut card_nodes = Vec::with_capacity(visible_cards.len());
                 for (idx, card) in visible_cards.iter().enumerate() {
                     let hit_id = HitId(idx as u64 + 1);
                     let sentinel_id = HitId(THUMB_SENTINEL_BASE - idx as u64);
                     self.base_hit_actions
                         .insert(hit_id, PreviewAction::FocusWindow(card.window_id));
-                    let cw_logical = card_thumb_width_logical(card.aspect_ratio, card_width)
-                        + CARD_PAD_LOGICAL * 2;
+                    let (tw_logical, th_logical) =
+                        card_thumb_size_logical(card.aspect_ratio, card_width);
+                    let cw_logical = tw_logical + CARD_PAD_LOGICAL * 2;
                     let card_w = cw_logical as f32 * s;
+                    let thumb_h = th_logical as f32 * s;
                     card_nodes.push(build_card_node(
                         theme,
                         card,
                         cw_logical,
                         card_w,
+                        slot_h,
                         thumb_h,
                         hit_id,
                         sentinel_id,
@@ -452,10 +458,10 @@ impl WorkspacePreviewView {
             let focused = cards.get(idx).is_some_and(|c| c.focused);
             let thumb_border_color =
                 if focused { focused_border_color } else { default_border_color };
-            let fitted = fit_aspect_rect(*rect, tex.width(), tex.height());
-            renderer.draw_texture(fitted, thumb_radius, tex, tint);
+            let uv = cover_uv_rect(*rect, tex.width(), tex.height());
+            renderer.draw_texture_uv(*rect, thumb_radius, tex, uv, tint);
             renderer.draw_rounded_rect(
-                fitted,
+                *rect,
                 rounded_style(
                     Rgba::new(0, 0, 0, 0),
                     thumb_radius,
@@ -483,19 +489,42 @@ impl WorkspacePreviewView {
     }
 }
 
+/// Compute the logical `(width, height)` for a window thumbnail with optional `aspect_ratio`
+/// (`width / height`), falling back to a bounded width derived from `fallback_card_width`.
+pub fn card_thumb_size_logical(aspect_ratio: Option<f32>, fallback_card_width: u32) -> (u32, u32) {
+    match aspect_ratio {
+        Some(r) if r.is_finite() && r > 0.1 => {
+            let ar = r.clamp(MIN_CARD_ASPECT, MAX_CARD_ASPECT);
+            let natural_w = (THUMB_HEIGHT_LOGICAL as f32) * ar;
+            if natural_w > MAX_THUMB_WIDTH_LOGICAL as f32 {
+                let w = MAX_THUMB_WIDTH_LOGICAL;
+                let h = ((w as f32) / ar)
+                    .round()
+                    .clamp(MIN_THUMB_HEIGHT_LOGICAL as f32, THUMB_HEIGHT_LOGICAL as f32)
+                    as u32;
+                (w, h)
+            } else {
+                let w = natural_w
+                    .round()
+                    .clamp(MIN_THUMB_WIDTH_LOGICAL as f32, MAX_THUMB_WIDTH_LOGICAL as f32)
+                    as u32;
+                (w, THUMB_HEIGHT_LOGICAL)
+            }
+        }
+        _ => {
+            let w = fallback_card_width
+                .saturating_sub(CARD_PAD_LOGICAL * 2)
+                .clamp(MIN_THUMB_WIDTH_LOGICAL, MAX_THUMB_WIDTH_LOGICAL)
+                .min(DEFAULT_THUMB_WIDTH_LOGICAL);
+            (w, THUMB_HEIGHT_LOGICAL)
+        }
+    }
+}
+
 /// Compute the logical thumbnail width for a window with optional `aspect_ratio`
 /// (`width / height`), falling back to a bounded width derived from `fallback_card_width`.
 pub fn card_thumb_width_logical(aspect_ratio: Option<f32>, fallback_card_width: u32) -> u32 {
-    match aspect_ratio {
-        Some(r) if r.is_finite() && r > 0.1 => ((THUMB_HEIGHT_LOGICAL as f32) * r)
-            .round()
-            .clamp(MIN_THUMB_WIDTH_LOGICAL as f32, MAX_THUMB_WIDTH_LOGICAL as f32)
-            as u32,
-        _ => fallback_card_width
-            .saturating_sub(CARD_PAD_LOGICAL * 2)
-            .clamp(MIN_THUMB_WIDTH_LOGICAL, MAX_THUMB_WIDTH_LOGICAL)
-            .min(DEFAULT_THUMB_WIDTH_LOGICAL),
-    }
+    card_thumb_size_logical(aspect_ratio, fallback_card_width).0
 }
 
 fn popup_size_for_cards_width(cards_w: u32) -> (u32, u32) {
@@ -632,6 +661,7 @@ fn build_card_node(
     card: &PreviewCardData,
     cw_logical: u32,
     card_w: f32,
+    slot_h: f32,
     thumb_h: f32,
     hit_id: HitId,
     sentinel_id: HitId,
@@ -686,6 +716,23 @@ fn build_card_node(
         }),
         hit_id: Some(sentinel_id),
         content: UiContent::Container(Vec::new()),
+    };
+
+    let thumb_slot = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(slot_h),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![thumb_box]),
     };
 
     let status_dot = UiNode {
@@ -755,25 +802,7 @@ fn build_card_node(
         },
         background: UiBackground::None,
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![thumb_box, footer_row]),
-    }
-}
-
-/// Fit a `tex_w x tex_h` texture inside `container` while preserving its aspect ratio.
-fn fit_aspect_rect(container: RectF, tex_w: u32, tex_h: u32) -> RectF {
-    if container.width <= 0.0 || container.height <= 0.0 || tex_w == 0 || tex_h == 0 {
-        return container;
-    }
-    let tw = tex_w as f32;
-    let th = tex_h as f32;
-    let scale = (container.width / tw).min(container.height / th);
-    let draw_w = tw * scale;
-    let draw_h = th * scale;
-    RectF {
-        x: container.x + (container.width - draw_w) * 0.5,
-        y: container.y + (container.height - draw_h) * 0.5,
-        width: draw_w,
-        height: draw_h,
+        content: UiContent::Container(vec![thumb_slot, footer_row]),
     }
 }
 
@@ -935,20 +964,6 @@ mod tests {
             .filter(|op| matches!(op, DrawOp::Text { .. }))
             .count();
         assert_eq!(text_ops_count, 5);
-
-        // Aspect-preserving fit centers portrait and landscape textures inside container.
-        let container = RectF { x: 10.0, y: 20.0, width: 200.0, height: 100.0 };
-        let portrait = fit_aspect_rect(container, 500, 1000);
-        assert!((portrait.width - 50.0).abs() < 1e-3);
-        assert!((portrait.height - 100.0).abs() < 1e-3);
-        assert!((portrait.x - 85.0).abs() < 1e-3);
-        assert!((portrait.y - 20.0).abs() < 1e-3);
-
-        let ultrawide = fit_aspect_rect(container, 4000, 1000);
-        assert!((ultrawide.width - 200.0).abs() < 1e-3);
-        assert!((ultrawide.height - 50.0).abs() < 1e-3);
-        assert!((ultrawide.x - 10.0).abs() < 1e-3);
-        assert!((ultrawide.y - 45.0).abs() < 1e-3);
     }
 
     #[test]
@@ -1101,7 +1116,8 @@ mod tests {
         assert_eq!(card_thumb_width_logical(None, 80), MIN_THUMB_WIDTH_LOGICAL);
         assert_eq!(card_thumb_width_logical(Some(f32::NAN), 248), 248);
         assert_eq!(card_thumb_width_logical(Some(0.0), 248), 248);
-        assert_eq!(card_thumb_width_logical(Some(9.0 / 16.0), 248), MIN_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(9.0 / 16.0), 248), 113);
+        assert_eq!(card_thumb_width_logical(Some(0.3), 248), MIN_THUMB_WIDTH_LOGICAL);
         assert_eq!(card_thumb_width_logical(Some(3.0 / 4.0), 248), 150);
         assert_eq!(card_thumb_width_logical(Some(4.0 / 3.0), 248), 267);
         assert_eq!(card_thumb_width_logical(Some(16.0 / 10.0), 248), 320);
@@ -1156,13 +1172,8 @@ mod tests {
         assert!((r_portrait.height - THUMB_HEIGHT_LOGICAL as f32).abs() < 0.5);
         assert!((r_portrait.height - r_landscape.height).abs() < 0.5);
 
-        let fitted_portrait = fit_aspect_rect(r_portrait, 900, 1200);
-        assert!((fitted_portrait.width - r_portrait.width).abs() < 4.0);
-        assert!((fitted_portrait.height - r_portrait.height).abs() < 4.0);
-
-        let fitted_landscape = fit_aspect_rect(r_landscape, 1920, 1200);
-        assert!((fitted_landscape.width - r_landscape.width).abs() < 4.0);
-        assert!((fitted_landscape.height - r_landscape.height).abs() < 4.0);
+        assert_eq!(cover_uv_rect(r_portrait, 900, 1200), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(cover_uv_rect(r_landscape, 1920, 1200), [0.0, 0.0, 1.0, 1.0]);
 
         // Verify thumbnail placeholders use thumb_radius = 10.0, 1.5 px border, and subtle shadow.
         assert!(view.last_layout().draw_ops.iter().any(|op| {
@@ -1414,5 +1425,58 @@ mod tests {
             title_text.0,
             title_text.1
         );
+    }
+
+    #[test]
+    fn preview_hybrid_sizing_shrinks_wide_and_tall_cards_and_clamps_extreme_slivers() {
+        assert_eq!(card_thumb_size_logical(Some(2.8), 248), (400, 143));
+        assert_eq!(card_thumb_size_logical(Some(0.45), 248), (90, 200));
+        assert_eq!(card_thumb_size_logical(Some(0.2), 248), (90, 200));
+        assert_eq!(card_thumb_size_logical(Some(5.0), 248), (400, 133));
+
+        let cards = vec![
+            PreviewCardData {
+                window_id: 1,
+                title: "Wide".to_string(),
+                app_id: "term".to_string(),
+                foreign_toplevel_id: Some("tl-wide".to_string()),
+                focused: true,
+                aspect_ratio: Some(2.8),
+                xwayland: false,
+            },
+            PreviewCardData {
+                window_id: 2,
+                title: "Tall".to_string(),
+                app_id: "term".to_string(),
+                foreign_toplevel_id: Some("tl-tall".to_string()),
+                focused: false,
+                aspect_ratio: Some(0.45),
+                xwayland: false,
+            },
+        ];
+
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, 248);
+        assert_eq!(log_w, OUTER_PAD_LOGICAL * 2 + 400 + 90 + CARD_GAP_LOGICAL);
+
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        let config = ShellConfig::default();
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+
+        assert_eq!(view.thumb_rects().len(), 2);
+        let r_wide = view.thumb_rects()[0].0;
+        let r_tall = view.thumb_rects()[1].0;
+        assert!((r_wide.width - 400.0).abs() < 0.5);
+        assert!((r_wide.height - 143.0).abs() < 0.5);
+        assert!((r_tall.width - 90.0).abs() < 0.5);
+        assert!((r_tall.height - 200.0).abs() < 0.5);
+
+        // Wide thumbnail is vertically centered inside the 200 px slot so footers stay aligned.
+        let expected_y_offset = (200.0 - 143.0) * 0.5;
+        assert!((r_wide.y - (r_tall.y + expected_y_offset)).abs() <= 0.5);
+        assert_eq!(cover_uv_rect(r_wide, 400, 143), [0.0, 0.0, 1.0, 1.0]);
+        let uv_28 = cover_uv_rect(r_wide, 2800, 1000);
+        assert!(uv_28[0] < 0.002 && uv_28[2] > 0.996);
+        assert_eq!(cover_uv_rect(r_tall, 450, 1000), [0.0, 0.0, 1.0, 1.0]);
     }
 }

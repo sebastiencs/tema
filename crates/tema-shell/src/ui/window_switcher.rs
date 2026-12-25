@@ -14,7 +14,7 @@ use crate::{
         AnimationStyle, Rgba, ShellConfig, SwitcherAnimation, SwitcherConfig, SwitcherStyle,
         ThemeConfig,
     },
-    render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
+    render::{cover_uv_rect, GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
         anim::{lerp_rgba, MotionFloat},
         launcher::LauncherIconCache,
@@ -35,6 +35,9 @@ const MIN_CARD_WIDTH_LOGICAL: u32 = 140;
 const MAX_CARD_WIDTH_LOGICAL: u32 = 360;
 const STRIP_MIN_THUMB_HEIGHT_LOGICAL: u32 = 172;
 const STRIP_MAX_THUMB_HEIGHT_LOGICAL: u32 = 320;
+const MIN_SWITCHER_ASPECT: f32 = 0.45;
+const MAX_SWITCHER_ASPECT: f32 = 3.0;
+const STRIP_MIN_CARD_HEIGHT_LOGICAL: u32 = 90;
 
 const OUTER_PAD_LOGICAL: u32 = 18;
 const STRIP_CARD_GAP_LOGICAL: u32 = 18;
@@ -102,15 +105,33 @@ fn strip_thumb_height_logical(card_width: u32) -> u32 {
         as u32
 }
 
-fn strip_card_thumb_width(card: &SwitcherCardData, thumb_h: u32, fallback_w: u32) -> u32 {
-    let min_w = ((thumb_h as f32 * 0.68).round() as u32).max(140);
-    let max_w = ((thumb_h as f32 * 1.78).round() as u32).max(min_w);
+fn strip_card_thumb_size(card: &SwitcherCardData, max_thumb_h: u32, fallback_w: u32) -> (u32, u32) {
+    let min_w = ((max_thumb_h as f32 * MIN_SWITCHER_ASPECT).round() as u32).max(96);
+    let max_w = ((max_thumb_h as f32 * 1.78).round() as u32).max(min_w);
     match card.aspect_ratio {
-        Some(ar) if ar.is_finite() && ar > 0.0 => {
-            ((thumb_h as f32 * ar).round() as u32).clamp(min_w, max_w)
+        Some(r) if r.is_finite() && r > 0.1 => {
+            let ar = r.clamp(MIN_SWITCHER_ASPECT, MAX_SWITCHER_ASPECT);
+            let natural_w = (max_thumb_h as f32) * ar;
+            if natural_w > max_w as f32 {
+                let h = ((max_w as f32) / ar)
+                    .round()
+                    .clamp(STRIP_MIN_CARD_HEIGHT_LOGICAL as f32, max_thumb_h as f32)
+                    as u32;
+                (max_w, h)
+            } else {
+                let w = natural_w.round().clamp(min_w as f32, max_w as f32) as u32;
+                (w, max_thumb_h)
+            }
         }
-        _ => ((fallback_w as f32 * 1.35).round() as u32).clamp(min_w, max_w),
+        _ => {
+            let w = ((fallback_w as f32 * 1.35).round() as u32).clamp(min_w, max_w);
+            (w, max_thumb_h)
+        }
     }
+}
+
+fn strip_card_thumb_width(card: &SwitcherCardData, thumb_h: u32, fallback_w: u32) -> u32 {
+    strip_card_thumb_size(card, thumb_h, fallback_w).0
 }
 
 fn strip_animated_card_rect(resting: RectF, t: f32, animation: SwitcherAnimation, s: f32) -> RectF {
@@ -136,7 +157,7 @@ pub fn switcher_strip_logical_size(card_count: usize, card_width: u32) -> (u32, 
     let visible = card_count.clamp(1, SWITCHER_MAX_VISIBLE_STRIP_CARDS) as u32;
     let card_w = card_width.clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
     let thumb_h = strip_thumb_height_logical(card_w);
-    let min_w = ((thumb_h as f32 * 0.68).round() as u32).max(140);
+    let min_w = ((thumb_h as f32 * MIN_SWITCHER_ASPECT).round() as u32).max(96);
     let max_w = ((thumb_h as f32 * 1.78).round() as u32).max(min_w);
     let slot_w = ((card_w as f32 * 1.35).round() as u32).clamp(min_w, max_w);
     let total_w = OUTER_PAD_LOGICAL * 2
@@ -520,18 +541,20 @@ impl WindowSwitcherView {
                         .card_width
                         .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
                     let thumb_h_logical = strip_thumb_height_logical(fallback_w);
-                    let natural_widths: Vec<u32> = visible_cards
+                    let natural_sizes: Vec<(u32, u32)> = visible_cards
                         .iter()
-                        .map(|card| strip_card_thumb_width(card, thumb_h_logical, fallback_w))
+                        .map(|card| strip_card_thumb_size(card, thumb_h_logical, fallback_w))
                         .collect();
 
                     let max_row_w_phys =
                         (w - STRIP_VIEWPORT_MARGIN_X_LOGICAL * 2.0 * s).max(200.0 * s);
-                    let natural_row_w_phys: f32 =
-                        natural_widths.iter().map(|&cw| cw as f32 * s).sum::<f32>()
-                            + visible_cards.len().saturating_sub(1) as f32
-                                * STRIP_CARD_GAP_LOGICAL as f32
-                                * s;
+                    let natural_row_w_phys: f32 = natural_sizes
+                        .iter()
+                        .map(|&(cw, _)| cw as f32 * s)
+                        .sum::<f32>()
+                        + visible_cards.len().saturating_sub(1) as f32
+                            * STRIP_CARD_GAP_LOGICAL as f32
+                            * s;
                     let fit_scale =
                         if natural_row_w_phys > max_row_w_phys && natural_row_w_phys > 0.0 {
                             max_row_w_phys / natural_row_w_phys
@@ -543,11 +566,12 @@ impl WindowSwitcherView {
 
                     let sel = selected_index.min(cards.len() - 1);
                     let mut card_nodes = Vec::with_capacity(visible_cards.len());
-                    for (slot_idx, (card, &card_w_logical)) in
-                        visible_cards.iter().zip(natural_widths.iter()).enumerate()
+                    for (slot_idx, (card, &(card_w_logical, card_h_logical))) in
+                        visible_cards.iter().zip(natural_sizes.iter()).enumerate()
                     {
                         let card_idx = range.start + slot_idx;
                         let card_w_phys = card_w_logical as f32 * s * fit_scale;
+                        let card_h_phys = card_h_logical as f32 * s * fit_scale;
                         let hit_id = HitId(slot_idx as u64 + 1);
                         let thumb_sentinel_id = HitId(THUMB_SENTINEL_BASE - slot_idx as u64);
                         let is_selected = card_idx == sel;
@@ -577,7 +601,7 @@ impl WindowSwitcherView {
                                 flex_shrink: 0.0,
                                 size: Size {
                                     width: Dimension::length(card_w_phys),
-                                    height: Dimension::length(thumb_h_phys),
+                                    height: Dimension::length(card_h_phys),
                                 },
                                 ..Default::default()
                             },
@@ -595,6 +619,10 @@ impl WindowSwitcherView {
                             align_items: AlignItems::CENTER,
                             flex_grow: 0.0,
                             flex_shrink: 0.0,
+                            min_size: Size {
+                                width: LengthPercentageAuto::auto(),
+                                height: LengthPercentageAuto::length(thumb_h_phys),
+                            },
                             gap: Size {
                                 width: LengthPercentage::length(row_gap_phys),
                                 height: LengthPercentage::ZERO,
@@ -992,8 +1020,14 @@ impl WindowSwitcherView {
                 let tint =
                     Rgba::new(0xFF, 0xFF, 0xFF, (alpha * 255.0).round().clamp(0.0, 255.0) as u8);
                 if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
-                    let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
-                    renderer.draw_texture(fitted, (card_radius - border_width).max(0.0), tex, tint);
+                    let uv = cover_uv_rect(inner, tex.width(), tex.height());
+                    renderer.draw_texture_uv(
+                        inner,
+                        (card_radius - border_width).max(0.0),
+                        tex,
+                        uv,
+                        tint,
+                    );
                 } else if let Some(tex) = card
                     .icon_key
                     .as_deref()
@@ -1132,11 +1166,12 @@ impl WindowSwitcherView {
                     .get(idx)
                     .and_then(|&card_idx| cards.get(card_idx));
                 if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
-                    let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
-                    renderer.draw_texture(
-                        fitted,
+                    let uv = cover_uv_rect(inner, tex.width(), tex.height());
+                    renderer.draw_texture_uv(
+                        inner,
                         (thumb_radius - thumb_border_w).max(0.0),
                         tex,
+                        uv,
                         tint,
                     );
                 } else if let Some(tex) = card
@@ -2047,23 +2082,6 @@ fn inset_rect(rect: RectF, inset: f32) -> RectF {
     }
 }
 
-fn fit_aspect_rect(container: RectF, tex_w: u32, tex_h: u32) -> RectF {
-    if container.width <= 0.0 || container.height <= 0.0 || tex_w == 0 || tex_h == 0 {
-        return container;
-    }
-    let tw = tex_w as f32;
-    let th = tex_h as f32;
-    let scale = (container.width / tw).min(container.height / th);
-    let draw_w = tw * scale;
-    let draw_h = th * scale;
-    RectF {
-        x: container.x + (container.width - draw_w) * 0.5,
-        y: container.y + (container.height - draw_h) * 0.5,
-        width: draw_w,
-        height: draw_h,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use {super::*, crate::ui::layout::DrawOp};
@@ -2494,5 +2512,51 @@ mod tests {
             assert!(rect.x + rect.width <= 800.0 + 0.5, "right={} > 800", rect.x + rect.width);
             assert!(rect.y >= 0.0 && rect.y + rect.height <= 600.0);
         }
+    }
+
+    #[test]
+    fn strip_hybrid_sizing_shrinks_wide_card_height_and_narrow_card_width() {
+        let config = ShellConfig::default();
+        let fallback_w = config
+            .switcher
+            .card_width
+            .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
+        let thumb_h = strip_thumb_height_logical(fallback_w);
+        let max_w = ((thumb_h as f32 * 1.78).round() as u32).max(96);
+        let min_w = ((thumb_h as f32 * MIN_SWITCHER_ASPECT).round() as u32).max(96);
+
+        let mut cards = sample_cards(4, 0);
+        cards[0].aspect_ratio = Some(3.0);
+        cards[1].aspect_ratio = Some(0.45);
+        cards[2].aspect_ratio = Some(0.15);
+        cards[3].aspect_ratio = Some(6.0);
+
+        assert_eq!(
+            strip_card_thumb_size(&cards[0], thumb_h, fallback_w),
+            (max_w, ((max_w as f32) / 3.0).round() as u32)
+        );
+        assert_eq!(strip_card_thumb_size(&cards[1], thumb_h, fallback_w), (min_w, thumb_h));
+        assert_eq!(strip_card_thumb_size(&cards[2], thumb_h, fallback_w), (min_w, thumb_h));
+        assert_eq!(
+            strip_card_thumb_size(&cards[3], thumb_h, fallback_w),
+            (max_w, ((max_w as f32) / 3.0).round() as u32)
+        );
+
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+        view.layout(&mut text, &config, &cards[..2], 0, 1920, 1080, 1.0);
+
+        assert_eq!(view.thumb_rects().len(), 2);
+        let r_wide = view.thumb_rects()[0].1;
+        let r_narrow = view.thumb_rects()[1].1;
+
+        assert!((r_wide.width - max_w as f32).abs() < 0.5);
+        assert!(r_wide.height < r_narrow.height);
+        assert!((r_narrow.width - min_w as f32).abs() < 0.5);
+        assert!((r_narrow.height - thumb_h as f32).abs() < 0.5);
+
+        // Wide card is vertically centered in the strip row relative to the full-height narrow card.
+        let expected_y = r_narrow.y + (r_narrow.height - r_wide.height) * 0.5;
+        assert!((r_wide.y - expected_y).abs() <= 0.5);
     }
 }
