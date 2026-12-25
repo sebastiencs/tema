@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -425,7 +426,7 @@ impl WorkspacePreviewView {
         workspace_index: u32,
         cards: &[PreviewCardData],
         card_width: u32,
-        textures: &HashMap<String, GlesTexture>,
+        textures: &HashMap<String, Rc<GlesTexture>>,
         phys_w: f32,
         phys_h: f32,
         scale: f32,
@@ -459,7 +460,7 @@ impl WorkspacePreviewView {
             let thumb_border_color =
                 if focused { focused_border_color } else { default_border_color };
             let uv = cover_uv_rect(*rect, tex.width(), tex.height());
-            renderer.draw_texture_uv(*rect, thumb_radius, tex, uv, tint);
+            renderer.draw_texture_uv(*rect, thumb_radius, tex.as_ref(), uv, tint);
             renderer.draw_rounded_rect(
                 *rect,
                 rounded_style(
