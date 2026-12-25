@@ -406,6 +406,9 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
         session_store::SessionStore::default_path().map(session_store::SessionStore::load);
     session::sync_session_manager_global(&mut state, &mut startup_dispatcher);
     let start_session_store = state.session_store.is_some();
+    shm_sigbus::install().map_err(StartupError::ShmSigbus)?;
+    let signals = Box::new(signals::SignalHandler::install().map_err(StartupError::Signals)?);
+    state.cpu_worker = Some(cpu_worker::CpuWorker::new_default().map_err(StartupError::CpuWorker)?);
     let mut runner = Runner::with_state(state);
     runner.add_model(uring);
     runner.add_model(dbus);
@@ -414,6 +417,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     runner.add_model(Box::new(scheduler::IdleScheduler::new()));
     runner.add_model(Box::new(commit_gate::CommitGateModel::new()));
     runner.add_model(Box::new(content_type_timer::ContentTypeTimer::new()));
+    runner.add_model(Box::new(cpu_worker::CpuWorkerModel::new()));
     if start_session_store {
         runner.add_model(Box::new(
             session_store::model::SessionStoreModel::new().map_err(StartupError::SessionStore)?,
@@ -426,8 +430,6 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     }
     runner.add_model(config_watcher);
     runner.add_model(Box::new(drm::VisualAnimationPump::new()));
-    shm_sigbus::install().map_err(StartupError::ShmSigbus)?;
-    let signals = Box::new(signals::SignalHandler::install().map_err(StartupError::Signals)?);
     runner.add_model(signals);
     runner.add_model(Box::new(process::ProcessManager::new(forker, !utils::is_x11())));
     runner.add_model(Box::new(xwayland::Xwayland::new()));
@@ -455,6 +457,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     dispatcher.start::<config::ConfigWatcher>();
     dispatcher.start::<drm::VisualAnimationPump>();
     dispatcher.start::<signals::SignalHandler>();
+    dispatcher.start::<cpu_worker::CpuWorkerModel>();
     config::dispatch_exec_once(&exec_once, &mut dispatcher);
 
     // let timer = make_timer(Duration::from_secs(10));
@@ -506,6 +509,7 @@ enum StartupError {
     ShmSigbus(std::io::Error),
     Signals(signals::SignalInstallError),
     SessionStore(std::io::Error),
+    CpuWorker(std::io::Error),
 }
 
 impl std::fmt::Display for StartupError {
@@ -521,6 +525,7 @@ impl std::fmt::Display for StartupError {
             Self::ShmSigbus(error) => write!(formatter, "SIGBUS handler: {error}"),
             Self::Signals(error) => write!(formatter, "signals: {error}"),
             Self::SessionStore(error) => write!(formatter, "session store: {error}"),
+            Self::CpuWorker(error) => write!(formatter, "cpu worker: {error}"),
         }
     }
 }

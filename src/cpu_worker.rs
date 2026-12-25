@@ -8,7 +8,13 @@ use std::{
     thread::JoinHandle,
 };
 
-use crate::{region::RectI, wayland_objects::wl_shm_pool::ShmReadBacking};
+use crate::{
+    io_uring::{model::IoUringAction, ring::RingId},
+    region::RectI,
+    runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
+    state::State,
+    wayland_objects::wl_shm_pool::ShmReadBacking,
+};
 
 const MAX_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -282,11 +288,103 @@ impl CpuWorker {
             let _ = handle.join();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.shutting_down && self.threads.is_empty()
+    }
 }
 
 impl Drop for CpuWorker {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+pub(crate) struct CpuWorkerModel {
+    read: Option<RingId>,
+    stopped: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum CpuWorkerAction {
+    Start,
+    Wake,
+    ReadFailed,
+    Stop,
+}
+
+impl ModelAction for CpuWorkerAction {}
+
+impl CpuWorkerModel {
+    pub(crate) fn new() -> Self {
+        Self { read: None, stopped: false }
+    }
+
+    fn arm_read(&mut self, state: &State, dispatcher: &mut Dispatcher) {
+        if self.stopped || self.read.is_some() {
+            return;
+        }
+        let Some(worker) = &state.cpu_worker else {
+            return;
+        };
+        let id = RingId::fresh();
+        self.read = Some(id);
+        dispatcher.dispatch(IoUringAction::Read {
+            id: Some(id),
+            fd: worker.eventfd_raw(),
+            offset: 0,
+            length: std::mem::size_of::<u64>(),
+            dispatch_to: Redispatcher::to::<CpuWorkerModel>(|res| match res {
+                Ok(_) => CpuWorkerAction::Wake,
+                Err(err) => {
+                    log::warn!("cpu_worker eventfd read failed: {err}");
+                    CpuWorkerAction::ReadFailed
+                }
+            }),
+        });
+    }
+}
+
+impl Model for CpuWorkerModel {
+    type Action = CpuWorkerAction;
+
+    const START: Option<Self::Action> = Some(CpuWorkerAction::Start);
+    const STOP: Option<Self::Action> = Some(CpuWorkerAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut State,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            CpuWorkerAction::Start => self.arm_read(state, dispatcher),
+            CpuWorkerAction::Wake => {
+                self.read = None;
+                if self.stopped {
+                    return Ok(());
+                }
+                if let Some(worker) = &state.cpu_worker {
+                    let _completions = worker.drain_completions();
+                }
+                self.arm_read(state, dispatcher);
+            }
+            CpuWorkerAction::ReadFailed => {
+                self.read = None;
+            }
+            CpuWorkerAction::Stop => {
+                self.stopped = true;
+                if let Some(id) = self.read.take() {
+                    dispatcher.dispatch(IoUringAction::Cancel { target: id });
+                }
+                if let Some(worker) = state.cpu_worker.as_mut() {
+                    worker.shutdown();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -526,7 +624,10 @@ fn pread_exact(fd: RawFd, mut file_offset: usize, mut buf: &mut [u8]) -> Result<
 mod tests {
     use std::{ffi::CString, rc::Rc, sync::Barrier, time::Duration};
 
-    use {super::*, crate::wayland_objects::wl_shm_pool::SharedMemory};
+    use {
+        super::*,
+        crate::{test_support::state_for_tests, wayland_objects::wl_shm_pool::SharedMemory},
+    };
 
     fn create_memfd(bytes: &[u8], seal_shrink: bool) -> (OwnedFd, Rc<SharedMemory>) {
         let name = CString::new("cpu-worker-test").unwrap();
@@ -1194,5 +1295,167 @@ mod tests {
                 }]
             );
         }
+    }
+
+    fn poll_eventfd_readable(fd: RawFd) {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll failed: {err}");
+            }
+            assert_eq!(rc, 1, "timed out waiting for eventfd");
+            assert_ne!(pfd.revents & libc::POLLIN, 0);
+            return;
+        }
+    }
+
+    fn queued_reads(dispatcher: &Dispatcher) -> Vec<(Option<RingId>, RawFd, usize, usize)> {
+        let mut reads = Vec::new();
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Read { id, fd, offset, length, .. } = action {
+                reads.push((*id, *fd, *offset, *length));
+            }
+        });
+        reads
+    }
+
+    #[test]
+    fn model_arms_io_uring_read_on_start_and_rearms_on_wake() {
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+        let eventfd = state.cpu_worker.as_ref().unwrap().eventfd_raw();
+
+        let mut model = CpuWorkerModel::new();
+        let mut dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Start, &mut dispatcher)
+            .unwrap();
+
+        let reads = queued_reads(&dispatcher);
+        assert_eq!(reads.len(), 1);
+        let (first_id, fd, offset, length) = reads[0];
+        assert!(first_id.is_some());
+        assert_eq!(fd, eventfd);
+        assert_eq!(offset, 0);
+        assert_eq!(length, std::mem::size_of::<u64>());
+
+        let width = 4;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let src_bytes = make_pattern_pool(0, width, height, stride, bpp);
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, stride * height);
+        let mut dst = vec![0u8; stride * height];
+        state.cpu_worker.as_ref().unwrap().submit(ShmCopyJob {
+            tag: 1,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: 4, height: 4 }],
+        });
+
+        poll_eventfd_readable(eventfd);
+
+        let mut wake_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Wake, &mut wake_dispatcher)
+            .unwrap();
+
+        assert!(state
+            .cpu_worker
+            .as_ref()
+            .unwrap()
+            .drain_completions()
+            .is_empty());
+
+        let rearmed_reads = queued_reads(&wake_dispatcher);
+        assert_eq!(rearmed_reads.len(), 1);
+        assert_ne!(rearmed_reads[0].0, first_id);
+        assert_eq!(rearmed_reads[0].1, eventfd);
+    }
+
+    #[test]
+    fn model_stop_cancels_read_and_shuts_down_worker() {
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let mut model = CpuWorkerModel::new();
+        let mut start_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Start, &mut start_dispatcher)
+            .unwrap();
+
+        let armed_id = queued_reads(&start_dispatcher)[0].0.unwrap();
+
+        let mut stop_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Stop, &mut stop_dispatcher)
+            .unwrap();
+
+        let mut cancels = Vec::new();
+        stop_dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Cancel { target } = action {
+                cancels.push(*target);
+            }
+        });
+        assert_eq!(cancels, vec![armed_id]);
+        assert!(queued_reads(&stop_dispatcher).is_empty());
+
+        let worker = state
+            .cpu_worker
+            .as_ref()
+            .expect("cpu_worker must stay alive until State drops so eventfd stays valid for IoUringAction::Drain");
+        assert!(worker.is_shut_down());
+    }
+
+    #[test]
+    fn model_ignores_late_wake_after_stop() {
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let mut model = CpuWorkerModel::new();
+        let mut dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Start, &mut dispatcher)
+            .unwrap();
+        model
+            .process(&mut state, CpuWorkerAction::Stop, &mut dispatcher)
+            .unwrap();
+
+        let mut wake_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Wake, &mut wake_dispatcher)
+            .unwrap();
+        assert!(queued_reads(&wake_dispatcher).is_empty());
+        assert!(model.read.is_none());
+    }
+
+    #[test]
+    fn model_read_failed_does_not_rearm() {
+        let mut state = state_for_tests();
+        state.cpu_worker = Some(CpuWorker::new(1).unwrap());
+
+        let mut model = CpuWorkerModel::new();
+        let mut start_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::Start, &mut start_dispatcher)
+            .unwrap();
+        assert_eq!(queued_reads(&start_dispatcher).len(), 1);
+
+        let mut failed_dispatcher = Dispatcher::default();
+        model
+            .process(&mut state, CpuWorkerAction::ReadFailed, &mut failed_dispatcher)
+            .unwrap();
+        assert!(queued_reads(&failed_dispatcher).is_empty());
+        assert!(model.read.is_none());
     }
 }

@@ -1243,6 +1243,9 @@ pub struct State {
     pub(crate) root_surface_process_info: BTreeMap<Resolved<WlSurfaceId>, Option<Rc<ProcessInfo>>>,
     pub layer_surface_objects: BTreeSet<Resolved<ZwlrLayerSurfaceV1Id>>,
     pub inputs: IndexMap<InputId, Input>,
+    /// Declared before `drm` so `CpuWorker` drops and joins all worker threads before any DRM
+    /// device or mapped BO is torn down.
+    pub(crate) cpu_worker: Option<crate::cpu_worker::CpuWorker>,
     pub drm: IndexMap<DrmId, Drm>,
     pub outputs: IndexMap<OutputId, Output>,
     pub active_output: Option<OutputId>,
@@ -1488,6 +1491,7 @@ impl State {
             root_surface_process_info: Default::default(),
             layer_surface_objects: Default::default(),
             inputs: Default::default(),
+            cpu_worker: None,
             drm: Default::default(),
             outputs: Default::default(),
             active_output: None,
