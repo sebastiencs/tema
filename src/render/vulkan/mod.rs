@@ -291,10 +291,12 @@ impl Renderer for VulkanRenderer {
                 }
                 ShmUploadDamage::Partial(rects) => {
                     let ownership_ok = self.shm_textures.peek(&key).is_some_and(|entry| {
-                        entry.texture.ownership().get() == texture::QueueOwnership::Graphics
+                        !entry.texture.foreign()
+                            && entry.texture.ownership().get() == texture::QueueOwnership::Graphics
                     });
                     if ownership_ok {
                         self.async_shm.surfaces.remove(&key);
+                        self.async_shm.pending_zero_copy.remove(&key);
                         let tex = {
                             let entry = self
                                 .shm_textures
@@ -316,6 +318,7 @@ impl Renderer for VulkanRenderer {
             }
         }
         self.async_shm.surfaces.remove(&key);
+        self.async_shm.pending_zero_copy.remove(&key);
         let (width, height, fourcc) = (image.width, image.height, image.fourcc);
         let created = VulkanTexture::create_deferred_shm(&self.device, image);
         let (texture, upload) = self.finish_result(created)?;
@@ -336,6 +339,7 @@ impl Renderer for VulkanRenderer {
     fn invalidate_shm(&mut self, key: ShmTextureKey) {
         self.shm_textures.remove(&key);
         self.async_shm.surfaces.remove(&key);
+        self.async_shm.pending_zero_copy.remove(&key);
         self.pending_shm_uploads
             .retain(|u| u.texture.strong_count() > 0);
     }
@@ -2308,5 +2312,327 @@ mod tests {
         renderer.invalidate_shm(key);
         assert_eq!(renderer.cached_shm_revision(key), None);
         assert!(renderer.async_shm.surfaces.peek(&key).is_none());
+    }
+
+    fn sealed_shm_content(
+        name: &str,
+        sub_offset: usize,
+        width: usize,
+        height: usize,
+        stride: usize,
+        pixel_bytes: &[u8],
+    ) -> Rc<crate::buffer_content::BufferContent> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let page_size = crate::udmabuf::host_page_size();
+        let mem_len = (sub_offset + stride * height).next_multiple_of(page_size);
+        let mut mem_bytes = vec![0u8; mem_len];
+        mem_bytes[sub_offset..sub_offset + pixel_bytes.len()].copy_from_slice(pixel_bytes);
+
+        let cname = std::ffi::CString::new(name).unwrap();
+        let raw_fd = unsafe {
+            libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), mem_len as libc::off_t) }, 0);
+        let mut written = 0;
+        while written < mem_bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd.as_raw_fd(),
+                    mem_bytes[written..].as_ptr().cast(),
+                    mem_bytes.len() - written,
+                    written as libc::off_t,
+                )
+            };
+            assert!(n > 0);
+            written += n as usize;
+        }
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+
+        let mem =
+            crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(fd.as_raw_fd(), mem_len)
+                .unwrap();
+        crate::buffer_content::BufferContent::new_shm(
+            sub_offset as i32,
+            width as i32,
+            height as i32,
+            stride as i32,
+            crate::drm::ARGB8888,
+            mem,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vulkan_udmabuf_dma_roundtrip_if_available() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan udmabuf roundtrip: no matching DRM node");
+            return;
+        };
+
+        let width = 4usize;
+        let height = 4usize;
+        let stride = width * 4;
+        let mut pixels = vec![0u8; stride * height];
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[20 + i as u8, 200, 40, 255]);
+        }
+
+        let holder = crate::udmabuf::UdmabufHolder::new();
+        let content0 = sealed_shm_content("vk-udmabuf-zero-off", 0, width, height, stride, &pixels);
+        let Some(udmabuf0) = content0.shm_udmabuf(&holder) else {
+            eprintln!("skipping vulkan udmabuf roundtrip: /dev/udmabuf unavailable");
+            return;
+        };
+
+        let key = ShmTextureKey::next();
+        let desc0 = content0.shm_read_backing().expect("shm read desc");
+        let req0 = crate::render::AsyncShmUploadRequest {
+            key,
+            tag: 1,
+            desc: desc0,
+            fourcc: DrmFourcc::Argb8888,
+            damage: crate::render::AsyncShmDamage::Full,
+            udmabuf: Some(udmabuf0.clone()),
+        };
+
+        let mut step =
+            renderer.begin_async_shm_upload(crate::render::AsyncShmTransferId(101), req0);
+        if renderer.device.is_integrated_gpu && !udmabuf0.zero_copy_rejected.get() {
+            assert!(
+                matches!(step, crate::render::AsyncShmStep::Ready),
+                "expected immediate Ready on iGPU zero-copy, got {step:?}"
+            );
+        }
+        loop {
+            match step {
+                crate::render::AsyncShmStep::Ready => break,
+                crate::render::AsyncShmStep::Pending(pending) => {
+                    assert!(
+                        pending.cpu_job.is_none(),
+                        "udmabuf fast path must not emit a CpuWorker job"
+                    );
+                    let fd = pending
+                        .sync_file
+                        .expect("sync_file when pending without cpu_job");
+                    crate::sync::wait_sync_file_cpu(fd.as_fd()).expect("wait udmabuf transfer");
+                    step = renderer.advance_async_shm_upload(
+                        crate::render::AsyncShmTransferId(101),
+                        crate::render::AsyncShmEvent::SyncFileReady { ok: true },
+                    );
+                }
+                other => panic!("unexpected udmabuf async SHM step: {other:?}"),
+            }
+        }
+        renderer.commit_async_shm_front(key, 1, &[], true);
+        assert_eq!(renderer.cached_shm_revision(key), Some(1));
+
+        let tex1 = renderer
+            .import_shm_cached(
+                key,
+                1,
+                ShmImage {
+                    bytes: &pixels,
+                    width: width as i32,
+                    height: height as i32,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached udmabuf hit rev 1");
+
+        let full_rect = RectI::new(0, 0, width as i32, height as i32).unwrap();
+        let mut target = renderer
+            .create_offscreen_target(width as i32, height as i32)
+            .expect("4x4 target");
+        let make_quad = |texture: Rc<dyn crate::render::Texture>| FrameElement::Texture {
+            phase: FramePhase::Content,
+            element: TextureElement {
+                source: TextureSource::Texture,
+                texture,
+                x: 0,
+                y: 0,
+                width: width as i32,
+                height: height as i32,
+                tex_transform: Mat3::identity(),
+                damage: DamageRegion::from_rect(full_rect),
+                blend: false,
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                color: None,
+                alpha_mode: 0,
+                yuv: None,
+                mask: TextureMask::None,
+                explicit_sync: false,
+            },
+        };
+        let recipe1 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex1))] };
+        let damage = DamageRegion::from_rect(full_rect);
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe1,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render udmabuf rev 1");
+        drop(recipe1);
+        drop(tex1);
+
+        let mut read = vec![0u8; stride * height];
+        renderer
+            .readback(&*target, full_rect, stride, &mut read)
+            .expect("readback udmabuf rev 1");
+        assert_eq!(read, pixels);
+
+        // Sub-page offset (256 bytes) + padded stride (20 bytes) udmabuf path.
+        let sub_offset = 256usize;
+        let padded_stride = 20usize;
+        let mut sub_bytes = vec![0x77u8; padded_stride * height];
+        let mut expected_sub = vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let px = [10 + (y * width + x) as u8, 50, 220, 255];
+                sub_bytes[y * padded_stride + x * 4..y * padded_stride + (x + 1) * 4]
+                    .copy_from_slice(&px);
+                expected_sub[y * stride + x * 4..y * stride + (x + 1) * 4].copy_from_slice(&px);
+            }
+        }
+        let content_sub = sealed_shm_content(
+            "vk-udmabuf-sub-off",
+            sub_offset,
+            width,
+            height,
+            padded_stride,
+            &sub_bytes,
+        );
+        let udmabuf_sub = content_sub.shm_udmabuf(&holder).expect("sub-page udmabuf");
+        let desc_sub = content_sub.shm_read_backing().expect("sub-page desc");
+        let req_sub = crate::render::AsyncShmUploadRequest {
+            key,
+            tag: 2,
+            desc: desc_sub,
+            fourcc: DrmFourcc::Argb8888,
+            damage: crate::render::AsyncShmDamage::Full,
+            udmabuf: Some(udmabuf_sub),
+        };
+        let mut step_sub =
+            renderer.begin_async_shm_upload(crate::render::AsyncShmTransferId(102), req_sub);
+        loop {
+            match step_sub {
+                crate::render::AsyncShmStep::Ready => break,
+                crate::render::AsyncShmStep::Pending(pending) => {
+                    assert!(
+                        pending.cpu_job.is_none(),
+                        "aligned sub-page udmabuf must not emit a CpuWorker job"
+                    );
+                    let fd = pending.sync_file.expect("sync_file");
+                    crate::sync::wait_sync_file_cpu(fd.as_fd()).expect("wait sub-page transfer");
+                    step_sub = renderer.advance_async_shm_upload(
+                        crate::render::AsyncShmTransferId(102),
+                        crate::render::AsyncShmEvent::SyncFileReady { ok: true },
+                    );
+                }
+                other => panic!("unexpected sub-page udmabuf step: {other:?}"),
+            }
+        }
+        renderer.commit_async_shm_front(key, 2, &[], true);
+        let tex2 = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &expected_sub,
+                    width: width as i32,
+                    height: height as i32,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached udmabuf hit rev 2");
+        let recipe2 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex2))] };
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe2,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render sub-page udmabuf rev 2");
+        drop(recipe2);
+        drop(tex2);
+        renderer
+            .readback(&*target, full_rect, stride, &mut read)
+            .expect("readback sub-page udmabuf rev 2");
+        assert_eq!(read, expected_sub);
+
+        // Fallback via import_shm_cached Partial after a zero-copy/foreign or udmabuf texture must
+        // work cleanly without failing or mutating client memory.
+        let mut fallback_pixels = expected_sub.clone();
+        for y in 0..2 {
+            for x in 0..2 {
+                fallback_pixels[y * stride + x * 4..y * stride + (x + 1) * 4]
+                    .copy_from_slice(&[255, 128, 0, 255]);
+            }
+        }
+        let tex3 = renderer
+            .import_shm_cached(
+                key,
+                3,
+                ShmImage {
+                    bytes: &fallback_pixels,
+                    width: width as i32,
+                    height: height as i32,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Partial(&[RectI::new(0, 0, 2, 2).unwrap()]),
+            )
+            .expect("partial fallback after udmabuf");
+        let recipe3 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex3))] };
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe3,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render fallback rev 3");
+        drop(recipe3);
+        drop(tex3);
+        renderer
+            .readback(&*target, full_rect, stride, &mut read)
+            .expect("readback fallback rev 3");
+        assert_eq!(read, fallback_pixels);
+
+        renderer.invalidate_shm(key);
     }
 }

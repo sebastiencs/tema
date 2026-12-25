@@ -7,6 +7,8 @@ use ash::vk;
 
 use crate::{
     cpu_worker::{CpuJobOutcome, RawDstSlice, ShmCopyError, ShmCopyJob},
+    dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+    drm::Modifier,
     kms::DrmFourcc,
     region::{DamageRegion, RectI, MAX_DAMAGE_RECTS},
     render::{
@@ -20,6 +22,7 @@ use super::{
     allocator::AllocatedBuffer,
     command,
     device::{PendingFrame, VulkanDevice},
+    memory::ImportedDmabufBuffer,
     texture::{color_layers, QueueOwnership, VulkanTexture},
     CachedVulkanShm,
 };
@@ -160,12 +163,17 @@ impl<T> VulkanDoubleBufferedShm<T> {
     }
 }
 
-/// Build `vk::BufferImageCopy` regions targeting a full-image-layout persistently-mapped staging
-/// buffer with `staging_stride = (width * bpp).next_multiple_of(4)`.
-pub(super) fn build_staging_copy_regions(
+/// Return `true` when `(offset, stride)` satisfies pixel-element alignment required by
+/// `vkCmdCopyBufferToImage` (`bufferOffset % bpp == 0 && stride % bpp == 0`).
+pub(super) fn udmabuf_vkbuffer_aligned(offset: usize, stride: usize, bpp: usize) -> bool {
+    bpp > 0 && offset % bpp == 0 && stride % bpp == 0
+}
+
+fn build_buffer_copy_regions(
     width: i32,
     height: i32,
-    staging_stride: usize,
+    base_offset: usize,
+    stride: usize,
     bpp: usize,
     rects: &[RectI],
 ) -> Vec<vk::BufferImageCopy> {
@@ -175,13 +183,13 @@ pub(super) fn build_staging_copy_regions(
     let Some(row_bytes) = (width as usize).checked_mul(bpp) else {
         return Vec::new();
     };
-    if staging_stride < row_bytes {
+    if stride < row_bytes {
         return Vec::new();
     }
     let Some(full) = RectI::new(0, 0, width, height).filter(|r| !r.is_empty()) else {
         return Vec::new();
     };
-    let Ok(buffer_row_length) = u32::try_from(staging_stride / bpp) else {
+    let Ok(buffer_row_length) = u32::try_from(stride / bpp) else {
         return Vec::new();
     };
     let buffer_image_height = height as u32;
@@ -191,13 +199,16 @@ pub(super) fn build_staging_copy_regions(
         let Some(r) = raw.intersection(full).filter(|r| !r.is_empty()) else {
             continue;
         };
-        let Some(y_off) = (r.y as usize).checked_mul(staging_stride) else {
+        let Some(y_off) = (r.y as usize).checked_mul(stride) else {
             continue;
         };
         let Some(x_off) = (r.x as usize).checked_mul(bpp) else {
             continue;
         };
-        let Some(buffer_offset) = y_off.checked_add(x_off) else {
+        let Some(yx_off) = y_off.checked_add(x_off) else {
+            continue;
+        };
+        let Some(buffer_offset) = base_offset.checked_add(yx_off) else {
             continue;
         };
         regions.push(
@@ -217,16 +228,73 @@ pub(super) fn build_staging_copy_regions(
     regions
 }
 
-#[derive(Default)]
-pub(super) struct VulkanSurfaceShm {
-    pub slots: VulkanDoubleBufferedShm<Rc<VulkanTexture>>,
+/// Build `vk::BufferImageCopy` regions targeting a full-image-layout persistently-mapped staging
+/// buffer with `staging_stride = (width * bpp).next_multiple_of(4)`.
+pub(super) fn build_staging_copy_regions(
+    width: i32,
+    height: i32,
+    staging_stride: usize,
+    bpp: usize,
+    rects: &[RectI],
+) -> Vec<vk::BufferImageCopy> {
+    build_buffer_copy_regions(width, height, 0, staging_stride, bpp, rects)
+}
+
+/// Build `vk::BufferImageCopy` regions directly from a client `udmabuf`-backed `vk::Buffer`
+/// with sub-page `base_offset` and client `src_stride`.
+pub(super) fn build_dmabuf_copy_regions(
+    width: i32,
+    height: i32,
+    base_offset: usize,
+    src_stride: usize,
+    bpp: usize,
+    rects: &[RectI],
+) -> Vec<vk::BufferImageCopy> {
+    if !udmabuf_vkbuffer_aligned(base_offset, src_stride, bpp) {
+        return Vec::new();
+    }
+    build_buffer_copy_regions(width, height, base_offset, src_stride, bpp, rects)
+}
+
+pub(super) struct VulkanSurfaceShm<T = VulkanTexture> {
+    pub slots: VulkanDoubleBufferedShm<Rc<T>>,
     pub staging: Option<Rc<AllocatedBuffer>>,
+}
+
+impl<T> Default for VulkanSurfaceShm<T> {
+    fn default() -> Self {
+        Self { slots: VulkanDoubleBufferedShm::default(), staging: None }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum VulkanTransferSource {
+    /// Compositor-owned persistently-mapped staging buffer written by `CpuWorker`.
+    Staging(Rc<AllocatedBuffer>),
+    /// Client `udmabuf` imported directly as a `vk::Buffer` (no `CpuWorker` copy or flush needed).
+    DmabufBuffer(Rc<ImportedDmabufBuffer>),
+}
+
+impl VulkanTransferSource {
+    fn buffer(&self) -> vk::Buffer {
+        match self {
+            Self::Staging(buf) => buf.buffer(),
+            Self::DmabufBuffer(buf) => buf.buffer(),
+        }
+    }
+
+    fn flush_if_staging(&self) -> Result<(), String> {
+        match self {
+            Self::Staging(buf) => buf.flush_non_coherent(0, buf.size()),
+            Self::DmabufBuffer(_) => Ok(()),
+        }
+    }
 }
 
 pub(super) struct VulkanAsyncTransfer {
     pub key: ShmTextureKey,
     pub back_texture: Rc<VulkanTexture>,
-    pub staging: Rc<AllocatedBuffer>,
+    pub source: VulkanTransferSource,
     pub regions: Vec<vk::BufferImageCopy>,
     #[allow(dead_code)]
     pub full_upload: bool,
@@ -352,6 +420,7 @@ impl VulkanTransferStage {
 
 pub(super) struct VulkanAsyncShmState {
     pub surfaces: BoundedLruCache<ShmTextureKey, VulkanSurfaceShm>,
+    pub pending_zero_copy: BTreeMap<ShmTextureKey, (Rc<VulkanTexture>, i32, i32, DrmFourcc)>,
     pub transfers: BTreeMap<AsyncShmTransferId, VulkanAsyncTransfer>,
 }
 
@@ -375,7 +444,57 @@ impl VulkanAsyncShmState {
     pub(super) fn new() -> Self {
         Self {
             surfaces: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            pending_zero_copy: BTreeMap::new(),
             transfers: BTreeMap::new(),
+        }
+    }
+
+    fn try_stage_zero_copy(
+        &mut self,
+        device: &Rc<VulkanDevice>,
+        key: ShmTextureKey,
+        width: i32,
+        height: i32,
+        fourcc: DrmFourcc,
+        src_stride: usize,
+        udmabuf: &crate::buffer_content::ShmUdmabuf,
+    ) -> Option<AsyncShmStep> {
+        if !device.is_integrated_gpu || udmabuf.zero_copy_rejected.get() {
+            return None;
+        }
+        let (Some(format), Ok(offset), Ok(stride)) = (
+            crate::drm::known_format(fourcc),
+            u32::try_from(udmabuf.offset),
+            u32::try_from(src_stride),
+        ) else {
+            udmabuf.zero_copy_rejected.set(true);
+            return None;
+        };
+        let Ok(fd) = udmabuf.fd.try_clone() else {
+            return None;
+        };
+        let dmabuf = DmaBuf {
+            id: DmaBufId::next(),
+            width,
+            height,
+            format,
+            modifier: Modifier::LINEAR,
+            planes: Box::new([DmaBufPlane { offset, stride, fd }]),
+            sampling_device: None,
+        };
+        match VulkanTexture::import_dmabuf(device, &dmabuf) {
+            Ok(tex) => {
+                self.pending_zero_copy
+                    .insert(key, (Rc::new(tex), width, height, fourcc));
+                Some(AsyncShmStep::Ready)
+            }
+            Err(err) => {
+                if matches!(err, RendererError::DeviceLost) || device.is_lost() {
+                    return Some(AsyncShmStep::Failed(AsyncShmError::DeviceLost));
+                }
+                udmabuf.zero_copy_rejected.set(true);
+                None
+            }
         }
     }
 
@@ -427,13 +546,28 @@ impl VulkanAsyncShmState {
             return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
         }
 
-        if self.surfaces.peek(&request.key).is_none() {
-            self.surfaces
-                .insert(request.key, VulkanSurfaceShm::default());
+        if let Some(u) = request.udmabuf.as_ref() {
+            if let Some(step) = self.try_stage_zero_copy(
+                device,
+                request.key,
+                width,
+                height,
+                request.fourcc,
+                request.desc.stride,
+                u,
+            ) {
+                return step;
+            }
+        }
+        self.pending_zero_copy.remove(&request.key);
+
+        let key = request.key;
+        if self.surfaces.peek(&key).is_none() {
+            self.surfaces.insert(key, VulkanSurfaceShm::default());
         }
         let entry = self
             .surfaces
-            .get_mut(&request.key)
+            .get_mut(&key)
             .expect("inserted vulkan surface SHM entry");
 
         let (needs_alloc, upload_rects) =
@@ -473,68 +607,16 @@ impl VulkanAsyncShmState {
             return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
         }
 
-        let Some(row_bytes) = (width as usize).checked_mul(bpp) else {
-            entry.slots.invalidate_back();
-            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
-        };
-        let Some(staging_stride) = row_bytes.checked_next_multiple_of(4) else {
-            entry.slots.invalidate_back();
-            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
-        };
-        let Some(raw_staging_size) = staging_stride.checked_mul(height as usize) else {
-            entry.slots.invalidate_back();
-            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
-        };
-        let staging_size = (raw_staging_size.max(4096)) as u64;
-        let regions = build_staging_copy_regions(width, height, staging_stride, bpp, &upload_rects);
-        if regions.is_empty() {
-            return AsyncShmStep::Ready;
-        }
-
-        let staging = match entry.staging.as_ref() {
-            Some(existing)
-                if existing.size() >= staging_size && Rc::strong_count(existing) == 1 =>
+        let (source, regions, cpu_job) =
+            match prepare_transfer_source(device, entry, request, width, height, bpp, upload_rects)
             {
-                Rc::clone(existing)
-            }
-            _ => {
-                let buf = match AllocatedBuffer::create_persistently_mapped(
-                    device,
-                    staging_size,
-                    vk::BufferUsageFlags::TRANSFER_SRC,
-                ) {
-                    Ok(buf) => Rc::new(buf),
-                    Err(err) => {
-                        log::error!("vulkan async shm staging alloc failed: {err}");
-                        entry.slots.invalidate_back();
-                        return AsyncShmStep::Failed(device_or_upload_error(device));
-                    }
-                };
-                entry.staging = Some(Rc::clone(&buf));
-                buf
-            }
-        };
-
-        let Some(dst_ptr) = staging.mapped_ptr() else {
-            entry.slots.invalidate_back();
-            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
-        };
-        let dst_len = usize::try_from(staging.size()).unwrap_or(0);
-        if dst_len < raw_staging_size {
-            entry.slots.invalidate_back();
-            return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
-        }
-        let dst = unsafe { RawDstSlice::new(dst_ptr.as_ptr(), dst_len, staging_stride) };
-        let job = ShmCopyJob {
-            tag: request.tag,
-            backing: request.desc.backing,
-            width: request.desc.width,
-            height: request.desc.height,
-            src_stride: request.desc.stride,
-            bpp,
-            dst,
-            rects: upload_rects,
-        };
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return AsyncShmStep::Ready,
+                Err(err) => {
+                    entry.slots.invalidate_back();
+                    return AsyncShmStep::Failed(err);
+                }
+            };
 
         let (sync_file, gfx_ready, needs_transfer_acquire) = if let Some(tf) =
             device.distinct_transfer_queue_family
@@ -674,19 +756,22 @@ impl VulkanAsyncShmState {
             (fd, ready, false)
         };
 
-        self.transfers.insert(
-            transfer_id,
-            VulkanAsyncTransfer {
-                key: request.key,
-                back_texture: back_tex,
-                staging,
-                regions,
-                full_upload,
-                needs_transfer_acquire,
-                stage: VulkanTransferStage::Staging { gfx_ready, cpu_ready: false },
-            },
-        );
-        AsyncShmStep::Pending(AsyncShmPending { sync_file, cpu_job: Some(job) })
+        let cpu_ready = cpu_job.is_none();
+        let transfer = VulkanAsyncTransfer {
+            key,
+            back_texture: back_tex,
+            source,
+            regions,
+            full_upload,
+            needs_transfer_acquire,
+            stage: VulkanTransferStage::Staging { gfx_ready, cpu_ready },
+        };
+        if cpu_ready && gfx_ready {
+            self.submit_transfer(device, pending_frames, transfer_id, transfer)
+        } else {
+            self.transfers.insert(transfer_id, transfer);
+            AsyncShmStep::Pending(AsyncShmPending { sync_file, cpu_job })
+        }
     }
 
     pub(super) fn advance_upload(
@@ -755,10 +840,7 @@ impl VulkanAsyncShmState {
             self.invalidate_matching_back(transfer.key, &transfer.back_texture);
             return AsyncShmStep::Failed(AsyncShmError::DeviceLost);
         }
-        if let Err(err) = transfer
-            .staging
-            .flush_non_coherent(0, transfer.staging.size())
-        {
+        if let Err(err) = transfer.source.flush_if_staging() {
             log::error!("vulkan async shm staging flush failed: {err}");
             self.invalidate_matching_back(transfer.key, &transfer.back_texture);
             return AsyncShmStep::Failed(device_or_upload_error(device));
@@ -768,11 +850,11 @@ impl VulkanAsyncShmState {
         let graphics_family = device.graphics_queue_family;
         let back_image = transfer.back_texture.image();
         let old_layout = transfer.back_texture.layout().get();
-        let staging_buffer = transfer.staging.buffer();
+        let staging_buffer = transfer.source.buffer();
         let regions = &transfer.regions;
         let needs_transfer_acquire = transfer.needs_transfer_acquire;
         let resources: Box<dyn std::any::Any> =
-            Box::new((Rc::clone(&transfer.back_texture), Rc::clone(&transfer.staging)));
+            Box::new((Rc::clone(&transfer.back_texture), transfer.source.clone()));
 
         let submitted = device.submit_transfer_oneshot_sync_fd(
             |vulkan, cmd| {
@@ -931,6 +1013,7 @@ impl VulkanAsyncShmState {
 
     pub(super) fn on_device_lost(&mut self) {
         self.surfaces.clear();
+        self.pending_zero_copy.clear();
         self.transfers.retain(|_, transfer| match transfer.stage {
             VulkanTransferStage::Staging { cpu_ready: false, .. }
             | VulkanTransferStage::CancelledInFlight => {
@@ -950,48 +1033,195 @@ impl VulkanAsyncShmState {
         applied_damage: &[RectI],
         full_damage: bool,
     ) {
-        let Some(entry) = self.surfaces.get_mut(&key) else {
-            return;
-        };
-        entry
-            .slots
-            .commit_front(revision, applied_damage, full_damage);
-        if let (Some(tex), Some(fourcc)) =
-            (entry.slots.front.texture.as_ref(), entry.slots.front.fourcc)
-        {
-            shm_textures.insert(
-                key,
-                CachedVulkanShm {
-                    texture: Rc::clone(tex),
-                    revision,
-                    width: entry.slots.front.width,
-                    height: entry.slots.front.height,
-                    fourcc,
-                },
-            );
-        }
+        commit_front_with(
+            &mut self.pending_zero_copy,
+            &mut self.surfaces,
+            shm_textures,
+            key,
+            revision,
+            applied_damage,
+            full_damage,
+            |texture, revision, width, height, fourcc| CachedVulkanShm {
+                texture,
+                revision,
+                width,
+                height,
+                fourcc,
+            },
+        );
     }
 
     pub(super) fn cancel_all(&mut self) {
         self.transfers.clear();
         self.surfaces.clear();
+        self.pending_zero_copy.clear();
+    }
+}
+
+fn prepare_transfer_source(
+    device: &Rc<VulkanDevice>,
+    entry: &mut VulkanSurfaceShm,
+    request: AsyncShmUploadRequest,
+    width: i32,
+    height: i32,
+    bpp: usize,
+    upload_rects: Vec<RectI>,
+) -> Result<
+    Option<(VulkanTransferSource, Vec<vk::BufferImageCopy>, Option<ShmCopyJob>)>,
+    AsyncShmError,
+> {
+    let Some(row_bytes) = (width as usize).checked_mul(bpp) else {
+        return Err(AsyncShmError::UploadFailed);
+    };
+
+    if let Some(u) = request.udmabuf.as_ref() {
+        if udmabuf_vkbuffer_aligned(u.offset, request.desc.stride, bpp) {
+            let valid_bounds = request.desc.stride >= row_bytes
+                && (height as usize)
+                    .checked_mul(request.desc.stride)
+                    .and_then(|img_bytes| u.offset.checked_add(img_bytes))
+                    .is_some_and(|end| end <= u.size);
+            if valid_bounds {
+                let regions = build_dmabuf_copy_regions(
+                    width,
+                    height,
+                    u.offset,
+                    request.desc.stride,
+                    bpp,
+                    &upload_rects,
+                );
+                if regions.is_empty() {
+                    return Ok(None);
+                }
+                match ImportedDmabufBuffer::import(device, &u.fd, u.size as u64) {
+                    Ok(buf) => {
+                        return Ok(Some((
+                            VulkanTransferSource::DmabufBuffer(Rc::new(buf)),
+                            regions,
+                            None,
+                        )));
+                    }
+                    Err(err) => {
+                        if matches!(err, RendererError::DeviceLost) || device.is_lost() {
+                            return Err(AsyncShmError::DeviceLost);
+                        }
+                        log::debug!(
+                            "vulkan udmabuf VkBuffer import failed ({err:?}); falling back to CPU staging"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(staging_stride) = row_bytes.checked_next_multiple_of(4) else {
+        return Err(AsyncShmError::UploadFailed);
+    };
+    let Some(raw_staging_size) = staging_stride.checked_mul(height as usize) else {
+        return Err(AsyncShmError::UploadFailed);
+    };
+    let staging_size = (raw_staging_size.max(4096)) as u64;
+    let regions = build_staging_copy_regions(width, height, staging_stride, bpp, &upload_rects);
+    if regions.is_empty() {
+        return Ok(None);
+    }
+
+    let staging = match entry.staging.as_ref() {
+        Some(existing) if existing.size() >= staging_size && Rc::strong_count(existing) == 1 => {
+            Rc::clone(existing)
+        }
+        _ => {
+            let buf = match AllocatedBuffer::create_persistently_mapped(
+                device,
+                staging_size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            ) {
+                Ok(buf) => Rc::new(buf),
+                Err(err) => {
+                    log::error!("vulkan async shm staging alloc failed: {err}");
+                    return Err(device_or_upload_error(device));
+                }
+            };
+            entry.staging = Some(Rc::clone(&buf));
+            buf
+        }
+    };
+
+    let Some(dst_ptr) = staging.mapped_ptr() else {
+        return Err(AsyncShmError::UploadFailed);
+    };
+    let dst_len = usize::try_from(staging.size()).unwrap_or(0);
+    if dst_len < raw_staging_size {
+        return Err(AsyncShmError::UploadFailed);
+    }
+    let dst = unsafe { RawDstSlice::new(dst_ptr.as_ptr(), dst_len, staging_stride) };
+    let job = ShmCopyJob {
+        tag: request.tag,
+        backing: request.desc.backing,
+        width: request.desc.width,
+        height: request.desc.height,
+        src_stride: request.desc.stride,
+        bpp,
+        dst,
+        rects: upload_rects,
+    };
+    Ok(Some((VulkanTransferSource::Staging(staging), regions, Some(job))))
+}
+
+fn commit_front_with<T, C>(
+    pending_zero_copy: &mut BTreeMap<ShmTextureKey, (Rc<T>, i32, i32, DrmFourcc)>,
+    surfaces: &mut BoundedLruCache<ShmTextureKey, VulkanSurfaceShm<T>>,
+    shm_textures: &mut BoundedLruCache<ShmTextureKey, C>,
+    key: ShmTextureKey,
+    revision: u64,
+    applied_damage: &[RectI],
+    full_damage: bool,
+    make_cached: impl FnOnce(Rc<T>, u64, i32, i32, DrmFourcc) -> C,
+) {
+    if let Some((tex, width, height, fourcc)) = pending_zero_copy.remove(&key) {
+        surfaces.remove(&key);
+        shm_textures.insert(key, make_cached(tex, revision, width, height, fourcc));
+        return;
+    }
+    let Some(entry) = surfaces.get_mut(&key) else {
+        return;
+    };
+    entry
+        .slots
+        .commit_front(revision, applied_damage, full_damage);
+    if let (Some(tex), Some(fourcc)) =
+        (entry.slots.front.texture.as_ref(), entry.slots.front.fourcc)
+    {
+        shm_textures.insert(
+            key,
+            make_cached(
+                Rc::clone(tex),
+                revision,
+                entry.slots.front.width,
+                entry.slots.front.height,
+                fourcc,
+            ),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeMap, rc::Rc};
+
     use ash::vk;
 
     use crate::{
         cpu_worker::{CpuJobOutcome, ShmCopyError},
         kms::DrmFourcc,
         region::{DamageRegion, RectI},
-        render::{AsyncShmDamage, AsyncShmEvent},
+        render::{AsyncShmDamage, AsyncShmEvent, BoundedLruCache, ShmTextureKey},
     };
 
     use super::{
-        build_staging_copy_regions, StageFailure, StageTransition, VulkanDoubleBufferedShm,
-        VulkanTransferStage,
+        build_dmabuf_copy_regions, build_staging_copy_regions, commit_front_with,
+        udmabuf_vkbuffer_aligned, StageFailure, StageTransition, VulkanDoubleBufferedShm,
+        VulkanSurfaceShm, VulkanTransferStage,
     };
 
     #[test]
@@ -1240,5 +1470,97 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn udmabuf_vkbuffer_alignment_and_subpage_copy_regions() {
+        assert!(!udmabuf_vkbuffer_aligned(0, 16, 0));
+        assert!(udmabuf_vkbuffer_aligned(0, 16, 4));
+        assert!(udmabuf_vkbuffer_aligned(256, 80, 4));
+        assert!(udmabuf_vkbuffer_aligned(4, 12, 4));
+        assert!(!udmabuf_vkbuffer_aligned(2, 16, 4));
+        assert!(!udmabuf_vkbuffer_aligned(0, 14, 4));
+        assert!(udmabuf_vkbuffer_aligned(8, 32, 8));
+        assert!(!udmabuf_vkbuffer_aligned(4, 32, 8));
+        assert!(!udmabuf_vkbuffer_aligned(0, 28, 8));
+
+        // Unaligned offset/stride or stride < width * bpp returns empty.
+        let full = [RectI::new(0, 0, 17, 10).unwrap()];
+        assert!(build_dmabuf_copy_regions(17, 10, 2, 80, 4, &full).is_empty());
+        assert!(build_dmabuf_copy_regions(17, 10, 256, 70, 4, &full).is_empty());
+        assert!(build_dmabuf_copy_regions(17, 10, 256, 64, 4, &full).is_empty());
+
+        let base_offset = 256usize;
+        let src_stride = 80usize;
+        let bpp = 4usize;
+        let rects = [
+            RectI::new(20, 0, 4, 4).unwrap(),
+            RectI::new(1, 1, 0, 3).unwrap(),
+            RectI::new(-2, 3, 6, 4).unwrap(),
+            RectI::new(12, 7, 10, 10).unwrap(),
+        ];
+        let regions = build_dmabuf_copy_regions(17, 10, base_offset, src_stride, bpp, &rects);
+        assert_eq!(regions.len(), 2);
+
+        assert_eq!(regions[0].buffer_offset, (base_offset + 3 * src_stride) as u64);
+        assert_eq!(regions[0].buffer_row_length, 20);
+        assert_eq!(regions[0].buffer_image_height, 10);
+        assert_eq!(regions[0].image_offset, vk::Offset3D { x: 0, y: 3, z: 0 });
+        assert_eq!(regions[0].image_extent, vk::Extent3D { width: 4, height: 4, depth: 1 });
+
+        assert_eq!(regions[1].buffer_offset, (base_offset + 7 * src_stride + 12 * bpp) as u64);
+        assert_eq!(regions[1].buffer_row_length, 20);
+        assert_eq!(regions[1].buffer_image_height, 10);
+        assert_eq!(regions[1].image_offset, vk::Offset3D { x: 12, y: 7, z: 0 });
+        assert_eq!(regions[1].image_extent, vk::Extent3D { width: 5, height: 3, depth: 1 });
+    }
+
+    #[test]
+    fn zero_copy_commit_front_invalidates_retained_writable_slots() {
+        let key = ShmTextureKey::next();
+        let mut pending_zero_copy = BTreeMap::new();
+        let mut surfaces = BoundedLruCache::new(8);
+        let mut shm_textures = BoundedLruCache::new(8);
+
+        // Seed retained writable double-buffered slots for `key`.
+        let mut surface_shm = VulkanSurfaceShm::<&'static str>::default();
+        let (_, _) =
+            surface_shm
+                .slots
+                .prepare_back_upload(4, 4, DrmFourcc::Argb8888, &AsyncShmDamage::Full);
+        surface_shm.slots.back.texture = Some(Rc::new("writable_slot_1"));
+        surface_shm.slots.clear_back_damage();
+        surfaces.insert(key, surface_shm);
+        commit_front_with(
+            &mut pending_zero_copy,
+            &mut surfaces,
+            &mut shm_textures,
+            key,
+            1,
+            &[],
+            true,
+            |tex, rev, w, h, fourcc| (tex, rev, w, h, fourcc),
+        );
+        assert_eq!(*shm_textures.peek(&key).unwrap().0, "writable_slot_1");
+        assert!(surfaces.peek(&key).is_some());
+
+        // Committing a pending zero-copy texture must promote it to `shm_textures` AND drop
+        // all retained writable slots in `surfaces` so a later fallback never reuses stale pixels.
+        pending_zero_copy.insert(key, (Rc::new("zero_copy_udmabuf"), 4, 4, DrmFourcc::Argb8888));
+        commit_front_with(
+            &mut pending_zero_copy,
+            &mut surfaces,
+            &mut shm_textures,
+            key,
+            2,
+            &[],
+            true,
+            |tex, rev, w, h, fourcc| (tex, rev, w, h, fourcc),
+        );
+        assert!(pending_zero_copy.is_empty());
+        assert!(surfaces.peek(&key).is_none());
+        let cached = shm_textures.peek(&key).unwrap();
+        assert_eq!(*cached.0, "zero_copy_udmabuf");
+        assert_eq!(cached.1, 2);
     }
 }

@@ -33,6 +33,7 @@ pub(super) const MAX_FREE_DESCRIPTOR_POOLS: usize = 16;
 
 pub(super) struct VulkanDevice {
     pub(super) device: Device,
+    pub(super) is_integrated_gpu: bool,
     pub(super) graphics_queue: vk::Queue,
     pub(super) graphics_queue_family: u32,
     pub(super) transfer_queue: vk::Queue,
@@ -267,6 +268,7 @@ impl VulkanDevice {
         let (node_major, node_minor) = drm_node(drm)?;
         let (physical, render_node_dev) = find_physical_device(instance, node_major, node_minor)?;
         let properties = require_api_version(instance, physical, node_major, node_minor)?;
+        let is_integrated_gpu = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         require_extensions(instance, physical)?;
         let (queue_family, distinct_transfer_queue_family) =
             select_queue_families(instance, physical, node_major, node_minor)?;
@@ -327,6 +329,7 @@ impl VulkanDevice {
         };
         Ok(Rc::new(Self {
             device,
+            is_integrated_gpu,
             graphics_queue,
             graphics_queue_family: queue_family,
             transfer_queue,
