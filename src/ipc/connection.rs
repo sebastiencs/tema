@@ -281,6 +281,13 @@ impl IpcConnection {
                 dispatcher,
             );
         }
+        if let Ok(Request::CreateVirtualOutput { .. } | Request::RemoveVirtualOutput { .. }) =
+            serde_json::from_str::<Request>(line)
+        {
+            return self.enqueue_or_close(&proto::encode_line(&Reply::Error(
+                "virtual outputs not wired yet".to_string(),
+            )));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -427,6 +434,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::ConfigErrors) => {
             Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state)))
         }
+        Ok(Request::CreateVirtualOutput { .. }) => {
+            Reply::Error("create_virtual_output needs a connection".to_string())
+        }
+        Ok(Request::RemoveVirtualOutput { .. }) => {
+            Reply::Error("remove_virtual_output needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -459,10 +472,26 @@ fn request_error(line: &str) -> String {
         return "malformed request".to_string();
     };
     match name {
-        "version" | "outputs" | "workspaces" | "windows" | "focused_window" | "subscribe"
-        | "window_icon" | "set_output_power" | "seats" | "move_device" | "get_night_light"
-        | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window"
-        | "wait_window" | "kill_window" | "config_errors" => "malformed request".to_string(),
+        "version"
+        | "outputs"
+        | "workspaces"
+        | "windows"
+        | "focused_window"
+        | "subscribe"
+        | "window_icon"
+        | "set_output_power"
+        | "seats"
+        | "move_device"
+        | "get_night_light"
+        | "set_night_light"
+        | "toggle_night_light"
+        | "switch_workspace"
+        | "focus_window"
+        | "wait_window"
+        | "kill_window"
+        | "config_errors"
+        | "create_virtual_output"
+        | "remove_virtual_output" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1113,6 +1142,54 @@ mod tests {
         assert_eq!(
             text(&handle_line(&state, r#"{"request":"kill_window"}"#)),
             "{\"error\":\"malformed request\"}\n",
+        );
+    }
+
+    #[test]
+    fn virtual_output_requests_are_recognized_and_stubbed() {
+        let state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"create_virtual_output","width":1920,"height":1080}"#,
+            )),
+            "{\"error\":\"create_virtual_output needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"remove_virtual_output","name":"HEADLESS-1"}"#,
+            )),
+            "{\"error\":\"remove_virtual_output needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"create_virtual_output"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"remove_virtual_output"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"create_virtual_output\",\"width\":1920,\"height\":1080}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"error\":\"virtual outputs not wired yet\"}\n",
+        );
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"remove_virtual_output\",\"name\":\"HEADLESS-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"error\":\"virtual outputs not wired yet\"}\n",
         );
     }
 }
