@@ -27,6 +27,13 @@ use pipewire::{
     types::ObjectType,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AudioNodeKind {
+    Sink,
+    Source,
+    Stream,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioDevice {
     pub id: u32,
@@ -45,6 +52,7 @@ pub struct AudioState {
     pub default_source_name: Option<String>,
     pub sinks: Vec<AudioDevice>,
     pub sources: Vec<AudioDevice>,
+    pub streams: Vec<AudioDevice>,
 }
 
 impl AudioState {
@@ -56,11 +64,21 @@ impl AudioState {
         }
         self.sinks.first()
     }
+
+    pub fn default_source(&self) -> Option<&AudioDevice> {
+        if let Some(ref name) = self.default_source_name {
+            if let Some(dev) = self.sources.iter().find(|d| &d.name == name) {
+                return Some(dev);
+            }
+        }
+        self.sources.first()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum AudioCommand {
     SetVolume { node_id: u32, volume_pct: u8 },
+    SetMute { node_id: u32, muted: bool },
     StepDefaultSinkVolume { delta_pct: i8 },
     ToggleDefaultSinkMute,
     SetDefaultSink { name: String },
@@ -213,6 +231,7 @@ impl ThreadAudioState {
             .sinks
             .iter()
             .chain(self.state.sources.iter())
+            .chain(self.state.streams.iter())
             .find(|d| d.id == node_id)
     }
 
@@ -221,6 +240,7 @@ impl ThreadAudioState {
             .sinks
             .iter_mut()
             .chain(self.state.sources.iter_mut())
+            .chain(self.state.streams.iter_mut())
             .find(|d| d.id == node_id)
     }
 
@@ -243,8 +263,12 @@ impl ThreadAudioState {
         }
     }
 
-    fn upsert_device(&mut self, dev: AudioDevice) {
-        let list = if dev.is_sink { &mut self.state.sinks } else { &mut self.state.sources };
+    fn upsert_device(&mut self, kind: AudioNodeKind, dev: AudioDevice) {
+        let list = match kind {
+            AudioNodeKind::Sink => &mut self.state.sinks,
+            AudioNodeKind::Source => &mut self.state.sources,
+            AudioNodeKind::Stream => &mut self.state.streams,
+        };
         if let Some(existing) = list.iter_mut().find(|d| d.id == dev.id) {
             existing.name = dev.name;
             existing.description = dev.description;
@@ -257,11 +281,15 @@ impl ThreadAudioState {
     fn update_device_props(
         &mut self,
         id: u32,
-        is_sink: bool,
+        kind: AudioNodeKind,
         mute: Option<bool>,
         vols: Option<Vec<f32>>,
     ) {
-        let list = if is_sink { &mut self.state.sinks } else { &mut self.state.sources };
+        let list = match kind {
+            AudioNodeKind::Sink => &mut self.state.sinks,
+            AudioNodeKind::Source => &mut self.state.sources,
+            AudioNodeKind::Stream => &mut self.state.streams,
+        };
         let Some(dev) = list.iter_mut().find(|d| d.id == id) else {
             return;
         };
@@ -294,9 +322,14 @@ impl ThreadAudioState {
     fn remove_device(&mut self, id: u32) {
         let before_sinks = self.state.sinks.len();
         let before_sources = self.state.sources.len();
+        let before_streams = self.state.streams.len();
         self.state.sinks.retain(|d| d.id != id);
         self.state.sources.retain(|d| d.id != id);
-        if self.state.sinks.len() != before_sinks || self.state.sources.len() != before_sources {
+        self.state.streams.retain(|d| d.id != id);
+        if self.state.sinks.len() != before_sinks
+            || self.state.sources.len() != before_sources
+            || self.state.streams.len() != before_streams
+        {
             self.publish();
         }
     }
@@ -541,19 +574,31 @@ fn run_pipewire_thread(
                         let Some(media_class) = props.get("media.class") else {
                             return;
                         };
-                        let is_sink = match media_class {
-                            "Audio/Sink" => true,
-                            "Audio/Source" => false,
+                        let kind = match media_class {
+                            "Audio/Sink" => AudioNodeKind::Sink,
+                            "Audio/Source" => AudioNodeKind::Source,
+                            "Stream/Output/Audio" => AudioNodeKind::Stream,
                             _ => return,
                         };
+                        let is_sink = kind == AudioNodeKind::Sink;
 
                         let name = props.get("node.name").unwrap_or("").to_string();
-                        let description = props
-                            .get("node.description")
-                            .or_else(|| props.get("node.nick"))
-                            .or_else(|| props.get("node.name"))
-                            .unwrap_or("")
-                            .to_string();
+                        let description = if kind == AudioNodeKind::Stream {
+                            props
+                                .get("application.name")
+                                .or_else(|| props.get("media.name"))
+                                .or_else(|| props.get("node.description"))
+                                .or_else(|| props.get("node.name"))
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            props
+                                .get("node.description")
+                                .or_else(|| props.get("node.nick"))
+                                .or_else(|| props.get("node.name"))
+                                .unwrap_or("")
+                                .to_string()
+                        };
 
                         let node: Node = match reg.bind(global) {
                             Ok(n) => n,
@@ -563,15 +608,18 @@ fn run_pipewire_thread(
                             }
                         };
 
-                        ts_add.borrow_mut().upsert_device(AudioDevice {
-                            id: global.id,
-                            name,
-                            description,
-                            is_sink,
-                            volume_pct: 100,
-                            muted: false,
-                            channels: 2,
-                        });
+                        ts_add.borrow_mut().upsert_device(
+                            kind,
+                            AudioDevice {
+                                id: global.id,
+                                name,
+                                description,
+                                is_sink,
+                                volume_pct: 100,
+                                muted: false,
+                                channels: 2,
+                            },
+                        );
 
                         let node_id = global.id;
                         let ts_param = Rc::clone(&ts_add);
@@ -588,7 +636,7 @@ fn run_pipewire_thread(
                                 if mute.is_some() || vols.is_some() {
                                     ts_param
                                         .borrow_mut()
-                                        .update_device_props(node_id, is_sink, mute, vols);
+                                        .update_device_props(node_id, kind, mute, vols);
                                 }
                             })
                             .register();
@@ -670,6 +718,15 @@ fn run_pipewire_thread(
                         bound.node.set_param(ParamType::Props, 0, pod);
                         ts.borrow_mut()
                             .set_device_volume_optimistic(node_id, clamped_pct);
+                    }
+                }
+            }
+            AudioCommand::SetMute { node_id, muted } => {
+                if let Some(bound) = nodes.borrow().get(&node_id) {
+                    let bytes = build_props_pod(Some(muted), None);
+                    if let Some(pod) = Pod::from_bytes(&bytes) {
+                        bound.node.set_param(ParamType::Props, 0, pod);
+                        ts.borrow_mut().set_device_mute_optimistic(node_id, muted);
                     }
                 }
             }
@@ -782,6 +839,7 @@ mod tests {
             default_source_name: None,
             sinks: vec![sink1.clone(), sink2.clone()],
             sources: Vec::new(),
+            streams: Vec::new(),
         };
         assert_eq!(state.default_sink(), Some(&sink2));
 
@@ -868,15 +926,18 @@ mod tests {
         let shared = Arc::new(Mutex::new(AudioState::default()));
         let mut ts = ThreadAudioState::new(Arc::clone(&shared), None);
         ts.state.available = true;
-        ts.upsert_device(AudioDevice {
-            id: 42,
-            name: "sink".into(),
-            description: "Speakers".into(),
-            is_sink: true,
-            volume_pct: 50,
-            muted: false,
-            channels: 2,
-        });
+        ts.upsert_device(
+            AudioNodeKind::Sink,
+            AudioDevice {
+                id: 42,
+                name: "sink".into(),
+                description: "Speakers".into(),
+                is_sink: true,
+                volume_pct: 50,
+                muted: false,
+                channels: 2,
+            },
+        );
 
         // Simulate rapid scroll steps in one batch before PipeWire replies.
         for delta in [5_i8, 5, 5] {
@@ -899,7 +960,12 @@ mod tests {
         assert!(!shared.lock().unwrap().default_sink().unwrap().muted);
 
         // Authoritative PipeWire param callback overrides optimistic state.
-        ts.update_device_props(42, true, Some(true), Some(vec![pct_to_linear(70); 2]));
+        ts.update_device_props(
+            42,
+            AudioNodeKind::Sink,
+            Some(true),
+            Some(vec![pct_to_linear(70); 2]),
+        );
         let snap = shared.lock().unwrap().clone();
         let dev = snap.default_sink().unwrap();
         assert_eq!(dev.volume_pct, 70);
@@ -912,5 +978,91 @@ mod tests {
         assert!(!cleared.available);
         assert!(cleared.sinks.is_empty());
         assert!(cleared.sources.is_empty());
+        assert!(cleared.streams.is_empty());
+    }
+
+    #[test]
+    fn audio_state_default_source_and_streams_optimistic_updates() {
+        let shared = Arc::new(Mutex::new(AudioState::default()));
+        let mut ts = ThreadAudioState::new(Arc::clone(&shared), None);
+        ts.state.available = true;
+
+        let src1 = AudioDevice {
+            id: 100,
+            name: "alsa_input.pci-1".into(),
+            description: "Internal Mic".into(),
+            is_sink: false,
+            volume_pct: 100,
+            muted: false,
+            channels: 1,
+        };
+        let src2 = AudioDevice {
+            id: 101,
+            name: "alsa_input.usb-2".into(),
+            description: "USB Mic".into(),
+            is_sink: false,
+            volume_pct: 80,
+            muted: false,
+            channels: 2,
+        };
+        ts.upsert_device(AudioNodeKind::Source, src1.clone());
+        ts.upsert_device(AudioNodeKind::Source, src2.clone());
+
+        // default_source() falls back to first source when unset or nonexistent, and prefers named match.
+        assert_eq!(ts.state.default_source(), Some(&src1));
+        ts.state.default_source_name = Some("missing-source".into());
+        assert_eq!(ts.state.default_source(), Some(&src1));
+        ts.state.default_source_name = Some("alsa_input.usb-2".into());
+        assert_eq!(ts.state.default_source(), Some(&src2));
+
+        // Optimistic volume and mute updates on a source.
+        ts.set_device_volume_optimistic(101, 130);
+        ts.set_device_mute_optimistic(101, true);
+        let snap = shared.lock().unwrap().clone();
+        let updated_src = snap.default_source().unwrap();
+        assert_eq!(updated_src.volume_pct, 130);
+        assert!(updated_src.muted);
+
+        // Stream upsert, optimistic volume/mute updates, param props override, and removal.
+        ts.upsert_device(
+            AudioNodeKind::Stream,
+            AudioDevice {
+                id: 200,
+                name: "Firefox".into(),
+                description: "Firefox".into(),
+                is_sink: false,
+                volume_pct: 100,
+                muted: false,
+                channels: 2,
+            },
+        );
+        assert_eq!(shared.lock().unwrap().streams.len(), 1);
+        assert_eq!(shared.lock().unwrap().streams[0].id, 200);
+
+        ts.set_device_volume_optimistic(200, 65);
+        ts.set_device_mute_optimistic(200, true);
+        {
+            let snap = shared.lock().unwrap();
+            assert_eq!(snap.streams[0].volume_pct, 65);
+            assert!(snap.streams[0].muted);
+        }
+
+        ts.update_device_props(
+            200,
+            AudioNodeKind::Stream,
+            Some(false),
+            Some(vec![pct_to_linear(90); 2]),
+        );
+        {
+            let snap = shared.lock().unwrap();
+            assert_eq!(snap.streams[0].volume_pct, 90);
+            assert!(!snap.streams[0].muted);
+        }
+
+        ts.remove_device(200);
+        assert!(shared.lock().unwrap().streams.is_empty());
+
+        ts.state.sources.clear();
+        assert_eq!(ts.state.default_source(), None);
     }
 }

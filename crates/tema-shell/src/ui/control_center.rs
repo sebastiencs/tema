@@ -2519,6 +2519,7 @@ mod tests {
                     channels: 1,
                 },
             ],
+            streams: Vec::new(),
         }
     }
 

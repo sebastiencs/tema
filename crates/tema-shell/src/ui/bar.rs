@@ -1536,6 +1536,7 @@ mod tests {
                 channels: 2,
             }],
             sources: Vec::new(),
+            streams: Vec::new(),
         };
         assert_eq!(
             module_text_spec(
