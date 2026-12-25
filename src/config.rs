@@ -1044,72 +1044,74 @@ fn validate_luminance_override(
     }
 }
 
+fn output_color_from_file(name: &str, value: OutputColorFile) -> anyhow::Result<OutputColorConfig> {
+    let tf = match value.tf.as_str() {
+        "gamma22" => OutputColorTransfer::Gamma22,
+        "srgb" => OutputColorTransfer::Srgb,
+        _ => bail!("invalid output color tf for `{name}`; expected \"gamma22\" or \"srgb\""),
+    };
+    let primaries = match value.primaries.as_str() {
+        "srgb" => OutputColorPrimaries::Srgb,
+        "edid" => OutputColorPrimaries::Edid,
+        _ => {
+            bail!("invalid output color primaries for `{name}`; expected \"srgb\" or \"edid\"")
+        }
+    };
+    let mode = match value.mode.as_str() {
+        "sdr" => OutputColorMode::Sdr,
+        "hdr" => OutputColorMode::Hdr,
+        _ => bail!("invalid output color mode for `{name}`; expected \"sdr\" or \"hdr\""),
+    };
+    let (sdr_white, sdr_white_explicit) = match value.sdr_white {
+        Some(white) => {
+            if !white.is_finite() || white <= 0.2 {
+                bail!(
+                    "invalid output color sdr_white for `{name}`; expected a value greater than 0.2"
+                );
+            }
+            (white, true)
+        }
+        None if mode == OutputColorMode::Hdr => (crate::color::hdr::REFERENCE_WHITE, false),
+        None => (80.0, false),
+    };
+    if value.bitdepth != 8 && value.bitdepth != 10 {
+        bail!("invalid output color bitdepth for `{name}`; expected 8 or 10");
+    }
+    validate_luminance_override(name, "min_luminance", value.min_luminance, true)?;
+    validate_luminance_override(name, "max_luminance", value.max_luminance, false)?;
+    validate_luminance_override(name, "max_fall", value.max_fall, false)?;
+    if let (Some(min), Some(max)) = (value.min_luminance, value.max_luminance) {
+        if max <= min {
+            bail!(
+                "invalid output color luminance for `{name}`; max_luminance must exceed min_luminance"
+            );
+        }
+    }
+    if let (Some(max), Some(fall)) = (value.max_luminance, value.max_fall) {
+        if fall > max {
+            bail!("invalid output color max_fall for `{name}`; it must not exceed max_luminance");
+        }
+    }
+    Ok(OutputColorConfig {
+        tf,
+        primaries,
+        mode,
+        sdr_white,
+        sdr_white_explicit,
+        bitdepth: value.bitdepth,
+        min_luminance: value.min_luminance,
+        max_luminance: value.max_luminance,
+        max_fall: value.max_fall,
+    })
+}
+
 fn output_colors_from_file(
     parsed: BTreeMap<String, OutputColorFile>,
 ) -> anyhow::Result<BTreeMap<String, OutputColorConfig>> {
     let mut output_color = BTreeMap::new();
     for (name, value) in parsed {
-        let tf = match value.tf.as_str() {
-            "gamma22" => OutputColorTransfer::Gamma22,
-            "srgb" => OutputColorTransfer::Srgb,
-            _ => bail!("invalid output color tf for `{name}`; expected \"gamma22\" or \"srgb\""),
-        };
-        let primaries = match value.primaries.as_str() {
-            "srgb" => OutputColorPrimaries::Srgb,
-            "edid" => OutputColorPrimaries::Edid,
-            _ => {
-                bail!("invalid output color primaries for `{name}`; expected \"srgb\" or \"edid\"")
-            }
-        };
-        let mode = match value.mode.as_str() {
-            "sdr" => OutputColorMode::Sdr,
-            "hdr" => OutputColorMode::Hdr,
-            _ => bail!("invalid output color mode for `{name}`; expected \"sdr\" or \"hdr\""),
-        };
-        let (sdr_white, sdr_white_explicit) = match value.sdr_white {
-            Some(white) => {
-                if !white.is_finite() || white <= 0.2 {
-                    bail!(
-                        "invalid output color sdr_white for `{name}`; expected a value greater than 0.2"
-                    );
-                }
-                (white, true)
-            }
-            None if mode == OutputColorMode::Hdr => (crate::color::hdr::REFERENCE_WHITE, false),
-            None => (80.0, false),
-        };
-        if value.bitdepth != 8 && value.bitdepth != 10 {
-            bail!("invalid output color bitdepth for `{name}`; expected 8 or 10");
-        }
-        validate_luminance_override(&name, "min_luminance", value.min_luminance, true)?;
-        validate_luminance_override(&name, "max_luminance", value.max_luminance, false)?;
-        validate_luminance_override(&name, "max_fall", value.max_fall, false)?;
-        if let (Some(min), Some(max)) = (value.min_luminance, value.max_luminance) {
-            if max <= min {
-                bail!("invalid output color luminance for `{name}`; max_luminance must exceed min_luminance");
-            }
-        }
-        if let (Some(max), Some(fall)) = (value.max_luminance, value.max_fall) {
-            if fall > max {
-                bail!(
-                    "invalid output color max_fall for `{name}`; it must not exceed max_luminance"
-                );
-            }
-        }
-        output_color.insert(
-            name,
-            OutputColorConfig {
-                tf,
-                primaries,
-                mode,
-                sdr_white,
-                sdr_white_explicit,
-                bitdepth: value.bitdepth,
-                min_luminance: value.min_luminance,
-                max_luminance: value.max_luminance,
-                max_fall: value.max_fall,
-            },
-        );
+        let color = output_color_from_file(&name, value)?;
+        output_color.insert(name, color);
     }
     Ok(output_color)
 }
@@ -1180,70 +1182,92 @@ impl RuntimeConfig {
         )
     }
 
+    fn load_snapshot_or_defaults(
+        path: &Path,
+        snapshot_path: Option<&Path>,
+        xkb: &Xkb,
+        primary_err: anyhow::Error,
+    ) -> (Self, Vec<String>) {
+        let mut errors = vec![format!("{primary_err:#}")];
+        if let Some(snap) = snapshot_path {
+            if let Ok(snap_contents) = fs::read_to_string(snap) {
+                let snap_result =
+                    crate::kdl_config::parse_config_file_with_base(path, &snap_contents)
+                        .with_context(|| format!("failed to parse {}", snap.display()))
+                        .and_then(|(parsed, included_paths)| {
+                            let mut cfg = Self::compile(path.to_path_buf(), parsed, xkb)?;
+                            cfg.included_paths = included_paths;
+                            Ok(cfg)
+                        });
+                match snap_result {
+                    Ok(cfg) => {
+                        log::warn!(
+                            "failed to load config from {}: {primary_err:#}. Loaded last-known-good snapshot from {}",
+                            path.display(),
+                            snap.display()
+                        );
+                        return (cfg, errors);
+                    }
+                    Err(snap_err) => {
+                        errors.push(format!("last-good snapshot also failed: {snap_err:#}"));
+                    }
+                }
+            }
+        }
+        log::warn!(
+            "failed to load config from {}: {primary_err:#}. Using defaults.",
+            path.display()
+        );
+        (Self::defaults_with_path(path.to_path_buf()), errors)
+    }
+
     /// Testable core of `load_initial_with_errors` with explicit primary and snapshot paths.
     pub(crate) fn load_initial_from_paths(
         path: &Path,
         snapshot_path: Option<&Path>,
         xkb: &Xkb,
     ) -> (Self, Vec<String>) {
-        match Self::load_from_path(path, xkb) {
-            Ok(config) => {
-                if path.exists() {
+        let file = match fs::read_to_string(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                log::info!("config file {} does not exist, using defaults", path.display());
+                return (Self::defaults_with_path(path.to_path_buf()), Vec::new());
+            }
+            Err(error) => {
+                let read_err = anyhow::Error::new(error)
+                    .context(format!("failed to read config file {}", path.display()));
+                return Self::load_snapshot_or_defaults(path, snapshot_path, xkb, read_err);
+            }
+        };
+
+        match crate::kdl_config::parse_config_file_with_base_permissive(path, &file) {
+            Ok((parsed, included_paths, mut errors)) => {
+                let (mut config, compile_errors) =
+                    Self::compile_permissive(path.to_path_buf(), parsed, xkb);
+                config.included_paths = included_paths;
+                errors.extend(compile_errors);
+                if errors.is_empty() {
                     if let Some(snap) = snapshot_path {
-                        match fs::read_to_string(path) {
-                            Ok(contents) => {
-                                if let Err(err) = save_last_good_snapshot(snap, &contents) {
-                                    log::warn!(
-                                        "failed to save last-good config snapshot {}: {err}",
-                                        snap.display()
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    "failed to re-read {} for snapshot: {err}",
-                                    path.display()
-                                );
-                            }
+                        if let Err(err) = save_last_good_snapshot(snap, &file) {
+                            log::warn!(
+                                "failed to save last-good config snapshot {}: {err}",
+                                snap.display()
+                            );
                         }
                     }
-                }
-                (config, Vec::new())
-            }
-            Err(primary_err) => {
-                let mut errors = vec![format!("{primary_err:#}")];
-                if let Some(snap) = snapshot_path {
-                    if let Ok(snap_contents) = fs::read_to_string(snap) {
-                        let snap_result =
-                            crate::kdl_config::parse_config_file_with_base(path, &snap_contents)
-                                .with_context(|| format!("failed to parse {}", snap.display()))
-                                .and_then(|(parsed, included_paths)| {
-                                    let mut cfg = Self::compile(path.to_path_buf(), parsed, xkb)?;
-                                    cfg.included_paths = included_paths;
-                                    Ok(cfg)
-                                });
-                        match snap_result {
-                            Ok(cfg) => {
-                                log::warn!(
-                                    "failed to load config from {}: {primary_err:#}. Loaded last-known-good snapshot from {}",
-                                    path.display(),
-                                    snap.display()
-                                );
-                                return (cfg, errors);
-                            }
-                            Err(snap_err) => {
-                                errors
-                                    .push(format!("last-good snapshot also failed: {snap_err:#}"));
-                            }
-                        }
+                } else {
+                    for err in &errors {
+                        log::warn!("config error in {}: {err}", path.display());
                     }
                 }
-                log::warn!(
-                    "failed to load config from {}: {primary_err:#}. Using defaults.",
-                    path.display()
-                );
-                (Self::defaults_with_path(path.to_path_buf()), errors)
+                (config, errors)
             }
+            Err(syntax_err) => Self::load_snapshot_or_defaults(
+                path,
+                snapshot_path,
+                xkb,
+                syntax_err.context(format!("failed to parse {}", path.display())),
+            ),
         }
     }
 
@@ -1480,6 +1504,459 @@ impl RuntimeConfig {
             input,
             seats,
         })
+    }
+
+    /// Permissively compile a `ConfigFile`, skipping invalid/duplicate bindings and
+    /// falling back individual invalid fields to defaults while collecting all errors.
+    pub(crate) fn compile_permissive(
+        path: PathBuf,
+        parsed: ConfigFile,
+        xkb: &Xkb,
+    ) -> (Self, Vec<String>) {
+        fn ok_or_push<T>(res: anyhow::Result<T>, default: T, errors: &mut Vec<String>) -> T {
+            match res {
+                Ok(value) => value,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    default
+                }
+            }
+        }
+
+        fn parse_color_or_default(
+            raw: &str,
+            ctx: &str,
+            default: RgbaColor,
+            errors: &mut Vec<String>,
+        ) -> RgbaColor {
+            ok_or_push(
+                parse_rgba_color(raw).with_context(|| format!("invalid {ctx}")),
+                default,
+                errors,
+            )
+        }
+
+        fn compile_idle_hook(
+            hook: Option<ActionFile>,
+            ctx: &str,
+            errors: &mut Vec<String>,
+        ) -> Option<CompositorAction> {
+            hook.and_then(|action| match compositor_action_from_file(ctx, action) {
+                Ok(compiled) => Some(compiled),
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    None
+                }
+            })
+        }
+
+        let defaults = Self::defaults_with_path(path.clone());
+        let mut errors = Vec::new();
+
+        let mut bindings = Vec::with_capacity(parsed.bindings.len());
+        let mut seen = BTreeSet::new();
+        for (description, action) in parsed.bindings {
+            let trigger = match parse_binding(&description, xkb.keymap())
+                .with_context(|| format!("invalid binding `{description}`"))
+            {
+                Ok(trigger) => trigger,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            let key = (trigger.keysym, trigger.modifiers);
+            if seen.contains(&key) {
+                errors.push(format!("duplicate binding for `{description}`"));
+                continue;
+            }
+            let action = match compositor_action_from_file(&description, action) {
+                Ok(action) => action,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            seen.insert(key);
+            bindings.push(Binding { trigger, action });
+        }
+
+        let mut mouse_bindings = Vec::with_capacity(parsed.mouse_bindings.len());
+        let mut seen_mouse = BTreeSet::new();
+        for (description, action) in parsed.mouse_bindings {
+            let trigger = match parse_mouse_binding(&description, xkb.keymap())
+                .with_context(|| format!("invalid mouse binding `{description}`"))
+            {
+                Ok(trigger) => trigger,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            if !seen_mouse.insert((trigger.button, trigger.modifiers)) {
+                errors.push(format!("duplicate mouse binding for `{description}`"));
+                continue;
+            }
+            mouse_bindings.push(MouseBinding { trigger, action });
+        }
+
+        let mut gesture_bindings = Vec::with_capacity(parsed.gestures.len());
+        let mut seen_gestures = BTreeSet::new();
+        for (description, action) in parsed.gestures {
+            let (fingers, direction) = match parse_gesture_binding(&description) {
+                Ok(parsed_gesture) => parsed_gesture,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            let key = (fingers, direction);
+            if seen_gestures.contains(&key) {
+                errors.push(format!("duplicate gesture binding for `{description}`"));
+                continue;
+            }
+            let action = match compositor_action_from_file(&description, action) {
+                Ok(action) => action,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            seen_gestures.insert(key);
+            gesture_bindings.push(GestureBinding { description, fingers, direction, action });
+        }
+
+        let mut output_scales = BTreeMap::new();
+        for (name, value) in parsed.output.scales {
+            match output_scale_setting_from_file(value)
+                .with_context(|| format!("invalid output scale for `{name}`"))
+            {
+                Ok(setting) => {
+                    output_scales.insert(name, setting);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let mut output_vrr = BTreeMap::new();
+        for (name, value) in parsed.output.vrr {
+            match parse_vrr_mode(&value, &format!("output.vrr value for `{name}`")) {
+                Ok(mode) => {
+                    output_vrr.insert(name, mode);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let general_workspaces = ok_or_push(
+            parse_workspace_count(parsed.general.workspaces, "general.workspaces"),
+            defaults.general.workspaces,
+            &mut errors,
+        );
+        let mut output_workspaces = BTreeMap::new();
+        for (name, count) in parsed.output.workspaces {
+            match parse_workspace_count(count, &format!("output.{name}.workspaces")) {
+                Ok(validated) => {
+                    output_workspaces.insert(name, validated);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let mut output_color = BTreeMap::new();
+        for (name, value) in parsed.output.color {
+            match output_color_from_file(&name, value) {
+                Ok(color) => {
+                    output_color.insert(name, color);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let border = BorderDecorationConfig {
+            size: sanitize_non_negative_i32(parsed.decorations.border.size),
+            active_start_color: parse_color_or_default(
+                &parsed.decorations.border.active_start_color,
+                "decorations.border.active_start_color",
+                defaults.decorations.border.active_start_color,
+                &mut errors,
+            ),
+            active_end_color: parse_color_or_default(
+                &parsed.decorations.border.active_end_color,
+                "decorations.border.active_end_color",
+                defaults.decorations.border.active_end_color,
+                &mut errors,
+            ),
+            inactive_start_color: parse_color_or_default(
+                &parsed.decorations.border.inactive_start_color,
+                "decorations.border.inactive_start_color",
+                defaults.decorations.border.inactive_start_color,
+                &mut errors,
+            ),
+            inactive_end_color: parse_color_or_default(
+                &parsed.decorations.border.inactive_end_color,
+                "decorations.border.inactive_end_color",
+                defaults.decorations.border.inactive_end_color,
+                &mut errors,
+            ),
+            gradient_angle_degrees: parsed.decorations.border.gradient_angle_degrees,
+        };
+        let shadow = ShadowDecorationConfig {
+            radius: sanitize_non_negative_i32(parsed.decorations.shadow.radius),
+            offset_x: parsed.decorations.shadow.offset_x,
+            offset_y: parsed.decorations.shadow.offset_y,
+            color: parse_color_or_default(
+                &parsed.decorations.shadow.color,
+                "decorations.shadow.color",
+                defaults.decorations.shadow.color,
+                &mut errors,
+            ),
+            power: ShadowPower::sanitize(parsed.decorations.shadow.power),
+        };
+        let effects = EffectsConfig {
+            blur: BlurConfig {
+                enabled: parsed.effects.blur.enabled,
+                radius: sanitize_non_negative_i32(parsed.effects.blur.radius),
+                passes: parsed.effects.blur.passes.max(1),
+            },
+            opacity: OpacityConfig {
+                active_alpha: parsed.effects.opacity.active_alpha,
+                inactive_alpha: parsed.effects.opacity.inactive_alpha,
+                inactive_dim: parsed.effects.opacity.inactive_dim,
+            },
+        };
+        let animations =
+            ok_or_push(compile_animations(parsed.animations), defaults.animations, &mut errors);
+        let night_light = crate::night_light::NightLightConfig {
+            enabled: parsed
+                .night_light
+                .enabled
+                .unwrap_or(defaults.night_light.enabled),
+            temperature: ok_or_push(
+                parsed
+                    .night_light
+                    .temperature
+                    .map(crate::night_light::validate_temperature)
+                    .transpose()
+                    .map_err(|error| anyhow!(error))
+                    .map(|opt| opt.unwrap_or(defaults.night_light.temperature)),
+                defaults.night_light.temperature,
+                &mut errors,
+            ),
+            night_brightness: ok_or_push(
+                parsed
+                    .night_light
+                    .night_brightness
+                    .map(crate::night_light::NightBrightness::from_f32)
+                    .transpose()
+                    .map_err(|error| anyhow!(error))
+                    .map(|opt| opt.unwrap_or(defaults.night_light.night_brightness)),
+                defaults.night_light.night_brightness,
+                &mut errors,
+            ),
+        };
+
+        let before_sleep =
+            compile_idle_hook(parsed.idle.before_sleep, "idle.before_sleep", &mut errors);
+        let after_sleep =
+            compile_idle_hook(parsed.idle.after_sleep, "idle.after_sleep", &mut errors);
+        let on_lock = compile_idle_hook(parsed.idle.on_lock, "idle.on_lock", &mut errors);
+        let on_unlock = compile_idle_hook(parsed.idle.on_unlock, "idle.on_unlock", &mut errors);
+        let mut timeouts = Vec::with_capacity(parsed.idle.timeouts.len());
+        for (idx, timeout) in parsed.idle.timeouts.into_iter().enumerate() {
+            if timeout.timeout == 0 {
+                errors.push(format!("idle.timeouts[{idx}].timeout must be greater than 0"));
+                continue;
+            }
+            let on_timeout = match compositor_action_from_file(
+                &format!("idle.timeouts[{idx}].on_timeout"),
+                timeout.on_timeout,
+            ) {
+                Ok(action) => action,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            let on_resume = match timeout
+                .on_resume
+                .map(|action| {
+                    compositor_action_from_file(&format!("idle.timeouts[{idx}].on_resume"), action)
+                })
+                .transpose()
+            {
+                Ok(action) => action,
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+            };
+            timeouts.push(IdleTimeoutConfig {
+                timeout_secs: timeout.timeout,
+                on_timeout,
+                on_resume,
+                ignore_inhibitors: timeout.ignore_inhibitors,
+            });
+        }
+        let idle = IdleConfig { before_sleep, after_sleep, on_lock, on_unlock, timeouts };
+
+        let mut touchpad = ok_or_push(
+            parse_pointer_device_config("input.touchpad", parsed.input.touchpad),
+            PointerDeviceConfig::default(),
+            &mut errors,
+        );
+        if touchpad.tap.is_none() {
+            touchpad.tap = Some(true);
+        }
+        let mouse = ok_or_push(
+            parse_pointer_device_config("input.mouse", parsed.input.mouse),
+            PointerDeviceConfig::default(),
+            &mut errors,
+        );
+        let mut input_devices = Vec::with_capacity(parsed.input.devices.len());
+        for (idx, device) in parsed.input.devices.into_iter().enumerate() {
+            if device.name.is_none() && device.sysname.is_none() && device.id_path.is_none() {
+                errors.push(format!(
+                    "input.device[{idx}] must set at least one of `name`, `sysname`, or `id_path`"
+                ));
+                continue;
+            }
+            let settings =
+                match parse_pointer_device_config(&format!("input.device[{idx}]"), device.settings)
+                {
+                    Ok(settings) => settings,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+            input_devices.push(InputDeviceConfig {
+                match_rule: DeviceMatch {
+                    name: device.name,
+                    sysname: device.sysname,
+                    id_path: device.id_path,
+                },
+                settings,
+            });
+        }
+        let input = InputConfig { touchpad, mouse, devices: input_devices };
+
+        let mut seats = Vec::with_capacity(parsed.seat.len());
+        let mut seen_seats = BTreeSet::new();
+        for seat in parsed.seat {
+            if !crate::seats::validate_seat_name(&seat.name) {
+                errors.push(format!(
+                    "invalid seat name `{}`: use 1 to 32 characters from A-Z a-z 0-9 _ -",
+                    seat.name
+                ));
+                continue;
+            }
+            if crate::seats::is_reserved_seat_name(&seat.name) {
+                errors.push(format!("seat name `{}` is reserved for transient seats", seat.name));
+                continue;
+            }
+            if !seen_seats.insert(seat.name.clone()) {
+                errors.push(format!("duplicate [[seat]] `{}`", seat.name));
+                continue;
+            }
+            let mut devices = Vec::with_capacity(seat.devices.len());
+            for device in seat.devices {
+                if device.name.is_none() && device.sysname.is_none() && device.id_path.is_none() {
+                    errors.push(format!(
+                        "a device rule of seat `{}` names no name, sysname or id_path",
+                        seat.name
+                    ));
+                    continue;
+                }
+                devices.push(DeviceMatch {
+                    name: device.name,
+                    sysname: device.sysname,
+                    id_path: device.id_path,
+                });
+            }
+            seats.push(SeatConfig { name: seat.name, devices });
+        }
+
+        let mut exec_once = Vec::with_capacity(parsed.general.exec_once.len());
+        for command in parsed.general.exec_once {
+            if command.trim().is_empty() {
+                errors.push("general.exec_once entries must not be empty".to_string());
+            } else {
+                exec_once.push(command);
+            }
+        }
+
+        let renderer = ok_or_push(
+            parse_renderer(&parsed.general.renderer),
+            defaults.general.renderer,
+            &mut errors,
+        );
+        let vrr = ok_or_push(
+            parse_vrr_mode(&parsed.general.vrr, "general.vrr"),
+            defaults.general.vrr,
+            &mut errors,
+        );
+        let scaling_mode = ok_or_push(
+            parse_xwayland_scaling_mode(&parsed.xwayland.scaling_mode),
+            defaults.xwayland.scaling_mode,
+            &mut errors,
+        );
+
+        let config = Self {
+            path,
+            included_paths: Vec::new(),
+            general: GeneralConfig {
+                cursor_theme: sanitize_cursor_theme(parsed.general.cursor_theme),
+                cursor_size: sanitize_cursor_size(parsed.general.cursor_size),
+                outer_gap: sanitize_non_negative_i32(parsed.general.outer_gap),
+                inner_gap: sanitize_non_negative_i32(parsed.general.inner_gap),
+                renderer,
+                import_environment: parsed.general.import_environment,
+                allow_tearing: parsed.general.allow_tearing,
+                send_content_type: parsed.general.send_content_type,
+                fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
+                vrr,
+                workspaces: general_workspaces,
+                exec_once,
+            },
+            xwayland: XwaylandConfig { enabled: parsed.xwayland.enabled, scaling_mode },
+            session_management: SessionManagementConfig {
+                enabled: parsed.session_management.enabled,
+            },
+            tiling: TilingConfig {
+                drag: TilingDragConfig {
+                    threshold: sanitize_non_negative_i32(parsed.tiling.drag.threshold),
+                    precise_mouse_move: parsed.tiling.drag.precise_mouse_move,
+                    split_ratio: SplitRatio::sanitize(parsed.tiling.drag.split_ratio),
+                    preview_scale: PreviewScale::sanitize(parsed.tiling.drag.preview_scale),
+                },
+            },
+            decorations: DecorationsConfig {
+                rounding: sanitize_non_negative_i32(parsed.decorations.rounding),
+                rounding_power: RoundingPower::sanitize(parsed.decorations.rounding_power),
+                resize_grab_extent: sanitize_non_negative_i32(
+                    parsed.decorations.resize_grab_extent,
+                ),
+                border,
+                shadow,
+            },
+            effects,
+            animations,
+            bindings,
+            mouse_bindings,
+            gesture_bindings,
+            output_scales,
+            output_tearing: parsed.output.tearing,
+            output_vrr,
+            output_workspaces,
+            output_color,
+            color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
+            night_light,
+            idle,
+            input,
+            seats,
+        };
+        (config, errors)
     }
 
     fn defaults_with_path(path: PathBuf) -> Self {
@@ -2295,6 +2772,22 @@ pub enum ReloadTrigger {
     AutomaticWatch,
 }
 
+fn collect_reload_errors(path: &Path, xkb: &Xkb, strict_err: &anyhow::Error) -> Vec<String> {
+    if let Ok(file) = fs::read_to_string(path) {
+        if let Ok((parsed, _included, mut errors)) =
+            crate::kdl_config::parse_config_file_with_base_permissive(path, &file)
+        {
+            let (_cfg, compile_errors) =
+                RuntimeConfig::compile_permissive(path.to_path_buf(), parsed, xkb);
+            errors.extend(compile_errors);
+            if !errors.is_empty() {
+                return errors;
+            }
+        }
+    }
+    vec![format!("{strict_err:#}")]
+}
+
 pub fn reload_from_disk(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -2304,7 +2797,7 @@ pub fn reload_from_disk(
     let mut next = match RuntimeConfig::reload_from_path(&path, &state.xkb) {
         Ok(next) => next,
         Err(err) => {
-            state.config_errors = vec![format!("{err:#}")];
+            state.config_errors = collect_reload_errors(&path, &state.xkb, &err);
             crate::ipc::mark_dirty(state, dispatcher);
             return Err(err);
         }
@@ -7579,5 +8072,196 @@ mod tests {
         assert!(state.config_errors.is_empty());
         assert!(state.ipc_dirty);
         assert_eq!(state.config.general.outer_gap, 20);
+    }
+
+    #[test]
+    fn permissive_startup_keeps_valid_bindings_and_settings_despite_errors() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        let snap = temp_dir
+            .to_path_buf()
+            .join("state/tema/last-good-config.kdl");
+        fs::write(
+            &path,
+            r#"
+            general {
+                outer-gap 16
+                bogus-key 999
+            }
+
+            binds {
+                "Super+Return" { spawn "alacritty"; }
+                "Super+BogusKey" { quit; }
+            }
+
+            mystery {
+                foo 1
+            }
+
+            xwayland {
+                scaling-mode "invalid"
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let (config, errors) = RuntimeConfig::load_initial_from_paths(&path, Some(&snap), &xkb);
+        assert_eq!(config.general.outer_gap, 16);
+        assert_eq!(config.bindings.len(), 1);
+        assert_eq!(config.bindings[0].trigger.description, "Super+Return");
+        assert!(
+            errors.len() >= 4,
+            "expected at least 4 collected errors, got {}: {errors:?}",
+            errors.len()
+        );
+        assert!(!snap.exists(), "snapshot must not be written when errors exist");
+    }
+
+    #[test]
+    fn permissive_startup_skips_broken_include_and_keeps_root() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        let broken_inc = temp_dir.to_path_buf().join("broken.kdl");
+        fs::write(&broken_inc, "general { outer-gap 12\n").unwrap();
+        fs::write(
+            &path,
+            r#"
+            include "broken.kdl"
+            general {
+                inner-gap 8
+            }
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let (config, errors) = RuntimeConfig::load_initial_from_paths(&path, None, &xkb);
+        assert_eq!(config.general.inner_gap, 8);
+        assert_eq!(config.bindings.len(), 1);
+        assert_eq!(config.bindings[0].trigger.description, "Super+Escape");
+        assert!(config.included_paths().contains(&broken_inc));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("broken.kdl") || e.contains("failed to parse")),
+            "expected include parse error in {errors:?}"
+        );
+    }
+
+    #[test]
+    fn strict_reload_collects_all_errors_without_applying_partial_config() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            r#"
+            general {
+                outer-gap 10
+            }
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(
+            &path,
+            r#"
+            general {
+                outer-gap 40
+                bogus-setting 1
+            }
+            xwayland {
+                scaling-mode "invalid"
+            }
+            "#,
+        )
+        .unwrap();
+
+        let res = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding);
+        assert!(res.is_err());
+        assert_eq!(state.config.general.outer_gap, 10);
+        assert_eq!(state.config.bindings.len(), 1);
+        assert!(
+            state.config_errors.len() >= 2,
+            "expected >= 2 reload errors, got {:?}",
+            state.config_errors
+        );
+        assert!(state.ipc_dirty);
+    }
+
+    #[test]
+    fn compile_permissive_invalid_action_does_not_poison_alias_binding() {
+        let xkb = Xkb::new();
+        let input = r#"
+            binds {
+                "Super+Enter" { spawn ""; }
+                "Super+Return" { quit; }
+            }
+            gestures {
+                "swipe:3:left" { spawn ""; }
+            }
+        "#;
+        let (parsed, _inc, parse_errors) =
+            crate::kdl_config::parse_config_file_with_base_permissive(
+                Path::new("config.kdl"),
+                input,
+            )
+            .unwrap();
+        assert!(parse_errors.is_empty());
+        let (cfg, errors) =
+            RuntimeConfig::compile_permissive(PathBuf::from("config.kdl"), parsed, &xkb);
+        assert_eq!(cfg.bindings.len(), 1);
+        assert_eq!(cfg.bindings[0].trigger.description, "Super+Return");
+        assert!(cfg.gesture_bindings.is_empty());
+        assert_eq!(errors.len(), 2);
+    }
+
+    #[test]
+    fn compile_permissive_output_color_and_touchpad_tap_defaults() {
+        let xkb = Xkb::new();
+        let input = r#"
+            output "DP-1" {
+                color {
+                    mode "invalid"
+                }
+            }
+            output "HDMI-A-1" {
+                color {
+                    mode "hdr"
+                    bitdepth 10
+                }
+            }
+            input {
+                touchpad {
+                    accel-speed 5.0
+                }
+            }
+        "#;
+        let (parsed, _inc, parse_errors) =
+            crate::kdl_config::parse_config_file_with_base_permissive(
+                Path::new("config.kdl"),
+                input,
+            )
+            .unwrap();
+        assert!(parse_errors.is_empty());
+        let (cfg, errors) =
+            RuntimeConfig::compile_permissive(PathBuf::from("config.kdl"), parsed, &xkb);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(cfg.output_color("DP-1"), OutputColorConfig::DEFAULT);
+        assert_eq!(cfg.output_color("HDMI-A-1").mode, OutputColorMode::Hdr);
+        assert_eq!(cfg.output_color("HDMI-A-1").bitdepth, 10);
+        assert_eq!(cfg.input.touchpad.tap, Some(true));
     }
 }

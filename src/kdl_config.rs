@@ -56,6 +56,474 @@ pub(crate) fn parse_config_file_with_base(
     Ok((config, included_paths))
 }
 
+/// Permissively parse `input` with relative `include`s resolved against `base_file`.
+/// Returns `Err` ONLY on a fatal KDL syntax error in the root document (so startup
+/// can fall back to the last-known-good snapshot). All semantic/schema/include errors
+/// are collected into the returned `Vec<String>` while valid nodes are applied.
+pub(crate) fn parse_config_file_with_base_permissive(
+    base_file: &Path,
+    input: &str,
+) -> anyhow::Result<(ConfigFile, Vec<PathBuf>, Vec<String>)> {
+    let doc = parse_doc(input)?;
+    let mut config = ConfigFile::default();
+    let mut active_stack =
+        vec![std::fs::canonicalize(base_file).unwrap_or_else(|_| base_file.to_path_buf())];
+    let mut included_paths = Vec::new();
+    let mut errors = Vec::new();
+    apply_doc_permissive(
+        &doc,
+        &mut config,
+        base_file,
+        0,
+        &mut active_stack,
+        &mut included_paths,
+        &mut errors,
+    );
+    Ok((config, included_paths, errors))
+}
+
+fn single_node_doc(node: &KdlNode) -> KdlDocument {
+    let mut doc = KdlDocument::new();
+    doc.nodes_mut().push(node.clone());
+    doc
+}
+
+fn apply_file_recursive_permissive(
+    path: &Path,
+    input: &str,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    included_paths: &mut Vec<PathBuf>,
+    config: &mut ConfigFile,
+    errors: &mut Vec<String>,
+) {
+    if depth > MAX_INCLUDE_DEPTH {
+        errors.push(format!("include depth exceeded maximum ({MAX_INCLUDE_DEPTH})"));
+        return;
+    }
+
+    let canonical_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if active_stack.contains(&canonical_key) {
+        errors.push(format!("circular config include detected: `{}`", path.display()));
+        return;
+    }
+
+    active_stack.push(canonical_key);
+    match parse_doc(input) {
+        Ok(doc) => {
+            apply_doc_permissive(&doc, config, path, depth, active_stack, included_paths, errors)
+        }
+        Err(err) => errors.push(format!("failed to parse `{}`: {err:#}", path.display())),
+    }
+    active_stack.pop();
+}
+
+fn apply_block_children_permissive<T>(
+    node: &KdlNode,
+    section: &str,
+    seen_sections: &mut BTreeSet<String>,
+    repeatable_child: Option<&str>,
+    out: &mut T,
+    errors: &mut Vec<String>,
+    mut parse_fn: impl FnMut(&KdlDocument, &mut T) -> anyhow::Result<()>,
+) {
+    if let Err(err) = mark_seen(seen_sections, section, "config") {
+        errors.push(format!("{err:#}"));
+        return;
+    }
+    let children = match require_block(node, section) {
+        Ok(children) => children,
+        Err(err) => {
+            errors.push(format!("{err:#}"));
+            return;
+        }
+    };
+    let mut seen_keys = BTreeSet::new();
+    for child in children.nodes() {
+        let child_name = child.name().value();
+        if repeatable_child != Some(child_name) {
+            if let Err(err) = mark_seen(&mut seen_keys, child_name, section) {
+                errors.push(format!("{err:#}"));
+                continue;
+            }
+        }
+        let single = single_node_doc(child);
+        if let Err(err) = parse_fn(&single, out) {
+            errors.push(format!("{err:#}"));
+        }
+    }
+}
+
+fn apply_action_bindings_permissive(
+    node: &KdlNode,
+    section: &str,
+    seen_sections: &mut BTreeSet<String>,
+    out: &mut BTreeMap<String, ActionFile>,
+    errors: &mut Vec<String>,
+) {
+    if let Err(err) = mark_seen(seen_sections, section, "config") {
+        errors.push(format!("{err:#}"));
+        return;
+    }
+    let children = match require_block(node, section) {
+        Ok(children) => children,
+        Err(err) => {
+            errors.push(format!("{err:#}"));
+            return;
+        }
+    };
+    let mut seen_keys = BTreeSet::new();
+    for child in children.nodes() {
+        let key = child.name().value();
+        if let Err(err) = mark_seen(&mut seen_keys, key, section) {
+            errors.push(format!("{err:#}"));
+            continue;
+        }
+        let single = single_node_doc(child);
+        if let Err(err) = parse_action_bindings_map(&single, section, out) {
+            errors.push(format!("{err:#}"));
+        }
+    }
+}
+
+fn apply_doc_permissive(
+    doc: &KdlDocument,
+    config: &mut ConfigFile,
+    base_file: &Path,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    included_paths: &mut Vec<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    let mut seen_sections = BTreeSet::new();
+    let mut seen_outputs = BTreeSet::new();
+    let mut seen_seats = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        match name {
+            "include" => {
+                let (raw_path, optional) = match parse_include_node(node) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let target_path = match resolve_include_path(base_file, &raw_path) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                if !included_paths.iter().any(|p| p == &target_path) {
+                    included_paths.push(target_path.clone());
+                }
+                let child_input = match std::fs::read_to_string(&target_path) {
+                    Ok(contents) => contents,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => {
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "failed to read config include `{}` (included from `{}`): {err}",
+                            target_path.display(),
+                            base_file.display()
+                        ));
+                        continue;
+                    }
+                };
+                apply_file_recursive_permissive(
+                    &target_path,
+                    &child_input,
+                    depth + 1,
+                    active_stack,
+                    included_paths,
+                    config,
+                    errors,
+                );
+            }
+            "general" => apply_block_children_permissive(
+                node,
+                "general",
+                &mut seen_sections,
+                Some("exec-once"),
+                &mut config.general,
+                errors,
+                parse_general,
+            ),
+            "xwayland" => apply_block_children_permissive(
+                node,
+                "xwayland",
+                &mut seen_sections,
+                None,
+                &mut config.xwayland,
+                errors,
+                parse_xwayland,
+            ),
+            "session-management" => apply_block_children_permissive(
+                node,
+                "session-management",
+                &mut seen_sections,
+                None,
+                &mut config.session_management,
+                errors,
+                parse_session_management,
+            ),
+            "color-management" => apply_block_children_permissive(
+                node,
+                "color-management",
+                &mut seen_sections,
+                None,
+                &mut config.color_management,
+                errors,
+                parse_color_management,
+            ),
+            "night-light" => apply_block_children_permissive(
+                node,
+                "night-light",
+                &mut seen_sections,
+                None,
+                &mut config.night_light,
+                errors,
+                parse_night_light,
+            ),
+            "tiling" => apply_block_children_permissive(
+                node,
+                "tiling",
+                &mut seen_sections,
+                None,
+                &mut config.tiling,
+                errors,
+                parse_tiling,
+            ),
+            "decorations" => apply_block_children_permissive(
+                node,
+                "decorations",
+                &mut seen_sections,
+                None,
+                &mut config.decorations,
+                errors,
+                parse_decorations,
+            ),
+            "effects" => apply_block_children_permissive(
+                node,
+                "effects",
+                &mut seen_sections,
+                None,
+                &mut config.effects,
+                errors,
+                parse_effects,
+            ),
+            "input" => apply_block_children_permissive(
+                node,
+                "input",
+                &mut seen_sections,
+                Some("device"),
+                &mut config.input,
+                errors,
+                parse_input,
+            ),
+            "animations" => {
+                if let Err(err) = mark_seen(&mut seen_sections, name, "config") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                let children = match require_block(node, "animations") {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let mut seen_beziers = BTreeSet::new();
+                let mut seen_keys = BTreeSet::new();
+                for child in children.nodes() {
+                    let child_name = child.name().value();
+                    if child_name == "bezier" {
+                        let bezier_name = positional_values(child)
+                            .first()
+                            .and_then(|v| v.as_string())
+                            .map(str::to_string);
+                        if let Some(ref bname) = bezier_name {
+                            if seen_beziers.contains(bname) {
+                                errors.push(format!("duplicate `{bname}` in `animations.bezier`"));
+                                continue;
+                            }
+                        }
+                        let single = single_node_doc(child);
+                        if let Err(err) = parse_animations_doc(&single, &mut config.animations) {
+                            errors.push(format!("{err:#}"));
+                            continue;
+                        }
+                        if let Some(bname) = bezier_name {
+                            seen_beziers.insert(bname);
+                        }
+                    } else {
+                        if let Err(err) = mark_seen(&mut seen_keys, child_name, "animations") {
+                            errors.push(format!("{err:#}"));
+                            continue;
+                        }
+                        let single = single_node_doc(child);
+                        if let Err(err) = parse_animations_doc(&single, &mut config.animations) {
+                            errors.push(format!("{err:#}"));
+                        }
+                    }
+                }
+            }
+            "output" => {
+                let connector = match single_positional_string(node, "output") {
+                    Ok(c) => c,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                if let Err(err) = mark_seen(&mut seen_outputs, &connector, "output") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                let ctx = format!("output.{connector}");
+                let children = match require_children(node, &ctx) {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let mut seen_keys = BTreeSet::new();
+                for child in children.nodes() {
+                    let child_name = child.name().value();
+                    if let Err(err) = mark_seen(&mut seen_keys, child_name, &ctx) {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                    let single = single_node_doc(child);
+                    if let Err(err) = parse_output(&single, &connector, &mut config.output) {
+                        errors.push(format!("{err:#}"));
+                    }
+                }
+            }
+            "seat" => {
+                let seat_name = match single_positional_string(node, "seat") {
+                    Ok(name) => name,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                if !seen_seats.insert(seat_name.clone()) {
+                    errors.push(format!("duplicate [[seat]] `{seat_name}`"));
+                    continue;
+                }
+                let seat_ctx = format!("seat.{seat_name}");
+                let devices = match node.children() {
+                    Some(children) => match parse_seat_devices(children, &seat_ctx) {
+                        Ok(devices) => devices,
+                        Err(err) => {
+                            errors.push(format!("{err:#}"));
+                            continue;
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let entry = SeatConfigFile { name: seat_name.clone(), devices };
+                if let Some(existing) = config.seat.iter_mut().find(|s| s.name == seat_name) {
+                    *existing = entry;
+                } else {
+                    config.seat.push(entry);
+                }
+            }
+            "binds" => apply_action_bindings_permissive(
+                node,
+                "binds",
+                &mut seen_sections,
+                &mut config.bindings,
+                errors,
+            ),
+            "mouse-binds" => {
+                if let Err(err) = mark_seen(&mut seen_sections, "mouse-binds", "config") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                let children = match require_block(node, "mouse-binds") {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let mut seen_keys = BTreeSet::new();
+                for child in children.nodes() {
+                    let key = child.name().value();
+                    if let Err(err) = mark_seen(&mut seen_keys, key, "mouse-binds") {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                    let single = single_node_doc(child);
+                    if let Err(err) = parse_mouse_binds(&single, &mut config.mouse_bindings) {
+                        errors.push(format!("{err:#}"));
+                    }
+                }
+            }
+            "gestures" => apply_action_bindings_permissive(
+                node,
+                "gestures",
+                &mut seen_sections,
+                &mut config.gestures,
+                errors,
+            ),
+            "idle" => {
+                if let Err(err) = mark_seen(&mut seen_sections, name, "config") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                let children = match require_block(node, "idle") {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let mut seen_keys = BTreeSet::new();
+                let mut file_timeouts = Vec::new();
+                for child in children.nodes() {
+                    let child_name = child.name().value();
+                    let ctx = format!("idle.{child_name}");
+                    match child_name {
+                        "before-sleep" | "after-sleep" | "on-lock" | "on-unlock" => {
+                            if let Err(err) = mark_seen(&mut seen_keys, child_name, "idle") {
+                                errors.push(format!("{err:#}"));
+                                continue;
+                            }
+                            match parse_action_block(child, &ctx) {
+                                Ok(action) => match child_name {
+                                    "before-sleep" => config.idle.before_sleep = Some(action),
+                                    "after-sleep" => config.idle.after_sleep = Some(action),
+                                    "on-lock" => config.idle.on_lock = Some(action),
+                                    "on-unlock" => config.idle.on_unlock = Some(action),
+                                    _ => unreachable!(),
+                                },
+                                Err(err) => errors.push(format!("{err:#}")),
+                            }
+                        }
+                        "timeout" => match parse_idle_timeout(child) {
+                            Ok(timeout) => file_timeouts.push(timeout),
+                            Err(err) => errors.push(format!("{err:#}")),
+                        },
+                        other => errors.push(format!("unknown node `{other}` in `idle`")),
+                    }
+                }
+                if !file_timeouts.is_empty() {
+                    config.idle.timeouts = file_timeouts;
+                }
+            }
+            other => errors.push(format!("unknown top-level config section `{other}`")),
+        }
+    }
+}
+
 enum IncludeContext<'a> {
     Disabled,
     Active {
@@ -2951,5 +3419,90 @@ mod tests {
         assert!(parse_config_file("binds { \"Alt+Tab\" { window-switcher-next 1; } }").is_err());
         assert!(parse_config_file("binds { \"Alt+Shift+Tab\" { window-switcher-prev \"x\"; } }")
             .is_err());
+    }
+
+    #[test]
+    fn permissive_parse_recovers_sections_children_idle_animations_and_self_include() {
+        let dir = crate::test_support::Temp::new_dir().unwrap();
+        let root_path = dir.to_path_buf().join("config.kdl");
+        let input = r#"
+            include "config.kdl"
+            general {
+                outer-gap 14
+                bogus-child 1
+                exec-once "waybar"
+                exec-once "mako"
+                outer-gap 99
+            }
+            output "DP-1" {
+                scale 1.5
+                bogus-out #true
+                tearing #true
+            }
+            idle {
+                before-sleep { bogus-action; }
+                timeout 60 {
+                    on-timeout { dim 0.5; }
+                }
+                timeout "not-a-number" {
+                    on-timeout { undim; }
+                }
+                timeout 120 {
+                    on-timeout { power-off-outputs; }
+                }
+            }
+            animations {
+                bezier "ease1" 0.1 0.2 0.3 0.4
+                bezier "ease2" 0.5 0.6 0.7 0.8
+                bezier "ease1" 0.9 0.9 0.9 0.9
+                bogus-anim enabled=#true
+                windows enabled=#true speed=2.0
+            }
+            input {
+                device name="mouse1" { natural-scroll #true; }
+                device name="mouse2" { left-handed #true; }
+            }
+        "#;
+        std::fs::write(&root_path, input).unwrap();
+
+        let (parsed, included, errors) =
+            parse_config_file_with_base_permissive(&root_path, input).unwrap();
+
+        assert!(included.contains(&root_path));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("circular config include detected")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("unknown node `bogus-child` in `general`")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("duplicate `outer-gap` in `general`")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("unknown node `bogus-out` in `output.DP-1`")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("unknown action `bogus-action`")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("duplicate `ease1` in `animations.bezier`")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("unknown node `bogus-anim` in `animations`")));
+
+        assert_eq!(parsed.general.outer_gap, 14);
+        assert_eq!(parsed.general.exec_once, vec!["waybar".to_string(), "mako".to_string()]);
+        assert_eq!(parsed.output.tearing.get("DP-1"), Some(&true));
+        assert!(matches!(
+            parsed.output.scales.get("DP-1"),
+            Some(OutputScaleSettingFile::Number(n)) if (*n - 1.5).abs() < f64::EPSILON
+        ));
+        assert_eq!(parsed.idle.timeouts.len(), 2);
+        assert_eq!(parsed.idle.timeouts[0].timeout, 60);
+        assert_eq!(parsed.idle.timeouts[1].timeout, 120);
+        assert_eq!(parsed.animations.bezier.len(), 2);
+        assert!(parsed.animations.windows.is_some());
+        assert_eq!(parsed.input.devices.len(), 2);
     }
 }
