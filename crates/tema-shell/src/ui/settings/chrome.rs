@@ -164,7 +164,7 @@ pub(super) fn build_chrome_tree(
                 hits,
             ),
             nav_pill(
-                "Keyboard",
+                "Keyboard & Shortcuts",
                 SettingsPage::Keyboard,
                 active_page,
                 hovered,

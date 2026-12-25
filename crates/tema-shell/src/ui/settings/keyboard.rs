@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
     config::ThemeConfig,
-    ui::layout::{HitId, UiBackground, UiContent, UiNode},
+    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        pill_button, row_with_control, segmented_pills, setting_card, setting_header, text_node,
+        pill_button, rounded_style, row_with_control, segmented_pills, setting_card,
+        setting_header, text_node, uniform_padding,
     },
     CompositorUiData, HoverTarget, SettingsAction,
 };
@@ -242,7 +244,139 @@ pub(super) fn build_keyboard_page(
         border_w,
     );
 
-    vec![layout_card, caps_card, repeat_card]
+    let mut shortcut_children = vec![setting_header(
+        theme,
+        "Keyboard Shortcuts",
+        Some("Click Change to rebind a compositor shortcut"),
+        s,
+    )];
+    if settings.bindings.is_empty() {
+        shortcut_children.push(text_node(
+            "No shortcuts configured in config.kdl.",
+            theme,
+            12.0 * s,
+            false,
+            theme.muted,
+        ));
+    } else {
+        for binding in &settings.bindings {
+            let action_node = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    min_size: Size {
+                        width: LengthPercentageAuto::length(0.0),
+                        height: LengthPercentageAuto::auto(),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    &binding.action,
+                    theme,
+                    12.5 * s,
+                    false,
+                    theme.text,
+                )]),
+            };
+
+            let combo_badge = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    box_sizing: BoxSizing::BorderBox,
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(10.0 * s),
+                        right: LengthPercentage::length(10.0 * s),
+                        top: LengthPercentage::length(4.0 * s),
+                        bottom: LengthPercentage::length(4.0 * s),
+                    },
+                    border: uniform_padding(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fade_rgba(theme.accent, 0.25),
+                    999.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    &binding.combo,
+                    theme,
+                    11.5 * s,
+                    true,
+                    theme.secondary_text,
+                )]),
+            };
+
+            let change_btn = pill_button(
+                theme,
+                "Change",
+                false,
+                Some(SettingsAction::OpenShortcutCapture {
+                    old_combo: binding.combo.clone(),
+                    action_label: binding.action.clone(),
+                }),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            );
+
+            let right_controls = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![combo_badge, change_btn]),
+            };
+
+            shortcut_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::SPACE_BETWEEN,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    padding: uniform_padding(12.0 * s),
+                    border: uniform_padding(border_w),
+                    gap: Size {
+                        width: LengthPercentage::length(12.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fade_rgba(theme.background, 0.55),
+                    8.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![action_node, right_controls]),
+            });
+        }
+    }
+    let shortcuts_card = setting_card(theme, shortcut_children, s, border_w);
+
+    vec![layout_card, caps_card, repeat_card, shortcuts_card]
 }
 
 fn wrap_pill_group(pills: Vec<UiNode>, s: f32) -> UiNode {

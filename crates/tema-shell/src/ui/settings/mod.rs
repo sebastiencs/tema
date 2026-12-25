@@ -120,7 +120,7 @@ impl SettingsPage {
             Self::TilingGaps => "Tiling & Gaps",
             Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
-            Self::Keyboard => "Keyboard",
+            Self::Keyboard => "Keyboard & Shortcuts",
             Self::NotificationsApps => "Notifications & Apps",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
@@ -131,8 +131,23 @@ impl SettingsPage {
 /// Active modal overlay state in [`SettingsView`].
 #[derive(Clone, Debug)]
 pub enum SettingsModal {
-    WifiPassword { ssid: String, input: TextInput, show_password: bool, error: Option<String> },
-    BluetoothPairing { prompt: BluetoothPairingPrompt, input: TextInput, error: Option<String> },
+    WifiPassword {
+        ssid: String,
+        input: TextInput,
+        show_password: bool,
+        error: Option<String>,
+    },
+    BluetoothPairing {
+        prompt: BluetoothPairingPrompt,
+        input: TextInput,
+        error: Option<String>,
+    },
+    ShortcutCapture {
+        old_combo: String,
+        action_label: String,
+        captured: Option<String>,
+        error: Option<String>,
+    },
 }
 
 /// Outcome of routing a key press through [`SettingsView::handle_key`].
@@ -268,6 +283,8 @@ pub enum SettingsAction {
     SetKeyboardOptions(String),
     SetKeyboardRepeatRate(i32),
     SetKeyboardRepeatDelay(i32),
+    OpenShortcutCapture { old_combo: String, action_label: String },
+    RebindShortcut { old_combo: String, new_combo: String },
     ToggleWifi(bool),
     ScanWifi,
     ConnectWifi { ssid: String, secured: bool, saved: bool },
@@ -379,6 +396,17 @@ impl SettingsView {
         self.hovered = None;
     }
 
+    /// Open the live keyboard shortcut capture modal for `old_combo`.
+    pub fn open_shortcut_capture_modal(&mut self, old_combo: String, action_label: String) {
+        self.modal = Some(SettingsModal::ShortcutCapture {
+            old_combo,
+            action_label,
+            captured: None,
+            error: None,
+        });
+        self.hovered = None;
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -392,10 +420,14 @@ impl SettingsView {
         }
     }
 
-    /// Update the validation or connection error shown in the Wi-Fi password modal.
+    /// Update the validation or connection error shown in the active modal.
     pub fn set_modal_error(&mut self, error: Option<String>) {
-        if let Some(SettingsModal::WifiPassword { error: slot, .. }) = &mut self.modal {
-            *slot = error;
+        match &mut self.modal {
+            Some(SettingsModal::WifiPassword { error: slot, .. })
+            | Some(SettingsModal::ShortcutCapture { error: slot, .. }) => {
+                *slot = error;
+            }
+            _ => {}
         }
     }
 
@@ -524,6 +556,33 @@ impl SettingsView {
                     BluetoothPairingKind::RequestPinCode | BluetoothPairingKind::RequestPasskey
                 ) && input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed
                 {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::ShortcutCapture { old_combo, captured, error, .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.logo
+                    && !modifiers.shift
+                {
+                    if let Some(new_combo) = captured {
+                        return SettingsKeyOutcome::Action(SettingsAction::RebindShortcut {
+                            old_combo: old_combo.clone(),
+                            new_combo: new_combo.clone(),
+                        });
+                    }
+                    *error = Some("Press a key combination first".into());
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if let Some(combo) = format_captured_shortcut(keysym, modifiers) {
+                    *captured = Some(combo);
                     *error = None;
                 }
                 SettingsKeyOutcome::Redraw
@@ -768,6 +827,21 @@ impl SettingsView {
                         &mut self.modal_hits,
                     )
                 }
+                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => {
+                    widgets::build_shortcut_capture_modal(
+                        &config.theme,
+                        old_combo,
+                        action_label,
+                        captured.as_deref(),
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    )
+                }
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
         }
@@ -847,6 +921,54 @@ impl SettingsView {
         }
         Some(HoverTarget::Action(action.clone()))
     }
+}
+
+/// Format a captured `(keysym, modifiers)` pair into a canonical `tema` shortcut string
+/// (`Super+Ctrl+Alt+Shift+<Key>`), returning `None` for bare modifier keys or `KEY_NoSymbol`.
+pub fn format_captured_shortcut(keysym: u32, modifiers: KeyModifiers) -> Option<String> {
+    use xkbcommon::xkb::{self, keysyms};
+
+    if matches!(
+        keysym,
+        keysyms::KEY_NoSymbol
+            | keysyms::KEY_Shift_L
+            | keysyms::KEY_Shift_R
+            | keysyms::KEY_Control_L
+            | keysyms::KEY_Control_R
+            | keysyms::KEY_Alt_L
+            | keysyms::KEY_Alt_R
+            | keysyms::KEY_Super_L
+            | keysyms::KEY_Super_R
+            | keysyms::KEY_Meta_L
+            | keysyms::KEY_Meta_R
+            | keysyms::KEY_ISO_Level3_Shift
+            | keysyms::KEY_Caps_Lock
+    ) {
+        return None;
+    }
+
+    let normalized_keysym =
+        if keysym == keysyms::KEY_ISO_Left_Tab { keysyms::KEY_Tab } else { keysym };
+    let key_name = xkb::keysym_get_name(xkb::Keysym::new(normalized_keysym));
+    if key_name.is_empty() || key_name == "NoSymbol" {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(5);
+    if modifiers.logo {
+        parts.push("Super".to_string());
+    }
+    if modifiers.ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
 }
 
 fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction {
@@ -1686,7 +1808,10 @@ mod tests {
             labels.iter().any(|t| t == "Mouse & Touchpad"),
             "missing Mouse & Touchpad nav pill: {labels:?}"
         );
-        assert!(labels.iter().any(|t| t == "Keyboard"), "missing Keyboard nav pill: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "Keyboard & Shortcuts"),
+            "missing Keyboard & Shortcuts nav pill: {labels:?}"
+        );
         assert!(
             labels.iter().any(|t| t == "Notifications & Apps"),
             "missing Notifications & Apps nav pill: {labels:?}"
@@ -3132,5 +3257,176 @@ mod tests {
                 pin: Some("0000".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn shortcut_capture_modal_formats_keys_and_emits_rebind_action() {
+        use xkbcommon::xkb::keysyms;
+
+        let no_mods = KeyModifiers::default();
+        let super_mods = KeyModifiers { logo: true, ..Default::default() };
+        let all_mods = KeyModifiers { logo: true, ctrl: true, alt: true, shift: true };
+
+        // Bare modifiers and NoSymbol return None.
+        for sym in [
+            keysyms::KEY_NoSymbol,
+            keysyms::KEY_Shift_L,
+            keysyms::KEY_Shift_R,
+            keysyms::KEY_Control_L,
+            keysyms::KEY_Control_R,
+            keysyms::KEY_Alt_L,
+            keysyms::KEY_Alt_R,
+            keysyms::KEY_Super_L,
+            keysyms::KEY_Super_R,
+            keysyms::KEY_Meta_L,
+            keysyms::KEY_Meta_R,
+            keysyms::KEY_ISO_Level3_Shift,
+            keysyms::KEY_Caps_Lock,
+        ] {
+            assert_eq!(format_captured_shortcut(sym, all_mods), None);
+        }
+
+        // Canonical modifier order and ISO_Left_Tab -> Tab normalization.
+        assert_eq!(
+            format_captured_shortcut(keysyms::KEY_q, all_mods),
+            Some("Super+Ctrl+Alt+Shift+q".to_string())
+        );
+        assert_eq!(
+            format_captured_shortcut(
+                keysyms::KEY_ISO_Left_Tab,
+                KeyModifiers { logo: true, shift: true, ..Default::default() }
+            ),
+            Some("Super+Shift+Tab".to_string())
+        );
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Keyboard);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut compositor = CompositorUiData::default();
+        compositor.settings.bindings = vec![crate::settings::kdl_edit::KeyBindingEntry {
+            combo: "Super+Return".to_string(),
+            action: "spawn \"alacritty\"".to_string(),
+        }];
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+
+        let open_action = SettingsAction::OpenShortcutCapture {
+            old_combo: "Super+Return".to_string(),
+            action_label: "spawn \"alacritty\"".to_string(),
+        };
+        let (cx, cy) =
+            hit_center(&view, &open_action).expect("missing Change button hit rect for binding");
+        assert_eq!(view.hit_test(cx, cy), Some(open_action));
+
+        // Open capture modal.
+        view.open_shortcut_capture_modal(
+            "Super+Return".to_string(),
+            "spawn \"alacritty\"".to_string(),
+        );
+
+        // Unmodified Return before capturing sets an inline error and keeps modal open.
+        assert_eq!(view.handle_key(keysyms::KEY_Return, "\r", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::ShortcutCapture { captured: None, error: Some(_), .. })
+        ));
+
+        // Bare modifier press does not clear or populate captured combo.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Super_L, "", super_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::ShortcutCapture { captured: None, .. })
+        ));
+
+        // Super+Return is captured as "Super+Return" rather than submitting the modal.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", super_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::ShortcutCapture {
+                captured: Some(ref combo),
+                error: None,
+                ..
+            }) if combo == "Super+Return"
+        ));
+
+        // Capture Super+Shift+Return then confirm with unmodified Return (keeps modal open until
+        // caller applies/closes, so conflict errors can render inside the modal).
+        let super_shift = KeyModifiers { logo: true, shift: true, ..Default::default() };
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", super_shift),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::RebindShortcut {
+                old_combo: "Super+Return".to_string(),
+                new_combo: "Super+Shift+Return".to_string(),
+            })
+        );
+        assert!(view.modal().is_some());
+
+        // Modal layout exposes Save/Cancel/backdrop hits and renders error messages.
+        view.set_modal_error(Some("shortcut `Super+Shift+Return` is already bound".to_string()));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let save_action = SettingsAction::RebindShortcut {
+            old_combo: "Super+Return".to_string(),
+            new_combo: "Super+Shift+Return".to_string(),
+        };
+        let save_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| (*id != HIT_MODAL_BACKDROP && *act == save_action).then_some(*id))
+            .expect("missing Save hit in ShortcutCapture modal");
+        let save_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == save_id)
+            .expect("missing Save hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                save_rect.x + save_rect.width * 0.5,
+                save_rect.y + save_rect.height * 0.5
+            ),
+            Some(save_action)
+        );
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        // Escape closes the capture modal cleanly.
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
     }
 }

@@ -453,6 +453,8 @@ fn apply_shell_action(
         | SettingsAction::SetKeyboardOptions(_)
         | SettingsAction::SetKeyboardRepeatRate(_)
         | SettingsAction::SetKeyboardRepeatDelay(_)
+        | SettingsAction::OpenShortcutCapture { .. }
+        | SettingsAction::RebindShortcut { .. }
         | SettingsAction::ToggleWifi(_)
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
@@ -841,6 +843,21 @@ fn apply_compositor_action(
             }
             patch.keyboard_repeat_delay = Some(delay);
         }
+        SettingsAction::RebindShortcut { old_combo, new_combo } => {
+            let old = old_combo.trim();
+            let new = new_combo.trim();
+            if old == new {
+                return false;
+            }
+            if compositor.settings.bindings.iter().any(|b| b.combo == new) {
+                *status = SettingsStatus {
+                    message: Some(format!("shortcut `{new}` is already bound")),
+                    is_error: true,
+                };
+                return true;
+            }
+            patch.rebind = Some((old.to_string(), new.to_string()));
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -890,7 +907,8 @@ fn apply_compositor_action(
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
-        | SettingsAction::SetBarClockFormat(_) => return false,
+        | SettingsAction::SetBarClockFormat(_)
+        | SettingsAction::OpenShortcutCapture { .. } => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -995,6 +1013,16 @@ fn apply_compositor_action(
             if let Some(v) = patch.idle_suspend_secs {
                 compositor.settings.idle_suspend_secs = v;
             }
+            if let Some((old, new)) = patch.rebind {
+                if let Some(entry) = compositor
+                    .settings
+                    .bindings
+                    .iter_mut()
+                    .find(|b| b.combo == old)
+                {
+                    entry.combo = new;
+                }
+            }
             *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
         }
         Err(err) => {
@@ -1045,7 +1073,8 @@ fn apply_setting_action(
         | SettingsAction::SetKeyboardVariant(_)
         | SettingsAction::SetKeyboardOptions(_)
         | SettingsAction::SetKeyboardRepeatRate(_)
-        | SettingsAction::SetKeyboardRepeatDelay(_) => {
+        | SettingsAction::SetKeyboardRepeatDelay(_)
+        | SettingsAction::RebindShortcut { .. } => {
             apply_compositor_action(action, compositor, tema_config_path, tema_ipc, status)
         }
         _ => apply_shell_action(
@@ -1056,6 +1085,33 @@ fn apply_setting_action(
             status,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_shortcut_rebind_action(
+    action: SettingsAction,
+    config: &mut ShellConfig,
+    config_path: &Path,
+    compositor: &mut CompositorUiData,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+    window: &mut WindowState,
+) {
+    let changed = apply_setting_action(
+        action,
+        config,
+        config_path,
+        compositor,
+        tema_config_path,
+        tema_ipc,
+        &mut window.status,
+    );
+    if changed && window.status.is_error {
+        window.view.set_modal_error(window.status.message.clone());
+    } else {
+        window.view.close_modal();
+    }
+    window.dirty = true;
 }
 
 fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut WindowState) {
@@ -1600,6 +1656,17 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::CancelBluetoothPairing(_)) => {
                                     handle_bluetooth_action(act, &dbus, &mut window);
                                 }
+                                act @ SettingsAction::RebindShortcut { .. } => {
+                                    handle_shortcut_rebind_action(
+                                        act,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                        &mut window,
+                                    );
+                                }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
@@ -1868,6 +1935,24 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         compositor_ui.display_revert_secs_left = Some(15);
                                         window.dirty = true;
                                     }
+                                }
+                                SettingsAction::OpenShortcutCapture { old_combo, action_label } => {
+                                    window
+                                        .view
+                                        .open_shortcut_capture_modal(old_combo, action_label);
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                }
+                                act @ SettingsAction::RebindShortcut { .. } => {
+                                    handle_shortcut_rebind_action(
+                                        act,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                        &mut window,
+                                    );
                                 }
                                 other => {
                                     window.dirty |= apply_setting_action(
@@ -2768,5 +2853,91 @@ mod tests {
         assert_eq!(reloaded, compositor.settings);
         let kdl = fs::read_to_string(&tema_config_path).expect("read tema config");
         assert!(kdl.contains("before-sleep { spawn \"my-hook\"; }"), "custom hook lost:\n{kdl}");
+    }
+
+    #[test]
+    fn apply_setting_action_rebinds_shortcut_in_kdl() {
+        let dir = TempDir::new("apply-rebind");
+        let config_path = dir.path().join("shell.kdl");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed shell config");
+        fs::write(
+            &tema_config_path,
+            "binds {\n    // launch terminal\n    \"Super+Return\" { spawn \"alacritty\"; }\n    \"Super+Q\" { close; }\n}\n",
+        )
+        .expect("seed tema config");
+
+        let mut config = config::load_from_path(&config_path).expect("load shell config");
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: Vec::new(),
+            ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
+        };
+        let mut status = SettingsStatus::default();
+
+        // No-op when old == new (even with whitespace).
+        assert!(!apply_setting_action(
+            SettingsAction::RebindShortcut {
+                old_combo: "Super+Return".to_string(),
+                new_combo: " Super+Return ".to_string(),
+            },
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        // Duplicate target combo sets error status and leaves bindings untouched.
+        assert!(apply_setting_action(
+            SettingsAction::RebindShortcut {
+                old_combo: "Super+Return".to_string(),
+                new_combo: "Super+Q".to_string(),
+            },
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(status.is_error);
+        assert!(
+            status
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("already bound")),
+            "expected duplicate error message, got {status:?}"
+        );
+        assert_eq!(compositor.settings.bindings[0].combo, "Super+Return");
+
+        // Valid rebind persists to config.kdl and updates in-memory bindings.
+        assert!(apply_setting_action(
+            SettingsAction::RebindShortcut {
+                old_combo: "Super+Return".to_string(),
+                new_combo: "Super+Shift+Return".to_string(),
+            },
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error, "unexpected error status: {status:?}");
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+        assert_eq!(compositor.settings.bindings[0].combo, "Super+Shift+Return");
+        assert_eq!(compositor.settings.bindings[0].action, "spawn \"alacritty\"");
+
+        let reloaded = read_compositor_settings(&tema_config_path).expect("reload tema config");
+        assert_eq!(reloaded, compositor.settings);
+        let kdl = fs::read_to_string(&tema_config_path).expect("read tema config");
+        assert!(kdl.contains("Super+Shift+Return"), "missing rebound combo:\n{kdl}");
+        assert!(kdl.contains("spawn \"alacritty\""), "action block lost:\n{kdl}");
+        assert!(kdl.contains("// launch terminal"), "comment lost:\n{kdl}");
     }
 }
