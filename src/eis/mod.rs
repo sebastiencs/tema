@@ -1,5 +1,6 @@
 //! Native EIS (`libei`) server support and `InputCapture` barriers.
 
+pub mod client;
 pub mod control;
 
 use serde::{Deserialize, Serialize};

@@ -1,14 +1,18 @@
 //! Privileged `$XDG_RUNTIME_DIR/tema-eis.sock` (`0600`) control protocol and listener.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{fs::PermissionsExt, net::UnixListener},
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::PathBuf,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use {
@@ -22,10 +26,14 @@ use crate::{
         ring::{AcceptCompleted, RecvmsgCompleted, RingId, SendmsgCompleted},
     },
     runner::{Dispatcher, Model, ModelAction, Redispatcher},
+    seats::{self, SeatId},
     state::State,
 };
 
-use super::{BarrierSpec, EisSessionMode};
+use super::{
+    client::{EisClient, EisClientId},
+    BarrierSpec, EisSessionMode,
+};
 
 /// Maximum concurrent control connections accepted on `tema-eis.sock`.
 const MAX_CONNECTIONS: usize = 64;
@@ -280,10 +288,16 @@ pub(crate) enum EisControlConnAction {
     Received(std::io::Result<RecvmsgCompleted>),
     Sent(std::io::Result<SendmsgCompleted>),
     SendReply(EisControlReply),
+    SessionClosed { session_id: u64 },
     Stop,
 }
 
 impl ModelAction for EisControlConnAction {}
+
+fn next_session_id() -> u64 {
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_SESSION_ID.fetch_add(1, Relaxed)
+}
 
 /// One client connection on `tema-eis.sock`.
 pub(crate) struct EisControlConn {
@@ -293,6 +307,7 @@ pub(crate) struct EisControlConn {
     recvmsg_op_id: Option<RingId>,
     send_in_flight: bool,
     outgoing: VecDeque<OutgoingReply>,
+    sessions: BTreeMap<u64, EisClientId>,
     closing: bool,
 }
 
@@ -305,6 +320,7 @@ impl EisControlConn {
             recvmsg_op_id: None,
             send_in_flight: false,
             outgoing: VecDeque::new(),
+            sessions: BTreeMap::new(),
             closing: false,
         }
     }
@@ -349,12 +365,12 @@ impl EisControlConn {
         });
     }
 
-    fn ingest(&mut self, bytes: &[u8], dispatcher: &mut Dispatcher) -> bool {
+    fn ingest(&mut self, state: &mut State, bytes: &[u8], dispatcher: &mut Dispatcher) -> bool {
         self.lines.push(bytes);
         loop {
             match self.lines.next_line() {
                 Ok(None) => return true,
-                Ok(Some(line)) => self.handle_line(&line, dispatcher),
+                Ok(Some(line)) => self.handle_line(state, &line, dispatcher),
                 Err(error) => {
                     log::warn!("eis control connection {:?} closed: {error}", self.id);
                     return false;
@@ -363,10 +379,127 @@ impl EisControlConn {
         }
     }
 
-    fn handle_line(&mut self, line: &str, dispatcher: &mut Dispatcher) {
-        let reply = match serde_json::from_str::<EisControlRequest>(line) {
-            Ok(_) => EisControlReply::Error { message: "not wired yet".to_string() },
-            Err(error) => EisControlReply::Error { message: format!("invalid request: {error}") },
+    fn handle_line(&mut self, state: &mut State, line: &str, dispatcher: &mut Dispatcher) {
+        let req = match serde_json::from_str::<EisControlRequest>(line) {
+            Ok(req) => req,
+            Err(error) => {
+                let reply = EisControlReply::Error { message: format!("invalid request: {error}") };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                return;
+            }
+        };
+        match req {
+            EisControlRequest::CreateSession { mode, pointer, keyboard, transient_seat } => {
+                self.handle_create_session(
+                    state,
+                    mode,
+                    pointer,
+                    keyboard,
+                    transient_seat,
+                    dispatcher,
+                );
+            }
+            EisControlRequest::CloseSession { session_id } => {
+                self.handle_close_session(session_id, dispatcher);
+            }
+            EisControlRequest::SetBarriers { .. }
+            | EisControlRequest::EnableCapture { .. }
+            | EisControlRequest::DisableCapture { .. }
+            | EisControlRequest::ReleaseCapture { .. } => {
+                let reply = EisControlReply::Error { message: "not wired yet".to_string() };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            }
+        }
+    }
+
+    fn handle_create_session(
+        &mut self,
+        state: &mut State,
+        mode: EisSessionMode,
+        pointer: bool,
+        keyboard: bool,
+        transient_seat: bool,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let session_id = next_session_id();
+        let seat_id = if transient_seat {
+            match seats::create_eis_transient_seat(state, dispatcher, session_id) {
+                Ok(seat_id) => seat_id,
+                Err(err) => {
+                    let reply = EisControlReply::Error {
+                        message: format!("cannot create EIS transient seat: {err:?}"),
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                    return;
+                }
+            }
+        } else {
+            SeatId::SEAT0
+        };
+
+        let (server_stream, client_stream) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if transient_seat {
+                    seats::remove_eis_transient_seat(state, dispatcher, seat_id);
+                }
+                let reply = EisControlReply::Error { message: format!("socketpair failed: {err}") };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                return;
+            }
+        };
+
+        if let Err(err) = client_stream.set_nonblocking(true) {
+            if transient_seat {
+                seats::remove_eis_transient_seat(state, dispatcher, seat_id);
+            }
+            let reply =
+                EisControlReply::Error { message: format!("set_nonblocking failed: {err}") };
+            self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            return;
+        }
+
+        let client_id = EisClientId::from(session_id);
+        let eis_client = match EisClient::new(
+            client_id,
+            session_id,
+            self.id,
+            mode,
+            pointer,
+            keyboard,
+            seat_id,
+            transient_seat,
+            server_stream,
+        ) {
+            Ok(client) => client,
+            Err(err) => {
+                if transient_seat {
+                    seats::remove_eis_transient_seat(state, dispatcher, seat_id);
+                }
+                let reply = EisControlReply::Error {
+                    message: format!("failed to create EIS client: {err}"),
+                };
+                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                return;
+            }
+        };
+
+        self.sessions.insert(session_id, client_id);
+        dispatcher.start_model(client_id, eis_client);
+        let peer_fd = Rc::new(OwnedFd::from(client_stream));
+        self.enqueue_reply(
+            &EisControlReply::SessionCreated { session_id },
+            vec![peer_fd],
+            dispatcher,
+        );
+    }
+
+    fn handle_close_session(&mut self, session_id: u64, dispatcher: &mut Dispatcher) {
+        let reply = if let Some(client_id) = self.sessions.remove(&session_id) {
+            dispatcher.stop_model(client_id);
+            EisControlReply::Ok
+        } else {
+            EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
         };
         self.enqueue_reply(&reply, Vec::new(), dispatcher);
     }
@@ -386,6 +519,9 @@ impl EisControlConn {
         if let Some(recvmsg_op_id) = self.recvmsg_op_id.take() {
             dispatcher.dispatch(IoUringAction::Cancel { target: recvmsg_op_id });
         }
+        for (_, client_id) in std::mem::take(&mut self.sessions) {
+            dispatcher.stop_model(client_id);
+        }
     }
 }
 
@@ -397,7 +533,7 @@ impl Model for EisControlConn {
 
     fn process(
         &mut self,
-        _state: &mut State,
+        state: &mut State,
         action: Self::Action,
         dispatcher: &mut Dispatcher,
     ) -> std::result::Result<(), crate::runner::ModelFailure> {
@@ -421,7 +557,7 @@ impl Model for EisControlConn {
                     self.close(dispatcher);
                     return Ok(());
                 }
-                if !self.ingest(&completed.buffer, dispatcher) {
+                if !self.ingest(state, &completed.buffer, dispatcher) {
                     self.close(dispatcher);
                     return Ok(());
                 }
@@ -443,6 +579,9 @@ impl Model for EisControlConn {
             }
             EisControlConnAction::SendReply(reply) => {
                 self.enqueue_reply(&reply, Vec::new(), dispatcher);
+            }
+            EisControlConnAction::SessionClosed { session_id } => {
+                self.sessions.remove(&session_id);
             }
             EisControlConnAction::Stop => self.halt(dispatcher),
         }
@@ -643,5 +782,118 @@ mod tests {
             action,
             EisControlServerAction::ConnectionClosed { id } if *id == EisControlConnId::from(1)
         )));
+    }
+
+    #[test]
+    fn create_session_spawns_eis_client_with_fd_and_close_stops_it() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let fd: OwnedFd = a.into();
+        let raw_fd = fd.as_raw_fd();
+        let mut conn = EisControlConn::new(EisControlConnId::from(7), fd);
+
+        conn.process(&mut state, EisControlConnAction::Start, &mut dispatcher)
+            .unwrap();
+
+        let req = encode_line(&EisControlRequest::CreateSession {
+            mode: EisSessionMode::Sender,
+            pointer: true,
+            keyboard: true,
+            transient_seat: true,
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: req.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        assert_eq!(conn.sessions.len(), 1);
+        let session_id = *conn.sessions.keys().next().unwrap();
+        assert_eq!(state.seats.transient_count(), 1);
+        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
+            action,
+            IoUringAction::Sendmsg { fd, fds, buffer, .. }
+                if *fd == raw_fd
+                    && fds.len() == 1
+                    && serde_json::from_slice::<EisControlReply>(buffer).ok()
+                        == Some(EisControlReply::SessionCreated { session_id })
+        )));
+
+        // Drain Sent so next reply submits immediately.
+        conn.process(
+            &mut state,
+            EisControlConnAction::Sent(Ok(SendmsgCompleted { fd: raw_fd })),
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        // CloseSession removes session and replies Ok.
+        let close_req = encode_line(&EisControlRequest::CloseSession { session_id });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: close_req.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(conn.sessions.is_empty());
+        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
+            action,
+            IoUringAction::Sendmsg { fd, fds, buffer, .. }
+                if *fd == raw_fd
+                    && fds.is_empty()
+                    && serde_json::from_slice::<EisControlReply>(buffer).ok()
+                        == Some(EisControlReply::Ok)
+        )));
+    }
+
+    #[test]
+    fn control_conn_eof_stops_all_owned_sessions() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let fd: OwnedFd = a.into();
+        let raw_fd = fd.as_raw_fd();
+        let mut conn = EisControlConn::new(EisControlConnId::from(8), fd);
+
+        let req = encode_line(&EisControlRequest::CreateSession {
+            mode: EisSessionMode::Receiver,
+            pointer: true,
+            keyboard: false,
+            transient_seat: false,
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: req.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert_eq!(conn.sessions.len(), 1);
+
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: Box::new([]),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(conn.closing);
+        assert!(conn.sessions.is_empty());
     }
 }
