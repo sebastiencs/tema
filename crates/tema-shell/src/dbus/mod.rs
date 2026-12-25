@@ -24,7 +24,7 @@ use crate::{
     network::{NetworkCommand, WifiState},
     notifications::{NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
-    system::{BrightnessState, SystemCommand},
+    system::{BrightnessState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
 
@@ -49,6 +49,7 @@ pub struct DbusSnapshot {
     pub notifications: NotificationState,
     pub polkit: PolkitState,
     pub brightness: BrightnessState,
+    pub power_profile: PowerProfileState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
 }
@@ -74,6 +75,7 @@ enum LoopEvent {
     Network(Option<zbus::fdo::PropertiesChanged>),
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
+    PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -366,6 +368,12 @@ async fn run_dbus_loop(
         Some(conn) => bluetooth::setup_bluetooth_streams(conn).await,
         None => (None, None),
     };
+    let mut ppd_stream = match system_conn.as_ref() {
+        Some(conn) => {
+            system::setup_power_profiles(conn, &snapshot, wakeup_write_fd.as_deref()).await
+        }
+        None => None,
+    };
 
     let dbus_proxy = if daemon {
         match session_conn.as_ref() {
@@ -552,11 +560,18 @@ async fn run_dbus_loop(
                                         async {
                                             LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await)
                                         },
-                                        async {
-                                            LoopEvent::BtRemoved(
-                                                next_opt(&mut bt_removed_stream).await,
-                                            )
-                                        },
+                                        future::or(
+                                            async {
+                                                LoopEvent::BtRemoved(
+                                                    next_opt(&mut bt_removed_stream).await,
+                                                )
+                                            },
+                                            async {
+                                                LoopEvent::PowerProfiles(
+                                                    next_opt(&mut ppd_stream).await,
+                                                )
+                                            },
+                                        ),
                                     ),
                                 ),
                             ),
@@ -837,6 +852,17 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::PowerProfiles(None) => {
+                ppd_stream = None;
+            }
+            LoopEvent::PowerProfiles(Some(_)) => {
+                system::refresh_power_profile(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                )
+                .await;
+            }
         }
     }
 
@@ -919,6 +945,10 @@ mod tests {
         assert!(!snap.notifications.dnd);
         assert_eq!(snap.polkit, PolkitState::default());
         assert_eq!(snap.brightness, BrightnessState::default());
+        assert_eq!(snap.power_profile, PowerProfileState::default());
+        assert!(!snap.power_profile.available);
+        assert!(snap.power_profile.active.is_empty());
+        assert!(snap.power_profile.profiles.is_empty());
         assert_eq!(snap.wifi, WifiState::default());
         assert!(!snap.wifi.available);
         assert!(!snap.wifi.enabled);

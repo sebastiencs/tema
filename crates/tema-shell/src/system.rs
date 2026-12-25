@@ -15,6 +15,47 @@ pub const LOGIN1_SESSION_AUTO_PATH: &str = "/org/freedesktop/login1/session/auto
 /// `systemd-logind` Session D-Bus interface name.
 pub const LOGIN1_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 
+/// `power-profiles-daemon` (UPower >= 0.99 / modern) well-known D-Bus service name.
+pub const PPD_UPOWER_DEST: &str = "org.freedesktop.UPower.PowerProfiles";
+
+/// `power-profiles-daemon` (UPower) object path.
+pub const PPD_UPOWER_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
+
+/// `power-profiles-daemon` (UPower) D-Bus interface name.
+pub const PPD_UPOWER_IFACE: &str = "org.freedesktop.UPower.PowerProfiles";
+
+/// `power-profiles-daemon` (legacy `net.hadess`) well-known D-Bus service name.
+pub const PPD_HADESS_DEST: &str = "net.hadess.PowerProfiles";
+
+/// `power-profiles-daemon` (legacy `net.hadess`) object path.
+pub const PPD_HADESS_PATH: &str = "/net/hadess/PowerProfiles";
+
+/// `power-profiles-daemon` (legacy `net.hadess`) D-Bus interface name.
+pub const PPD_HADESS_IFACE: &str = "net.hadess.PowerProfiles";
+
+/// Snapshot of `power-profiles-daemon` active profile and supported profiles.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PowerProfileState {
+    pub available: bool,
+    pub active: String,
+    pub profiles: Vec<String>,
+}
+
+/// Format a duration in seconds as `"Xh Ym"` or `"Ym"`, returning `None` for `<= 0`.
+pub fn format_duration_hm(secs: i64) -> Option<String> {
+    if secs <= 0 {
+        return None;
+    }
+    let total_mins = ((secs + 30) / 60).max(1);
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        Some(format!("{hours}h {mins}m"))
+    } else {
+        Some(format!("{mins}m"))
+    }
+}
+
 const SYS_BACKLIGHT_DIR: &str = "/sys/class/backlight";
 
 /// Snapshot of the primary sysfs backlight device.
@@ -67,10 +108,12 @@ impl PowerAction {
 }
 
 /// System command dispatched to the background D-Bus runtime.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemCommand {
     RefreshBrightness,
     SetBrightnessPct(u8),
+    RefreshPowerProfile,
+    SetPowerProfile(String),
     Power(PowerAction),
 }
 
@@ -198,5 +241,17 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(missing.parent().unwrap());
+    }
+
+    #[test]
+    fn format_duration_hm_formats_hours_and_minutes() {
+        assert_eq!(format_duration_hm(-10), None);
+        assert_eq!(format_duration_hm(0), None);
+        assert_eq!(format_duration_hm(1), Some("1m".to_string()));
+        assert_eq!(format_duration_hm(29), Some("1m".to_string()));
+        assert_eq!(format_duration_hm(30), Some("1m".to_string()));
+        assert_eq!(format_duration_hm(90), Some("2m".to_string()));
+        assert_eq!(format_duration_hm(3600), Some("1h 0m".to_string()));
+        assert_eq!(format_duration_hm(3690), Some("1h 2m".to_string()));
     }
 }

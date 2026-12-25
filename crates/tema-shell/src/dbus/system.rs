@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
 };
@@ -6,22 +7,28 @@ use std::{
 use zbus::{
     fdo::{PropertiesChangedStream, PropertiesProxy},
     names::InterfaceName,
-    Connection,
+    Connection, OwnedVariant, Variant,
 };
 
 use {
-    super::{update_snapshot, DbusSnapshot},
+    super::{extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::{
         battery::{apply_upower_properties, UPOWER_DEST, UPOWER_DEVICE_IFACE, UPOWER_DISPLAY_PATH},
         system::{
-            read_system_backlight, SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE,
-            LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE,
+            read_system_backlight, PowerProfileState, SystemCommand, LOGIN1_DEST,
+            LOGIN1_MANAGER_IFACE, LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH,
+            LOGIN1_SESSION_IFACE, PPD_HADESS_DEST, PPD_HADESS_IFACE, PPD_HADESS_PATH,
+            PPD_UPOWER_DEST, PPD_UPOWER_IFACE, PPD_UPOWER_PATH,
         },
     },
 };
 
 pub(super) const UPOWER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(UPOWER_DEVICE_IFACE);
+const PPD_UPOWER_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(PPD_UPOWER_IFACE);
+const PPD_HADESS_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(PPD_HADESS_IFACE);
 
 pub(super) async fn setup_upower(
     conn: &Connection,
@@ -79,6 +86,121 @@ pub(super) fn refresh_brightness(
     });
 }
 
+async fn resolve_ppd_endpoint(
+    conn: &Connection,
+) -> Option<(&'static str, &'static str, InterfaceName<'static>)> {
+    let candidates = [
+        (PPD_UPOWER_DEST, PPD_UPOWER_PATH, PPD_UPOWER_IFACE_NAME),
+        (PPD_HADESS_DEST, PPD_HADESS_PATH, PPD_HADESS_IFACE_NAME),
+    ];
+    for (dest, path, iface) in candidates {
+        let Ok(proxy) = PropertiesProxy::builder(conn)
+            .destination(dest)
+            .path(path)
+            .build()
+            .await
+        else {
+            continue;
+        };
+        if proxy.get(iface.clone(), "ActiveProfile").await.is_ok() {
+            return Some((dest, path, iface));
+        }
+    }
+    None
+}
+
+async fn fetch_power_profile(conn: &Connection) -> PowerProfileState {
+    let Some((dest, path, iface)) = resolve_ppd_endpoint(conn).await else {
+        return PowerProfileState::default();
+    };
+    let Ok(proxy) = PropertiesProxy::builder(conn)
+        .destination(dest)
+        .path(path)
+        .build()
+        .await
+    else {
+        return PowerProfileState::default();
+    };
+    let Ok(active_val) = proxy.get(iface.clone(), "ActiveProfile").await else {
+        return PowerProfileState::default();
+    };
+    let Some(active) = extract_str(&active_val) else {
+        return PowerProfileState::default();
+    };
+
+    let mut profiles = Vec::new();
+    if let Ok(profiles_val) = proxy.get(iface.clone(), "Profiles").await {
+        if let Some(entries) = unwrap_variant(&profiles_val)
+            .try_to_owned()
+            .ok()
+            .and_then(|ov| Vec::<HashMap<String, OwnedVariant>>::try_from(ov).ok())
+        {
+            for entry in entries {
+                if let Some(name) = entry.get("Profile").and_then(|v| extract_str(v)) {
+                    if !name.is_empty() && !profiles.contains(&name) {
+                        profiles.push(name);
+                    }
+                }
+            }
+        }
+    }
+    if profiles.is_empty() {
+        profiles =
+            vec!["power-saver".to_string(), "balanced".to_string(), "performance".to_string()];
+    }
+
+    PowerProfileState { available: true, active, profiles }
+}
+
+pub(super) async fn setup_power_profiles(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) -> Option<PropertiesChangedStream> {
+    let Some((dest, path, _)) = resolve_ppd_endpoint(conn).await else {
+        return None;
+    };
+    refresh_power_profile(Some(conn), snapshot, wakeup_write_fd).await;
+    let proxy = match PropertiesProxy::builder(conn)
+        .destination(dest)
+        .path(path)
+        .build()
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            log::debug!("power-profiles properties proxy unavailable: {err}");
+            return None;
+        }
+    };
+    match proxy.receive_properties_changed().await {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            log::debug!("power-profiles receive_properties_changed failed: {err}");
+            None
+        }
+    }
+}
+
+pub(super) async fn refresh_power_profile(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    let next = match system_conn {
+        Some(conn) => fetch_power_profile(conn).await,
+        None => PowerProfileState::default(),
+    };
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.power_profile != next {
+            snap.power_profile = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 pub(super) async fn handle_system_command(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -115,6 +237,42 @@ pub(super) async fn handle_system_command(
                 log::warn!("login1 SetBrightness skipped: system D-Bus unavailable");
             }
             refresh_brightness(snapshot, wakeup_write_fd);
+        }
+        SystemCommand::RefreshPowerProfile => {
+            refresh_power_profile(system_conn, snapshot, wakeup_write_fd).await;
+        }
+        SystemCommand::SetPowerProfile(profile) => {
+            if let Some(conn) = system_conn {
+                if let Some((dest, path, iface)) = resolve_ppd_endpoint(conn).await {
+                    match PropertiesProxy::builder(conn)
+                        .destination(dest)
+                        .path(path)
+                        .build()
+                        .await
+                    {
+                        Ok(proxy) => {
+                            let value = Variant::from(profile.as_str());
+                            if let Err(err) =
+                                proxy.set(iface.clone(), "ActiveProfile", &value).await
+                            {
+                                log::warn!(
+                                    "power-profiles Set ActiveProfile({profile}) failed: {err}"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("power-profiles proxy build failed: {err}");
+                        }
+                    }
+                } else {
+                    log::debug!(
+                        "power-profiles SetPowerProfile({profile}) skipped: service unavailable"
+                    );
+                }
+            } else {
+                log::warn!("power-profiles SetPowerProfile skipped: system D-Bus unavailable");
+            }
+            refresh_power_profile(system_conn, snapshot, wakeup_write_fd).await;
         }
         SystemCommand::Power(action) => {
             let Some(method) = action.login1_method() else {
