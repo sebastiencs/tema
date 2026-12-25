@@ -314,6 +314,16 @@ pub struct Workspace {
     pub windows: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputModeInfo {
+    pub width: i32,
+    pub height: i32,
+    /// Millihertz, the same unit as the DRM mode (`239960` is 239.960 Hz).
+    pub refresh_mhz: i32,
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Output {
     pub name: String,
@@ -332,6 +342,9 @@ pub struct Output {
     /// `false` after a power off. Absent from older compositors, read as `true`.
     #[serde(default = "powered_default")]
     pub powered: bool,
+    /// Advertised DRM modes for this output. Absent from older compositors, read as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<OutputModeInfo>,
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -580,7 +593,40 @@ mod tests {
             scale: 1.25,
             active_workspace: Some("ws-1-2".to_string()),
             powered: true,
+            modes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn output_deserializes_without_modes_field_and_roundtrips_modes() {
+        let legacy: Output = serde_json::from_str(
+            r#"{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}"#,
+        )
+        .unwrap();
+        assert!(legacy.modes.is_empty());
+
+        let mut with_modes = output();
+        with_modes.modes = vec![
+            OutputModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 239_960,
+                preferred: true,
+            },
+            OutputModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                preferred: false,
+            },
+        ];
+        let json = serde_json::to_string(&with_modes).unwrap();
+        assert!(
+            json.contains(r#""modes":[{"width":2560,"height":1440,"refresh_mhz":239960,"preferred":true},{"width":1920,"height":1080,"refresh_mhz":60000,"preferred":false}]"#),
+            "{json}"
+        );
+        let round_tripped: Output = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, with_modes);
     }
 
     #[test]

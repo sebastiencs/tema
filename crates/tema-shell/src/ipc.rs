@@ -450,6 +450,7 @@ mod tests {
             scale: 1.0,
             active_workspace: Some("ws-1".to_string()),
             powered: true,
+            modes: Vec::new(),
         }
     }
 

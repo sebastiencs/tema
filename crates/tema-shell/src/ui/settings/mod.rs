@@ -889,6 +889,7 @@ mod tests {
             scale: 1.5,
             active_workspace: None,
             powered: true,
+            modes: Vec::new(),
         });
         let wifi = WifiState::default();
         let status = SettingsStatus::default();

@@ -296,6 +296,17 @@ fn outputs(state: &State) -> Vec<proto::Output> {
             scale: output.scale.as_f64(),
             active_workspace: active_workspace(state, id),
             powered: output.powered,
+            modes: output
+                .management
+                .modes
+                .iter()
+                .map(|m| proto::OutputModeInfo {
+                    width: m.width,
+                    height: m.height,
+                    refresh_mhz: m.refresh_millihz,
+                    preferred: output.preferred_mode.as_ref() == Some(m),
+                })
+                .collect(),
         })
         .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));
@@ -947,5 +958,40 @@ mod tests {
         );
         assert_eq!(xw_snapshot.windows.len(), 1);
         assert!(xw_snapshot.windows[0].xwayland);
+    }
+
+    #[test]
+    fn output_snapshot_populates_modes_and_preferred_flag() {
+        let mut state = state_for_tests();
+        let output_id = insert_named_output(&mut state, "DP-1");
+        let preferred =
+            crate::state::OutputMode { width: 2560, height: 1440, refresh_millihz: 239_960 };
+        let secondary =
+            crate::state::OutputMode { width: 1920, height: 1080, refresh_millihz: 60_000 };
+        {
+            let stored = state.outputs.try_get_mut(output_id).unwrap();
+            stored.preferred_mode = Some(preferred.clone());
+            stored.management.modes = vec![preferred, secondary];
+        }
+
+        let snapshot = build(&state);
+        assert_eq!(snapshot.outputs.len(), 1);
+        assert_eq!(
+            snapshot.outputs[0].modes,
+            vec![
+                proto::OutputModeInfo {
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 239_960,
+                    preferred: true,
+                },
+                proto::OutputModeInfo {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    preferred: false,
+                },
+            ]
+        );
     }
 }
