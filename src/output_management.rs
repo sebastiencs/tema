@@ -655,6 +655,10 @@ pub(crate) fn apply_configuration(
                     output.management.modes.push(mode.clone());
                 }
             }
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(*output_id),
+                crate::scheduler::OutputSchedulerAction::ModeUpdated,
+            );
             crate::capture::output_removed(state, dispatcher, *output_id);
         } else {
             state.refresh_output_from_backend(*output_id);

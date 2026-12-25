@@ -42,7 +42,7 @@ pub enum VirtualOutputAction {
     SessionChanged { active: bool },
     FlipWatchdog,
     SyncPower,
-    VblankFired,
+    VblankFired { ring_id: RingId },
     Stop,
 }
 
@@ -53,7 +53,7 @@ impl ModelAction for VirtualOutputAction {
             Self::SessionChanged { .. }
             | Self::FlipWatchdog
             | Self::SyncPower
-            | Self::VblankFired
+            | Self::VblankFired { .. }
             | Self::Stop => Phase::EventHandling,
         }
     }
@@ -184,9 +184,10 @@ impl VirtualOutputModel {
             fd: self.timer_fd.as_fd().as_raw_fd(),
             offset: 0,
             length: std::mem::size_of::<u64>(),
-            dispatch_to: Redispatcher::to_instance(virtual_output_model_id(self.output_id), |_| {
-                VirtualOutputAction::VblankFired
-            }),
+            dispatch_to: Redispatcher::to_instance(
+                virtual_output_model_id(self.output_id),
+                move |_| VirtualOutputAction::VblankFired { ring_id },
+            ),
         });
         dispatcher.dispatch_to(
             output_scheduler_id(self.output_id),
@@ -207,7 +208,7 @@ impl Model for VirtualOutputModel {
         dispatcher: &mut Dispatcher,
     ) -> Result<(), ModelFailure> {
         if self.stopped {
-            if matches!(action, VirtualOutputAction::VblankFired) {
+            if matches!(action, VirtualOutputAction::VblankFired { .. }) {
                 self.read_ring_id = None;
                 self.vblank_armed = false;
             }
@@ -218,7 +219,10 @@ impl Model for VirtualOutputModel {
             VirtualOutputAction::RenderFrame { decision: _ } => {
                 self.render_frame(state, dispatcher);
             }
-            VirtualOutputAction::VblankFired => {
+            VirtualOutputAction::VblankFired { ring_id } => {
+                if !self.vblank_armed || self.read_ring_id != Some(ring_id) {
+                    return Ok(());
+                }
                 self.vblank_armed = false;
                 self.read_ring_id = None;
                 let sample = self.present_sample();
@@ -243,14 +247,27 @@ impl Model for VirtualOutputModel {
             }
             VirtualOutputAction::SyncPower => {
                 if state.session_active && state.output_is_active(self.output_id) {
-                    crate::drm::request_output(state, self.output_id, dispatcher);
+                    dispatcher.dispatch_to(
+                        output_scheduler_id(self.output_id),
+                        OutputSchedulerAction::Restored,
+                    );
+                } else {
+                    self.cancel_armed_timer(dispatcher);
+                    dispatcher.dispatch_to(
+                        output_scheduler_id(self.output_id),
+                        OutputSchedulerAction::Disarm,
+                    );
+                    state.drain_pending_buffer_releases(dispatcher);
                 }
             }
             VirtualOutputAction::SessionChanged { active } => {
                 if !active {
                     self.cancel_armed_timer(dispatcher);
                 } else if state.output_is_active(self.output_id) {
-                    crate::drm::request_output(state, self.output_id, dispatcher);
+                    dispatcher.dispatch_to(
+                        output_scheduler_id(self.output_id),
+                        OutputSchedulerAction::Restored,
+                    );
                 }
             }
             VirtualOutputAction::Stop => {
@@ -582,9 +599,14 @@ mod tests {
         }));
 
         // VblankFired disarms and reports FrameCompleted(Presented).
+        let ring_id = model.read_ring_id.unwrap();
         let mut vblank_dispatcher = Dispatcher::default();
         model
-            .process(&mut state, VirtualOutputAction::VblankFired, &mut vblank_dispatcher)
+            .process(
+                &mut state,
+                VirtualOutputAction::VblankFired { ring_id },
+                &mut vblank_dispatcher,
+            )
             .unwrap();
         assert!(!model.vblank_armed);
         assert!(model.read_ring_id.is_none());
@@ -727,6 +749,194 @@ mod tests {
         assert!(!state.outputs[v2].management.disabled);
         assert!(enable_disp.test_has_queued_action::<OutputSchedulerAction>(|action| {
             matches!(action, OutputSchedulerAction::Restored)
+        }));
+    }
+
+    #[test]
+    fn virtual_output_session_changed_and_sync_power_update_scheduler() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (output_id, _) = create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            None,
+            1920,
+            1080,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut model = VirtualOutputModel::new(output_id);
+        let mut render_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::RenderFrame { decision: test_clock_decision() },
+                &mut render_disp,
+            )
+            .unwrap();
+        assert!(model.vblank_armed);
+
+        // VT switch away cancels armed timer.
+        let mut away_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::SessionChanged { active: false },
+                &mut away_disp,
+            )
+            .unwrap();
+        assert!(!model.vblank_armed);
+        assert!(model.read_ring_id.is_none());
+        assert!(away_disp.test_has_queued_action::<IoUringAction>(|action| {
+            matches!(action, IoUringAction::Cancel { .. })
+        }));
+
+        // VT return while output is active dispatches Restored to OutputScheduler.
+        let mut return_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::SessionChanged { active: true },
+                &mut return_disp,
+            )
+            .unwrap();
+        assert!(return_disp.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::Restored),
+        ));
+
+        // Re-arm timer, then power off -> SyncPower cancels timer and disarms scheduler.
+        let mut rearm_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::RenderFrame { decision: test_clock_decision() },
+                &mut rearm_disp,
+            )
+            .unwrap();
+        assert!(model.vblank_armed);
+
+        state.outputs[output_id].powered = false;
+        let mut off_disp = Dispatcher::default();
+        model
+            .process(&mut state, VirtualOutputAction::SyncPower, &mut off_disp)
+            .unwrap();
+        assert!(!model.vblank_armed);
+        assert!(model.read_ring_id.is_none());
+        assert!(off_disp.test_has_queued_action::<IoUringAction>(|action| {
+            matches!(action, IoUringAction::Cancel { .. })
+        }));
+        assert!(off_disp.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::Disarm),
+        ));
+
+        // VT return while powered off does not dispatch Restored.
+        let mut inactive_return_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::SessionChanged { active: true },
+                &mut inactive_return_disp,
+            )
+            .unwrap();
+        assert!(!inactive_return_disp.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::Restored),
+        ));
+
+        // Power back on -> SyncPower dispatches Restored to OutputScheduler.
+        state.outputs[output_id].powered = true;
+        let mut on_disp = Dispatcher::default();
+        model
+            .process(&mut state, VirtualOutputAction::SyncPower, &mut on_disp)
+            .unwrap();
+        assert!(on_disp.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::Restored),
+        ));
+    }
+
+    #[test]
+    fn virtual_output_ignores_stale_vblank_events() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (output_id, _) = create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            None,
+            1920,
+            1080,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut model = VirtualOutputModel::new(output_id);
+
+        // Ignored when !vblank_armed.
+        let mut unarmed_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::VblankFired { ring_id: RingId::fresh() },
+                &mut unarmed_disp,
+            )
+            .unwrap();
+        assert_eq!(model.frame_seq, 0);
+        assert!(!unarmed_disp.test_has_queued_action::<OutputSchedulerAction>(|action| {
+            matches!(action, OutputSchedulerAction::FrameCompleted(_))
+        }));
+
+        // Arm vblank.
+        let mut render_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::RenderFrame { decision: test_clock_decision() },
+                &mut render_disp,
+            )
+            .unwrap();
+        let armed_ring_id = model.read_ring_id.unwrap();
+
+        // Ignored when ring_id mismatches read_ring_id.
+        let mut mismatch_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::VblankFired { ring_id: RingId::fresh() },
+                &mut mismatch_disp,
+            )
+            .unwrap();
+        assert!(model.vblank_armed);
+        assert_eq!(model.read_ring_id, Some(armed_ring_id));
+        assert_eq!(model.frame_seq, 0);
+        assert!(!mismatch_disp.test_has_queued_action::<OutputSchedulerAction>(|action| {
+            matches!(action, OutputSchedulerAction::FrameCompleted(_))
+        }));
+
+        // Matching ring_id completes the frame.
+        let mut match_disp = Dispatcher::default();
+        model
+            .process(
+                &mut state,
+                VirtualOutputAction::VblankFired { ring_id: armed_ring_id },
+                &mut match_disp,
+            )
+            .unwrap();
+        assert!(!model.vblank_armed);
+        assert!(model.read_ring_id.is_none());
+        assert_eq!(model.frame_seq, 1);
+        assert!(match_disp.test_has_queued_action::<OutputSchedulerAction>(|action| {
+            matches!(
+                action,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(sample))
+                    if sample.sequence == 1
+            )
         }));
     }
 }
