@@ -10,6 +10,10 @@ use crate::{
         AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, ThemeConfig, ThemePreset,
     },
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    settings::kdl_edit::{
+        CompositorSettings, OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS,
+        MIN_NIGHT_BRIGHTNESS, MIN_NIGHT_TEMPERATURE_KELVIN,
+    },
     ui::layout::{
         compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
         UiNode,
@@ -24,6 +28,10 @@ const CONTENT_PADDING_LOGICAL: f32 = 24.0;
 const HIT_SLIDER_BAR_HEIGHT: HitId = HitId(1);
 const HIT_SLIDER_BAR_RADIUS: HitId = HitId(2);
 const HIT_SLIDER_LAUNCHER_MAX_RESULTS: HitId = HitId(3);
+const HIT_SLIDER_OUTER_GAP: HitId = HitId(4);
+const HIT_SLIDER_INNER_GAP: HitId = HitId(5);
+const HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE: HitId = HitId(6);
+const HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS: HitId = HitId(7);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 
@@ -33,6 +41,10 @@ const BAR_RADIUS_MIN: u32 = 0;
 const BAR_RADIUS_MAX: u32 = 32;
 const LAUNCHER_MAX_RESULTS_MIN: u32 = 1;
 const LAUNCHER_MAX_RESULTS_MAX: u32 = 50;
+const GAP_MIN: u32 = 0;
+const GAP_MAX: u32 = 64;
+const NIGHT_TEMP_MIN: u32 = MIN_NIGHT_TEMPERATURE_KELVIN;
+const NIGHT_TEMP_MAX: u32 = 6500;
 
 const TERMINAL_PRESETS: [&str; 4] = ["alacritty -e", "kitty", "foot", "wezterm start --"];
 
@@ -59,12 +71,24 @@ impl SettingsPage {
     }
 }
 
+/// Compositor state and settings shown in [`SettingsView`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompositorUiData {
+    pub settings: CompositorSettings,
+    pub outputs: Vec<tema_ipc::Output>,
+    pub ipc_connected: bool,
+}
+
 /// Interactive horizontal slider in [`SettingsView`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsSlider {
     BarHeight,
     BarRadius,
     LauncherMaxResults,
+    OuterGap,
+    InnerGap,
+    NightLightTemperature,
+    NightLightBrightness,
 }
 
 impl SettingsSlider {
@@ -73,6 +97,10 @@ impl SettingsSlider {
             Self::BarHeight => HIT_SLIDER_BAR_HEIGHT,
             Self::BarRadius => HIT_SLIDER_BAR_RADIUS,
             Self::LauncherMaxResults => HIT_SLIDER_LAUNCHER_MAX_RESULTS,
+            Self::OuterGap => HIT_SLIDER_OUTER_GAP,
+            Self::InnerGap => HIT_SLIDER_INNER_GAP,
+            Self::NightLightTemperature => HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE,
+            Self::NightLightBrightness => HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS,
         }
     }
 
@@ -81,6 +109,10 @@ impl SettingsSlider {
             HIT_SLIDER_BAR_HEIGHT => Some(Self::BarHeight),
             HIT_SLIDER_BAR_RADIUS => Some(Self::BarRadius),
             HIT_SLIDER_LAUNCHER_MAX_RESULTS => Some(Self::LauncherMaxResults),
+            HIT_SLIDER_OUTER_GAP => Some(Self::OuterGap),
+            HIT_SLIDER_INNER_GAP => Some(Self::InnerGap),
+            HIT_SLIDER_NIGHT_LIGHT_TEMPERATURE => Some(Self::NightLightTemperature),
+            HIT_SLIDER_NIGHT_LIGHT_BRIGHTNESS => Some(Self::NightLightBrightness),
             _ => None,
         }
     }
@@ -101,6 +133,14 @@ pub enum SettingsAction {
     SetLauncherMaxResults(u32),
     SetLauncherShowActions(bool),
     SetLauncherTerminal(Option<String>),
+    SetOuterGap(u32),
+    SetInnerGap(u32),
+    SetVrr(VrrMode),
+    SetOutputScale(String, OutputScaleSetting),
+    SetNightLightEnabled(bool),
+    SetNightLightTemperature(u32),
+    SetNightLightBrightness(f32),
+    SetTouchpadNaturalScroll(bool),
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -250,6 +290,7 @@ impl SettingsView {
         &mut self,
         text: &mut TextEngine,
         config: &ShellConfig,
+        compositor: &CompositorUiData,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
@@ -292,6 +333,7 @@ impl SettingsView {
         let content_children = build_page_content(
             self.active_page,
             config,
+            compositor,
             self.hovered.as_ref(),
             s,
             border_w,
@@ -347,12 +389,13 @@ impl SettingsView {
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
         config: &ShellConfig,
+        compositor: &CompositorUiData,
         status: &SettingsStatus,
         phys_w: u32,
         phys_h: u32,
         scale: f32,
     ) {
-        self.layout(text, config, status, phys_w, phys_h, scale);
+        self.layout(text, config, compositor, status, phys_w, phys_h, scale);
         self.chrome_layout.paint(renderer, text);
 
         renderer.set_clip(Some(self.content_rect));
@@ -414,6 +457,24 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
             SettingsAction::SetLauncherMaxResults(
                 val.clamp(LAUNCHER_MAX_RESULTS_MIN, LAUNCHER_MAX_RESULTS_MAX),
             )
+        }
+        SettingsSlider::OuterGap => {
+            let val = (r * 64.0).round() as u32;
+            SettingsAction::SetOuterGap(val.clamp(GAP_MIN, GAP_MAX))
+        }
+        SettingsSlider::InnerGap => {
+            let val = (r * 64.0).round() as u32;
+            SettingsAction::SetInnerGap(val.clamp(GAP_MIN, GAP_MAX))
+        }
+        SettingsSlider::NightLightTemperature => {
+            let val = (((1000.0 + r * 5500.0) / 50.0).round() as u32 * 50)
+                .clamp(NIGHT_TEMP_MIN, NIGHT_TEMP_MAX);
+            SettingsAction::SetNightLightTemperature(val)
+        }
+        SettingsSlider::NightLightBrightness => {
+            let val = (((0.1 + r * 0.9) * 20.0).round() / 20.0)
+                .clamp(MIN_NIGHT_BRIGHTNESS, MAX_NIGHT_BRIGHTNESS);
+            SettingsAction::SetNightLightBrightness(val)
         }
     }
 }
@@ -1011,9 +1072,11 @@ fn nav_pill(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_page_content(
     page: SettingsPage,
     config: &ShellConfig,
+    compositor: &CompositorUiData,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -1368,82 +1431,316 @@ fn build_page_content(
                 terminal_card,
             ]
         }
-        SettingsPage::DisplaysGaps => vec![compositor_placeholder_card(
-            theme,
-            "Displays & Gaps",
-            "Live compositor output scaling, VRR, and outer/inner gap controls will connect to tema via tema-ipc in Milestone S4.",
-            s,
-            border_w,
-        )],
-        SettingsPage::NightLightInput => vec![compositor_placeholder_card(
-            theme,
-            "Night Light & Input",
-            "Live Night Light toggle, color temperature, night brightness, and touchpad natural-scroll controls will connect to tema in Milestone S4.",
-            s,
-            border_w,
-        )],
-    }
-}
+        SettingsPage::DisplaysGaps => {
+            struct DisplayRow {
+                name: String,
+                status: String,
+                live_scale: Option<f64>,
+            }
 
-fn compositor_placeholder_card(
-    theme: &ThemeConfig,
-    title: &str,
-    description: &str,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    setting_card(
-        theme,
-        vec![
-            UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    gap: Size {
-                        width: LengthPercentage::length(8.0 * s),
-                        height: LengthPercentage::ZERO,
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(vec![
-                    text_node(title, theme, 14.0 * s, true, theme.text),
-                    UiNode {
+            let mut display_rows: Vec<DisplayRow> = compositor
+                .outputs
+                .iter()
+                .map(|output| {
+                    let status = if output.enabled && output.width > 0 && output.height > 0 {
+                        format!(
+                            "{}x{} @ {}Hz",
+                            output.width,
+                            output.height,
+                            (output.refresh_mhz + 500) / 1000
+                        )
+                    } else {
+                        "Disabled".to_string()
+                    };
+                    let live_scale =
+                        (output.scale.is_finite() && output.scale > 0.0).then_some(output.scale);
+                    DisplayRow { name: output.name.clone(), status, live_scale }
+                })
+                .collect();
+
+            for name in compositor.settings.output_scales.keys() {
+                if !compositor.outputs.iter().any(|o| o.name == *name) {
+                    display_rows.push(DisplayRow {
+                        name: name.clone(),
+                        status: "Disconnected".to_string(),
+                        live_scale: None,
+                    });
+                }
+            }
+
+            let mut display_children = vec![setting_header(
+                theme,
+                "Connected Displays",
+                Some("Per-output scaling written to ~/.config/tema/config.kdl"),
+                s,
+            )];
+
+            if display_rows.is_empty() {
+                display_children.push(text_node(
+                    "No connected outputs detected",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                ));
+            } else {
+                let scale_options = [
+                    ("Auto", OutputScaleSetting::Auto),
+                    ("1x", OutputScaleSetting::Factor(1.0)),
+                    ("1.25x", OutputScaleSetting::Factor(1.25)),
+                    ("1.5x", OutputScaleSetting::Factor(1.5)),
+                    ("1.75x", OutputScaleSetting::Factor(1.75)),
+                    ("2x", OutputScaleSetting::Factor(2.0)),
+                ];
+                for row in display_rows {
+                    let configured = compositor
+                        .settings
+                        .output_scales
+                        .get(&row.name)
+                        .copied()
+                        .unwrap_or(OutputScaleSetting::Auto);
+                    let scale_label = match configured {
+                        OutputScaleSetting::Auto => match row.live_scale {
+                            Some(live) => format!("Auto ({live:.2}x)"),
+                            None => "Auto".to_string(),
+                        },
+                        OutputScaleSetting::Factor(f) => format!("{f:.2}x"),
+                    };
+                    let subtitle = format!("{} · Scale: {scale_label}", row.status);
+                    let pills: Vec<UiNode> = scale_options
+                        .iter()
+                        .map(|(label, target)| {
+                            pill_button(
+                                theme,
+                                label,
+                                output_scale_matches(configured, *target),
+                                Some(SettingsAction::SetOutputScale(row.name.clone(), *target)),
+                                hovered,
+                                s,
+                                border_w,
+                                &mut next_hit_id,
+                                hits,
+                            )
+                        })
+                        .collect();
+                    let pill_row = UiNode {
                         style: Style {
-                            box_sizing: BoxSizing::BorderBox,
-                            padding: taffy::Rect {
-                                left: LengthPercentage::length(8.0 * s),
-                                right: LengthPercentage::length(8.0 * s),
-                                top: LengthPercentage::length(2.0 * s),
-                                bottom: LengthPercentage::length(2.0 * s),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::auto(),
                             },
+                            gap: Size {
+                                width: LengthPercentage::length(8.0 * s),
+                                height: LengthPercentage::length(8.0 * s),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(pills),
+                    };
+                    display_children.push(UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            box_sizing: BoxSizing::BorderBox,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::auto(),
+                            },
+                            padding: uniform_padding(12.0 * s),
                             border: uniform_padding(border_w),
+                            gap: Size {
+                                width: LengthPercentage::ZERO,
+                                height: LengthPercentage::length(10.0 * s),
+                            },
                             ..Default::default()
                         },
                         background: UiBackground::RoundedRect(rounded_style(
-                            fade_rgba(theme.highlight, 0.16),
-                            999.0 * s,
+                            fade_rgba(theme.background, 0.55),
+                            8.0 * s,
                             border_w,
-                            fade_rgba(theme.highlight, 0.5),
+                            theme.accent,
                         )),
                         hit_id: None,
-                        content: UiContent::Container(vec![text_node(
-                            "Milestone S4",
-                            theme,
-                            10.0 * s,
-                            true,
-                            theme.highlight,
-                        )]),
-                    },
-                ]),
-            },
-            text_node(description, theme, 12.0 * s, false, theme.secondary_text),
-        ],
-        s,
-        border_w,
-    )
+                        content: UiContent::Container(vec![
+                            setting_header(theme, &row.name, Some(&subtitle), s),
+                            pill_row,
+                        ]),
+                    });
+                }
+            }
+
+            let displays_card = setting_card(theme, display_children, s, border_w);
+
+            let vrr_pills = segmented_pills(
+                theme,
+                &[
+                    (
+                        "Off",
+                        compositor.settings.vrr == VrrMode::Off,
+                        SettingsAction::SetVrr(VrrMode::Off),
+                    ),
+                    (
+                        "On",
+                        compositor.settings.vrr == VrrMode::On,
+                        SettingsAction::SetVrr(VrrMode::On),
+                    ),
+                    (
+                        "Auto",
+                        compositor.settings.vrr == VrrMode::Auto,
+                        SettingsAction::SetVrr(VrrMode::Auto),
+                    ),
+                ],
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let vrr_card = setting_row_card(
+                theme,
+                "Variable Refresh Rate (VRR)",
+                Some("Adaptive sync mode for supported displays"),
+                vrr_pills,
+                s,
+                border_w,
+            );
+
+            let outer_ratio = (compositor.settings.outer_gap.min(GAP_MAX) as f32 / GAP_MAX as f32)
+                .clamp(0.0, 1.0);
+            let inner_ratio = (compositor.settings.inner_gap.min(GAP_MAX) as f32 / GAP_MAX as f32)
+                .clamp(0.0, 1.0);
+            let gaps_card = setting_card(
+                theme,
+                vec![
+                    setting_header(
+                        theme,
+                        "Window Gaps",
+                        Some("Spacing around and between tiled windows (0–64 px)"),
+                        s,
+                    ),
+                    slider_block(
+                        theme,
+                        "Outer Gap",
+                        None,
+                        format!("{} px", compositor.settings.outer_gap),
+                        SettingsSlider::OuterGap,
+                        outer_ratio,
+                        hovered,
+                        s,
+                        border_w,
+                    ),
+                    slider_block(
+                        theme,
+                        "Inner Gap",
+                        None,
+                        format!("{} px", compositor.settings.inner_gap),
+                        SettingsSlider::InnerGap,
+                        inner_ratio,
+                        hovered,
+                        s,
+                        border_w,
+                    ),
+                ],
+                s,
+                border_w,
+            );
+
+            vec![displays_card, vrr_card, gaps_card]
+        }
+        SettingsPage::NightLightInput => {
+            let nl_subtitle = if compositor.ipc_connected {
+                "Live via tema IPC"
+            } else {
+                "Saved to tema/config.kdl (compositor offline)"
+            };
+            let nl_toggle = toggle_switch(
+                theme,
+                compositor.settings.night_light_enabled,
+                SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let nl_header = row_with_control(theme, "Night Light", Some(nl_subtitle), nl_toggle, s);
+
+            let temp_ratio = ((compositor.settings.night_light_temperature as f32
+                - NIGHT_TEMP_MIN as f32)
+                / (NIGHT_TEMP_MAX - NIGHT_TEMP_MIN) as f32)
+                .clamp(0.0, 1.0);
+            let temp_block = slider_block(
+                theme,
+                "Color Temperature",
+                Some("Warmth applied while Night Light is enabled (1000–6500 K)"),
+                format!("{} K", compositor.settings.night_light_temperature),
+                SettingsSlider::NightLightTemperature,
+                temp_ratio,
+                hovered,
+                s,
+                border_w,
+            );
+
+            let brightness_clamped = compositor
+                .settings
+                .night_light_brightness
+                .clamp(MIN_NIGHT_BRIGHTNESS, MAX_NIGHT_BRIGHTNESS);
+            let brightness_ratio = ((brightness_clamped - MIN_NIGHT_BRIGHTNESS)
+                / (MAX_NIGHT_BRIGHTNESS - MIN_NIGHT_BRIGHTNESS))
+                .clamp(0.0, 1.0);
+            let brightness_pct = (brightness_clamped * 100.0).round() as u32;
+            let brightness_block = slider_block(
+                theme,
+                "Night Brightness",
+                Some("Screen dimming level during Night Light (10%–100%)"),
+                format!("{brightness_pct}%"),
+                SettingsSlider::NightLightBrightness,
+                brightness_ratio,
+                hovered,
+                s,
+                border_w,
+            );
+
+            let night_light_card =
+                setting_card(theme, vec![nl_header, temp_block, brightness_block], s, border_w);
+
+            let tp_toggle = toggle_switch(
+                theme,
+                compositor.settings.touchpad_natural_scroll,
+                SettingsAction::SetTouchpadNaturalScroll(
+                    !compositor.settings.touchpad_natural_scroll,
+                ),
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let touchpad_card = setting_row_card(
+                theme,
+                "Touchpad Natural Scroll",
+                Some("Invert vertical and horizontal touchpad scrolling direction"),
+                tp_toggle,
+                s,
+                border_w,
+            );
+
+            vec![night_light_card, touchpad_card]
+        }
+    }
+}
+
+fn output_scale_matches(configured: OutputScaleSetting, target: OutputScaleSetting) -> bool {
+    match (configured, target) {
+        (OutputScaleSetting::Auto, OutputScaleSetting::Auto) => true,
+        (OutputScaleSetting::Factor(a), OutputScaleSetting::Factor(b)) => (a - b).abs() < 0.01,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1610,16 +1907,15 @@ fn setting_header(theme: &ThemeConfig, title: &str, subtitle: Option<&str>, s: f
     }
 }
 
-fn setting_row_card(
+fn row_with_control(
     theme: &ThemeConfig,
     title: &str,
     subtitle: Option<&str>,
     control: UiNode,
     s: f32,
-    border_w: f32,
 ) -> UiNode {
     let header = setting_header(theme, title, subtitle, s);
-    let row = UiNode {
+    UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
@@ -1653,7 +1949,18 @@ fn setting_row_card(
             },
             control,
         ]),
-    };
+    }
+}
+
+fn setting_row_card(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    control: UiNode,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let row = row_with_control(theme, title, subtitle, control, s);
     setting_card(theme, vec![row], s, border_w)
 }
 
@@ -1828,7 +2135,7 @@ fn toggle_switch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn slider_card(
+fn slider_block(
     theme: &ThemeConfig,
     title: &str,
     subtitle: Option<&str>,
@@ -1969,7 +2276,38 @@ fn slider_card(
         content: UiContent::Container(vec![fill_node]),
     };
 
-    setting_card(theme, vec![top_row, track], s, border_w)
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(10.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![top_row, track]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_card(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    value_label: String,
+    slider: SettingsSlider,
+    ratio: f32,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let block =
+        slider_block(theme, title, subtitle, value_label, slider, ratio, hovered, s, border_w);
+    setting_card(theme, vec![block], s, border_w)
 }
 
 #[cfg(test)]
@@ -1996,9 +2334,10 @@ mod tests {
         let mut view = SettingsView::new();
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
@@ -2021,9 +2360,10 @@ mod tests {
         view.set_active_page(SettingsPage::Bar);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
 
         let height_rect = view
             .slider_rects
@@ -2070,9 +2410,10 @@ mod tests {
         view.set_active_page(SettingsPage::Launcher);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
         let status = SettingsStatus::default();
 
-        view.layout(&mut text, &config, &status, 920, 640, 1.0);
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
 
         for target in [
             SettingsAction::SetLauncherLayout(LauncherLayout::Palette),
@@ -2096,13 +2437,14 @@ mod tests {
         view.set_active_page(SettingsPage::Bar);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
         let status = SettingsStatus::default();
 
         // Small height forces scrolling so sliders can scroll above header.
-        view.layout(&mut text, &config, &status, 920, 260, 1.0);
+        view.layout(&mut text, &config, &compositor, &status, 920, 260, 1.0);
         assert!(view.max_scroll > 0.0);
         assert!(view.scroll_by(view.max_scroll));
-        view.layout(&mut text, &config, &status, 920, 260, 1.0);
+        view.layout(&mut text, &config, &compositor, &status, 920, 260, 1.0);
 
         let height_rect = view
             .slider_rects
@@ -2114,5 +2456,140 @@ mod tests {
         let test_x = height_rect.x + height_rect.width * 0.5;
         assert_eq!(view.slider_at(test_x, header_y), None);
         assert!(!matches!(view.hit_test(test_x, header_y), Some(SettingsAction::SetBarHeight(_))));
+    }
+
+    #[test]
+    fn displays_gaps_page_exposes_output_scales_vrr_and_gap_sliders() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::DisplaysGaps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut compositor = CompositorUiData::default();
+        compositor.ipc_connected = true;
+        compositor.outputs.push(tema_ipc::Output {
+            name: "eDP-1".to_string(),
+            make: "BOE".to_string(),
+            model: "Panel".to_string(),
+            description: "Built-in display".to_string(),
+            enabled: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: 120_000,
+            scale: 1.5,
+            active_workspace: None,
+            powered: true,
+        });
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+
+        for target in [
+            SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Auto),
+            SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Factor(1.5)),
+            SettingsAction::SetVrr(VrrMode::Auto),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        let outer_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::OuterGap).then_some(*r))
+            .expect("missing OuterGap slider rect");
+        let outer_cy = outer_rect.y + outer_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(outer_rect.x, outer_cy),
+            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(0)))
+        );
+        assert_eq!(
+            view.slider_at(outer_rect.x + outer_rect.width - 0.1, outer_cy),
+            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(64)))
+        );
+
+        let inner_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::InnerGap).then_some(*r))
+            .expect("missing InnerGap slider rect");
+        let inner_cy = inner_rect.y + inner_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(inner_rect.x, inner_cy),
+            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(0)))
+        );
+        assert_eq!(
+            view.slider_at(inner_rect.x + inner_rect.width - 0.1, inner_cy),
+            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(64)))
+        );
+    }
+
+    #[test]
+    fn night_light_input_page_exposes_toggles_and_sliders() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::NightLightInput);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        view.layout(&mut text, &config, &compositor, &status, 920, 640, 1.0);
+
+        for target in [
+            SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
+            SettingsAction::SetTouchpadNaturalScroll(!compositor.settings.touchpad_natural_scroll),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        let temp_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::NightLightTemperature).then_some(*r))
+            .expect("missing NightLightTemperature slider rect");
+        let temp_cy = temp_rect.y + temp_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(temp_rect.x, temp_cy),
+            Some((
+                SettingsSlider::NightLightTemperature,
+                SettingsAction::SetNightLightTemperature(1000)
+            ))
+        );
+        assert_eq!(
+            view.slider_at(temp_rect.x + temp_rect.width - 0.1, temp_cy),
+            Some((
+                SettingsSlider::NightLightTemperature,
+                SettingsAction::SetNightLightTemperature(6500)
+            ))
+        );
+
+        let brightness_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::NightLightBrightness).then_some(*r))
+            .expect("missing NightLightBrightness slider rect");
+        let brightness_cy = brightness_rect.y + brightness_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(brightness_rect.x, brightness_cy),
+            Some((
+                SettingsSlider::NightLightBrightness,
+                SettingsAction::SetNightLightBrightness(0.1)
+            ))
+        );
+        assert_eq!(
+            view.slider_at(brightness_rect.x + brightness_rect.width - 0.1, brightness_cy),
+            Some((
+                SettingsSlider::NightLightBrightness,
+                SettingsAction::SetNightLightBrightness(1.0)
+            ))
+        );
     }
 }

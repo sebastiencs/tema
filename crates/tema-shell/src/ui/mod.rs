@@ -47,7 +47,10 @@ pub use {
         COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
     },
     screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
-    settings::{SettingsAction, SettingsPage, SettingsSlider, SettingsStatus, SettingsView},
+    settings::{
+        CompositorUiData, SettingsAction, SettingsPage, SettingsSlider, SettingsStatus,
+        SettingsView,
+    },
     text_input::{TextInput, TextInputEvent},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
