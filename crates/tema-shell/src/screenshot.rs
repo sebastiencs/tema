@@ -1,7 +1,11 @@
 use std::{
-    io::Write,
+    ffi::OsStr,
+    fs::{DirBuilder, OpenOptions},
+    io::{ErrorKind, Write},
+    os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -71,15 +75,120 @@ pub fn crop_rgba(
     Ok((out, out_w, out_h))
 }
 
-/// Resolve the default screenshot directory: `$XDG_PICTURES_DIR/Screenshots` → `$HOME/Pictures/Screenshots` → `/tmp`.
+static LATEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolve the default screenshot directory (`/tmp/tema-screens`).
 pub fn default_screenshot_dir() -> PathBuf {
-    if let Some(pictures) = std::env::var_os("XDG_PICTURES_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(pictures).join("Screenshots");
+    PathBuf::from("/tmp/tema-screens")
+}
+
+/// Ensure `dir` exists as a real, user-owned `0700` directory (never following a symlink).
+pub fn ensure_private_screenshot_dir(dir: &Path) -> Result<(), String> {
+    match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!("failed to create screenshot directory {}: {e}", dir.display()));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("Pictures").join("Screenshots");
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to inspect screenshot directory {}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "screenshot directory {} is not a real directory (refusing symlinks/files)",
+            dir.display()
+        ));
     }
-    PathBuf::from("/tmp")
+    // SAFETY: `geteuid` has no preconditions and always succeeds on Unix.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "screenshot directory {} is owned by uid {}, expected {}",
+            dir.display(),
+            meta.uid(),
+            euid
+        ));
+    }
+    let perms = meta.mode() & 0o777;
+    if perms & 0o077 != 0 {
+        return Err(format!(
+            "screenshot directory {} has insecure permissions {:04o} (expected 0700)",
+            dir.display(),
+            perms
+        ));
+    }
+    Ok(())
+}
+
+/// Write `png` to `base_path` with `O_CREAT | O_EXCL` (`0600`), appending `-1`, `-2`, ... on collision.
+fn write_unique_screenshot_png(base_path: PathBuf, png: &[u8]) -> Result<PathBuf, String> {
+    let dir = base_path
+        .parent()
+        .ok_or_else(|| format!("screenshot path has no parent: {}", base_path.display()))?;
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid screenshot filename: {}", base_path.display()))?;
+    let ext = base_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+
+    for attempt in 0..1000_u32 {
+        let candidate = if attempt == 0 {
+            base_path.clone()
+        } else {
+            dir.join(format!("{stem}-{attempt}.{ext}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(png).map_err(|e| {
+                    let _ = std::fs::remove_file(&candidate);
+                    format!("failed to write screenshot {}: {e}", candidate.display())
+                })?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("failed to create screenshot {}: {e}", candidate.display()));
+            }
+        }
+    }
+
+    Err(format!("failed to allocate unique screenshot filename for {}", base_path.display()))
+}
+
+/// Atomically point `<dir>/latest.png` at `target`'s filename using a relative symlink.
+pub fn update_latest_symlink(dir: &Path, target: &Path) -> Result<(), String> {
+    if target.parent() != Some(dir) {
+        return Err(format!(
+            "screenshot target {} is not directly inside {}",
+            target.display(),
+            dir.display()
+        ));
+    }
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("screenshot path has no file name: {}", target.display()))?;
+    if file_name == OsStr::new("latest.png") {
+        return Err("refusing to point latest.png at itself".to_string());
+    }
+    let latest_path = dir.join("latest.png");
+    let seq = LATEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".latest.png.tmp.{}.{seq}", std::process::id()));
+    symlink(file_name, &tmp_path)
+        .map_err(|e| format!("failed to create temporary symlink {}: {e}", tmp_path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &latest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to update {}: {e}", latest_path.display()));
+    }
+    Ok(())
 }
 
 /// Build a timestamped screenshot file path (`tema-YYYYMMDD-HHMMSS.png`) inside `dir`.
@@ -155,11 +264,11 @@ pub fn save_and_copy_screenshot(
     };
 
     let dir = default_screenshot_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create screenshot directory {}: {e}", dir.display()))?;
-    let path = build_screenshot_path(&dir);
-    std::fs::write(&path, &png)
-        .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))?;
+    ensure_private_screenshot_dir(&dir)?;
+    let path = write_unique_screenshot_png(build_screenshot_path(&dir), &png)?;
+    if let Err(err) = update_latest_symlink(&dir, &path) {
+        log::warn!("{err}");
+    }
 
     spawn_wl_copy_png(png);
     Ok(path)
@@ -353,5 +462,89 @@ mod tests {
         assert!(resize_rgba_thumbnail(&small, 200, 100, 0, 300).is_err());
         assert!(resize_rgba_thumbnail(&small, 200, 100, 480, 0).is_err());
         assert!(resize_rgba_thumbnail(&[0_u8; 12], 2, 2, 480, 300).is_err());
+    }
+
+    #[test]
+    fn default_dir_permissions_unique_writes_and_latest_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(default_screenshot_dir(), PathBuf::from("/tmp/tema-screens"));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir()
+            .join(format!("tema-shell-screenshot-test-{}-{nanos}", std::process::id()));
+        let dir = root.join("screens");
+        ensure_private_screenshot_dir(&dir).expect("create private 0700 dir");
+        assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // Re-running on an existing own 0700 dir succeeds.
+        ensure_private_screenshot_dir(&dir).expect("accept existing own 0700 dir");
+
+        // Symlinked directory is rejected.
+        let link_dir = root.join("link-screens");
+        symlink(&dir, &link_dir).expect("create symlink dir");
+        assert!(ensure_private_screenshot_dir(&link_dir).is_err());
+
+        // Overly permissive directory (0755) is rejected.
+        let wide_dir = root.join("wide-screens");
+        std::fs::create_dir(&wide_dir).expect("create wide dir");
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wide dir");
+        assert!(ensure_private_screenshot_dir(&wide_dir).is_err());
+
+        // Unique writes create 0600 files and disambiguate same-second collisions.
+        let base = dir.join("tema-20261225-080000.png");
+        let first = write_unique_screenshot_png(base.clone(), b"first").expect("write first");
+        let second = write_unique_screenshot_png(base.clone(), b"second").expect("write second");
+        assert_eq!(first, base);
+        assert_eq!(second, dir.join("tema-20261225-080000-1.png"));
+        assert_eq!(std::fs::symlink_metadata(&first).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+
+        // Replacing an existing regular file at latest.png succeeds atomically.
+        let latest = dir.join("latest.png");
+        std::fs::write(&latest, b"stale").expect("write regular latest.png");
+        update_latest_symlink(&dir, &first).expect("replace regular file with symlink");
+        assert_eq!(
+            std::fs::read_link(&latest).expect("read first link"),
+            PathBuf::from("tema-20261225-080000.png")
+        );
+        assert_eq!(std::fs::read(&latest).expect("read first target"), b"first");
+
+        // Updating symlink atomically replaces prior symlink.
+        update_latest_symlink(&dir, &second).expect("second symlink update");
+        assert_eq!(
+            std::fs::read_link(&latest).expect("read second link"),
+            PathBuf::from("tema-20261225-080000-1.png")
+        );
+        assert_eq!(std::fs::read(&latest).expect("read second target"), b"second");
+
+        // Replacing a dangling symlink succeeds.
+        std::fs::remove_file(&latest).unwrap();
+        symlink("nonexistent.png", &latest).expect("create dangling latest.png");
+        update_latest_symlink(&dir, &second).expect("replace dangling symlink");
+        assert_eq!(
+            std::fs::read_link(&latest).unwrap(),
+            PathBuf::from("tema-20261225-080000-1.png")
+        );
+
+        // Edge-case rejections: self-target, target outside dir, missing dir.
+        assert!(update_latest_symlink(&dir, &latest).is_err());
+        assert!(update_latest_symlink(&dir, &root.join("other.png")).is_err());
+        assert!(update_latest_symlink(&root.join("missing"), &root.join("missing/a.png")).is_err());
+
+        // No leftover temp symlink files remain in `dir`.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".latest.png.tmp."),
+                "unexpected temp file left behind: {name:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
