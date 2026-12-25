@@ -782,6 +782,8 @@ pub enum CompositorAction {
     MoveToWorkspace {
         index: u32,
     },
+    WindowSwitcherNext,
+    WindowSwitcherPrev,
 }
 
 /// Intermediate action representation populated by `kdl_config::parse_action_block` (KDL shape
@@ -1512,8 +1514,12 @@ impl RuntimeConfig {
         self.output_workspaces.get(output_name).copied()
     }
 
-    pub fn binding_for_key(&self, keyboard: &KeyboardState, key: u32) -> Option<CompositorAction> {
-        let keysym = keyboard.key_get_one_sym(key);
+    pub fn binding_match_for_key(
+        &self,
+        keyboard: &KeyboardState,
+        key: u32,
+    ) -> Option<(CompositorAction, u32)> {
+        let keysym = normalize_binding_keysym(keyboard.key_get_one_sym(key));
         if keysym.raw() == xkb::keysyms::KEY_NoSymbol {
             return None;
         }
@@ -1521,7 +1527,12 @@ impl RuntimeConfig {
         self.bindings
             .iter()
             .find(|binding| binding.trigger.matches(keysym, modifiers))
-            .map(|binding| binding.action.clone())
+            .map(|binding| (binding.action.clone(), binding.trigger.modifiers))
+    }
+
+    pub fn binding_for_key(&self, keyboard: &KeyboardState, key: u32) -> Option<CompositorAction> {
+        self.binding_match_for_key(keyboard, key)
+            .map(|(action, _)| action)
     }
 
     pub fn binding_for_pointer_button(
@@ -2540,6 +2551,12 @@ pub fn execute_action(
         CompositorAction::MoveToWorkspace { index } => {
             move_focused_window_to_workspace(state, dispatcher, seat, index);
         }
+        CompositorAction::WindowSwitcherNext => {
+            log::debug!("window-switcher-next triggered (pending Phase 3 wiring)");
+        }
+        CompositorAction::WindowSwitcherPrev => {
+            log::debug!("window-switcher-prev triggered (pending Phase 3 wiring)");
+        }
     }
 }
 
@@ -2675,6 +2692,22 @@ fn compositor_action_from_file(
                 CompositorAction::MoveToWorkspace { index }
             })
         }
+        "window-switcher-next" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::WindowSwitcherNext,
+        ),
+        "window-switcher-prev" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::WindowSwitcherPrev,
+        ),
         other => bail!("binding `{description}` has unknown action `{other}`"),
     }
 }
@@ -3304,6 +3337,14 @@ fn parse_mouse_button(name: &str) -> anyhow::Result<u32> {
         other => other
             .parse()
             .with_context(|| format!("unknown mouse button `{name}`")),
+    }
+}
+
+fn normalize_binding_keysym(keysym: xkb::Keysym) -> xkb::Keysym {
+    if keysym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+        xkb::Keysym::from(xkb::keysyms::KEY_Tab)
+    } else {
+        keysym
     }
 }
 
@@ -7271,5 +7312,59 @@ mod tests {
         assert_eq!(state.workspace_groups[group_id].workspaces.len(), 4);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alt_shift_tab_normalizes_iso_left_tab_and_returns_trigger_modifiers() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            binds {
+                "Alt+Tab" { window-switcher-next; }
+                "Alt+Shift+Tab" { window-switcher-prev; }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+
+        let alt_mask = parse_modifier_mask(&["Alt"], xkb.keymap()).unwrap();
+        let alt_shift_mask = parse_modifier_mask(&["Alt", "Shift"], xkb.keymap()).unwrap();
+
+        assert_eq!(
+            normalize_binding_keysym(xkb::Keysym::from(xkb::keysyms::KEY_ISO_Left_Tab)),
+            xkb::Keysym::from(xkb::keysyms::KEY_Tab)
+        );
+        assert_eq!(
+            normalize_binding_keysym(xkb::Keysym::from(xkb::keysyms::KEY_Return)),
+            xkb::Keysym::from(xkb::keysyms::KEY_Return)
+        );
+
+        let mut keyboard = xkb.create_keyboard_state();
+        // Press LeftAlt (evdev 56) + Tab (evdev 15).
+        keyboard.update_key(56, true);
+        assert_eq!(
+            config.binding_match_for_key(&keyboard, 15),
+            Some((CompositorAction::WindowSwitcherNext, alt_mask))
+        );
+        assert_eq!(
+            config.binding_for_key(&keyboard, 15),
+            Some(CompositorAction::WindowSwitcherNext)
+        );
+
+        // Also press LeftShift (evdev 42): xkb produces KEY_ISO_Left_Tab for Tab.
+        keyboard.update_key(42, true);
+        assert_eq!(keyboard.key_get_one_sym(15).raw(), xkb::keysyms::KEY_ISO_Left_Tab);
+        assert_eq!(
+            config.binding_match_for_key(&keyboard, 15),
+            Some((CompositorAction::WindowSwitcherPrev, alt_shift_mask))
+        );
+        assert_eq!(
+            config.binding_for_key(&keyboard, 15),
+            Some(CompositorAction::WindowSwitcherPrev)
+        );
+
+        // Non-existent keycode returns KEY_NoSymbol -> None.
+        assert_eq!(config.binding_match_for_key(&keyboard, u32::MAX - 16), None);
     }
 }

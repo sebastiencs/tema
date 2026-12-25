@@ -1164,7 +1164,9 @@ fn parse_action_block(node: &KdlNode, ctx: &str) -> anyhow::Result<ActionFile> {
         | "power-off-outputs"
         | "power-on-outputs"
         | "toggle-night-light"
-        | "undim" => {
+        | "undim"
+        | "window-switcher-next"
+        | "window-switcher-prev" => {
             reject_args(action_node, &action_ctx)?;
             Ok(ActionFile {
                 action: action.to_string(),
@@ -2913,5 +2915,32 @@ mod tests {
             .unwrap(),
             PathBuf::from("/home/alice/.config/tema/sub/../shared.kdl")
         );
+    }
+
+    #[test]
+    fn parses_window_switcher_next_and_prev_bindings() {
+        let kdl = r#"
+            binds {
+                "Alt+Tab" { window-switcher-next; }
+                "Alt+Shift+Tab" { window-switcher-prev; }
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("window switcher bindings should parse");
+        assert_eq!(parsed.bindings.len(), 2);
+
+        for (key, expected_action) in
+            [("Alt+Tab", "window-switcher-next"), ("Alt+Shift+Tab", "window-switcher-prev")]
+        {
+            let entry = parsed.bindings.get(key).expect(expected_action);
+            assert_eq!(entry.action, expected_action);
+            assert_eq!(entry.command, None);
+            assert_eq!(entry.index, None);
+            assert_eq!(entry.brightness, None);
+        }
+
+        assert!(parse_config_file("binds { \"Alt+Tab\" { window-switcher-next 1; } }").is_err());
+        assert!(parse_config_file("binds { \"Alt+Shift+Tab\" { window-switcher-prev \"x\"; } }")
+            .is_err());
     }
 }
