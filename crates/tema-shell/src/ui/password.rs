@@ -151,6 +151,16 @@ impl PasswordInput {
         self.error_message.as_deref()
     }
 
+    /// Current plaintext buffer contents (for eye-toggle reveal or repeat-field comparison).
+    pub fn as_str(&self) -> &str {
+        &self.buffer
+    }
+
+    /// Set or clear the error message without clearing the buffer or triggering shake.
+    pub fn set_error_message(&mut self, message: Option<String>) {
+        self.error_message = message;
+    }
+
     /// Length of the buffered password in bytes.
     pub fn len(&self) -> usize {
         self.buffer.len()
