@@ -1408,6 +1408,63 @@ fn parse_animation_node(
     Ok(())
 }
 
+const MAX_OUTPUT_COORD: i32 = 1 << 24;
+
+fn parse_output_coord(value: &KdlValue, axis: &str, ctx: &str) -> anyhow::Result<i32> {
+    let int = value
+        .as_integer()
+        .ok_or_else(|| anyhow::anyhow!("expected integer {axis} in `{ctx}`"))?;
+    let coord = i32::try_from(int)
+        .map_err(|_| anyhow::anyhow!("integer {int} out of range for i32 in `{ctx}`"))?;
+    if !(-MAX_OUTPUT_COORD..=MAX_OUTPUT_COORD).contains(&coord) {
+        bail!(
+            "{axis} coordinate {coord} in `{ctx}` out of range (-{MAX_OUTPUT_COORD}..={MAX_OUTPUT_COORD})"
+        );
+    }
+    Ok(coord)
+}
+
+fn parse_output_position(node: &KdlNode, ctx: &str) -> anyhow::Result<(i32, i32)> {
+    reject_children(node, ctx)?;
+    let pos = positional_values(node);
+    let named: Vec<_> = node
+        .entries()
+        .iter()
+        .filter_map(|e| e.name().map(|id| (id.value(), e.value())))
+        .collect();
+
+    if !pos.is_empty() && !named.is_empty() {
+        bail!("cannot mix positional arguments and named properties in `{ctx}`");
+    }
+
+    if !named.is_empty() {
+        let mut x = None;
+        let mut y = None;
+        let mut seen_props = BTreeSet::new();
+        for (key, value) in named {
+            mark_seen(&mut seen_props, key, ctx)?;
+            match key {
+                "x" => x = Some(parse_output_coord(value, "x", ctx)?),
+                "y" => y = Some(parse_output_coord(value, "y", ctx)?),
+                other => bail!("unknown property `{other}` in `{ctx}`"),
+            }
+        }
+        let x = x.ok_or_else(|| anyhow::anyhow!("missing `x` property in `{ctx}`"))?;
+        let y = y.ok_or_else(|| anyhow::anyhow!("missing `y` property in `{ctx}`"))?;
+        Ok((x, y))
+    } else {
+        if pos.len() != 2 {
+            bail!(
+                "expected `x=<int> y=<int>` or 2 positional arguments (<x> <y>) in `{ctx}`, got {}",
+                pos.len()
+            );
+        }
+        let x = parse_output_coord(pos[0], "x", ctx)?;
+        let y = parse_output_coord(pos[1], "y", ctx)?;
+        Ok((x, y))
+    }
+}
+
 fn parse_output(
     doc: &KdlDocument,
     connector: &str,
@@ -1421,6 +1478,18 @@ fn parse_output(
         let ctx = format!("{parent_ctx}.{name}");
         mark_seen(&mut seen, name, &parent_ctx)?;
         match name {
+            "mode" => {
+                out.modes
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
+            "position" => {
+                out.positions
+                    .insert(connector.to_string(), parse_output_position(node, &ctx)?);
+            }
+            "enabled" => {
+                out.enabled
+                    .insert(connector.to_string(), single_bool(node, &ctx)?);
+            }
             "scale" => {
                 let value = single_value(node, &ctx)?;
                 let scale = match value {

@@ -58,6 +58,15 @@ pub enum OutputScaleSetting {
     Fixed(FractionalScale),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputModeConfig {
+    pub width: i32,
+    pub height: i32,
+    /// Optional refresh rate in millihertz (`None` = keep current mode if already at
+    /// `width × height`, otherwise pick the highest available refresh for `width × height`).
+    pub refresh_mhz: Option<i32>,
+}
+
 /// `srgb` is the IEC 61966-2-1 piecewise transfer, `compound_power_2_4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputColorTransfer {
@@ -168,6 +177,9 @@ pub struct RuntimeConfig {
     pub bindings: Vec<Binding>,
     pub mouse_bindings: Vec<MouseBinding>,
     pub gesture_bindings: Vec<GestureBinding>,
+    output_modes: BTreeMap<String, OutputModeConfig>,
+    output_positions: BTreeMap<String, (i32, i32)>,
+    output_enabled: BTreeMap<String, bool>,
     output_scales: BTreeMap<String, OutputScaleSetting>,
     output_tearing: BTreeMap<String, bool>,
     output_vrr: BTreeMap<String, VrrMode>,
@@ -986,6 +998,9 @@ pub(crate) struct OpacityConfigFile {
 
 #[derive(Debug, Default)]
 pub(crate) struct OutputConfigFile {
+    pub(crate) modes: BTreeMap<String, String>,
+    pub(crate) positions: BTreeMap<String, (i32, i32)>,
+    pub(crate) enabled: BTreeMap<String, bool>,
     pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
     pub(crate) tearing: BTreeMap<String, bool>,
     pub(crate) vrr: BTreeMap<String, String>,
@@ -1142,6 +1157,49 @@ fn output_scale_setting_from_f64(scale: f64) -> anyhow::Result<OutputScaleSettin
         bail!("output scale must be finite and positive");
     };
     Ok(OutputScaleSetting::Fixed(scale))
+}
+
+/// Parses an output mode string (`"<W>x<H>"` or `"<W>x<H>@<Hz>"`).
+pub fn parse_output_mode_str(raw: &str) -> anyhow::Result<OutputModeConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("output mode must not be empty");
+    }
+    let (dims, refresh_str) = match trimmed.split_once('@') {
+        Some((dims, hz)) => (dims, Some(hz)),
+        None => (trimmed, None),
+    };
+    let Some((width_str, height_str)) = dims.split_once(['x', 'X']) else {
+        bail!("invalid output mode `{raw}`; expected `<width>x<height>[@<hz>]`");
+    };
+    let width: i32 = width_str
+        .parse()
+        .with_context(|| format!("invalid width `{width_str}` in output mode `{raw}`"))?;
+    let height: i32 = height_str
+        .parse()
+        .with_context(|| format!("invalid height `{height_str}` in output mode `{raw}`"))?;
+    if width <= 0 || height <= 0 {
+        bail!("output mode `{raw}` dimensions must be positive");
+    }
+    let refresh_mhz = match refresh_str {
+        Some(hz_str) => {
+            let hz: f64 = hz_str.parse().with_context(|| {
+                format!("invalid refresh rate `{hz_str}` in output mode `{raw}`")
+            })?;
+            if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
+                bail!(
+                    "invalid refresh rate `{hz_str}` in output mode `{raw}`; expected a finite value in (0, 1000] Hz"
+                );
+            }
+            let mhz = (hz * 1000.0).round() as i32;
+            if mhz <= 0 {
+                bail!("refresh rate `{hz_str}` in output mode `{raw}` rounds to 0 mHz");
+            }
+            Some(mhz)
+        }
+        None => None,
+    };
+    Ok(OutputModeConfig { width, height, refresh_mhz })
 }
 
 #[derive(Debug)]
@@ -1345,6 +1403,13 @@ impl RuntimeConfig {
             gesture_bindings.push(GestureBinding { description, fingers, direction, action });
         }
 
+        let mut output_modes = BTreeMap::new();
+        for (name, value) in parsed.output.modes {
+            let mode = parse_output_mode_str(&value)
+                .with_context(|| format!("invalid output mode for `{name}`"))?;
+            output_modes.insert(name, mode);
+        }
+
         let mut output_scales = BTreeMap::new();
         for (name, value) in parsed.output.scales {
             let setting = output_scale_setting_from_file(value)
@@ -1500,6 +1565,9 @@ impl RuntimeConfig {
             bindings,
             mouse_bindings,
             gesture_bindings,
+            output_modes,
+            output_positions: parsed.output.positions,
+            output_enabled: parsed.output.enabled,
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
@@ -1632,6 +1700,18 @@ impl RuntimeConfig {
             };
             seen_gestures.insert(key);
             gesture_bindings.push(GestureBinding { description, fingers, direction, action });
+        }
+
+        let mut output_modes = BTreeMap::new();
+        for (name, value) in parsed.output.modes {
+            match parse_output_mode_str(&value)
+                .with_context(|| format!("invalid output mode for `{name}`"))
+            {
+                Ok(mode) => {
+                    output_modes.insert(name, mode);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
         }
 
         let mut output_scales = BTreeMap::new();
@@ -1960,6 +2040,9 @@ impl RuntimeConfig {
             bindings,
             mouse_bindings,
             gesture_bindings,
+            output_modes,
+            output_positions: parsed.output.positions,
+            output_enabled: parsed.output.enabled,
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
@@ -2002,6 +2085,9 @@ impl RuntimeConfig {
             bindings: Vec::new(),
             mouse_bindings: Vec::new(),
             gesture_bindings: Vec::new(),
+            output_modes: BTreeMap::new(),
+            output_positions: BTreeMap::new(),
+            output_enabled: BTreeMap::new(),
             output_scales: BTreeMap::new(),
             output_tearing: BTreeMap::new(),
             output_vrr: BTreeMap::new(),
@@ -2022,6 +2108,18 @@ impl RuntimeConfig {
 
     pub fn included_paths(&self) -> &[PathBuf] {
         &self.included_paths
+    }
+
+    pub fn output_mode(&self, output_name: &str) -> Option<OutputModeConfig> {
+        self.output_modes.get(output_name).copied()
+    }
+
+    pub fn output_position(&self, output_name: &str) -> Option<(i32, i32)> {
+        self.output_positions.get(output_name).copied()
+    }
+
+    pub fn output_enabled(&self, output_name: &str) -> Option<bool> {
+        self.output_enabled.get(output_name).copied()
     }
 
     pub fn output_scale(&self, output_name: &str) -> Option<OutputScaleSetting> {
@@ -8371,5 +8469,161 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn output_mode_position_and_enabled_parse_valid_and_reject_invalid() {
+        let xkb = Xkb::new();
+
+        // Direct mode string parser coverage.
+        assert_eq!(
+            parse_output_mode_str("2560x1440").unwrap(),
+            OutputModeConfig { width: 2560, height: 1440, refresh_mhz: None }
+        );
+        assert_eq!(
+            parse_output_mode_str(" 2560X1440@144 ").unwrap(),
+            OutputModeConfig { width: 2560, height: 1440, refresh_mhz: Some(144_000) }
+        );
+        assert_eq!(
+            parse_output_mode_str("2560x1440@143.998").unwrap(),
+            OutputModeConfig { width: 2560, height: 1440, refresh_mhz: Some(143_998) }
+        );
+        for bad_mode in [
+            "",
+            "1920",
+            "0x1080",
+            "1920x0",
+            "-1920x1080",
+            "1920x1080@",
+            "1920x1080@0",
+            "1920x1080@-60",
+            "1920x1080@1000.1",
+            "1920x1080@abc",
+            "1920x1080@NaN",
+            "1920x1080@inf",
+        ] {
+            assert!(
+                parse_output_mode_str(bad_mode).is_err(),
+                "expected `{bad_mode}` to be rejected"
+            );
+        }
+
+        // Strict compilation with named and positional coordinates, refresh rates, and enabled.
+        let valid_kdl = r#"
+            output "DP-1" {
+                mode "2560x1440@143.998"
+                position x=1920 y=0
+                enabled #true
+            }
+            output "DP-2" {
+                mode "2560x1440"
+                position -1920 100
+                enabled #false
+            }
+            output "HDMI-A-1" {
+                mode "1920x1080@144"
+                position 16777216 -16777216
+            }
+        "#;
+        let cfg = RuntimeConfig::parse_for_test(valid_kdl, &xkb).expect("valid config");
+        assert_eq!(
+            cfg.output_mode("DP-1"),
+            Some(OutputModeConfig { width: 2560, height: 1440, refresh_mhz: Some(143_998) })
+        );
+        assert_eq!(cfg.output_position("DP-1"), Some((1920, 0)));
+        assert_eq!(cfg.output_enabled("DP-1"), Some(true));
+
+        assert_eq!(
+            cfg.output_mode("DP-2"),
+            Some(OutputModeConfig { width: 2560, height: 1440, refresh_mhz: None })
+        );
+        assert_eq!(cfg.output_position("DP-2"), Some((-1920, 100)));
+        assert_eq!(cfg.output_enabled("DP-2"), Some(false));
+
+        assert_eq!(
+            cfg.output_mode("HDMI-A-1"),
+            Some(OutputModeConfig { width: 1920, height: 1080, refresh_mhz: Some(144_000) })
+        );
+        assert_eq!(cfg.output_position("HDMI-A-1"), Some((1 << 24, -(1 << 24))));
+        assert_eq!(cfg.output_enabled("HDMI-A-1"), None);
+        assert_eq!(cfg.output_mode("missing"), None);
+        assert_eq!(cfg.output_position("missing"), None);
+        assert_eq!(cfg.output_enabled("missing"), None);
+
+        // Strict rejections for invalid mode / position / enabled.
+        for bad_kdl in [
+            r#"output "DP-1" { mode "1920"; }"#,
+            r#"output "DP-1" { mode "0x1080"; }"#,
+            r#"output "DP-1" { mode "1920x1080@0"; }"#,
+            r#"output "DP-1" { mode "1920x1080@abc"; }"#,
+            r#"output "DP-1" { mode 1920; }"#,
+            r#"output "DP-1" { position; }"#,
+            r#"output "DP-1" { position 0; }"#,
+            r#"output "DP-1" { position 0 0 0; }"#,
+            r#"output "DP-1" { position 0 y=0; }"#,
+            r#"output "DP-1" { position x=0; }"#,
+            r#"output "DP-1" { position y=0; }"#,
+            r#"output "DP-1" { position x=0 x=1 y=0; }"#,
+            r#"output "DP-1" { position x=0 y=0 z=1; }"#,
+            r#"output "DP-1" { position x=0 y=0 { extra; }; }"#,
+            r#"output "DP-1" { position 0 0 { extra; }; }"#,
+            r#"output "DP-1" { position 16777217 0; }"#,
+            r#"output "DP-1" { position 0 -16777217; }"#,
+            r#"output "DP-1" { position x=16777217 y=0; }"#,
+            r#"output "DP-1" { position "0" "0"; }"#,
+            r#"output "DP-1" { enabled "false"; }"#,
+            r#"output "DP-1" { enabled 0; }"#,
+        ] {
+            assert!(
+                RuntimeConfig::parse_for_test(bad_kdl, &xkb).is_err(),
+                "expected strict parse failure for: {bad_kdl}"
+            );
+        }
+
+        // Permissive loader records errors without dropping valid sibling fields/outputs.
+        let mixed_kdl = r#"
+            output "DP-1" {
+                mode "invalid-mode"
+                position 0 0
+                enabled #false
+            }
+            output "DP-2" {
+                mode "2560x1440@144"
+                position 0 y=0
+                enabled #true
+            }
+            output "HDMI-A-1" {
+                mode "2560x1440"
+                position x=2560 y=0
+                enabled "nope"
+            }
+        "#;
+        let (parsed, _inc, mut errors) = crate::kdl_config::parse_config_file_with_base_permissive(
+            Path::new("config.kdl"),
+            mixed_kdl,
+        )
+        .expect("KDL syntax is valid");
+        let (perm_cfg, compile_errors) =
+            RuntimeConfig::compile_permissive(PathBuf::from("config.kdl"), parsed, &xkb);
+        errors.extend(compile_errors);
+
+        assert_eq!(errors.len(), 3, "expected 3 permissive errors, got {errors:?}");
+        assert_eq!(perm_cfg.output_mode("DP-1"), None);
+        assert_eq!(perm_cfg.output_position("DP-1"), Some((0, 0)));
+        assert_eq!(perm_cfg.output_enabled("DP-1"), Some(false));
+
+        assert_eq!(
+            perm_cfg.output_mode("DP-2"),
+            Some(OutputModeConfig { width: 2560, height: 1440, refresh_mhz: Some(144_000) })
+        );
+        assert_eq!(perm_cfg.output_position("DP-2"), None);
+        assert_eq!(perm_cfg.output_enabled("DP-2"), Some(true));
+
+        assert_eq!(
+            perm_cfg.output_mode("HDMI-A-1"),
+            Some(OutputModeConfig { width: 2560, height: 1440, refresh_mhz: None })
+        );
+        assert_eq!(perm_cfg.output_position("HDMI-A-1"), Some((2560, 0)));
+        assert_eq!(perm_cfg.output_enabled("HDMI-A-1"), None);
     }
 }
