@@ -365,7 +365,7 @@ impl SettingsView {
             let thumb_w = 4.0 * s;
             let track_h = (self.content_rect.height - 2.0 * track_pad).max(16.0 * s);
             let visible_frac = (self.content_rect.height / self.content_height).clamp(0.0, 1.0);
-            let thumb_h = (track_h * visible_frac).clamp(24.0 * s, track_h);
+            let thumb_h = (track_h * visible_frac).clamp((24.0 * s).min(track_h), track_h);
             let scroll_frac = (self.scroll_offset / self.max_scroll).clamp(0.0, 1.0);
             let thumb_y = self.content_rect.y + track_pad + (track_h - thumb_h) * scroll_frac;
             let thumb_x = self.content_rect.x + self.content_rect.width - thumb_w - 4.0 * s;
