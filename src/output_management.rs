@@ -410,6 +410,9 @@ pub(crate) fn disable_in_layout(
             .dispatch(crate::clients::ClientManagerAction::InvalidateGammaControl { control });
     }
     dispatcher.dispatch(crate::clients::ClientManagerAction::OutputRemoved { output_id });
+    for mirror_id in state.output_mirrors_of(output_id) {
+        crate::drm::request_output(state, mirror_id, dispatcher);
+    }
 }
 
 /// State side of an enable.
@@ -429,8 +432,17 @@ fn enable_in_layout(state: &mut State, dispatcher: &mut Dispatcher, output_id: O
             output.scale = scale;
         }
     }
-    state.create_workspace_group_for_output(output_id);
-    state.active_output.get_or_insert(output_id);
+    let is_mirror = state
+        .outputs
+        .try_get(output_id)
+        .is_some_and(|output| output.mirror_of.is_some());
+    if !is_mirror {
+        state.create_workspace_group_for_output(output_id);
+        state.active_output.get_or_insert(output_id);
+    } else if let Some(src_id) = state.output_mirror_source(output_id) {
+        state.force_output_redraw(src_id);
+        crate::drm::request_output(state, src_id, dispatcher);
+    }
     crate::udev::publish_output_global(state, dispatcher, output_id);
 }
 

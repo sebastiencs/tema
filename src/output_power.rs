@@ -37,6 +37,9 @@ pub(crate) fn set_output_power(
         crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
             state, output_id, dispatcher,
         );
+        for mirror_id in state.output_mirrors_of(output_id) {
+            crate::drm::request_output(state, mirror_id, dispatcher);
+        }
     }
     true
 }

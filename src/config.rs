@@ -3412,13 +3412,34 @@ pub fn apply_output_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     state.refresh_output_colors();
     crate::drm::request_output_color_redraws(state, dispatcher);
     let changed_outputs = state.apply_output_scales_from_config();
-    if changed_outputs.is_empty() {
-        return;
+    if !changed_outputs.is_empty() {
+        request_outputs(state, changed_outputs.iter().copied(), dispatcher);
+        for output_id in changed_outputs {
+            dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+        }
     }
 
-    request_outputs(state, changed_outputs.iter().copied(), dispatcher);
-    for output_id in changed_outputs {
-        dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+    let mut to_unmirror = Vec::new();
+    let mut to_mirror = Vec::new();
+    for (_, output) in state.outputs.iter() {
+        let desired = state.config.output_mirror(&output.name).map(str::to_string);
+        if output.mirror_of == desired {
+            continue;
+        }
+        match desired {
+            None => to_unmirror.push(output.name.clone()),
+            Some(source) => to_mirror.push((output.name.clone(), source)),
+        }
+    }
+    for name in to_unmirror {
+        if let Err(err) = state.set_output_mirror(&name, None, dispatcher) {
+            log::warn!("failed to clear mirror on output `{name}`: {err}");
+        }
+    }
+    for (name, source) in to_mirror {
+        if let Err(err) = state.set_output_mirror(&name, Some(&source), dispatcher) {
+            log::warn!("failed to set mirror on output `{name}` -> `{source}`: {err}");
+        }
     }
 }
 
