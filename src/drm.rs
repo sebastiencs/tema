@@ -65,6 +65,7 @@ use crate::{
 
 pub(crate) mod edid_cta;
 mod kms_submit;
+use kms_submit::*;
 pub(crate) mod lease;
 pub(crate) mod node;
 mod output_pipeline;
@@ -1625,61 +1626,6 @@ fn rejected_explicit_kms_sync(want_in_fence: bool, use_in_fence: bool) -> bool {
     want_in_fence && !use_in_fence
 }
 
-/// CRTC and SRC rectangles for a primary plane. SRC is 16.16 fixed point.
-/// wlroots and Weston send the same eight properties on the commit that carries
-/// the rendered buffer (`backend/drm/atomic.c`, `libweston/backend-drm/kms.c`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PrimaryPlaneGeometry {
-    crtc_x: u64,
-    crtc_y: u64,
-    crtc_width: u64,
-    crtc_height: u64,
-    src_x: u64,
-    src_y: u64,
-    src_width: u64,
-    src_height: u64,
-}
-
-impl PrimaryPlaneGeometry {
-    fn values(self) -> [u64; 8] {
-        [
-            self.crtc_x,
-            self.crtc_y,
-            self.crtc_width,
-            self.crtc_height,
-            self.src_x,
-            self.src_y,
-            self.src_width,
-            self.src_height,
-        ]
-    }
-}
-
-fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
-    PrimaryPlaneGeometry {
-        crtc_x: 0,
-        crtc_y: 0,
-        crtc_width: width,
-        crtc_height: height,
-        src_x: 0,
-        src_y: 0,
-        src_width: width << 16,
-        src_height: height << 16,
-    }
-}
-
-/// Copyable primary-plane property handles used during atomic commit construction,
-/// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
-#[derive(Clone, Copy, Debug)]
-struct PrimaryPlaneProps {
-    handle: PlaneId,
-    fb_id: PropId,
-    crtc_id: PropId,
-    in_fence_fd: Option<PropId>,
-    fb_damage_clips: Option<PropId>,
-    geometry_props: [PropId; 8],
-}
-
 impl Plane {
     fn commit_props(&self) -> PrimaryPlaneProps {
         PrimaryPlaneProps {
@@ -1688,6 +1634,8 @@ impl Plane {
             crtc_id: self.crtc_id,
             in_fence_fd: self.in_fence_fd,
             fb_damage_clips: self.fb_damage_clips,
+            hotspot_x: self.hotspot_x,
+            hotspot_y: self.hotspot_y,
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -1846,221 +1794,6 @@ fn is_transient_scanout_error(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EBUSY))
 }
 
-#[derive(Debug)]
-enum DirectScanoutSubmitError {
-    /// Failed to export a sync file from a timeline acquire point (e.g. unmaterialized forced commit).
-    ExportFence(std::io::Error),
-    /// Atomic KMS commit (or pre-check) failed.
-    Commit(std::io::Error),
-}
-
-fn append_primary_plane_geometry(
-    changes: &mut AtomicReq,
-    plane: PrimaryPlaneProps,
-    geometry: PrimaryPlaneGeometry,
-) {
-    for (property, value) in plane.geometry_props.into_iter().zip(geometry.values()) {
-        changes.set(plane.handle, property, value);
-    }
-}
-
-fn render_buffer_commit_flags(pending_modeset: bool) -> AtomicCommitFlags {
-    let mut flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
-    if pending_modeset {
-        flags |= AtomicCommitFlags::ALLOW_MODESET;
-    }
-    flags
-}
-
-/// `PAGE_FLIP_EVENT | NONBLOCK | PAGE_FLIP_ASYNC`. The sync retry uses
-/// [`render_buffer_commit_flags`] and never sets `PAGE_FLIP_ASYNC`.
-fn async_page_flip_flags() -> AtomicCommitFlags {
-    AtomicCommitFlags::PAGE_FLIP_EVENT
-        | AtomicCommitFlags::NONBLOCK
-        | AtomicCommitFlags::PAGE_FLIP_ASYNC
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CommittedCursor {
-    slot: usize,
-    x: i32,
-    y: i32,
-    hotspot_x: i32,
-    hotspot_y: i32,
-}
-
-/// Cursor plane recorded after a successful commit. `None` on the output means
-/// no commit has recorded it yet, which is different from a hidden cursor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordedCursor {
-    Hidden,
-    Shown(CommittedCursor),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CommittedFramebufferKind {
-    RenderBuffer,
-    DirectScanout,
-}
-
-impl CommittedFramebufferKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::RenderBuffer => "a composited buffer",
-            Self::DirectScanout => "a client buffer",
-        }
-    }
-}
-
-/// Inputs for [`async_flip_is_allowed`]. Comparisons live here so tests can
-/// flip one condition without a DRM device.
-struct AsyncFlipGate {
-    supports_async_flip: bool,
-    pending_modeset: bool,
-    committed_geometry: Option<PrimaryPlaneGeometry>,
-    geometry: PrimaryPlaneGeometry,
-    committed_cursor: Option<RecordedCursor>,
-    cursor: RecordedCursor,
-    cursor_newly_uploaded: bool,
-    gamma_dirty: bool,
-    degamma_dirty: bool,
-    ctm_dirty: bool,
-    hdr_dirty: bool,
-    content_type_dirty: bool,
-    committed_vrr_enabled: Option<bool>,
-    vrr_enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFlipBlock {
-    Capability,
-    Modeset,
-    Geometry,
-    Cursor,
-    Color,
-    VariableRefresh,
-}
-
-fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipBlock> {
-    if !gate.supports_async_flip {
-        return Some(AsyncFlipBlock::Capability);
-    }
-    if gate.pending_modeset {
-        return Some(AsyncFlipBlock::Modeset);
-    }
-    if gate.committed_geometry != Some(gate.geometry) {
-        return Some(AsyncFlipBlock::Geometry);
-    }
-    if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
-        return Some(AsyncFlipBlock::Cursor);
-    }
-    if gate.gamma_dirty
-        || gate.degamma_dirty
-        || gate.ctm_dirty
-        || gate.hdr_dirty
-        || gate.content_type_dirty
-    {
-        return Some(AsyncFlipBlock::Color);
-    }
-    if gate.committed_vrr_enabled != Some(gate.vrr_enabled) {
-        return Some(AsyncFlipBlock::VariableRefresh);
-    }
-    None
-}
-
-fn async_flip_is_allowed(gate: &AsyncFlipGate) -> bool {
-    async_flip_block_reason(gate).is_none()
-}
-
-fn recorded_cursor(cursor: Option<&CursorPlaneCandidate>) -> RecordedCursor {
-    match cursor {
-        Some(cursor) => RecordedCursor::Shown(CommittedCursor {
-            slot: cursor.slot,
-            x: cursor.x,
-            y: cursor.y,
-            hotspot_x: cursor.hotspot_x,
-            hotspot_y: cursor.hotspot_y,
-        }),
-        None => RecordedCursor::Hidden,
-    }
-}
-
-/// Primary-plane properties an async commit is allowed to program. The request
-/// builder applies this list and nothing else.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFlipStep {
-    Framebuffer,
-    InFence,
-    DamageClips,
-}
-
-fn async_flip_steps(include_in_fence: bool, include_damage: bool) -> Vec<AsyncFlipStep> {
-    let mut steps = vec![AsyncFlipStep::Framebuffer];
-    if include_in_fence {
-        steps.push(AsyncFlipStep::InFence);
-    }
-    if include_damage {
-        steps.push(AsyncFlipStep::DamageClips);
-    }
-    steps
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFencePlan {
-    None,
-    Program,
-    CpuWait,
-}
-
-fn async_fence_plan(fence_present: bool, can_program: bool) -> AsyncFencePlan {
-    match (fence_present, can_program) {
-        (false, _) => AsyncFencePlan::None,
-        (true, true) => AsyncFencePlan::Program,
-        (true, false) => AsyncFencePlan::CpuWait,
-    }
-}
-
-fn log_async_flip_rejection(count: u64) -> bool {
-    count == 1 || count % 32 == 0
-}
-
-fn build_async_flip_request(
-    plane: PrimaryPlaneProps,
-    fb: FbId,
-    in_fence: Option<RawFd>,
-    damage: Option<u64>,
-) -> AtomicReq {
-    let mut changes = AtomicReq::new();
-    let include_fence = in_fence.is_some() && plane.in_fence_fd.is_some();
-    let include_damage = damage.is_some() && plane.fb_damage_clips.is_some();
-    for step in async_flip_steps(include_fence, include_damage) {
-        match step {
-            AsyncFlipStep::Framebuffer => {
-                changes.set(plane.handle, plane.fb_id, Some(fb));
-            }
-            AsyncFlipStep::InFence => {
-                changes.set(
-                    plane.handle,
-                    plane
-                        .in_fence_fd
-                        .expect("IN_FENCE_FD step requires the property"),
-                    in_fence.expect("in-fence step requires a fence") as i64,
-                );
-            }
-            AsyncFlipStep::DamageClips => {
-                changes.set(
-                    plane.handle,
-                    plane
-                        .fb_damage_clips
-                        .expect("FB_DAMAGE_CLIPS step requires the property"),
-                    damage.expect("damage step requires a value"),
-                );
-            }
-        }
-    }
-    changes
-}
-
 fn direct_scanout_blocked(pending_modeset: bool, protected: bool) -> bool {
     pending_modeset || protected
 }
@@ -2070,49 +1803,6 @@ fn scanout_sync_is_supported(
     primary_allows_in_fence_fd: bool,
 ) -> bool {
     acquire.is_none() || primary_allows_in_fence_fd
-}
-
-enum ScanoutAcquireFence<'a> {
-    None,
-    Borrowed(&'a OwnedFd),
-    Owned(OwnedFd),
-}
-
-impl<'a> ScanoutAcquireFence<'a> {
-    fn as_fd(&self) -> Option<&OwnedFd> {
-        match self {
-            Self::None => None,
-            Self::Borrowed(fd) => Some(fd),
-            Self::Owned(fd) => Some(fd),
-        }
-    }
-}
-
-fn resolve_scanout_acquire_fence<'a>(
-    acquire: &'a crate::sync::AcquireSync,
-    primary_allows_in_fence_fd: bool,
-) -> std::io::Result<ScanoutAcquireFence<'a>> {
-    match acquire {
-        crate::sync::AcquireSync::None => Ok(ScanoutAcquireFence::None),
-        crate::sync::AcquireSync::SyncFile(sync_file) => {
-            if !primary_allows_in_fence_fd {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout sync-file acquire requires IN_FENCE_FD support",
-                ));
-            }
-            Ok(ScanoutAcquireFence::Borrowed(sync_file.as_ref()))
-        }
-        crate::sync::AcquireSync::TimelinePoint { .. } => {
-            if !primary_allows_in_fence_fd {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout timeline acquire requires IN_FENCE_FD support",
-                ));
-            }
-            acquire.export_sync_file().map(ScanoutAcquireFence::Owned)
-        }
-    }
 }
 
 /// Startup on a CRTC that is already lit for the connector commits plane geometry only.
@@ -2177,51 +1867,6 @@ fn take_retired_mode_for_rollback<M>(
         return None;
     }
     retired_mode.take()
-}
-
-#[derive(Clone, Copy)]
-struct PendingCrtcCommit {
-    crtc: CrtcId,
-    active_prop: Option<PropId>,
-    mode_id_prop: Option<PropId>,
-    connector: ConnectorId,
-    connector_crtc_prop: Option<PropId>,
-    mode_blob_id: u64,
-    link_status_good: Option<(PropId, u64)>,
-}
-
-fn append_pending_crtc_properties(changes: &mut AtomicReq, commit: PendingCrtcCommit) {
-    if let Some(active_prop) = commit.active_prop {
-        changes.set(commit.crtc, active_prop, 1u64);
-    }
-    if let Some(mode_id_prop) = commit.mode_id_prop {
-        changes.set(commit.crtc, mode_id_prop, commit.mode_blob_id);
-    }
-    if let Some(connector_crtc_prop) = commit.connector_crtc_prop {
-        changes.set(commit.connector, connector_crtc_prop, Some(commit.crtc));
-    }
-    if let Some((handle, good)) = commit.link_status_good {
-        changes.set(commit.connector, handle, good);
-    }
-}
-
-fn detach_plane(changes: &mut AtomicReq, handle: PlaneId, fb_id: PropId, crtc_id: PropId) {
-    changes.set(handle, fb_id, None::<FbId>);
-    changes.set(handle, crtc_id, None::<CrtcId>);
-}
-
-fn append_cursor_hotspot_properties(
-    changes: &mut AtomicReq,
-    plane: &Plane,
-    hotspot: Option<(i32, i32)>,
-) {
-    let (hx, hy) = hotspot.unwrap_or((0, 0));
-    if let Some(prop) = plane.hotspot_x {
-        changes.set(plane.handle, prop, i64::from(hx));
-    }
-    if let Some(prop) = plane.hotspot_y {
-        changes.set(plane.handle, prop, i64::from(hy));
-    }
 }
 
 fn cursor_fences_for_attempts(completion: &RenderCompletion, attempts: usize) -> Vec<i64> {
