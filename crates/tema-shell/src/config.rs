@@ -247,15 +247,28 @@ pub enum SwitcherStyle {
     Carousel,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SwitcherAnimation {
+    #[default]
+    Lift,
+    Glide,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SwitcherConfig {
     pub style: SwitcherStyle,
     pub card_width: u32,
+    pub animation: SwitcherAnimation,
 }
 
 impl Default for SwitcherConfig {
     fn default() -> Self {
-        Self { style: SwitcherStyle::Strip, card_width: 200 }
+        Self {
+            style: SwitcherStyle::Strip,
+            card_width: 200,
+            animation: SwitcherAnimation::Lift,
+        }
     }
 }
 
@@ -1598,6 +1611,20 @@ fn parse_switcher_node(node: &KdlNode, switcher: &mut SwitcherConfig) -> Result<
                 }
                 switcher.card_width = v;
             }
+            "animation" => {
+                let s = expect_string("switcher.animation", entry.value())?;
+                switcher.animation = match s.trim().to_ascii_lowercase().as_str() {
+                    "lift" => SwitcherAnimation::Lift,
+                    "glide" => SwitcherAnimation::Glide,
+                    "both" => SwitcherAnimation::Both,
+                    _ => {
+                        return Err(invalid(
+                            "switcher.animation",
+                            format!("expected \"lift\", \"glide\", or \"both\", got `{s}`"),
+                        ));
+                    }
+                };
+            }
             other => {
                 return Err(invalid(
                     format!("switcher.{other}"),
@@ -1983,10 +2010,37 @@ mod tests {
     #[test]
     fn switcher_defaults_to_strip_and_200px() {
         let cfg = ShellConfig::default();
-        assert_eq!(cfg.switcher, SwitcherConfig { style: SwitcherStyle::Strip, card_width: 200 });
+        assert_eq!(
+            cfg.switcher,
+            SwitcherConfig {
+                style: SwitcherStyle::Strip,
+                card_width: 200,
+                animation: SwitcherAnimation::Lift,
+            }
+        );
 
         let parsed = parse_kdl("").expect("empty KDL");
         assert_eq!(parsed.switcher, SwitcherConfig::default());
+    }
+
+    #[test]
+    fn switcher_animation_defaults_to_lift_and_parses_all_variants() {
+        assert_eq!(ShellConfig::default().switcher.animation, SwitcherAnimation::Lift);
+
+        for (raw, expected) in [
+            ("lift", SwitcherAnimation::Lift),
+            ("Glide", SwitcherAnimation::Glide),
+            (" both ", SwitcherAnimation::Both),
+        ] {
+            let kdl = format!("switcher animation=\"{raw}\"");
+            let cfg = parse_kdl(&kdl).expect("valid switcher animation");
+            assert_eq!(cfg.switcher.animation, expected);
+        }
+
+        assert!(matches!(
+            parse_kdl(r#"switcher animation="bounce""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.animation"
+        ));
     }
 
     #[test]

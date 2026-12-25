@@ -1,14 +1,22 @@
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, Size, Style,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, SwitcherConfig, SwitcherStyle, ThemeConfig},
+    config::{
+        AnimationStyle, Rgba, ShellConfig, SwitcherAnimation, SwitcherConfig, SwitcherStyle,
+        ThemeConfig,
+    },
     render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
     ui::{
+        anim::{lerp_rgba, MotionFloat},
         launcher::LauncherIconCache,
         layout::{
             compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
@@ -25,18 +33,22 @@ pub const SWITCHER_MAX_VISIBLE_DOCK_ICONS: usize = 8;
 
 const MIN_CARD_WIDTH_LOGICAL: u32 = 140;
 const MAX_CARD_WIDTH_LOGICAL: u32 = 360;
-const MIN_THUMB_HEIGHT_LOGICAL: u32 = 124;
-const MAX_THUMB_HEIGHT_LOGICAL: u32 = 240;
+const STRIP_MIN_THUMB_HEIGHT_LOGICAL: u32 = 172;
+const STRIP_MAX_THUMB_HEIGHT_LOGICAL: u32 = 320;
 
 const OUTER_PAD_LOGICAL: u32 = 18;
-const CARD_GAP_LOGICAL: u32 = 14;
+const STRIP_CARD_GAP_LOGICAL: u32 = 18;
+const STRIP_PILL_HEIGHT_LOGICAL: u32 = 44;
+const STRIP_ROW_PILL_GAP_LOGICAL: u32 = 22;
+const STRIP_VIEWPORT_MARGIN_X_LOGICAL: f32 = 48.0;
 const HEADER_HEIGHT_LOGICAL: u32 = 26;
 const SECTION_GAP_LOGICAL: u32 = 12;
-const FOOTER_HEIGHT_LOGICAL: u32 = 22;
-const CARD_META_HEIGHT_LOGICAL: u32 = 34;
-const CARD_PAD_LOGICAL: u32 = 6;
-const META_GAP_LOGICAL: f32 = 8.0;
 const ICON_SLOT_LOGICAL: f32 = 20.0;
+
+const OPEN_DURATION: Duration = Duration::from_millis(120);
+const FOCUS_IN_DURATION: Duration = Duration::from_millis(190);
+const FOCUS_OUT_DURATION: Duration = Duration::from_millis(170);
+const RING_GLIDE_DURATION: Duration = Duration::from_millis(185);
 
 const DOCK_TILE_W_LOGICAL: u32 = 76;
 const DOCK_TILE_H_LOGICAL: u32 = 92;
@@ -61,8 +73,6 @@ const CAROUSEL_HINT_TEXT: &str = "Tab Next · Esc Cancel · Release Alt";
 const THUMB_SENTINEL_BASE: u64 = u64::MAX - 100;
 const ICON_SENTINEL_BASE: u64 = u64::MAX - 200;
 const HEADER_ICON_SENTINEL: HitId = HitId(ICON_SENTINEL_BASE - 10);
-const FOOTER_HINT_TEXT: &str =
-    "Tab Next  ·  Shift+Tab Prev  ·  Esc Cancel  ·  Release Alt to focus";
 
 /// Metadata for a single window card rendered inside [`WindowSwitcherView`].
 #[derive(Clone, Debug, PartialEq)]
@@ -86,19 +96,38 @@ pub enum WindowSwitcherAction {
 
 fn strip_thumb_height_logical(card_width: u32) -> u32 {
     let base = card_width.clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
-    ((base as f32) * 0.88)
+    ((base as f32) * 1.22)
         .round()
-        .clamp(MIN_THUMB_HEIGHT_LOGICAL as f32, MAX_THUMB_HEIGHT_LOGICAL as f32) as u32
+        .clamp(STRIP_MIN_THUMB_HEIGHT_LOGICAL as f32, STRIP_MAX_THUMB_HEIGHT_LOGICAL as f32)
+        as u32
 }
 
 fn strip_card_thumb_width(card: &SwitcherCardData, thumb_h: u32, fallback_w: u32) -> u32 {
-    let min_w = ((thumb_h as f32 * 0.72).round() as u32).max(128);
+    let min_w = ((thumb_h as f32 * 0.68).round() as u32).max(140);
     let max_w = ((thumb_h as f32 * 1.78).round() as u32).max(min_w);
     match card.aspect_ratio {
         Some(ar) if ar.is_finite() && ar > 0.0 => {
             ((thumb_h as f32 * ar).round() as u32).clamp(min_w, max_w)
         }
-        _ => fallback_w.clamp(min_w, max_w),
+        _ => ((fallback_w as f32 * 1.35).round() as u32).clamp(min_w, max_w),
+    }
+}
+
+fn strip_animated_card_rect(resting: RectF, t: f32, animation: SwitcherAnimation, s: f32) -> RectF {
+    let t = t.clamp(0.0, 1.0);
+    let (lift_px, scale_delta) = match animation {
+        SwitcherAnimation::Lift => (9.0 * s * t, 0.05 * t),
+        SwitcherAnimation::Glide => (0.0, 0.0),
+        SwitcherAnimation::Both => (7.0 * s * t, 0.04 * t),
+    };
+    let factor = 1.0 + scale_delta;
+    let new_w = resting.width * factor;
+    let new_h = resting.height * factor;
+    RectF {
+        x: resting.x - (new_w - resting.width) * 0.5,
+        y: resting.y - (new_h - resting.height) * 0.5 - lift_px,
+        width: new_w,
+        height: new_h,
     }
 }
 
@@ -107,15 +136,14 @@ pub fn switcher_strip_logical_size(card_count: usize, card_width: u32) -> (u32, 
     let visible = card_count.clamp(1, SWITCHER_MAX_VISIBLE_STRIP_CARDS) as u32;
     let card_w = card_width.clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
     let thumb_h = strip_thumb_height_logical(card_w);
+    let min_w = ((thumb_h as f32 * 0.68).round() as u32).max(140);
+    let max_w = ((thumb_h as f32 * 1.78).round() as u32).max(min_w);
+    let slot_w = ((card_w as f32 * 1.35).round() as u32).clamp(min_w, max_w);
     let total_w = OUTER_PAD_LOGICAL * 2
-        + visible * (card_w + CARD_PAD_LOGICAL * 2)
-        + visible.saturating_sub(1) * CARD_GAP_LOGICAL;
-    let total_h = OUTER_PAD_LOGICAL * 2
-        + HEADER_HEIGHT_LOGICAL
-        + SECTION_GAP_LOGICAL
-        + (thumb_h + CARD_META_HEIGHT_LOGICAL + CARD_PAD_LOGICAL * 2)
-        + SECTION_GAP_LOGICAL
-        + FOOTER_HEIGHT_LOGICAL;
+        + visible * slot_w
+        + visible.saturating_sub(1) * STRIP_CARD_GAP_LOGICAL;
+    let total_h =
+        OUTER_PAD_LOGICAL * 2 + thumb_h + STRIP_ROW_PILL_GAP_LOGICAL + STRIP_PILL_HEIGHT_LOGICAL;
     (total_w, total_h)
 }
 
@@ -127,12 +155,8 @@ pub fn switcher_strip_logical_size_for_cards(
 ) -> (u32, u32) {
     let card_w = card_width.clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
     let thumb_h = strip_thumb_height_logical(card_w);
-    let total_h = OUTER_PAD_LOGICAL * 2
-        + HEADER_HEIGHT_LOGICAL
-        + SECTION_GAP_LOGICAL
-        + (thumb_h + CARD_META_HEIGHT_LOGICAL + CARD_PAD_LOGICAL * 2)
-        + SECTION_GAP_LOGICAL
-        + FOOTER_HEIGHT_LOGICAL;
+    let total_h =
+        OUTER_PAD_LOGICAL * 2 + thumb_h + STRIP_ROW_PILL_GAP_LOGICAL + STRIP_PILL_HEIGHT_LOGICAL;
 
     let slice = cards.get(visible_range).unwrap_or(&[]);
     if slice.is_empty() {
@@ -141,9 +165,9 @@ pub fn switcher_strip_logical_size_for_cards(
 
     let cards_w: u32 = slice
         .iter()
-        .map(|c| strip_card_thumb_width(c, thumb_h, card_w) + CARD_PAD_LOGICAL * 2)
+        .map(|c| strip_card_thumb_width(c, thumb_h, card_w))
         .sum();
-    let gaps_w = (slice.len() as u32).saturating_sub(1) * CARD_GAP_LOGICAL;
+    let gaps_w = (slice.len() as u32).saturating_sub(1) * STRIP_CARD_GAP_LOGICAL;
     let total_w = (OUTER_PAD_LOGICAL * 2 + cards_w + gaps_w).max(360);
     (total_w, total_h)
 }
@@ -195,6 +219,16 @@ pub struct WindowSwitcherView {
     icon_card_indices: Vec<usize>,
     scroll_offset: usize,
     hovered_window_id: Option<u64>,
+    anim_style: AnimationStyle,
+    open_anim: MotionFloat,
+    focus_anims: HashMap<u64, MotionFloat>,
+    focus_initialized: bool,
+    ring_x: MotionFloat,
+    ring_y: MotionFloat,
+    ring_w: MotionFloat,
+    ring_h: MotionFloat,
+    ring_initialized: bool,
+    last_strip_scale: f32,
 }
 
 impl Default for WindowSwitcherView {
@@ -206,6 +240,7 @@ impl Default for WindowSwitcherView {
 impl WindowSwitcherView {
     /// Create a new [`WindowSwitcherView`] in its default state.
     pub fn new() -> Self {
+        let anim_style = AnimationStyle::Smooth;
         Self {
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
@@ -216,7 +251,147 @@ impl WindowSwitcherView {
             icon_card_indices: Vec::new(),
             scroll_offset: 0,
             hovered_window_id: None,
+            anim_style,
+            open_anim: MotionFloat::new(1.0, anim_style, OPEN_DURATION, OPEN_DURATION),
+            focus_anims: HashMap::new(),
+            focus_initialized: false,
+            ring_x: MotionFloat::new(0.0, anim_style, RING_GLIDE_DURATION, RING_GLIDE_DURATION),
+            ring_y: MotionFloat::new(0.0, anim_style, RING_GLIDE_DURATION, RING_GLIDE_DURATION),
+            ring_w: MotionFloat::new(0.0, anim_style, RING_GLIDE_DURATION, RING_GLIDE_DURATION),
+            ring_h: MotionFloat::new(0.0, anim_style, RING_GLIDE_DURATION, RING_GLIDE_DURATION),
+            ring_initialized: false,
+            last_strip_scale: 1.0,
         }
+    }
+
+    /// Start the brief open fade-in animation (`0.0 -> 1.0`) for fullscreen `Strip` mode.
+    pub fn start_open(&mut self, style: AnimationStyle, now: Instant) {
+        self.anim_style = style;
+        self.open_anim.set_style(style);
+        self.open_anim.snap(0.0);
+        self.open_anim.set_target(1.0, now);
+        self.focus_initialized = false;
+        self.ring_initialized = false;
+        self.focus_anims.clear();
+    }
+
+    /// Synchronize per-card focus and gliding-ring animation targets against the most
+    /// recently computed layout and active `config`.
+    pub fn sync_animations(
+        &mut self,
+        config: &ShellConfig,
+        cards: &[SwitcherCardData],
+        selected_index: usize,
+        now: Instant,
+    ) {
+        self.anim_style = config.animations.style;
+        self.open_anim.set_style(self.anim_style);
+        for anim in self.focus_anims.values_mut() {
+            anim.set_style(self.anim_style);
+        }
+        self.ring_x.set_style(self.anim_style);
+        self.ring_y.set_style(self.anim_style);
+        self.ring_w.set_style(self.anim_style);
+        self.ring_h.set_style(self.anim_style);
+
+        if config.switcher.style != SwitcherStyle::Strip || cards.is_empty() {
+            return;
+        }
+
+        self.focus_anims.retain(|window_id, _| {
+            self.thumb_card_indices
+                .iter()
+                .filter_map(|&idx| cards.get(idx))
+                .any(|c| c.window_id == *window_id)
+        });
+
+        let sel_idx = selected_index.min(cards.len() - 1);
+        let sel_window_id = cards.get(sel_idx).map(|c| c.window_id);
+
+        for &card_idx in &self.thumb_card_indices {
+            let Some(card) = cards.get(card_idx) else {
+                continue;
+            };
+            let target = if Some(card.window_id) == sel_window_id { 1.0 } else { 0.0 };
+            if !self.focus_initialized {
+                self.focus_anims.insert(
+                    card.window_id,
+                    MotionFloat::new(
+                        target,
+                        self.anim_style,
+                        FOCUS_IN_DURATION,
+                        FOCUS_OUT_DURATION,
+                    ),
+                );
+            } else {
+                let anim = self.focus_anims.entry(card.window_id).or_insert_with(|| {
+                    MotionFloat::new(0.0, self.anim_style, FOCUS_IN_DURATION, FOCUS_OUT_DURATION)
+                });
+                anim.set_target(target, now);
+            }
+        }
+        self.focus_initialized = true;
+
+        if let Some(resting_rect) = self
+            .thumb_card_indices
+            .iter()
+            .zip(self.thumb_rects.iter())
+            .find(|&(&card_idx, _)| card_idx == sel_idx)
+            .map(|(_, (_, rect))| *rect)
+        {
+            let target = strip_animated_card_rect(
+                resting_rect,
+                1.0,
+                config.switcher.animation,
+                self.last_strip_scale,
+            );
+            if matches!(
+                config.switcher.animation,
+                SwitcherAnimation::Glide | SwitcherAnimation::Both
+            ) {
+                if !self.ring_initialized {
+                    self.ring_x.snap(target.x);
+                    self.ring_y.snap(target.y);
+                    self.ring_w.snap(target.width);
+                    self.ring_h.snap(target.height);
+                    self.ring_initialized = true;
+                } else {
+                    self.ring_x.set_target(target.x, now);
+                    self.ring_y.set_target(target.y, now);
+                    self.ring_w.set_target(target.width, now);
+                    self.ring_h.set_target(target.height, now);
+                }
+            } else {
+                self.ring_x.snap(target.x);
+                self.ring_y.snap(target.y);
+                self.ring_w.snap(target.width);
+                self.ring_h.snap(target.height);
+                self.ring_initialized = false;
+            }
+        }
+    }
+
+    /// Advance all active switcher animations to `now`, returning `true` if any value changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        let mut changed = self.open_anim.step(now);
+        for anim in self.focus_anims.values_mut() {
+            changed |= anim.step(now);
+        }
+        changed |= self.ring_x.step(now);
+        changed |= self.ring_y.step(now);
+        changed |= self.ring_w.step(now);
+        changed |= self.ring_h.step(now);
+        changed
+    }
+
+    /// Whether any switcher animation (`open_anim`, card focus, or gliding ring) is in flight.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+            || self.focus_anims.values().any(MotionFloat::is_active)
+            || self.ring_x.is_active()
+            || self.ring_y.is_active()
+            || self.ring_w.is_active()
+            || self.ring_h.is_active()
     }
 
     /// Compute the sliding visible card range of up to [`SWITCHER_MAX_VISIBLE_STRIP_CARDS`]
@@ -324,79 +499,104 @@ impl WindowSwitcherView {
         let mut thumb_sentinel_cards: Vec<(HitId, usize, bool)> = Vec::new();
         let mut icon_sentinel_cards: Vec<(HitId, usize)> = Vec::new();
 
-        let (container_radius, children) = match config.switcher.style {
+        let root = match config.switcher.style {
             SwitcherStyle::Strip => {
-                let range = compute_visible_range(
-                    cards.len(),
-                    selected_index,
-                    self.scroll_offset,
-                    SWITCHER_MAX_VISIBLE_STRIP_CARDS,
-                );
-                self.scroll_offset = range.start;
-                let visible_cards = &cards[range.clone()];
-
-                let fallback_w = config
-                    .switcher
-                    .card_width
-                    .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
-                let thumb_h_logical = strip_thumb_height_logical(fallback_w);
-
-                let header = if cards.is_empty() {
-                    build_header(theme, 0, 0, s)
+                self.last_strip_scale = s;
+                let open_t = self.open_anim.value().clamp(0.0, 1.0);
+                let children = if cards.is_empty() {
+                    vec![build_empty_state(theme, s)]
                 } else {
-                    let sel = selected_index.min(cards.len() - 1);
-                    icon_sentinel_cards.push((HEADER_ICON_SENTINEL, sel));
-                    build_carousel_header(
-                        theme,
-                        &cards[sel],
-                        sel,
+                    let range = compute_visible_range(
                         cards.len(),
-                        HEADER_ICON_SENTINEL,
-                        inner_w,
-                        s,
-                        text,
-                    )
-                };
-                let strip_row = if visible_cards.is_empty() {
-                    build_empty_state(theme, s)
-                } else {
+                        selected_index,
+                        self.scroll_offset,
+                        SWITCHER_MAX_VISIBLE_STRIP_CARDS,
+                    );
+                    self.scroll_offset = range.start;
+                    let visible_cards = &cards[range.clone()];
+
+                    let fallback_w = config
+                        .switcher
+                        .card_width
+                        .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
+                    let thumb_h_logical = strip_thumb_height_logical(fallback_w);
+                    let natural_widths: Vec<u32> = visible_cards
+                        .iter()
+                        .map(|card| strip_card_thumb_width(card, thumb_h_logical, fallback_w))
+                        .collect();
+
+                    let max_row_w_phys =
+                        (w - STRIP_VIEWPORT_MARGIN_X_LOGICAL * 2.0 * s).max(200.0 * s);
+                    let natural_row_w_phys: f32 =
+                        natural_widths.iter().map(|&cw| cw as f32 * s).sum::<f32>()
+                            + visible_cards.len().saturating_sub(1) as f32
+                                * STRIP_CARD_GAP_LOGICAL as f32
+                                * s;
+                    let fit_scale =
+                        if natural_row_w_phys > max_row_w_phys && natural_row_w_phys > 0.0 {
+                            max_row_w_phys / natural_row_w_phys
+                        } else {
+                            1.0
+                        };
+                    let thumb_h_phys = thumb_h_logical as f32 * s * fit_scale;
+                    let row_gap_phys = STRIP_CARD_GAP_LOGICAL as f32 * s * fit_scale;
+
+                    let sel = selected_index.min(cards.len() - 1);
                     let mut card_nodes = Vec::with_capacity(visible_cards.len());
-                    for (slot_idx, card) in visible_cards.iter().enumerate() {
+                    for (slot_idx, (card, &card_w_logical)) in
+                        visible_cards.iter().zip(natural_widths.iter()).enumerate()
+                    {
                         let card_idx = range.start + slot_idx;
-                        let card_w_logical =
-                            strip_card_thumb_width(card, thumb_h_logical, fallback_w);
+                        let card_w_phys = card_w_logical as f32 * s * fit_scale;
                         let hit_id = HitId(slot_idx as u64 + 1);
                         let thumb_sentinel_id = HitId(THUMB_SENTINEL_BASE - slot_idx as u64);
-                        let icon_sentinel_id = HitId(ICON_SENTINEL_BASE - slot_idx as u64);
+                        let is_selected = card_idx == sel;
                         let is_hovered =
-                            !card.selected && self.hovered_window_id == Some(card.window_id);
-                        let dimmed = !card.selected && !is_hovered;
+                            !is_selected && self.hovered_window_id == Some(card.window_id);
+                        let dimmed = !is_selected && !is_hovered;
                         thumb_sentinel_cards.push((thumb_sentinel_id, card_idx, dimmed));
-                        icon_sentinel_cards.push((icon_sentinel_id, card_idx));
                         self.hit_actions
                             .insert(hit_id, WindowSwitcherAction::FocusWindow(card.window_id));
-                        card_nodes.push(build_strip_card(
-                            theme,
-                            card,
-                            card_w_logical,
-                            thumb_h_logical,
-                            hit_id,
-                            thumb_sentinel_id,
-                            icon_sentinel_id,
-                            is_hovered,
-                            s,
-                            text,
-                        ));
+
+                        let thumb_slot = UiNode {
+                            style: Style {
+                                display: Display::Flex,
+                                size: Size {
+                                    width: Dimension::percent(1.0),
+                                    height: Dimension::percent(1.0),
+                                },
+                                ..Default::default()
+                            },
+                            background: UiBackground::None,
+                            hit_id: Some(thumb_sentinel_id),
+                            content: UiContent::Container(Vec::new()),
+                        };
+                        card_nodes.push(UiNode {
+                            style: Style {
+                                display: Display::Flex,
+                                flex_shrink: 0.0,
+                                size: Size {
+                                    width: Dimension::length(card_w_phys),
+                                    height: Dimension::length(thumb_h_phys),
+                                },
+                                ..Default::default()
+                            },
+                            background: UiBackground::None,
+                            hit_id: Some(hit_id),
+                            content: UiContent::Container(vec![thumb_slot]),
+                        });
                     }
-                    UiNode {
+
+                    let strip_row = UiNode {
                         style: Style {
                             display: Display::Flex,
                             flex_direction: FlexDirection::Row,
                             justify_content: JustifyContent::CENTER,
-                            align_items: AlignItems::STRETCH,
-                            flex_grow: 1.0,
+                            align_items: AlignItems::CENTER,
+                            flex_grow: 0.0,
+                            flex_shrink: 0.0,
                             gap: Size {
-                                width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
+                                width: LengthPercentage::length(row_gap_phys),
                                 height: LengthPercentage::ZERO,
                             },
                             ..Default::default()
@@ -404,10 +604,41 @@ impl WindowSwitcherView {
                         background: UiBackground::None,
                         hit_id: None,
                         content: UiContent::Container(card_nodes),
-                    }
+                    };
+
+                    icon_sentinel_cards.push((HEADER_ICON_SENTINEL, sel));
+                    let spotlight_pill = build_strip_spotlight_pill(
+                        theme,
+                        &cards[sel],
+                        sel,
+                        cards.len(),
+                        HEADER_ICON_SENTINEL,
+                        w,
+                        s,
+                        open_t,
+                        text,
+                    );
+                    vec![strip_row, spotlight_pill]
                 };
-                let footer = build_footer(theme, inner_w, s, text);
-                (18.0 * s, vec![header, strip_row, footer])
+
+                UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        justify_content: JustifyContent::CENTER,
+                        align_items: AlignItems::CENTER,
+                        box_sizing: BoxSizing::BorderBox,
+                        size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                        gap: Size {
+                            width: LengthPercentage::ZERO,
+                            height: LengthPercentage::length(STRIP_ROW_PILL_GAP_LOGICAL as f32 * s),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(children),
+                }
             }
             SwitcherStyle::Dock => {
                 let range = compute_visible_range(
@@ -481,7 +712,16 @@ impl WindowSwitcherView {
                 };
 
                 let meta_bar = build_dock_meta_bar(theme, cards, selected_index, inner_w, s, text);
-                (18.0 * s, vec![dock_row, meta_bar])
+                build_panel_root(
+                    theme,
+                    w,
+                    h,
+                    outer_pad,
+                    outer_border_w,
+                    18.0 * s,
+                    s,
+                    vec![dock_row, meta_bar],
+                )
             }
             SwitcherStyle::Carousel => {
                 self.scroll_offset = 0;
@@ -580,35 +820,17 @@ impl WindowSwitcherView {
 
                 let footer =
                     build_carousel_footer(theme, cards.len(), selected_index, inner_w, s, text);
-                (16.0 * s, vec![header, stage, footer])
+                build_panel_root(
+                    theme,
+                    w,
+                    h,
+                    outer_pad,
+                    outer_border_w,
+                    16.0 * s,
+                    s,
+                    vec![header, stage, footer],
+                )
             }
-        };
-
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(outer_pad),
-                border: uniform_padding(outer_border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(SECTION_GAP_LOGICAL as f32 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(RoundedRectStyle {
-                fill: fade_rgba(theme.background, 0.96),
-                radius: container_radius,
-                border_width: outer_border_w,
-                border_color: fade_rgba(theme.accent, 0.9),
-                shadow_radius: 24.0 * s,
-                shadow_offset_y: 8.0 * s,
-                shadow_color: Rgba::new(0, 0, 0, 0xB0),
-            }),
-            hit_id: None,
-            content: UiContent::Container(children),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
@@ -642,7 +864,8 @@ impl WindowSwitcherView {
         });
     }
 
-    /// Recompute layout, paint the switcher UI, and blit live window thumbnails and app icons.
+    /// Recompute layout, sync animations at `now`, paint the switcher UI, and blit live
+    /// window thumbnails and app icons.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -656,129 +879,308 @@ impl WindowSwitcherView {
         phys_w: u32,
         phys_h: u32,
         scale: f32,
+        now: Instant,
     ) {
         self.layout(text, config, cards, selected_index, phys_w, phys_h, scale);
-        self.last_layout.paint(renderer, text);
+        self.sync_animations(config, cards, selected_index, now);
 
         let s = scale.max(0.5);
-        let is_strip = config.switcher.style == SwitcherStyle::Strip;
-        let thumb_border_w = if is_strip { 0.0 } else { (1.0 * s).max(1.0) };
-        let thumb_radius = 9.0 * s;
         let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
-        let dim_tint = if is_strip {
-            Rgba::new(0xFF, 0xFF, 0xFF, 0xC8)
-        } else {
-            Rgba::new(0xFF, 0xFF, 0xFF, 0x99)
-        };
         let mut pending_monograms = Vec::new();
 
-        for (idx, (ft_id, rect)) in self.thumb_rects.iter().enumerate() {
-            let dimmed = self.thumb_dimmed.get(idx).copied().unwrap_or(false);
-            let tint = if dimmed { dim_tint } else { white };
-            let inner =
-                if thumb_border_w > 0.0 { inset_rect(*rect, thumb_border_w) } else { *rect };
-            let card = self
-                .thumb_card_indices
-                .get(idx)
-                .and_then(|&card_idx| cards.get(card_idx));
-            if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
-                let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
-                renderer.draw_texture(fitted, (thumb_radius - thumb_border_w).max(0.0), tex, tint);
-            } else if let Some(tex) = card
-                .and_then(|c| c.icon_key.as_deref())
-                .and_then(|key| icons.get_or_load(renderer, key))
-            {
-                let icon_dim = (inner.width.min(inner.height) * 0.45).clamp(24.0 * s, 48.0 * s);
-                let icon_rect = RectF {
-                    x: inner.x + (inner.width - icon_dim) * 0.5,
-                    y: inner.y + (inner.height - icon_dim) * 0.5,
-                    width: icon_dim,
-                    height: icon_dim,
-                };
-                renderer.draw_texture(icon_rect, 6.0 * s, tex, tint);
-            } else if let Some(card) = card {
-                let letter = fallback_monogram(card);
-                let font_size = (inner.height * 0.34).clamp(14.0, 36.0 * s);
-                let shaped = text.shape_line(&letter, &config.theme.font, font_size, true, None);
-                let gx = inner.x + (inner.width - shaped.width) * 0.5;
-                let gy = inner.y + (inner.height - shaped.height) * 0.5;
-                let color = if dimmed {
-                    fade_rgba(config.theme.secondary_text, 0.6)
-                } else {
-                    config.theme.secondary_text
-                };
-                pending_monograms.push((gx, gy, shaped, color));
+        if config.switcher.style == SwitcherStyle::Strip {
+            let open_t = self.open_anim.value().clamp(0.0, 1.0);
+            let sel = if cards.is_empty() { 0 } else { selected_index.min(cards.len() - 1) };
+
+            renderer.draw_rounded_rect(
+                RectF { x: 0.0, y: 0.0, width: phys_w as f32, height: phys_h as f32 },
+                rounded_style(
+                    fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.54 * open_t),
+                    0.0,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                ),
+            );
+            self.last_layout.paint(renderer, text);
+
+            let mut draw_order: Vec<usize> = Vec::with_capacity(self.thumb_rects.len());
+            for idx in 0..self.thumb_rects.len() {
+                if self.thumb_card_indices.get(idx).copied() != Some(sel) {
+                    draw_order.push(idx);
+                }
+            }
+            for idx in 0..self.thumb_rects.len() {
+                if self.thumb_card_indices.get(idx).copied() == Some(sel) {
+                    draw_order.push(idx);
+                }
             }
 
-            // Floating WS / X11 corner badges over top-right of strip thumbnail.
-            if is_strip {
-                if let Some(card) = card {
-                    let badge_pad_x = 6.0 * s;
-                    let badge_pad_y = 2.0 * s;
-                    let badge_gap = 4.0 * s;
-                    let mut right_cursor = rect.x + rect.width - 7.0 * s;
-                    let top_y = rect.y + 7.0 * s;
-                    if let Some(ws) = card.workspace_index {
-                        let label = format!("WS {ws}");
-                        let shaped =
-                            text.shape_line(&label, &config.theme.font, 9.5 * s, true, None);
-                        let pill_w = shaped.width + badge_pad_x * 2.0;
-                        let pill_h = shaped.height + badge_pad_y * 2.0;
-                        let pill_x = right_cursor - pill_w;
-                        let (fill, fg, border_c) = if card.selected {
-                            (config.theme.highlight, config.theme.background, Rgba::new(0, 0, 0, 0))
+            let card_radius = 13.0 * s;
+            for idx in draw_order {
+                let (ft_id, resting_rect) = &self.thumb_rects[idx];
+                let Some(&card_idx) = self.thumb_card_indices.get(idx) else {
+                    continue;
+                };
+                let Some(card) = cards.get(card_idx) else {
+                    continue;
+                };
+                let is_selected = card_idx == sel;
+                let is_hovered = !is_selected && self.hovered_window_id == Some(card.window_id);
+                let t = self
+                    .focus_anims
+                    .get(&card.window_id)
+                    .map(|m| m.value().clamp(0.0, 1.0))
+                    .unwrap_or(if is_selected { 1.0 } else { 0.0 });
+
+                let mut draw_rect =
+                    strip_animated_card_rect(*resting_rect, t, config.switcher.animation, s);
+                draw_rect.y += (1.0 - open_t) * 6.0 * s;
+
+                let (border_width, border_color) = match config.switcher.animation {
+                    SwitcherAnimation::Lift => {
+                        let bw = if t > 0.02 || is_hovered {
+                            (2.0 * s).max(2.0)
                         } else {
-                            (
-                                Rgba::new(0x0C, 0x10, 0x18, 0xCC),
-                                config.theme.secondary_text,
-                                Rgba::new(0xFF, 0xFF, 0xFF, 0x22),
+                            (1.0 * s).max(1.0)
+                        };
+                        let bc = if is_hovered && t <= 0.02 {
+                            fade_rgba(config.theme.accent, 0.75 * open_t)
+                        } else {
+                            fade_rgba(
+                                lerp_rgba(
+                                    Rgba::new(0xFF, 0xFF, 0xFF, 0x22),
+                                    config.theme.highlight,
+                                    t,
+                                ),
+                                open_t,
                             )
                         };
-                        renderer.draw_rounded_rect(
-                            RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
-                            rounded_style(fill, 5.0 * s, (1.0 * s).max(1.0), border_c),
-                        );
-                        pending_monograms.push((
-                            pill_x + badge_pad_x,
-                            top_y + badge_pad_y,
-                            shaped,
-                            fg,
-                        ));
-                        right_cursor = pill_x - badge_gap;
+                        (bw, bc)
                     }
-                    if card.xwayland {
-                        let shaped =
-                            text.shape_line("X11", &config.theme.font, 9.5 * s, true, None);
-                        let pill_w = shaped.width + badge_pad_x * 2.0;
-                        let pill_h = shaped.height + badge_pad_y * 2.0;
-                        let pill_x = right_cursor - pill_w;
-                        renderer.draw_rounded_rect(
-                            RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
-                            rounded_style(
-                                Rgba::new(0x0C, 0x10, 0x18, 0xCC),
-                                5.0 * s,
-                                (1.0 * s).max(1.0),
-                                Rgba::new(0xFF, 0xFF, 0xFF, 0x22),
-                            ),
+                    SwitcherAnimation::Glide | SwitcherAnimation::Both => {
+                        let bw = (1.0 * s).max(1.0);
+                        let bc = fade_rgba(
+                            if is_hovered {
+                                fade_rgba(config.theme.accent, 0.75)
+                            } else {
+                                Rgba::new(0xFF, 0xFF, 0xFF, 0x22)
+                            },
+                            open_t,
                         );
-                        pending_monograms.push((
-                            pill_x + badge_pad_x,
-                            top_y + badge_pad_y,
-                            shaped,
-                            config.theme.secondary_text,
-                        ));
+                        (bw, bc)
                     }
+                };
+
+                renderer.draw_rounded_rect(
+                    draw_rect,
+                    RoundedRectStyle {
+                        fill: fade_rgba(Rgba::rgb(0x0D, 0x11, 0x1A), open_t),
+                        radius: card_radius,
+                        border_width,
+                        border_color,
+                        shadow_radius: (14.0 + 14.0 * t) * s,
+                        shadow_offset_y: (6.0 + 6.0 * t) * s,
+                        shadow_color: fade_rgba(
+                            Rgba::new(0, 0, 0, ((0x78 as f32) + (0x40 as f32) * t).round() as u8),
+                            open_t,
+                        ),
+                    },
+                );
+
+                let inner = inset_rect(draw_rect, border_width);
+                let alpha = (if is_hovered && t < 0.5 { 0.88 } else { 0.70 + 0.30 * t }) * open_t;
+                let tint =
+                    Rgba::new(0xFF, 0xFF, 0xFF, (alpha * 255.0).round().clamp(0.0, 255.0) as u8);
+                if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
+                    let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
+                    renderer.draw_texture(fitted, (card_radius - border_width).max(0.0), tex, tint);
+                } else if let Some(tex) = card
+                    .icon_key
+                    .as_deref()
+                    .and_then(|key| icons.get_or_load(renderer, key))
+                {
+                    let icon_dim = (inner.width.min(inner.height) * 0.45).clamp(24.0 * s, 48.0 * s);
+                    let icon_rect = RectF {
+                        x: inner.x + (inner.width - icon_dim) * 0.5,
+                        y: inner.y + (inner.height - icon_dim) * 0.5,
+                        width: icon_dim,
+                        height: icon_dim,
+                    };
+                    renderer.draw_texture(icon_rect, 6.0 * s, tex, tint);
+                } else {
+                    let letter = fallback_monogram(card);
+                    let font_size = (inner.height * 0.34).clamp(14.0, 36.0 * s);
+                    let shaped =
+                        text.shape_line(&letter, &config.theme.font, font_size, true, None);
+                    let gx = inner.x + (inner.width - shaped.width) * 0.5;
+                    let gy = inner.y + (inner.height - shaped.height) * 0.5;
+                    let monogram_alpha =
+                        (if t < 0.5 { 0.6 + 0.4 * (t * 2.0) } else { 1.0 }) * open_t;
+                    pending_monograms.push((
+                        gx,
+                        gy,
+                        shaped,
+                        fade_rgba(config.theme.secondary_text, monogram_alpha),
+                    ));
+                }
+
+                // Floating WS / X11 corner badges over top-right of strip thumbnail.
+                let badge_pad_x = 6.0 * s;
+                let badge_pad_y = 2.0 * s;
+                let badge_gap = 4.0 * s;
+                let mut right_cursor = draw_rect.x + draw_rect.width - 7.0 * s;
+                let top_y = draw_rect.y + 7.0 * s;
+                if let Some(ws) = card.workspace_index {
+                    let label = format!("WS {ws}");
+                    let shaped = text.shape_line(&label, &config.theme.font, 9.5 * s, true, None);
+                    let pill_w = shaped.width + badge_pad_x * 2.0;
+                    let pill_h = shaped.height + badge_pad_y * 2.0;
+                    let pill_x = right_cursor - pill_w;
+                    let (fill, fg, border_c) = if is_selected {
+                        (
+                            fade_rgba(config.theme.highlight, open_t),
+                            fade_rgba(config.theme.background, open_t),
+                            Rgba::new(0, 0, 0, 0),
+                        )
+                    } else {
+                        (
+                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), open_t),
+                            fade_rgba(config.theme.secondary_text, open_t),
+                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), open_t),
+                        )
+                    };
+                    renderer.draw_rounded_rect(
+                        RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
+                        rounded_style(fill, 5.0 * s, (1.0 * s).max(1.0), border_c),
+                    );
+                    pending_monograms.push((pill_x + badge_pad_x, top_y + badge_pad_y, shaped, fg));
+                    right_cursor = pill_x - badge_gap;
+                }
+                if card.xwayland {
+                    let shaped = text.shape_line("X11", &config.theme.font, 9.5 * s, true, None);
+                    let pill_w = shaped.width + badge_pad_x * 2.0;
+                    let pill_h = shaped.height + badge_pad_y * 2.0;
+                    let pill_x = right_cursor - pill_w;
+                    renderer.draw_rounded_rect(
+                        RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
+                        rounded_style(
+                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), open_t),
+                            5.0 * s,
+                            (1.0 * s).max(1.0),
+                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), open_t),
+                        ),
+                    );
+                    pending_monograms.push((
+                        pill_x + badge_pad_x,
+                        top_y + badge_pad_y,
+                        shaped,
+                        fade_rgba(config.theme.secondary_text, open_t),
+                    ));
+                }
+            }
+
+            if matches!(
+                config.switcher.animation,
+                SwitcherAnimation::Glide | SwitcherAnimation::Both
+            ) && self.ring_initialized
+                && !self.thumb_rects.is_empty()
+            {
+                let ring_rect = RectF {
+                    x: self.ring_x.value() - 1.5 * s,
+                    y: self.ring_y.value() - 1.5 * s + (1.0 - open_t) * 6.0 * s,
+                    width: self.ring_w.value() + 3.0 * s,
+                    height: self.ring_h.value() + 3.0 * s,
+                };
+                let halo_rect = RectF {
+                    x: ring_rect.x - 3.0 * s,
+                    y: ring_rect.y - 3.0 * s,
+                    width: ring_rect.width + 6.0 * s,
+                    height: ring_rect.height + 6.0 * s,
+                };
+                renderer.draw_rounded_rect(
+                    halo_rect,
+                    rounded_style(
+                        Rgba::new(0, 0, 0, 0),
+                        17.5 * s,
+                        (5.0 * s).max(4.0),
+                        fade_rgba(config.theme.highlight, 0.22 * open_t),
+                    ),
+                );
+                renderer.draw_rounded_rect(
+                    ring_rect,
+                    rounded_style(
+                        Rgba::new(0, 0, 0, 0),
+                        14.5 * s,
+                        (2.5 * s).max(2.0),
+                        fade_rgba(config.theme.highlight, open_t),
+                    ),
+                );
+            }
+        } else {
+            self.last_layout.paint(renderer, text);
+
+            let thumb_border_w = (1.0 * s).max(1.0);
+            let thumb_radius = 9.0 * s;
+            let dim_tint = Rgba::new(0xFF, 0xFF, 0xFF, 0x99);
+
+            for (idx, (ft_id, rect)) in self.thumb_rects.iter().enumerate() {
+                let dimmed = self.thumb_dimmed.get(idx).copied().unwrap_or(false);
+                let tint = if dimmed { dim_tint } else { white };
+                let inner = inset_rect(*rect, thumb_border_w);
+                let card = self
+                    .thumb_card_indices
+                    .get(idx)
+                    .and_then(|&card_idx| cards.get(card_idx));
+                if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
+                    let fitted = fit_aspect_rect(inner, tex.width(), tex.height());
+                    renderer.draw_texture(
+                        fitted,
+                        (thumb_radius - thumb_border_w).max(0.0),
+                        tex,
+                        tint,
+                    );
+                } else if let Some(tex) = card
+                    .and_then(|c| c.icon_key.as_deref())
+                    .and_then(|key| icons.get_or_load(renderer, key))
+                {
+                    let icon_dim = (inner.width.min(inner.height) * 0.45).clamp(24.0 * s, 48.0 * s);
+                    let icon_rect = RectF {
+                        x: inner.x + (inner.width - icon_dim) * 0.5,
+                        y: inner.y + (inner.height - icon_dim) * 0.5,
+                        width: icon_dim,
+                        height: icon_dim,
+                    };
+                    renderer.draw_texture(icon_rect, 6.0 * s, tex, tint);
+                } else if let Some(card) = card {
+                    let letter = fallback_monogram(card);
+                    let font_size = (inner.height * 0.34).clamp(14.0, 36.0 * s);
+                    let shaped =
+                        text.shape_line(&letter, &config.theme.font, font_size, true, None);
+                    let gx = inner.x + (inner.width - shaped.width) * 0.5;
+                    let gy = inner.y + (inner.height - shaped.height) * 0.5;
+                    let color = if dimmed {
+                        fade_rgba(config.theme.secondary_text, 0.6)
+                    } else {
+                        config.theme.secondary_text
+                    };
+                    pending_monograms.push((gx, gy, shaped, color));
                 }
             }
         }
 
+        let icon_open_t = if config.switcher.style == SwitcherStyle::Strip {
+            self.open_anim.value().clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let icon_tint = fade_rgba(white, icon_open_t);
         for (idx, (icon_key, rect)) in self.icon_rects.iter().enumerate() {
             let icon_radius = (rect.height * 0.16).clamp(4.0 * s, 10.0 * s);
             if let Some(tex) = icon_key
                 .as_deref()
                 .and_then(|key| icons.get_or_load(renderer, key))
             {
-                renderer.draw_texture(*rect, icon_radius, tex, white);
+                renderer.draw_texture(*rect, icon_radius, tex, icon_tint);
             } else if let Some(card) = self
                 .icon_card_indices
                 .get(idx)
@@ -789,7 +1191,12 @@ impl WindowSwitcherView {
                 let shaped = text.shape_line(&letter, &config.theme.font, font_size, true, None);
                 let gx = rect.x + (rect.width - shaped.width) * 0.5;
                 let gy = rect.y + (rect.height - shaped.height) * 0.5;
-                pending_monograms.push((gx, gy, shaped, config.theme.secondary_text));
+                pending_monograms.push((
+                    gx,
+                    gy,
+                    shaped,
+                    fade_rgba(config.theme.secondary_text, icon_open_t),
+                ));
             }
         }
 
@@ -875,59 +1282,64 @@ fn build_empty_state(theme: &ThemeConfig, s: f32) -> UiNode {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_strip_card(
+fn build_panel_root(
     theme: &ThemeConfig,
-    card: &SwitcherCardData,
-    card_w_logical: u32,
-    thumb_h_logical: u32,
-    hit_id: HitId,
-    thumb_sentinel_id: HitId,
-    icon_sentinel_id: HitId,
-    is_hovered: bool,
+    w: f32,
+    h: f32,
+    outer_pad: f32,
+    outer_border_w: f32,
+    container_radius: f32,
     s: f32,
-    text: &mut TextEngine,
+    children: Vec<UiNode>,
 ) -> UiNode {
-    let card_border_w = (2.0 * s).max(2.0);
-    let card_pad = (CARD_PAD_LOGICAL as f32 * s - card_border_w).max(0.0);
-    let card_outer_w = (card_w_logical + CARD_PAD_LOGICAL * 2) as f32 * s;
-    let card_outer_h =
-        (thumb_h_logical + CARD_META_HEIGHT_LOGICAL + CARD_PAD_LOGICAL * 2) as f32 * s;
-    let inner_card_w = card_w_logical as f32 * s;
-    let thumb_h = thumb_h_logical as f32 * s;
-    let meta_h =
-        (CARD_META_HEIGHT_LOGICAL as f32 * s - META_GAP_LOGICAL * s).max(ICON_SLOT_LOGICAL * s);
-    let gap = META_GAP_LOGICAL * s;
-
-    let (card_fill, card_border_color, title_color) = if card.selected {
-        (theme.surface, theme.highlight, theme.text)
-    } else if is_hovered {
-        (fade_rgba(theme.surface, 0.88), fade_rgba(theme.accent, 0.75), theme.text)
-    } else {
-        (fade_rgba(theme.surface, 0.58), Rgba::new(0, 0, 0, 0), theme.secondary_text)
-    };
-
-    let thumb_box = UiNode {
+    UiNode {
         style: Style {
             display: Display::Flex,
+            flex_direction: FlexDirection::Column,
             box_sizing: BoxSizing::BorderBox,
-            flex_shrink: 0.0,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(thumb_h),
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            padding: uniform_padding(outer_pad),
+            border: uniform_padding(outer_border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(SECTION_GAP_LOGICAL as f32 * s),
             },
             ..Default::default()
         },
-        background: UiBackground::RoundedRect(rounded_style(
-            Rgba::rgb(0x0D, 0x11, 0x1A),
-            9.0 * s,
-            0.0,
-            Rgba::new(0, 0, 0, 0),
-        )),
-        hit_id: Some(thumb_sentinel_id),
-        content: UiContent::Container(Vec::new()),
-    };
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: fade_rgba(theme.background, 0.96),
+            radius: container_radius,
+            border_width: outer_border_w,
+            border_color: fade_rgba(theme.accent, 0.9),
+            shadow_radius: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_color: Rgba::new(0, 0, 0, 0),
+        }),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
 
-    let icon_size = ICON_SLOT_LOGICAL * s;
+#[allow(clippy::too_many_arguments)]
+fn build_strip_spotlight_pill(
+    theme: &ThemeConfig,
+    card: &SwitcherCardData,
+    selected_index: usize,
+    total_cards: usize,
+    icon_sentinel_id: HitId,
+    viewport_w: f32,
+    s: f32,
+    open_t: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let border_w = (1.0 * s).max(1.0);
+    let pad_x = 16.0 * s;
+    let gap = 10.0 * s;
+    let icon_size = 22.0 * s;
+    let max_pill_w = (viewport_w * 0.72)
+        .clamp(280.0 * s, 760.0 * s)
+        .min((viewport_w - 24.0 * s).max(80.0 * s));
+
     let icon_slot = UiNode {
         style: Style {
             display: Display::Flex,
@@ -939,7 +1351,7 @@ fn build_strip_card(
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.accent, 0.22),
+            fade_rgba(theme.accent, 0.28 * open_t),
             5.0 * s,
             0.0,
             Rgba::new(0, 0, 0, 0),
@@ -948,71 +1360,86 @@ fn build_strip_card(
         content: UiContent::Container(Vec::new()),
     };
 
-    let reserved_w = icon_size + gap + 4.0 * s;
-    let raw_title = card_display_title(card);
-    let title_max_w = (inner_card_w - reserved_w).max(20.0 * s);
+    let counter_label = format!("{} / {}", selected_index + 1, total_cards);
+    let counter_w = text
+        .shape_line(&counter_label, &theme.font, 11.5 * s, false, None)
+        .width;
+    let mut reserved_w = pad_x * 2.0 + border_w * 2.0 + icon_size + gap + counter_w + gap;
+
+    let ws_node = card.workspace_index.map(|ws| {
+        let ws_label = format!("WS {ws}");
+        let ws_text_w = text
+            .shape_line(&ws_label, &theme.font, 9.5 * s, true, None)
+            .width;
+        reserved_w += ws_text_w + (5.0 * s + border_w) * 2.0 + gap;
+        ws_pill_node_faded(&ws_label, theme, s, border_w, open_t)
+    });
+
+    let title_max_w = (max_pill_w - reserved_w).max(40.0 * s);
     let title_text = truncate_single_line_to_width(
-        raw_title,
+        card_display_title(card),
         &theme.font,
-        11.5 * s,
-        card.selected,
+        13.5 * s,
+        true,
         title_max_w,
         text,
     );
-
-    let mut title_node = text_node(title_text, theme, 11.5 * s, card.selected, title_color);
-    title_node.style.flex_grow = 1.0;
+    let mut title_node =
+        text_node(title_text, theme, 13.5 * s, true, fade_rgba(theme.text, open_t));
     title_node.style.flex_shrink = 1.0;
 
-    let meta_children = vec![icon_slot, title_node];
+    let mut counter_node =
+        text_node(counter_label, theme, 11.5 * s, false, fade_rgba(theme.secondary_text, open_t));
+    counter_node.style.flex_shrink = 0.0;
 
-    let meta_row = UiNode {
+    let mut children = Vec::with_capacity(4);
+    children.push(icon_slot);
+    children.push(title_node);
+    if let Some(ws_pill) = ws_node {
+        children.push(ws_pill);
+    }
+    children.push(counter_node);
+
+    UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
             align_items: AlignItems::CENTER,
             box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
             size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(meta_h),
+                width: Dimension::auto(),
+                height: Dimension::length(STRIP_PILL_HEIGHT_LOGICAL as f32 * s),
             },
+            max_size: Size {
+                width: LengthPercentageAuto::length(max_pill_w),
+                height: LengthPercentageAuto::auto(),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
             gap: Size {
                 width: LengthPercentage::length(gap),
                 height: LengthPercentage::ZERO,
             },
             ..Default::default()
         },
-        background: UiBackground::None,
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: fade_rgba(theme.surface, 0.94 * open_t),
+            radius: 22.0 * s,
+            border_width: border_w,
+            border_color: fade_rgba(theme.accent, 0.55 * open_t),
+            shadow_radius: 18.0 * s,
+            shadow_offset_y: 8.0 * s,
+            shadow_color: fade_rgba(Rgba::new(0, 0, 0, 0x80), open_t),
+        }),
         hit_id: None,
-        content: UiContent::Container(meta_children),
-    };
-
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            box_sizing: BoxSizing::BorderBox,
-            flex_shrink: 1.0,
-            size: Size {
-                width: Dimension::length(card_outer_w),
-                height: Dimension::length(card_outer_h),
-            },
-            padding: uniform_padding(card_pad),
-            border: uniform_padding(card_border_w),
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(gap),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            card_fill,
-            10.0 * s,
-            card_border_w,
-            card_border_color,
-        )),
-        hit_id: Some(hit_id),
-        content: UiContent::Container(vec![thumb_box, meta_row]),
+        content: UiContent::Container(children),
     }
 }
 
@@ -1462,6 +1889,16 @@ fn card_display_title(card: &SwitcherCardData) -> &str {
 }
 
 fn ws_pill_node(label: &str, theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
+    ws_pill_node_faded(label, theme, s, border_w, 1.0)
+}
+
+fn ws_pill_node_faded(
+    label: &str,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    opacity: f32,
+) -> UiNode {
     let pad_x = 5.0 * s;
     let pad_y = 1.0 * s;
     UiNode {
@@ -1478,10 +1915,10 @@ fn ws_pill_node(label: &str, theme: &ThemeConfig, s: f32, border_w: f32) -> UiNo
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(theme.accent, 0.35),
+            fade_rgba(theme.accent, 0.35 * opacity),
             4.0 * s,
             border_w,
-            theme.accent,
+            fade_rgba(theme.accent, opacity),
         )),
         hit_id: None,
         content: UiContent::Text(TextSpec {
@@ -1489,37 +1926,8 @@ fn ws_pill_node(label: &str, theme: &ThemeConfig, s: f32, border_w: f32) -> UiNo
             font_family: theme.font.clone(),
             font_size_px: 9.5 * s,
             bold: true,
-            color: theme.secondary_text,
+            color: fade_rgba(theme.secondary_text, opacity),
         }),
-    }
-}
-
-fn build_footer(theme: &ThemeConfig, inner_w: f32, s: f32, text: &mut TextEngine) -> UiNode {
-    let hint = truncate_single_line_to_width(
-        FOOTER_HINT_TEXT,
-        &theme.font,
-        10.5 * s,
-        false,
-        (inner_w - 8.0 * s).max(40.0 * s),
-        text,
-    );
-
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::CENTER,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(FOOTER_HEIGHT_LOGICAL as f32 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(hint, theme, 10.5 * s, false, theme.muted)]),
     }
 }
 
@@ -1683,11 +2091,11 @@ mod tests {
         let (w5, h5) = switcher_strip_logical_size(5, 200);
         let (w9, h9) = switcher_strip_logical_size(9, 200);
 
-        assert_eq!(w1, 248);
-        assert_eq!(w3, 700);
-        assert_eq!(w5, 1152);
+        assert_eq!(w1, 306);
+        assert_eq!(w3, 882);
+        assert_eq!(w5, 1458);
         assert_eq!(w9, w5);
-        assert_eq!(h1, 330);
+        assert_eq!(h1, 346);
         assert_eq!(h3, h1);
         assert_eq!(h5, h1);
         assert_eq!(h9, h1);
@@ -1734,7 +2142,7 @@ mod tests {
     fn strip_layout_produces_focus_window_hits_within_bounds() {
         let config = ShellConfig::default();
         let cards = sample_cards(3, 0);
-        let (w, h) = switcher_strip_logical_size(cards.len(), config.switcher.card_width);
+        let (w, h) = (1920_u32, 1080_u32);
         let mut text = TextEngine::new();
         let mut view = WindowSwitcherView::new();
 
@@ -1743,8 +2151,8 @@ mod tests {
         // Exactly 3 card hit rects remain; all sentinel HitIds were retained out.
         assert_eq!(view.last_layout().hit_rects.len(), 3);
         assert_eq!(view.thumb_rects().len(), 3);
-        // 1 spotlight header icon + 3 card icons.
-        assert_eq!(view.icon_rects().len(), 4);
+        // Option C: single Bottom Spotlight Pill icon only (no per-card icon rects).
+        assert_eq!(view.icon_rects().len(), 1);
         assert!(view
             .last_layout()
             .hit_rects
@@ -1757,7 +2165,7 @@ mod tests {
             assert!(hr.rect.x + hr.rect.width <= w as f32 + 0.5);
             assert!(hr.rect.y + hr.rect.height <= h as f32 + 0.5);
 
-            // Clicking the card center, thumbnail center, and icon center all focus this window.
+            // Clicking the card center and thumbnail center both focus this window.
             assert_eq!(
                 view.hit_test(hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5),
                 Some(WindowSwitcherAction::FocusWindow(card.window_id))
@@ -1767,12 +2175,19 @@ mod tests {
                 view.hit_test(thumb_r.x + thumb_r.width * 0.5, thumb_r.y + thumb_r.height * 0.5),
                 Some(WindowSwitcherAction::FocusWindow(card.window_id))
             );
-            let icon_r = view.icon_rects()[idx + 1].1;
-            assert_eq!(
-                view.hit_test(icon_r.x + icon_r.width * 0.5, icon_r.y + icon_r.height * 0.5),
-                Some(WindowSwitcherAction::FocusWindow(card.window_id))
-            );
         }
+
+        // Bottom Spotlight Pill sits below the preview row and clicking its icon does not hit a card.
+        let spotlight_icon = view.icon_rects()[0].1;
+        let thumb_bottom = view.thumb_rects()[0].1.y + view.thumb_rects()[0].1.height;
+        assert!(spotlight_icon.y > thumb_bottom);
+        assert_eq!(
+            view.hit_test(
+                spotlight_icon.x + spotlight_icon.width * 0.5,
+                spotlight_icon.y + spotlight_icon.height * 0.5,
+            ),
+            None
+        );
 
         // Hover tracking updates in physical pixels and clears cleanly.
         let card1_rect = view.last_layout().hit_rects[1].rect;
@@ -1791,7 +2206,7 @@ mod tests {
         assert_eq!(view.hit_test(2.0, 2.0), None);
         assert_eq!(view.hit_test(w as f32 + 10.0, h as f32 * 0.5), None);
 
-        // Verify WS pills and X11 badge are emitted inside bounds.
+        // Bottom Spotlight Pill emits 3 text ops: selected title + WS pill + counter.
         let texts: Vec<&str> = view
             .last_layout()
             .draw_ops
@@ -1801,9 +2216,20 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // 3 header (spotlight title + WS pill + counter) + 3 card titles + 1 footer = 7 text ops
-        // (floating WS/X11 corner badges are painted over thumbnails in `paint`).
-        assert_eq!(texts.len(), 7);
+        assert_eq!(texts.len(), 3);
+
+        // Empty card list omits strip row and spotlight pill, leaving only "No open windows".
+        view.layout(&mut text, &config, &[], 0, w, h, 1.0);
+        assert!(view.last_layout().hit_rects.is_empty());
+        assert!(view.thumb_rects().is_empty());
+        assert!(view.icon_rects().is_empty());
+        let empty_texts = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { .. }))
+            .count();
+        assert_eq!(empty_texts, 1);
     }
 
     #[test]
@@ -1858,6 +2284,10 @@ mod tests {
         assert_eq!(view.last_layout().hit_rects.len(), 4);
         assert_eq!(view.icon_rects().len(), 4);
         assert!(view.thumb_rects().is_empty());
+        assert!(matches!(
+            view.last_layout().draw_ops.first(),
+            Some(DrawOp::RoundedRect { style, .. }) if style.shadow_radius == 0.0
+        ));
         // Icon slots are 64x64 and all text ops sit strictly below the icon row (non-overlapping WS tags).
         let icon_bottom = view.icon_rects()[0].1.y + view.icon_rects()[0].1.height;
         assert!((view.icon_rects()[0].1.width - 64.0).abs() < 0.5);
@@ -1961,5 +2391,108 @@ mod tests {
         assert_eq!(view.thumb_rects().len(), 2);
         assert_eq!(view.thumb_card_indices, vec![0, 1]);
         assert_eq!(view.thumb_dimmed, vec![true, false]);
+        assert!(matches!(
+            view.last_layout().draw_ops.first(),
+            Some(DrawOp::RoundedRect { style, .. }) if style.shadow_radius == 0.0
+        ));
+    }
+
+    #[test]
+    fn strip_animation_lift_activates_and_settles() {
+        let mut config = ShellConfig::default();
+        config.switcher.style = SwitcherStyle::Strip;
+        config.switcher.animation = SwitcherAnimation::Lift;
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+        let t0 = Instant::now();
+
+        let cards_0 = sample_cards(3, 0);
+        view.layout(&mut text, &config, &cards_0, 0, 1920, 1080, 1.0);
+        view.sync_animations(&config, &cards_0, 0, t0);
+        assert!(!view.has_active_animations());
+
+        let cards_1 = sample_cards(3, 1);
+        view.layout(&mut text, &config, &cards_1, 1, 1920, 1080, 1.0);
+        view.sync_animations(&config, &cards_1, 1, t0);
+        assert!(view.has_active_animations());
+
+        assert!(view.step_animations(t0 + Duration::from_millis(50)));
+        let t_card1 = view.focus_anims.get(&cards_1[1].window_id).unwrap().value();
+        assert!(t_card1 > 0.0 && t_card1 < 1.0);
+        let resting_1 = view.thumb_rects()[1].1;
+        let lifted_1 = strip_animated_card_rect(resting_1, t_card1, SwitcherAnimation::Lift, 1.0);
+        assert!(lifted_1.y < resting_1.y);
+        assert!(lifted_1.width > resting_1.width);
+        assert!(lifted_1.height > resting_1.height);
+
+        view.step_animations(t0 + Duration::from_millis(500));
+        assert!(!view.has_active_animations());
+        assert_eq!(view.focus_anims.get(&cards_1[0].window_id).unwrap().value(), 0.0);
+        assert_eq!(view.focus_anims.get(&cards_1[1].window_id).unwrap().value(), 1.0);
+    }
+
+    #[test]
+    fn strip_animation_glide_and_both_morph_ring_rect() {
+        let mut text = TextEngine::new();
+        let t0 = Instant::now();
+
+        for animation in [SwitcherAnimation::Glide, SwitcherAnimation::Both] {
+            let mut config = ShellConfig::default();
+            config.switcher.style = SwitcherStyle::Strip;
+            config.switcher.animation = animation;
+            let mut view = WindowSwitcherView::new();
+
+            let mut cards_0 = sample_cards(3, 0);
+            cards_0[0].aspect_ratio = Some(0.8);
+            cards_0[1].aspect_ratio = Some(1.6);
+            cards_0[2].aspect_ratio = Some(1.0);
+
+            view.layout(&mut text, &config, &cards_0, 0, 1920, 1080, 1.0);
+            view.sync_animations(&config, &cards_0, 0, t0);
+            assert!(!view.has_active_animations());
+
+            let card0_resting = view.thumb_rects()[0].1;
+            let card1_resting = view.thumb_rects()[1].1;
+            assert!(card1_resting.width > card0_resting.width);
+
+            let mut cards_1 = cards_0.clone();
+            cards_1[0].selected = false;
+            cards_1[1].selected = true;
+            view.layout(&mut text, &config, &cards_1, 1, 1920, 1080, 1.0);
+            view.sync_animations(&config, &cards_1, 1, t0);
+            assert!(view.has_active_animations());
+
+            assert!(view.step_animations(t0 + Duration::from_millis(50)));
+            let target_0 = strip_animated_card_rect(card0_resting, 1.0, animation, 1.0);
+            let target_1 = strip_animated_card_rect(card1_resting, 1.0, animation, 1.0);
+            assert!(view.ring_x.value() > target_0.x && view.ring_x.value() < target_1.x);
+            assert!(view.ring_w.value() > target_0.width && view.ring_w.value() < target_1.width);
+
+            view.step_animations(t0 + Duration::from_millis(500));
+            assert!(!view.has_active_animations());
+            assert!((view.ring_x.value() - target_1.x).abs() < 0.01);
+            assert!((view.ring_y.value() - target_1.y).abs() < 0.01);
+            assert!((view.ring_w.value() - target_1.width).abs() < 0.01);
+            assert!((view.ring_h.value() - target_1.height).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn strip_row_scales_down_to_fit_narrow_viewport() {
+        let config = ShellConfig::default();
+        let mut cards = sample_cards(5, 0);
+        for card in &mut cards {
+            card.aspect_ratio = Some(1.78);
+        }
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+
+        view.layout(&mut text, &config, &cards, 0, 800, 600, 1.0);
+        assert_eq!(view.thumb_rects().len(), 5);
+        for (_, rect) in view.thumb_rects() {
+            assert!(rect.x >= 0.0, "rect.x={} < 0", rect.x);
+            assert!(rect.x + rect.width <= 800.0 + 0.5, "right={} > 800", rect.x + rect.width);
+            assert!(rect.y >= 0.0 && rect.y + rect.height <= 600.0);
+        }
     }
 }

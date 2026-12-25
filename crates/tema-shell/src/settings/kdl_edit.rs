@@ -9,7 +9,8 @@ use std::{
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, ConfigError, LauncherLayout, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, ConfigError, LauncherLayout, SwitcherAnimation, SwitcherStyle,
+    ThemePreset,
 };
 
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -48,6 +49,7 @@ pub struct ShellSettingsPatch {
     pub launcher_terminal: Option<Option<String>>,
     pub switcher_style: Option<SwitcherStyle>,
     pub switcher_card_width: Option<u32>,
+    pub switcher_animation: Option<SwitcherAnimation>,
 }
 
 fn resolve_write_target(path: &Path) -> Result<PathBuf, SettingsEditError> {
@@ -264,6 +266,14 @@ fn switcher_style_str(style: SwitcherStyle) -> &'static str {
     }
 }
 
+fn switcher_animation_str(animation: SwitcherAnimation) -> &'static str {
+    match animation {
+        SwitcherAnimation::Lift => "lift",
+        SwitcherAnimation::Glide => "glide",
+        SwitcherAnimation::Both => "both",
+    }
+}
+
 fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditError> {
     if let Some(height) = patch.bar_height {
         if !(24..=96).contains(&height) {
@@ -320,6 +330,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || matches!(patch.launcher_terminal, Some(Some(_)))
         || patch.switcher_style.is_some()
         || patch.switcher_card_width.is_some()
+        || patch.switcher_animation.is_some()
 }
 
 fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, indent: &str) {
@@ -374,13 +385,23 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
         }
     }
 
-    if patch.switcher_style.is_some() || patch.switcher_card_width.is_some() {
+    if patch.switcher_style.is_some()
+        || patch.switcher_card_width.is_some()
+        || patch.switcher_animation.is_some()
+    {
         let node = find_or_append_top_node(doc, "switcher", indent);
         if let Some(style) = patch.switcher_style {
             upsert_property(node, "style", KdlValue::String(switcher_style_str(style).into()));
         }
         if let Some(card_width) = patch.switcher_card_width {
             upsert_property(node, "card-width", KdlValue::Integer(i128::from(card_width)));
+        }
+        if let Some(animation) = patch.switcher_animation {
+            upsert_property(
+                node,
+                "animation",
+                KdlValue::String(switcher_animation_str(animation).into()),
+            );
         }
     }
 }
@@ -1940,5 +1961,42 @@ shell {
         assert!(!after_remove_only.contains("shell"));
         let (_, saw_after_remove) = crate::config::parse_unified_kdl(&after_remove_only).unwrap();
         assert!(!saw_after_remove);
+    }
+
+    #[test]
+    fn shell_patch_sets_switcher_animation_standalone_and_unified() {
+        let standalone_out = apply_shell_patch_to_str(
+            "",
+            &ShellSettingsPatch {
+                switcher_animation: Some(SwitcherAnimation::Glide),
+                ..Default::default()
+            },
+        )
+        .expect("standalone switcher animation patch");
+        assert!(
+            standalone_out.contains("animation=\"glide\"")
+                || standalone_out.contains("animation=glide"),
+            "unexpected standalone output: {standalone_out}"
+        );
+        let standalone_cfg = parse_kdl(&standalone_out).expect("parse standalone");
+        assert_eq!(standalone_cfg.switcher.animation, SwitcherAnimation::Glide);
+
+        let unified_source = "general {\n    outer-gap 8\n}\n";
+        let unified_out = apply_unified_shell_patch_to_str(
+            unified_source,
+            &ShellSettingsPatch {
+                switcher_animation: Some(SwitcherAnimation::Both),
+                ..Default::default()
+            },
+        )
+        .expect("unified switcher animation patch");
+        assert!(
+            unified_out.contains("animation=\"both\"") || unified_out.contains("animation=both"),
+            "unexpected unified output: {unified_out}"
+        );
+        let (unified_cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&unified_out).expect("parse unified");
+        assert!(saw_shell);
+        assert_eq!(unified_cfg.switcher.animation, SwitcherAnimation::Both);
     }
 }
