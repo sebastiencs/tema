@@ -488,7 +488,7 @@ pub(super) fn select_presentation_output_for_scene(
     let preferred_output = state.active_output_id().filter(|output_id| {
         layout
             .entry(*output_id)
-            .is_some_and(|entry| entry.backend == backend)
+            .is_some_and(|entry| entry.backend == Some(backend))
     });
     let mut best = None;
     let mut best_area = -1i64;

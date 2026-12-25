@@ -159,6 +159,35 @@ impl BackendOutputRef {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputBackend {
+    Drm { drm_id: DrmId, crtc_id: u32 },
+}
+
+impl OutputBackend {
+    pub fn drm_id(self) -> Option<DrmId> {
+        match self {
+            Self::Drm { drm_id, .. } => Some(drm_id),
+        }
+    }
+
+    pub fn drm_crtc_id(self) -> Option<u32> {
+        match self {
+            Self::Drm { crtc_id, .. } => Some(crtc_id),
+        }
+    }
+
+    pub fn drm_ref(self) -> Option<(DrmId, u32)> {
+        match self {
+            Self::Drm { drm_id, crtc_id } => Some((drm_id, crtc_id)),
+        }
+    }
+
+    pub fn backend_ref(self) -> Option<BackendOutputRef> {
+        self.drm_id().map(BackendOutputRef::new)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputMode {
     pub width: i32,
@@ -306,8 +335,7 @@ impl ColorTransformMatrix {
 
 #[derive(Clone, Debug)]
 pub struct Output {
-    pub backend: BackendOutputRef,
-    pub drm_crtc_id: u32,
+    pub backend: OutputBackend,
     pub global_name: Option<GlobalName>,
     pub gamma_lut_size: u32,
     pub ctm_supported: bool,
@@ -418,8 +446,7 @@ impl Output {
         color_manager: &ColorManager,
     ) -> Self {
         let mut output = Self {
-            backend,
-            drm_crtc_id,
+            backend: OutputBackend::Drm { drm_id: backend.drm_id, crtc_id: drm_crtc_id },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -451,16 +478,27 @@ impl Output {
         output
     }
 
-    pub fn backend(&self) -> BackendOutputRef {
-        self.backend
+    pub fn backend_ref(&self) -> Option<BackendOutputRef> {
+        self.backend.backend_ref()
     }
 
-    pub fn drm_crtc_id(&self) -> u32 {
-        self.drm_crtc_id
+    pub fn drm_id(&self) -> Option<DrmId> {
+        self.backend.drm_id()
+    }
+
+    pub fn drm_crtc_id(&self) -> Option<u32> {
+        self.backend.drm_crtc_id()
+    }
+
+    pub fn drm_ref(&self) -> Option<(DrmId, u32)> {
+        self.backend.drm_ref()
     }
 
     pub fn refresh_from_backend(&mut self, drm: &Drm) {
-        let Some(in_use) = drm.output_connector_in_use(self.drm_crtc_id) else {
+        let Some(drm_crtc_id) = self.drm_crtc_id() else {
+            return;
+        };
+        let Some(in_use) = drm.output_connector_in_use(drm_crtc_id) else {
             self.enabled = false;
             self.gamma_lut_size = 0;
             self.ctm_supported = false;
@@ -479,7 +517,7 @@ impl Output {
         // `current_output_mode` is the mode this compositor has chosen to program.
         // It is absent only when the DRM output itself is gone.
         let current_mode = drm
-            .current_output_mode(self.drm_crtc_id)
+            .current_output_mode(drm_crtc_id)
             .filter(OutputMode::has_area)
             .or_else(|| preferred_mode.clone())
             .or_else(|| {
@@ -506,12 +544,12 @@ impl Output {
         self.name = name;
         self.description = description;
         self.enabled = !self.management.disabled;
-        self.gamma_lut_size = drm.output_gamma_size(self.drm_crtc_id);
-        self.ctm_supported = drm.output_supports_ctm(self.drm_crtc_id);
-        self.vrr_capable = drm.output_vrr_capable(self.drm_crtc_id);
+        self.gamma_lut_size = drm.output_gamma_size(drm_crtc_id);
+        self.ctm_supported = drm.output_supports_ctm(drm_crtc_id);
+        self.vrr_capable = drm.output_vrr_capable(drm_crtc_id);
         self.vrr_policy_enabled = self.vrr_capable;
-        self.vrr_enabled = drm.output_vrr_enabled(self.drm_crtc_id);
-        self.vrr_range = drm.output_vrr_range(self.drm_crtc_id);
+        self.vrr_enabled = drm.output_vrr_enabled(drm_crtc_id);
+        self.vrr_range = drm.output_vrr_range(drm_crtc_id);
         let mut modes: Vec<OutputMode> = Vec::new();
         for mode in connector.modes.iter().filter_map(OutputMode::from_drm_mode) {
             if !modes.contains(&mode) {
@@ -804,7 +842,7 @@ pub struct VisualAnimationAdvance {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputLayoutEntry {
     pub output_id: OutputId,
-    pub backend: BackendOutputRef,
+    pub backend: Option<BackendOutputRef>,
     pub bounds: RectI,
 }
 
@@ -847,7 +885,7 @@ impl OutputLayout {
                 if bounds.is_empty() {
                     return None;
                 }
-                Some(OutputLayoutEntry { output_id, backend: output.backend(), bounds })
+                Some(OutputLayoutEntry { output_id, backend: output.backend_ref(), bounds })
             })
             .collect::<Vec<_>>();
         let extents = entries
@@ -6003,11 +6041,17 @@ impl State {
     pub fn backend_for_output(&self, output_id: OutputId) -> Option<BackendOutputRef> {
         self.outputs
             .try_get(output_id)
-            .map(|output| output.backend())
+            .and_then(Output::backend_ref)
     }
 
     pub fn output_crtc_id(&self, output_id: OutputId) -> Option<u32> {
-        self.outputs.try_get(output_id).map(Output::drm_crtc_id)
+        self.outputs
+            .try_get(output_id)
+            .and_then(Output::drm_crtc_id)
+    }
+
+    pub fn output_drm_ref(&self, output_id: OutputId) -> Option<(DrmId, u32)> {
+        self.outputs.try_get(output_id).and_then(Output::drm_ref)
     }
 
     pub fn output_gamma_lut_size(&self, output_id: OutputId) -> Option<u32> {
@@ -6028,12 +6072,16 @@ impl State {
             .is_some_and(|output| output.powered)
     }
 
-    /// The CRTC should be lit: the output is in the layout and powered.
-    /// A client-disabled output is never relit by the power path.
-    pub fn output_wants_crtc(&self, output_id: OutputId) -> bool {
+    pub fn output_is_active(&self, output_id: OutputId) -> bool {
         self.outputs
             .try_get(output_id)
             .is_some_and(|output| output.enabled && output.powered)
+    }
+
+    /// The CRTC should be lit: the output is in the layout and powered.
+    /// A client-disabled output is never relit by the power path.
+    pub fn output_wants_crtc(&self, output_id: OutputId) -> bool {
+        self.output_is_active(output_id)
     }
 
     pub fn output_supports_ctm_control(&self, output_id: OutputId) -> bool {
@@ -6126,9 +6174,10 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "output disappeared"));
         };
-        let backend = output.backend;
-        let drm_crtc_id = output.drm_crtc_id;
-        let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
+        let Some((drm_id, drm_crtc_id)) = output.drm_ref() else {
+            return Ok(());
+        };
+        let Some(drm) = self.drm.try_get_mut(drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "backend disappeared for output",
@@ -6145,10 +6194,11 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "output disappeared"));
         };
-        let backend = output.backend;
-        let drm_crtc_id = output.drm_crtc_id;
+        let Some((drm_id, drm_crtc_id)) = output.drm_ref() else {
+            return Ok(());
+        };
         let effective = crate::night_light::compose_ctm(ctm, self.effective_night_light_ctm());
-        let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
+        let Some(drm) = self.drm.try_get_mut(drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "backend disappeared for output",
@@ -6168,11 +6218,12 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "output disappeared"));
         };
-        let backend = output.backend;
-        let drm_crtc_id = output.drm_crtc_id;
+        let Some((drm_id, drm_crtc_id)) = output.drm_ref() else {
+            return Ok(());
+        };
         let effective =
             crate::night_light::compose_ctm(output.external_ctm, self.effective_night_light_ctm());
-        let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
+        let Some(drm) = self.drm.try_get_mut(drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "backend disappeared for output",
@@ -6270,15 +6321,14 @@ impl State {
         self.outputs
             .iter()
             .filter_map(|(output_id, output)| {
-                (output.backend.drm_id == drm_id).then_some(output_id)
+                (output.drm_id() == Some(drm_id)).then_some(output_id)
             })
             .collect()
     }
 
     pub fn output_id_for_drm_crtc(&self, drm_id: DrmId, drm_crtc_id: u32) -> Option<OutputId> {
         self.outputs.iter().find_map(|(output_id, output)| {
-            (output.backend.drm_id == drm_id && output.drm_crtc_id == drm_crtc_id)
-                .then_some(output_id)
+            (output.drm_ref() == Some((drm_id, drm_crtc_id))).then_some(output_id)
         })
     }
 
@@ -6428,7 +6478,9 @@ impl State {
             let output_ids = self
                 .outputs
                 .iter()
-                .filter_map(|(output_id, output)| (output.backend == backend).then_some(output_id))
+                .filter_map(|(output_id, output)| {
+                    (output.backend_ref() == Some(backend)).then_some(output_id)
+                })
                 .collect::<Vec<_>>();
 
             for output_id in &output_ids {
@@ -6476,9 +6528,10 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return false;
         };
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
+            return false;
+        };
         let name = output.name.clone();
-        let drm_id = output.backend.drm_id;
-        let crtc_id = output.drm_crtc_id;
         let previous = Rc::clone(&output.color_description);
         let setting = self.config.output_color(&name);
         if setting.mode != crate::config::OutputColorMode::Hdr {
@@ -6597,11 +6650,9 @@ impl State {
     }
 
     pub(crate) fn force_output_redraw(&mut self, output_id: OutputId) {
-        let Some(output) = self.outputs.try_get(output_id) else {
+        let Some((drm_id, crtc_id)) = self.output_drm_ref(output_id) else {
             return;
         };
-        let drm_id = output.backend.drm_id;
-        let crtc_id = output.drm_crtc_id;
         if let Some(drm) = self.drm.try_get_mut(drm_id) {
             drm.force_full_redraw(crtc_id);
         }
@@ -6610,7 +6661,9 @@ impl State {
     pub fn output_ids_for_backend(&self, backend: BackendOutputRef) -> Vec<OutputId> {
         self.outputs
             .iter()
-            .filter_map(|(output_id, output)| (output.backend == backend).then_some(output_id))
+            .filter_map(|(output_id, output)| {
+                (output.backend_ref() == Some(backend)).then_some(output_id)
+            })
             .collect()
     }
 }
@@ -6888,11 +6941,41 @@ mod tests {
             .outputs
             .insert(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
         assert!(state.output_wants_crtc(output_id));
+        assert!(state.output_is_active(output_id));
         state.outputs[output_id].enabled = false;
         assert!(!state.output_wants_crtc(output_id));
+        assert!(!state.output_is_active(output_id));
         state.outputs[output_id].enabled = true;
         state.outputs[output_id].powered = false;
         assert!(!state.output_wants_crtc(output_id));
+        assert!(!state.output_is_active(output_id));
+    }
+
+    #[test]
+    fn output_backend_drm_accessors_and_state_lookup() {
+        let drm_id = DrmId::from(3usize);
+        let crtc_id = 42;
+        let backend = OutputBackend::Drm { drm_id, crtc_id };
+        assert_eq!(backend.drm_id(), Some(drm_id));
+        assert_eq!(backend.drm_crtc_id(), Some(crtc_id));
+        assert_eq!(backend.drm_ref(), Some((drm_id, crtc_id)));
+        assert_eq!(backend.backend_ref(), Some(BackendOutputRef::new(drm_id)));
+
+        let mut state = state_for_tests();
+        let output_id = state.outputs.insert(test_output(
+            BackendOutputRef::new(drm_id),
+            crtc_id,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        assert_eq!(state.output_drm_ref(output_id), Some((drm_id, crtc_id)));
+        assert_eq!(state.output_id_for_drm_crtc(drm_id, crtc_id), Some(output_id));
+        assert_eq!(state.output_id_for_drm_crtc(drm_id, crtc_id + 1), None);
+        assert_eq!(state.output_id_for_drm_crtc(DrmId::from(4usize), crtc_id), None);
+        assert_eq!(state.output_drm_ref(OutputId::from(999usize)), None);
     }
 
     #[test]
@@ -7991,8 +8074,7 @@ mod tests {
     fn output_layout_tracks_extents_and_lookup() {
         let mut outputs = IndexMap::<OutputId, Output>::default();
         let left_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(1usize)),
-            drm_crtc_id: 1,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 1 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8021,8 +8103,7 @@ mod tests {
             management: Default::default(),
         });
         let right_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(2usize)),
-            drm_crtc_id: 2,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8061,8 +8142,7 @@ mod tests {
     fn output_layout_primary_output_prefers_overlap_then_hint() {
         let mut outputs = IndexMap::<OutputId, Output>::default();
         let first_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(1usize)),
-            drm_crtc_id: 1,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 1 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8091,8 +8171,7 @@ mod tests {
             management: Default::default(),
         });
         let second_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(2usize)),
-            drm_crtc_id: 2,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8131,8 +8210,7 @@ mod tests {
     fn output_layout_clamps_points_to_nearest_output_region() {
         let mut outputs = IndexMap::<OutputId, Output>::default();
         outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(1usize)),
-            drm_crtc_id: 1,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 1 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8161,8 +8239,7 @@ mod tests {
             management: Default::default(),
         });
         let right_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(2usize)),
-            drm_crtc_id: 2,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8215,8 +8292,7 @@ mod tests {
 
         let mut outputs = IndexMap::<OutputId, Output>::default();
         outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(1usize)),
-            drm_crtc_id: 1,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 1 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
@@ -8245,8 +8321,7 @@ mod tests {
             management: Default::default(),
         });
         let real_id = outputs.insert(Output {
-            backend: BackendOutputRef::new(DrmId::from(1usize)),
-            drm_crtc_id: 2,
+            backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,

@@ -9186,10 +9186,13 @@ pub(crate) fn flush_deferred_content_types(
     let mut due = Vec::new();
     let mut next: Option<Instant> = None;
     for (output_id, output) in state.outputs.iter() {
-        let Some(drm) = state.drm.try_get(output.backend.drm_id) else {
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
             continue;
         };
-        match drm.output_content_type_write(output.drm_crtc_id, now) {
+        let Some(drm) = state.drm.try_get(drm_id) else {
+            continue;
+        };
+        match drm.output_content_type_write(crtc_id, now) {
             ContentTypeWrite::Idle => {}
             ContentTypeWrite::Now => due.push(output_id),
             ContentTypeWrite::At(at) => next = Some(next.map_or(at, |next| next.min(at))),
@@ -9546,8 +9549,9 @@ fn queue_animation_damage(state: &mut State, rects: &[RectI]) {
             continue;
         };
         let scale = output.scale;
-        let drm_id = output.backend.drm_id;
-        let crtc_id = output.drm_crtc_id;
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
+            continue;
+        };
         let Some(local) = local.scaled_out(scale) else {
             continue;
         };
@@ -11611,9 +11615,7 @@ fn resync_power_after_flip(
 
 fn output_drm(state: &State, output_id: OutputId) -> Result<(DrmId, u32), String> {
     state
-        .outputs
-        .try_get(output_id)
-        .map(|output| (output.backend.drm_id, output.drm_crtc_id))
+        .output_drm_ref(output_id)
         .ok_or_else(|| "output disappeared".to_string())
 }
 

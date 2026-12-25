@@ -130,17 +130,20 @@ pub fn collect_scanout(state: &State) -> Vec<ScanoutFormats> {
         if !output.enabled {
             continue;
         }
-        let Some(drm) = state.drm.try_get(output.backend.drm_id) else {
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
+            continue;
+        };
+        let Some(drm) = state.drm.try_get(drm_id) else {
             continue;
         };
         let Some(dev) = render_dev_t(drm) else {
             continue;
         };
-        let formats = drm.opaque_primary_scanout_pairs(output.drm_crtc_id);
+        let formats = drm.opaque_primary_scanout_pairs(crtc_id);
         if formats.is_empty() {
             continue;
         }
-        offers.push(ScanoutFormats { output_id, drm_id: output.backend.drm_id, dev, formats });
+        offers.push(ScanoutFormats { output_id, drm_id, dev, formats });
     }
     offers
 }

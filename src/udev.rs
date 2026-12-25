@@ -581,7 +581,7 @@ impl Udev {
         let backend = state
             .outputs
             .try_get(output_id)
-            .map(|output| output.backend);
+            .and_then(|output| output.backend_ref());
         self.remove_output_node(output_id, state, dispatcher);
         if backend.is_some_and(|backend| state.output_ids_for_backend(backend).is_empty()) {
             log::info!("DRM device {devnum} has no monitor left; waiting for one");
@@ -1011,9 +1011,9 @@ impl Udev {
             if !output.enabled {
                 continue;
             }
-            let waiting = state
-                .drm
-                .try_get(output.backend.drm_id)
+            let waiting = output
+                .drm_id()
+                .and_then(|drm_id| state.drm.try_get(drm_id))
                 .and_then(|drm| drm.devnum())
                 .is_some_and(|devnum| self.awaiting_drm_resume.contains(&devnum));
             if waiting {

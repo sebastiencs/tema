@@ -865,7 +865,7 @@ pub(crate) fn toplevel_dmabuf_render_output(
         .into_iter()
         .find(|output_id| {
             state.outputs.try_get(*output_id).is_some_and(|output| {
-                output.enabled && output.powered && output.backend.drm_id == device
+                output.enabled && output.powered && output.drm_id() == Some(device)
             })
         })
         .or_else(|| {
@@ -873,7 +873,7 @@ pub(crate) fn toplevel_dmabuf_render_output(
                 .outputs
                 .iter()
                 .find(|(_, output)| {
-                    output.enabled && output.powered && output.backend.drm_id == device
+                    output.enabled && output.powered && output.drm_id() == Some(device)
                 })
                 .map(|(output_id, _)| output_id)
         })

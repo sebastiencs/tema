@@ -28,7 +28,7 @@ use crate::{
         TextureSource,
     },
     runner::{Dispatcher, Model, ModelAction, Redispatcher},
-    state::{DrmId, State},
+    state::{DrmId, Output, State},
     sync::AcquireSync,
     transform::{Mat3, OutputPresentationTransform},
 };
@@ -218,7 +218,7 @@ pub(crate) fn toplevel_dmabuf_device(state: &State, key: ToplevelKey) -> Option<
     let from_output = crate::capture::toplevel_rendered_bounds(state, key)
         .and_then(|bounds| state.primary_output_for_rect(bounds, None))
         .and_then(|output_id| state.outputs.try_get(output_id))
-        .map(|output| output.backend.drm_id);
+        .and_then(Output::drm_id);
     from_output.or_else(|| state.drm.iter().next().map(|(drm_id, _)| drm_id))
 }
 
@@ -234,16 +234,18 @@ pub(crate) fn dmabuf_constraints(
     let (drm_id, ten_bit_source) = match target {
         CaptureTarget::Output(output_id) => {
             let output = state.outputs.try_get(output_id)?;
-            let drm_id = output.backend.drm_id;
+            let Some((drm_id, crtc_id)) = output.drm_ref() else {
+                return None;
+            };
             let drm = state.drm.try_get(drm_id)?;
-            if !drm.output_buffer_sampleable(output.drm_crtc_id) {
+            if !drm.output_buffer_sampleable(crtc_id) {
                 return None;
             }
             let pq = output.color_description.transfer_function()
                 == crate::color::TransferFunction::St2084Pq;
             let ten_bit = !pq
                 && drm
-                    .output_render_format(output.drm_crtc_id)
+                    .output_render_format(crtc_id)
                     .is_some_and(|format| format.kind == FormatKind::Rgb10);
             (drm_id, ten_bit)
         }
