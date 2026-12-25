@@ -869,39 +869,81 @@ impl Resolved<XdgSurfaceId> {
                                 )
                             })
                     });
+                    let mut session_restored = false;
                     let restored =
                         restore.and_then(|(window, has_parent, session, session_id, record)| {
-                            crate::session::apply_restore(
+                            session_restored = crate::session::apply_restore(
                                 state,
                                 window,
                                 has_parent,
                                 &session_id,
                                 &record,
-                            )
-                            .then_some(session)
-                            .flatten()
+                            );
+                            session_restored.then_some(session).flatten()
                         });
-                    // xdg-dialog: a never-mapped dialog with a parent floats. This branch runs
-                    // again after every unmap; `has_mapped_once` keeps the decision to the first
-                    // map. A session restore or toplevel drag that already placed it wins.
-                    let dialog_window = id
-                        .try_ref(state)
-                        .filter(|toplevel| {
-                            toplevel.floats_as_dialog()
-                                && !toplevel.has_mapped_once()
-                                && !toplevel.is_fullscreen()
-                        })
-                        .map(|toplevel| toplevel.window())
-                        .filter(|window| {
-                            state.managed_window_state(*window).is_some_and(|managed| {
-                                managed.mode == crate::state::ManagedWindowMode::Tiled
-                                    && !managed.fullscreen
+                    // xdg-dialog & window-rule: apply initial workspace, floating, center, and size
+                    // only on the first map when neither session restore nor toplevel drag already
+                    // placed the window.
+                    let mut rule_floating_size = None;
+                    if !session_restored
+                        && !crate::input::toplevel_drag::tracks_root(state, surface_id)
+                    {
+                        if let Some((window, app_id, title, floats_as_dialog, is_fullscreen)) = id
+                            .try_ref(state)
+                            .filter(|toplevel| !toplevel.has_mapped_once())
+                            .map(|toplevel| {
+                                (
+                                    toplevel.window(),
+                                    toplevel.app_id().to_string(),
+                                    toplevel.title().to_string(),
+                                    toplevel.floats_as_dialog(),
+                                    toplevel.is_fullscreen(),
+                                )
                             })
-                        });
-                    if let Some(window) = dialog_window {
-                        state.set_window_floating(window, true);
-                        if let Some(toplevel) = id.try_ref_mut(state) {
-                            toplevel.set_center_on_map(true);
+                        {
+                            let rule = crate::window_rules::resolve_window_rules(
+                                &state.config.window_rules,
+                                &app_id,
+                                &title,
+                            );
+                            if let Some(ws_index) = rule.workspace {
+                                let current_ws =
+                                    state.managed_window_state(window).map(|m| m.workspace_id);
+                                if let Some(target_ws) = current_ws.and_then(|cur| {
+                                    crate::window_rules::workspace_id_for_rule_index(
+                                        state, cur, ws_index,
+                                    )
+                                }) {
+                                    state.assign_window_to_workspace(window, target_ws);
+                                } else {
+                                    log::debug!(
+                                        "window-rule workspace {ws_index} out of bounds for `{app_id}`"
+                                    );
+                                }
+                            }
+                            if !is_fullscreen {
+                                let want_floating = rule.floating.unwrap_or(floats_as_dialog);
+                                let can_float =
+                                    state.managed_window_state(window).is_some_and(|managed| {
+                                        managed.mode == crate::state::ManagedWindowMode::Tiled
+                                            && !managed.fullscreen
+                                    });
+                                if want_floating && can_float {
+                                    state.set_window_floating(window, true);
+                                    let want_center = rule.center.unwrap_or(true);
+                                    if want_center {
+                                        if let Some(toplevel) = id.try_ref_mut(state) {
+                                            toplevel.set_center_on_map(true);
+                                        }
+                                    }
+                                }
+                            }
+                            rule_floating_size = rule.size.filter(|_| {
+                                state.managed_window_state(window).is_some_and(|m| {
+                                    m.mode == crate::state::ManagedWindowMode::Floating
+                                        && !m.fullscreen
+                                })
+                            });
                         }
                     }
                     let initial_tiled_geometry = crate::tiling::initial_root_geometry_for_surface(
@@ -923,6 +965,9 @@ impl Resolved<XdgSurfaceId> {
                     } else {
                         None
                     };
+                    let initial_floating_size = floating_restore
+                        .map(|r| r.configure_size)
+                        .or(rule_floating_size);
                     if let Some(session) = restored {
                         if let Some(session) = session.try_ref(state) {
                             session.send_event(
@@ -935,7 +980,7 @@ impl Resolved<XdgSurfaceId> {
                         state,
                         configure_bounds,
                         initial_tiled_geometry,
-                        floating_restore,
+                        initial_floating_size,
                         self,
                         dispatcher,
                     );
@@ -2258,7 +2303,7 @@ pub mod xdg_toplevel {
             state: &mut State,
             configure_bounds: Option<(i32, i32)>,
             initial_tiled_geometry: Option<crate::root_geometry::CommittedRootGeometry>,
-            floating_restore: Option<crate::state::RememberedFloatingState>,
+            initial_floating_size: Option<(i32, i32)>,
             xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
@@ -2272,13 +2317,13 @@ pub mod xdg_toplevel {
                     false,
                     dispatcher,
                 );
-            } else if let Some(restored) = floating_restore {
+            } else if let Some((width, height)) = initial_floating_size {
                 self.send_interactive_resize_configure(
                     state,
                     configure_bounds,
                     xdg_surface,
-                    restored.configure_size.0,
-                    restored.configure_size.1,
+                    width,
+                    height,
                     false,
                     dispatcher,
                 );
@@ -5421,5 +5466,183 @@ mod tests {
             vec![(2, xdg_wm_base::Error::InvalidPopupParent as u32)]
         );
         assert!(client.resolve(XdgPopupId::from(40), &state).is_none());
+    }
+
+    #[test]
+    fn window_rule_floats_centers_sizes_and_assigns_workspace_on_initial_commit() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(1920, 1080));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces = state.workspace_groups.get(group_id).workspaces.clone();
+        assert!(workspaces.len() >= 2);
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("tema-settings".to_string()),
+                title: None,
+                floating: Some(true),
+                center: Some(true),
+                size: Some((900, 640)),
+                workspace: Some(2),
+            });
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let (wl_surface, xdg_surface) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        wl_surface
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(12), xdg_surface, 7, window),
+        );
+        state.insert_window(window, wl_surface, toplevel.object_id());
+        xdg_surface
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(toplevel);
+        toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "tema-settings");
+
+        xdg_surface
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit should succeed");
+
+        let managed = state.managed_window_state(window).unwrap();
+        assert_eq!(managed.mode, crate::state::ManagedWindowMode::Floating);
+        assert_eq!(managed.workspace_id, workspaces[1]);
+        assert!(toplevel.rref(&state).test_center_on_map());
+        assert_eq!(
+            xdg_surface
+                .rref(&state)
+                .test_latest_toplevel_configure_size(),
+            Some((900, 640))
+        );
+        let states = xdg_surface
+            .rref(&state)
+            .test_latest_toplevel_configure_states()
+            .unwrap();
+        assert!(
+            !states.contains(&(crate::protocol_generated::xdg_toplevel::State::Resizing as u32))
+        );
+    }
+
+    #[test]
+    fn window_rule_floating_false_overrides_dialog_auto_float() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::XdgDialogV1Id,
+            wayland_objects::xdg_dialog_v1::XdgDialogV1,
+        };
+
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(1920, 1080));
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("my-dialog".to_string()),
+                title: None,
+                floating: Some(false),
+                center: None,
+                size: None,
+                workspace: None,
+            });
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+
+        // Parent toplevel.
+        let (parent_wl, parent_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            parent_wl
+                .ref_mut(&mut state)
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .unwrap();
+        }
+        let parent_window = state.allocate_window_id();
+        let (parent_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(12), parent_xdg, 7, parent_window),
+        );
+        state.insert_window(parent_window, parent_wl, parent_toplevel.object_id());
+        parent_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(parent_toplevel);
+
+        // Child dialog toplevel.
+        let (child_wl, child_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(20),
+            XdgSurfaceId::from(21),
+        );
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            child_wl
+                .ref_mut(&mut state)
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .unwrap();
+        }
+        let child_window = state.allocate_window_id();
+        let (child_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(22), child_xdg, 7, child_window),
+        );
+        state.insert_window(child_window, child_wl, child_toplevel.object_id());
+        child_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(child_toplevel);
+        child_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "my-dialog");
+
+        let (dialog, _) = client
+            .insert_object(&mut state, XdgDialogV1::new(XdgDialogV1Id::from(30), child_toplevel));
+        child_toplevel.ref_mut(&mut state).attach_dialog(dialog);
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(22.into());
+        client
+            .dispatch_request_for_tests(
+                child_toplevel.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 22,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([12])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        assert!(child_toplevel.rref(&state).floats_as_dialog());
+
+        child_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit should succeed");
+
+        assert_eq!(
+            state.managed_window_state(child_window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!child_toplevel.rref(&state).test_center_on_map());
     }
 }
