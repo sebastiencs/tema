@@ -58,8 +58,14 @@ fn friendly_shortcut_label(action: &str) -> String {
         "window-switcher-prev" => "Previous Window (Switcher)".to_string(),
         _ => {
             if let Some(rest) = trimmed.strip_prefix("spawn ") {
-                let cmd = rest.trim().trim_matches('"').trim();
-                if let Some(first_word) = cmd.split_whitespace().next() {
+                let rest_trimmed = rest.trim();
+                let first_token = if let Some(after_open) = rest_trimmed.strip_prefix('"') {
+                    after_open.split('"').next().unwrap_or("")
+                } else {
+                    rest_trimmed
+                };
+                if let Some(first_word) = first_token.trim().split_whitespace().next() {
+                    let first_word = first_word.trim_matches('"');
                     let basename = first_word.rsplit('/').next().unwrap_or(first_word);
                     if !basename.is_empty() {
                         return format!("Launch {basename}");
@@ -371,5 +377,25 @@ fn wrap_pill_group(pills: Vec<UiNode>, s: f32) -> UiNode {
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(pills),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::friendly_shortcut_label;
+
+    #[test]
+    fn friendly_shortcut_label_strips_spawn_quotes_across_multiple_args() {
+        assert_eq!(
+            friendly_shortcut_label(r#"spawn "tema-shell" "launcher""#),
+            "Launch tema-shell"
+        );
+        assert_eq!(
+            friendly_shortcut_label(r#"spawn "/usr/bin/alacritty" "-e" "htop""#),
+            "Launch alacritty"
+        );
+        assert_eq!(friendly_shortcut_label(r#"spawn "foot""#), "Launch foot");
+        assert_eq!(friendly_shortcut_label("spawn alacritty -e htop"), "Launch alacritty");
+        assert_eq!(friendly_shortcut_label(r#"spawn """#), r#"spawn """#);
     }
 }

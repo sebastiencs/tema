@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -658,6 +658,7 @@ fn padded_column(children: Vec<UiNode>, s: f32) -> UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FLEX_START,
             box_sizing: BoxSizing::BorderBox,
             size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
             padding: taffy::Rect {

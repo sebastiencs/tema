@@ -456,6 +456,7 @@ fn build_selected_output_card(
         .output_modes
         .get(&selected.name)
         .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
         .or_else(|| live_mode.clone());
     let active_res = active_mode
         .as_deref()
@@ -467,11 +468,14 @@ fn build_selected_output_card(
 
     if grouped.is_empty() {
         rows.push(card_row(
-            vec![setting_header(
-                theme,
-                "Resolution & Refresh Rate",
-                Some("No modes advertised for this output"),
-                s,
+            vec![growing_column(
+                vec![setting_header(
+                    theme,
+                    "Resolution & Refresh Rate",
+                    Some("No modes advertised for this output"),
+                    s,
+                )],
+                0.0,
             )],
             s,
         ));
