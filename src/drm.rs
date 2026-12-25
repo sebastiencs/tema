@@ -7931,6 +7931,12 @@ pub(crate) fn dispatch_output_render_frame(
         Some(OutputBackend::Drm { .. }) => {
             dispatcher.dispatch_to(output_id, DrmAction::RenderFrame { decision });
         }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::RenderFrame { decision },
+            );
+        }
         None => {}
     }
 }
@@ -7945,6 +7951,12 @@ pub(crate) fn dispatch_output_session_changed(
         Some(OutputBackend::Drm { .. }) => {
             dispatcher.dispatch_to(output_id, DrmAction::SessionChanged { active });
         }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::SessionChanged { active },
+            );
+        }
         None => {}
     }
 }
@@ -7958,6 +7970,12 @@ pub(crate) fn dispatch_output_flip_watchdog(
         Some(OutputBackend::Drm { .. }) => {
             dispatcher.dispatch_to(output_id, DrmAction::FlipWatchdog);
         }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::FlipWatchdog,
+            );
+        }
         None => {}
     }
 }
@@ -7970,6 +7988,12 @@ pub(crate) fn dispatch_output_sync_power(
     match state.outputs.try_get(output_id).map(|o| o.backend) {
         Some(OutputBackend::Drm { .. }) => {
             dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::SyncPower,
+            );
         }
         None => {}
     }
@@ -10579,6 +10603,18 @@ pub(crate) fn deactivate_output(
 /// Rollback of a disable (the output is still enabled in `State`): relight it now,
 /// or hand it to the power path, which retries on input when its TEST_ONLY fails.
 pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, output_id: OutputId) {
+    if state
+        .outputs
+        .try_get(output_id)
+        .is_some_and(|output| output.backend.is_virtual())
+    {
+        if state.output_powered(output_id) {
+            dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
+        } else {
+            dispatch_output_sync_power(state, output_id, dispatcher);
+        }
+        return;
+    }
     if let Ok((drm_id, drm_crtc_id)) = output_drm(state, output_id) {
         if let Some(output) = state
             .drm
@@ -10590,14 +10626,14 @@ pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, out
     }
     // A powered-off output stays dark: the power path relights it on the next wish.
     if !state.output_powered(output_id) {
-        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        dispatch_output_sync_power(state, output_id, dispatcher);
         return;
     }
     let result = test_output_reactivation(state, output_id)
         .and_then(|blob| reactivate_output(state, dispatcher, output_id, blob));
     if let Err(error) = result {
         log::warn!("output {output_id:?}: relight after a failed configuration: {error}");
-        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        dispatch_output_sync_power(state, output_id, dispatcher);
     }
 }
 
@@ -11041,6 +11077,223 @@ fn dispatch_submission_frame_callbacks(
             ClientAction::CompleteFrameCallbacks { callbacks, time_msec: frame_time_msec },
         );
     }
+}
+
+pub(crate) fn dispatch_virtual_output_frame_callbacks(
+    state: &mut State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let surfaces: Vec<SurfaceKey> = state
+        .objects
+        .iter()
+        .filter_map(|(object_id, object)| {
+            let surface = object.downcast_ref::<WlSurface>()?;
+            let active_output = surface.active_output_id();
+            let active_wants_crtc = active_output.is_some_and(|id| state.output_wants_crtc(id));
+            surface_frame_callbacks_owned_by_output(active_output, output_id, active_wants_crtc)
+                .then(|| Resolved::new(surface.client_id(), surface.surface_id(), object_id))
+        })
+        .collect();
+    let captured = take_plan_frame_callbacks(state, output_id, &surfaces);
+    if !captured.is_empty() {
+        dispatch_submission_frame_callbacks(&captured, frame_time_msec, dispatcher);
+    }
+}
+
+pub(crate) fn render_virtual_output_capture(
+    state: &mut State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let Some((mode_width, mode_height, scale, transform, linear_blend)) =
+        state.outputs.try_get(output_id).map(|output| {
+            let tf = output.color_description.transfer_function();
+            let linear_blend = (tf == crate::color::TransferFunction::St2084Pq).then_some(tf);
+            (
+                output.current_mode.width,
+                output.current_mode.height,
+                output.scale,
+                output.transform,
+                linear_blend,
+            )
+        })
+    else {
+        return;
+    };
+    let global_bounds = state.output_bounds(output_id).or_else(|| {
+        state
+            .outputs
+            .try_get(output_id)
+            .and_then(|output| output.logical_bounds())
+    });
+    let drm_id = state.drm.iter().next().map(|(drm_id, _)| drm_id);
+    let specs = crate::capture::output_copy_specs(&state.capture, &state.objects, output_id);
+    let (Some(drm_id), Some(global_bounds), Some(capture_rect)) =
+        (drm_id, global_bounds, RectI::new(0, 0, mode_width, mode_height))
+    else {
+        let failed_copies = specs
+            .into_iter()
+            .map(|spec| crate::capture::RenderedOutputCopy {
+                job_id: spec.job_id,
+                bytes: Vec::new(),
+                stride: spec.stride,
+                read_ok: false,
+            })
+            .collect();
+        let now = crate::capture::capture_timestamp_now();
+        crate::capture::apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            mode_width,
+            mode_height,
+            scale,
+            transform,
+            &[],
+            failed_copies,
+            now,
+        );
+        crate::capture::apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            mode_width,
+            mode_height,
+            scale,
+            transform,
+            &[],
+            Vec::new(),
+            now,
+        );
+        return;
+    };
+
+    let virtual_crtc_id = u32::MAX;
+    let protected = state.session_lock.blank().is_some();
+    let (mut items, software_cursor_items, mut frame_elements) = if protected {
+        let (items, frame_elements) =
+            collect_protected_scene(state, drm_id, virtual_crtc_id, output_id, global_bounds);
+        (items, Vec::new(), frame_elements)
+    } else {
+        let scene = state.build_scene_model();
+        let view = state.compose_output_view(&scene, output_id, None);
+        let (items, software_cursor_items, frame_elements, _, _) =
+            collect_render_items_for_output_view(
+                state,
+                drm_id,
+                virtual_crtc_id,
+                output_id,
+                global_bounds,
+                frame_time_msec,
+                &view,
+            );
+        (items, software_cursor_items, frame_elements)
+    };
+    let (_, _, feedbacks, _) = collect_submission_metadata(&items, &software_cursor_items);
+    if !feedbacks.is_empty() {
+        PresentationSubsystem::dispatch_discarded(
+            dispatcher,
+            &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
+        );
+    }
+    translate_scene_items(&mut items, -global_bounds.x, -global_bounds.y);
+    translate_recorded_frame_elements(&mut frame_elements, -global_bounds.x, -global_bounds.y);
+    scale_scene_items(&mut items, scale);
+    scale_recorded_frame_elements(&mut frame_elements, scale);
+
+    let capture_cursor = if protected { None } else { capture_cursor_overlay(state, output_id) };
+    let effect_color = effect_color_transform(state, output_id);
+    let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
+    let drm = state.drm.get_mut(drm_id);
+    drm.bind_context();
+    wait_scene_acquires(drm, &items);
+
+    let offscreen_target = drm
+        .renderer
+        .create_offscreen_target(mode_width, mode_height)
+        .ok()
+        .and_then(|mut target| {
+            let damage = DamageRegion::from_rect(capture_rect);
+            drm.renderer
+                .render(
+                    &mut *target,
+                    RenderFrame {
+                        recipe: &recipe,
+                        damage: &damage,
+                        preserve_contents: false,
+                        presentation_transform: OutputPresentationTransform::FlipY,
+                        sync_mode: crate::render::RenderSyncMode::BlockingFinishFallback,
+                        blur_reference: Some((mode_width, mode_height)),
+                        clear_color: Some(output_clear_color(effect_color)),
+                        linear_blend,
+                    },
+                )
+                .ok()
+                .map(|_| target)
+        });
+
+    let copies = specs
+        .into_iter()
+        .map(|spec| {
+            let len = spec.stride.saturating_mul(spec.rect.height.max(0) as usize);
+            let mut bytes = vec![0u8; len];
+            let read_ok = match (
+                &offscreen_target,
+                RectI::new(spec.rect.x, spec.rect.y, spec.rect.width, spec.rect.height),
+            ) {
+                (Some(target), Some(rect)) => drm
+                    .renderer
+                    .readback(&**target, rect, spec.stride, &mut bytes)
+                    .is_ok(),
+                _ => false,
+            };
+            if read_ok && spec.cursor == crate::capture::CaptureCursor::Painted {
+                if let Some(cursor) = capture_cursor.as_ref() {
+                    crate::capture::blend_cursor_into_copy(
+                        &mut bytes,
+                        spec.stride,
+                        spec.rect,
+                        cursor,
+                    );
+                }
+            }
+            crate::capture::RenderedOutputCopy {
+                job_id: spec.job_id,
+                bytes,
+                stride: spec.stride,
+                read_ok,
+            }
+        })
+        .collect();
+
+    let frame_damage =
+        [crate::capture::CapturePixelRect { x: 0, y: 0, width: mode_width, height: mode_height }];
+    let now = crate::capture::capture_timestamp_now();
+    crate::capture::apply_rendered_output(
+        &mut state.capture,
+        &state.objects,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        copies,
+        now,
+    );
+    crate::capture::apply_dmabuf_output_copies(
+        &mut state.capture,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        Vec::new(),
+        now,
+    );
 }
 
 fn scene_item_requires_compositor_compositing(item: &SceneItem) -> bool {
