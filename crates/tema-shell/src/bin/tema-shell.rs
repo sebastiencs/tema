@@ -51,14 +51,14 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size, BarAction, BarView,
-        BentoMonitorView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
-        ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, MediaPopupAction,
-        MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
-        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
-        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
-        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
+        ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
+        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
+        PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction,
+        PreviewCardData, ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView,
+        SwitcherCardData, ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer,
+        WindowPickTarget, WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView,
+        BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
         COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
@@ -859,6 +859,221 @@ struct ScreenshotFeedbackSurface {
     last_cursor_shape: Option<u32>,
     frame_pending: bool,
     dirty: bool,
+}
+
+struct ConfigErrorBannerSurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    logical_h: u32,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: ConfigErrorBannerView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    frame_pending: bool,
+    dirty: bool,
+}
+
+fn should_show_config_error_banner(errors: &[String], dismissed: Option<&[String]>) -> bool {
+    !errors.is_empty() && dismissed != Some(errors)
+}
+
+fn cleanup_config_error_banner(
+    banner: &mut Option<ConfigErrorBannerSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut b) = banner.take() {
+        b.targets.clear();
+        b.swapchain.clear(client);
+        client.destroy_layer_surface(&b.ids);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_config_error_banner(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    banner: &mut ConfigErrorBannerSurface,
+    config: &ShellConfig,
+    errors: &[String],
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let Some(gpu) = gpu else {
+        banner.dirty = false;
+        return Ok(());
+    };
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let (scale, phys_w, phys_h) =
+        compute_surface_size(&banner.ids, banner.scale_120, logical_w, logical_h);
+
+    let Some(slot_idx) = acquire_gpu_slot(
+        client,
+        gpu.gbm(),
+        &gpu.renderer,
+        banner.ids.surface_id,
+        &mut banner.swapchain,
+        &mut banner.swapchain_generation,
+        &mut banner.targets,
+        phys_w,
+        phys_h,
+    )?
+    else {
+        banner.dirty = true;
+        return Ok(());
+    };
+
+    banner.dirty = false;
+    let target = banner.targets[slot_idx]
+        .as_ref()
+        .expect("render target initialized");
+
+    gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+    banner.view.render(
+        config,
+        errors,
+        phys_w as f32,
+        phys_h as f32,
+        scale,
+        &mut gpu.renderer,
+        &mut gpu.text,
+    );
+    gpu.renderer.end_frame();
+
+    if !banner.frame_pending {
+        client.request_frame(banner.ids.surface_id);
+        banner.frame_pending = true;
+    }
+
+    let wl_buffer_id = banner.swapchain.slot(slot_idx).wl_buffer_id;
+    client.present_buffer(&banner.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+
+    Ok(())
+}
+
+fn open_config_error_banner(
+    config_error_banner: &mut Option<ConfigErrorBannerSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&GpuState>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    logical_h: u32,
+) -> Result<(), String> {
+    cleanup_config_error_banner(config_error_banner, client);
+    if gpu.is_none() || logical_h == 0 {
+        return Ok(());
+    }
+
+    let (output_id, output_name) = bars
+        .first()
+        .map(|b| (Some(b.output_id), b.output_name.clone()))
+        .or_else(|| {
+            client
+                .outputs()
+                .first()
+                .map(|o| (Some(o.wl_output_id), o.name.clone()))
+        })
+        .unwrap_or((None, None));
+
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-config-errors",
+            0,
+            logical_h,
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface config errors: {e}"))?;
+
+    let top_margin = if config.bar_for_output(output_name.as_deref()).position == BarPosition::Top {
+        POPUP_BAR_GAP
+    } else {
+        0
+    };
+    client.set_layer_margins(ids.layer_surface_id, top_margin, 0, 0, 0);
+
+    let initial_scale_120 =
+        resolved_output_scale_120(output_id, output_name.as_deref(), bars, tema, client);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *config_error_banner = Some(ConfigErrorBannerSurface {
+        ids,
+        output_id,
+        scale_120: initial_scale_120,
+        configured: None,
+        logical_h,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view: ConfigErrorBannerView::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        frame_pending: false,
+        dirty: false,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_config_error_banner(
+    config_error_banner: &mut Option<ConfigErrorBannerSurface>,
+    dismissed_config_errors: &mut Option<Vec<String>>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+) -> Result<(), String> {
+    let errors = &tema.config_errors;
+    if errors.is_empty() {
+        *dismissed_config_errors = None;
+        cleanup_config_error_banner(config_error_banner, client);
+        return Ok(());
+    }
+    if !should_show_config_error_banner(errors, dismissed_config_errors.as_deref()) {
+        cleanup_config_error_banner(config_error_banner, client);
+        return Ok(());
+    }
+
+    *dismissed_config_errors = None;
+    let new_h = ConfigErrorBannerView::preferred_height(errors.len());
+    if let Some(banner) = config_error_banner.as_mut() {
+        if banner.logical_h != new_h {
+            banner.logical_h = new_h;
+            client.set_layer_size(banner.ids.layer_surface_id, 0, new_h);
+            if let Some((w, _)) = banner.configured {
+                banner.configured = Some((w, new_h));
+            }
+        }
+        banner.dirty = true;
+        if !banner.frame_pending {
+            if let Some((w, h)) = banner.configured {
+                present_config_error_banner(client, gpu, banner, config, errors, None, w, h)?;
+            }
+        }
+    } else {
+        open_config_error_banner(
+            config_error_banner,
+            client,
+            gpu.as_deref(),
+            config,
+            bars,
+            tema,
+            new_h,
+        )?;
+    }
+
+    Ok(())
 }
 
 fn screenshot_initial_delay(
@@ -7108,6 +7323,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut screenshot_overlay: Option<ScreenshotOverlaySurface> = None;
     let mut screenshot_countdown: Option<ScreenshotCountdownSurface> = None;
     let mut screenshot_feedback: Option<ScreenshotFeedbackSurface> = None;
+    let mut config_error_banner: Option<ConfigErrorBannerSurface> = None;
+    let mut dismissed_config_errors: Option<Vec<String>> = None;
 
     let desktop_dirs = desktop::xdg_application_dirs();
     let mut desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
@@ -7159,6 +7376,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         bar.view.set_has_media_art(media_art_tex.texture.is_some());
         bars.push(bar);
     }
+    sync_config_error_banner(
+        &mut config_error_banner,
+        &mut dismissed_config_errors,
+        &config,
+        &bars,
+        tema_ipc.state(),
+        &mut client,
+        gpu.as_mut(),
+    )?;
 
     'main_loop: while RUNNING.load(Ordering::SeqCst) {
         client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
@@ -7369,6 +7595,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &dbus,
                 &bars,
+            )?;
+            sync_config_error_banner(
+                &mut config_error_banner,
+                &mut dismissed_config_errors,
+                &config,
+                &bars,
+                tema_ipc.state(),
+                &mut client,
+                gpu.as_mut(),
             )?;
             if let Some(preview) = preview_popup.as_mut() {
                 let cards = collect_preview_cards(
@@ -7615,6 +7850,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             Instant::now(),
                         )?;
                     }
+                    if config_error_banner.is_none() {
+                        sync_config_error_banner(
+                            &mut config_error_banner,
+                            &mut dismissed_config_errors,
+                            &config,
+                            &bars,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                        )?;
+                    }
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
@@ -7734,6 +7980,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     if removed_notif_output {
                         close_notification_surface(&mut notif_surface, &mut client);
                     }
+                    let removed_banner_output = config_error_banner
+                        .as_ref()
+                        .is_some_and(|b| b.output_id == Some(wl_output_id));
+                    if removed_banner_output {
+                        cleanup_config_error_banner(&mut config_error_banner, &mut client);
+                    }
                     let mut idx = 0;
                     while idx < bars.len() {
                         if bars[idx].output_id == wl_output_id {
@@ -7761,6 +8013,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             Instant::now(),
+                        )?;
+                    }
+                    if removed_banner_output && !bars.is_empty() {
+                        sync_config_error_banner(
+                            &mut config_error_banner,
+                            &mut dismissed_config_errors,
+                            &config,
+                            &bars,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
                         )?;
                     }
                 }
@@ -8122,6 +8385,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 cfg_now,
                             )?;
                         }
+                    } else if let Some(banner) = config_error_banner
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        let output_width_fallback = banner
+                            .output_id
+                            .and_then(|id| client.outputs().iter().find(|o| o.wl_output_id == id))
+                            .filter(|o| o.width > 0)
+                            .map(|o| o.width as u32)
+                            .unwrap_or(1280);
+                        let w = if width == 0 { output_width_fallback } else { width };
+                        let h = if height == 0 { banner.logical_h } else { height };
+                        banner.configured = Some((w, h));
+                        present_config_error_banner(
+                            &mut client,
+                            gpu.as_mut(),
+                            banner,
+                            &config,
+                            &tema_ipc.state().config_errors,
+                            Some(serial),
+                            w,
+                            h,
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -8268,6 +8554,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|fb| fb.ids.surface_id == surface_id)
                     {
                         cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
+                        continue;
+                    }
+                    if config_error_banner
+                        .as_ref()
+                        .is_some_and(|b| b.ids.surface_id == surface_id)
+                    {
+                        cleanup_config_error_banner(&mut config_error_banner, &mut client);
                         continue;
                     }
                     let mut idx = 0;
@@ -8566,6 +8859,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(banner) = config_error_banner
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        banner.scale_120 = scale_120;
+                        banner.dirty = true;
+                        if !banner.frame_pending {
+                            if let Some((w, h)) = banner.configured {
+                                present_config_error_banner(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    banner,
+                                    &config,
+                                    &tema_ipc.state().config_errors,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -8583,6 +8896,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_screenshot_overlay = false;
                     let mut released_screenshot_countdown = false;
                     let mut released_screenshot_feedback = false;
+                    let mut released_config_error_banner = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -8692,6 +9006,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if fb.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_screenshot_feedback = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(banner) = config_error_banner.as_mut() {
+                                if banner.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_config_error_banner = true;
                                 }
                             }
                         }
@@ -9250,6 +9572,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_config_error_banner {
+                        if let Some(banner) = config_error_banner.as_mut() {
+                            if banner.dirty && !banner.frame_pending {
+                                if let Some((w, h)) = banner.configured {
+                                    present_config_error_banner(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        banner,
+                                        &config,
+                                        &tema_ipc.state().config_errors,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerEnter { surface_id, serial, x, y } => {
                     log::debug!(
@@ -9671,6 +10011,31 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(banner) = config_error_banner
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        banner.pointer_enter_serial = Some(serial);
+                        let shape = wp_cursor_shape_device_v1::SHAPE_POINTER;
+                        client.set_cursor_shape(serial, shape);
+                        banner.last_cursor_shape = Some(shape);
+                        if banner.view.set_hovered(true) {
+                            banner.dirty = true;
+                            if !banner.frame_pending {
+                                if let Some((w, h)) = banner.configured {
+                                    present_config_error_banner(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        banner,
+                                        &config,
+                                        &tema_ipc.state().config_errors,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
@@ -9857,6 +10222,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         w,
                                         h,
                                         leave_now,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(banner) = config_error_banner
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        banner.pointer_enter_serial = None;
+                        banner.last_cursor_shape = None;
+                        if banner.view.set_hovered(false) {
+                            banner.dirty = true;
+                            if !banner.frame_pending {
+                                if let Some((w, h)) = banner.configured {
+                                    present_config_error_banner(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        banner,
+                                        &config,
+                                        &tema_ipc.state().config_errors,
+                                        None,
+                                        w,
+                                        h,
                                     )?;
                                 }
                             }
@@ -10542,6 +10930,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    if config_error_banner
+                        .as_ref()
+                        .is_some_and(|b| b.ids.surface_id == surface_id)
+                    {
+                        if pressed
+                            && (button == wl_pointer::BTN_LEFT || button == wl_pointer::BTN_RIGHT)
+                        {
+                            dismissed_config_errors = Some(tema_ipc.state().config_errors.clone());
+                            cleanup_config_error_banner(&mut config_error_banner, &mut client);
                         }
                         continue;
                     }
@@ -12191,6 +12591,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(banner) = config_error_banner
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        banner.frame_pending = false;
+                        if banner.dirty {
+                            if let Some((w, h)) = banner.configured {
+                                present_config_error_banner(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    banner,
+                                    &config,
+                                    &tema_ipc.state().config_errors,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     }
                 }
                 ShellEvent::ToplevelClosed { identifier, .. } => {
@@ -13674,6 +14093,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
     cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
+    cleanup_config_error_banner(&mut config_error_banner, &mut client);
     launcher_icons.clear();
     tray_icon_textures.clear();
     preview_texture_cache.clear();
@@ -13694,6 +14114,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(screenshot_overlay);
     drop(screenshot_countdown);
     drop(screenshot_feedback);
+    drop(config_error_banner);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(preview_popup);
@@ -14665,5 +15086,19 @@ mod tests {
         let (cards, fallback_idx) = build_switcher_cards(&missing_selected, &[]);
         assert_eq!(fallback_idx, 0);
         assert!(cards.iter().all(|c| !c.selected));
+    }
+
+    #[test]
+    fn config_error_banner_dismiss_reopens_on_different_errors() {
+        assert!(!should_show_config_error_banner(&[], None));
+
+        let err_a = vec!["line 1: unknown key `foo`".to_string()];
+        assert!(should_show_config_error_banner(&err_a, None));
+        assert!(!should_show_config_error_banner(&err_a, Some(&err_a)));
+
+        let err_b = vec!["line 2: unknown key `bar`".to_string()];
+        assert!(should_show_config_error_banner(&err_b, Some(&err_a)));
+
+        assert!(!should_show_config_error_banner(&[], Some(&err_a)));
     }
 }

@@ -1,6 +1,7 @@
 pub mod anim;
 pub mod backdrop;
 pub mod bar;
+pub mod config_error_banner;
 pub mod control_center;
 pub mod launcher;
 pub mod layout;
@@ -22,6 +23,7 @@ pub use {
     anim::{lerp_rgba, AnimFloat, CubicBezier, MotionFloat, SpringFloat},
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
+    config_error_banner::{ConfigErrorBannerView, CONFIG_ERROR_BANNER_MAX_LINES},
     control_center::{
         ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
         CC_LOGICAL_H, CC_LOGICAL_W, SLIDER_SETTLE_HOLD,
