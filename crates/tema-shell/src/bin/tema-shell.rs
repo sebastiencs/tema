@@ -50,16 +50,17 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size, BarAction, BarView,
-        BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
-        ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
-        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
-        PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction,
-        PreviewCardData, ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView,
-        SwitcherCardData, ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer,
-        WindowPickTarget, WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView,
-        BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
-        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size_for_cards,
+        BarAction, BarView, BentoMonitorView, ConfigErrorBannerView, ControlCenterAction,
+        ControlCenterDrawer, ControlCenterSlider, ControlCenterView, LauncherIconCache,
+        LauncherUiAction, LauncherView, MediaPopupAction, MediaPopupView, MonitorAction,
+        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
+        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
+        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
+        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget, WindowSwitcherAction,
+        WindowSwitcherView, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W,
+        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -4499,6 +4500,10 @@ fn build_switcher_cards(
         if selected {
             selected_index = cards.len();
         }
+        let aspect_ratio = w
+            .rect
+            .filter(|r| r.width > 0 && r.height > 0)
+            .map(|r| r.width as f32 / r.height as f32);
         cards.push(SwitcherCardData {
             window_id: w.id,
             title: w.title.clone(),
@@ -4506,6 +4511,7 @@ fn build_switcher_cards(
             workspace_index: w.workspace_index,
             foreign_toplevel_id: w.foreign_toplevel_id.clone(),
             icon_key: tema_shell::launcher::query::resolve_window_icon_name(w, desktop_entries),
+            aspect_ratio,
             selected,
             xwayland: w.xwayland,
         });
@@ -4720,7 +4726,17 @@ fn sync_window_switcher(
         .output
         .clone()
         .or_else(|| resolved_output_name(output_id, bars, client));
-    let (w, h) = switcher_logical_size(cards.len(), &config.switcher);
+    let visible_range = switcher_popup
+        .as_ref()
+        .map(|s| s.view.visible_range(cards.len(), selected_index))
+        .unwrap_or_else(|| {
+            let len = cards
+                .len()
+                .min(tema_shell::ui::SWITCHER_MAX_VISIBLE_STRIP_CARDS);
+            let start = selected_index.saturating_add(1).saturating_sub(len);
+            start..(start + len)
+        });
+    let (w, h) = switcher_logical_size_for_cards(&cards, visible_range, &config.switcher);
 
     let needs_recreate = switcher_popup
         .as_ref()

@@ -12,7 +12,7 @@ use {
     },
 };
 
-const THEME_NAMES: &[&str] = &["hicolor", "Adwaita", "breeze"];
+const THEME_NAMES: &[&str] = &["hicolor", "Papirus-Dark", "Papirus", "Adwaita", "breeze"];
 const ICON_CATEGORIES: &[&str] = &[
     "apps",
     "status",
@@ -130,7 +130,12 @@ pub fn find_icon_path(name: &str, size_px: u32, extra_dir: Option<&Path>) -> Opt
 
 /// Resolve and decode an icon name or file path into straight `RGBA8` pixels.
 pub fn load_icon(name: &str, size_px: u32, extra_dir: Option<&Path>) -> Option<DecodedIcon> {
-    let path = find_icon_path(name, size_px, extra_dir)?;
+    let path = find_icon_path(name, size_px, extra_dir).or_else(|| {
+        let lower = name.to_ascii_lowercase();
+        (lower != name)
+            .then(|| find_icon_path(&lower, size_px, extra_dir))
+            .flatten()
+    })?;
     let is_svg = path
         .extension()
         .and_then(|e| e.to_str())
