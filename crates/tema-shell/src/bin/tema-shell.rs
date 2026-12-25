@@ -26,8 +26,9 @@ use tema_shell::{
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
     launcher::{
-        calc, desktop, frecency, DesktopEntry, DesktopWatcher, FrecencyStore, LauncherCommand,
-        LauncherItem, LauncherItemKind, LauncherState, QueryContext, ShellActionKind,
+        calc, desktop, frecency, state::layout_visible_cap, DesktopEntry, DesktopWatcher,
+        FrecencyStore, LauncherCommand, LauncherItem, LauncherItemKind, LauncherState,
+        QueryContext, ShellActionKind,
     },
     media_art::{ArtEntry, MediaArtLoader},
     mpris::{MediaCommand, MediaState, PlaybackStatus},
@@ -46,16 +47,15 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
-        ControlCenterDrawer, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
-        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
-        PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction,
-        PreviewCardData, ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
-        WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H,
-        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, LAUNCHER_PALETTE_H, LAUNCHER_PALETTE_W,
-        MEDIA_LOGICAL_W, PALETTE_MAX_VISIBLE_ROWS, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
-        TOAST_LOGICAL_W,
+        fade_rgba, launcher_logical_size, layout::HitId, BarAction, BarView, BentoMonitorView,
+        ControlCenterAction, ControlCenterDrawer, ControlCenterView, LauncherIconCache,
+        LauncherUiAction, LauncherView, MediaPopupAction, MediaPopupView, MonitorAction,
+        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
+        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
+        ScreenshotFeedbackView, ScreenshotOverlayView, ToastAction, TrayMenuAction, TrayMenuView,
+        WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
+        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -653,7 +653,7 @@ fn is_modifier_keysym(keysym: u32) -> bool {
 }
 
 fn is_repeatable_keysym(keysym: u32) -> bool {
-    !is_modifier_keysym(keysym) && !matches!(keysym, 0xff1b | 0xff09 | 0xff0d | 0xff8d)
+    !is_modifier_keysym(keysym) && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20 | 0xff0d | 0xff8d)
 }
 
 impl KeyRepeatState {
@@ -5897,8 +5897,10 @@ fn reload_config(
                 }
             }
             if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) {
-                launcher.state.visible_rows =
-                    (config.launcher.max_results as usize).clamp(1, PALETTE_MAX_VISIBLE_ROWS);
+                let new_size = launcher_logical_size(config.launcher.layout);
+                launcher
+                    .state
+                    .set_layout(config.launcher.layout, config.launcher.max_results);
                 let ctx = QueryContext {
                     entries: desktop_entries,
                     windows: &tema.windows,
@@ -5908,6 +5910,13 @@ fn reload_config(
                     now_unix_secs: unix_now_secs(),
                 };
                 launcher.state.refresh(&ctx);
+                if launcher.logical_size != new_size {
+                    launcher.logical_size = new_size;
+                    client.set_layer_size(launcher.ids.layer_surface_id, new_size.0, new_size.1);
+                    if launcher.configured.is_some() {
+                        launcher.configured = Some(new_size);
+                    }
+                }
                 if let Some((w, h)) = launcher.configured {
                     let active = launcher.view.tick(Instant::now());
                     present_launcher(
@@ -6026,7 +6035,7 @@ fn open_launcher(
         .open(client, output_id)
         .map_err(|e| format!("open launcher backdrop: {e}"))?;
 
-    let (w, h) = (LAUNCHER_PALETTE_W, LAUNCHER_PALETTE_H);
+    let (w, h) = launcher_logical_size(config.launcher.layout);
     let ids = match client.create_layer_surface(
         output_id,
         zwlr_layer_shell_v1::LAYER_OVERLAY,
@@ -6055,8 +6064,9 @@ fn open_launcher(
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
 
-    let visible_rows = (config.launcher.max_results as usize).min(PALETTE_MAX_VISIBLE_ROWS);
+    let visible_rows = layout_visible_cap(config.launcher.layout, config.launcher.max_results);
     let mut state = LauncherState::new(mode, visible_rows);
+    state.set_layout(config.launcher.layout, config.launcher.max_results);
     let ctx = QueryContext {
         entries: desktop_entries,
         windows: &tema.windows,
@@ -9935,7 +9945,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 }
                                             }
                                             LauncherUiAction::SelectBentoTab(tab) => {
-                                                launcher.state.bento_tab = tab;
+                                                let ctx = QueryContext {
+                                                    entries: &desktop_entries,
+                                                    windows: &tema_ipc.state().windows,
+                                                    workspaces: &tema_ipc.state().workspaces,
+                                                    frecency: &frecency,
+                                                    show_actions: config.launcher.show_actions,
+                                                    now_unix_secs: unix_now_secs(),
+                                                };
+                                                launcher.state.set_bento_tab(tab, &ctx);
                                                 selection_changed = true;
                                                 None
                                             }
@@ -13352,8 +13370,10 @@ mod tests {
         let no_mods = KeyModifiers::default();
         let mut repeat = KeyRepeatState::default();
 
-        // Non-repeatable keysyms (modifiers, Escape, Tab, Return, KP_Enter) never arm repeat.
-        for keysym in [0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03, 0xff1b, 0xff09, 0xff0d, 0xff8d] {
+        // Non-repeatable keysyms (modifiers, Escape, Tab, ISO_Left_Tab, Return, KP_Enter) never arm repeat.
+        for keysym in
+            [0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03, 0xff1b, 0xff09, 0xfe20, 0xff0d, 0xff8d]
+        {
             assert!(!is_repeatable_keysym(keysym));
             repeat.on_press(keysym, "", no_mods, t0);
             assert_eq!(repeat.next_deadline(), None);
@@ -13435,5 +13455,35 @@ mod tests {
             decide_launcher_toggle(Some(LauncherMode::Apps), false, LauncherMode::Windows),
             LauncherToggleAction::SwitchMode(LauncherMode::Windows)
         );
+    }
+
+    #[test]
+    fn launcher_reload_updates_layout_and_visible_cap() {
+        use tema_shell::config::LauncherLayout;
+
+        let mut state =
+            LauncherState::new(LauncherMode::All, layout_visible_cap(LauncherLayout::Palette, 20));
+        assert_eq!(state.layout, LauncherLayout::Palette);
+        assert_eq!(state.visible_rows, 6);
+        assert_eq!(launcher_logical_size(state.layout), (620, 480));
+
+        let cases = [
+            (LauncherLayout::Split, 20, 7, (760, 440)),
+            (LauncherLayout::Bento, 20, 8, (660, 480)),
+            (LauncherLayout::Minimal, 20, 8, (480, 360)),
+            (LauncherLayout::Palette, 20, 6, (620, 480)),
+            (LauncherLayout::Minimal, 4, 4, (480, 360)),
+            (LauncherLayout::Bento, 0, 1, (660, 480)),
+        ];
+
+        for (layout, max_results, expected_cap, expected_size) in cases {
+            state.set_layout(layout, max_results);
+            assert_eq!(state.layout, layout);
+            assert_eq!(state.visible_rows, expected_cap);
+            assert_eq!(launcher_logical_size(layout), expected_size);
+            assert!(!state.actions_popover_open);
+            assert!(!state.split_actions_focused);
+            assert_eq!(state.action_selected, 0);
+        }
     }
 }
