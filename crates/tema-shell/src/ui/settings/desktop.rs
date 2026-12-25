@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Size, Style,
+    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
@@ -11,7 +12,8 @@ use crate::{
 
 use super::{
     widgets::{
-        pill_button, setting_card, setting_header, setting_row_card, text_node, toggle_switch,
+        card_row, grouped_card, growing_column, icon_badge, icon_leading, pill_button,
+        section_group, section_header_row, setting_header, text_node, toggle_switch,
     },
     DesktopUiData, HoverTarget, SettingsAction,
 };
@@ -37,34 +39,47 @@ pub(super) fn build_notifications_apps_page(
             next_hit_id,
             hits,
         );
-        setting_row_card(
-            theme,
-            "Do Not Disturb",
-            Some("Silence notification popups in tema-shell"),
-            toggle,
+        let row = card_row(
+            vec![
+                icon_leading(
+                    icon_badge("\u{f009a}", theme, dnd, s, border_w),
+                    growing_column(
+                        vec![setting_header(
+                            theme,
+                            "Do Not Disturb",
+                            Some("Silence notification popups in tema-shell"),
+                            s,
+                        )],
+                        0.0,
+                    ),
+                    s,
+                ),
+                toggle,
+            ],
             s,
-            border_w,
-        )
+        );
+        grouped_card(theme, vec![row], s, border_w)
     } else {
-        setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Notifications",
-                Some("tema-shell is not running — Do Not Disturb is unavailable."),
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f009a}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Notifications",
+                        Some("tema-shell is not running — Do Not Disturb is unavailable."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        )
+        );
+        grouped_card(theme, vec![row], s, border_w)
     };
 
-    let mut default_apps_children = vec![setting_header(
-        theme,
-        "Default Applications",
-        Some("Preferred applications saved to ~/.config/mimeapps.list"),
-        s,
-    )];
+    let mut default_apps_rows = Vec::with_capacity(desktop.default_apps.categories.len());
 
     for (category, current_id, candidates) in &desktop.default_apps.categories {
         let cat_header = text_node(category.label(), theme, 12.0 * s, true, theme.secondary_text);
@@ -109,11 +124,18 @@ pub(super) fn build_notifications_apps_page(
             }
         };
 
-        default_apps_children.push(UiNode {
+        default_apps_rows.push(UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
+                box_sizing: BoxSizing::BorderBox,
                 size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(16.0 * s),
+                    right: LengthPercentage::length(16.0 * s),
+                    top: LengthPercentage::length(11.0 * s),
+                    bottom: LengthPercentage::length(11.0 * s),
+                },
                 gap: Size {
                     width: LengthPercentage::ZERO,
                     height: LengthPercentage::length(6.0 * s),
@@ -126,6 +148,10 @@ pub(super) fn build_notifications_apps_page(
         });
     }
 
-    let default_apps_card = setting_card(theme, default_apps_children, s, border_w);
-    vec![notifications_card, default_apps_card]
+    let default_apps_section = section_group(
+        section_header_row(theme, "Default Applications", None, s),
+        grouped_card(theme, default_apps_rows, s, border_w),
+        s,
+    );
+    vec![notifications_card, default_apps_section]
 }

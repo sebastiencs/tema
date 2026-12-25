@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Size, Style,
+    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
@@ -17,8 +18,8 @@ use crate::{
 
 use super::{
     widgets::{
-        pill_button, segmented_pills, setting_card, setting_header, setting_row_card, slider_card,
-        theme_swatch_card, toggle_switch,
+        card_row, grouped_card, pill_button, row_with_control, section_group, section_header_row,
+        segmented_pills, setting_header, slider_block, text_node, theme_swatch_card, toggle_switch,
     },
     CompositorUiData, DesktopUiData, HoverTarget, SettingsAction, SettingsPage, SettingsSlider,
     BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX, FIRST_CONTENT_HIT_ID, GAP_MAX,
@@ -121,19 +122,23 @@ pub(super) fn build_page_content(
                 content: UiContent::Container(cards),
             };
 
-            let theme_card = setting_card(
-                theme,
+            let padded_theme_row = padded_column(
                 vec![
-                    setting_header(
+                    text_node(
+                        "Applies live to both Tema Settings and the desktop shell",
                         theme,
-                        "Theme Preset",
-                        Some("Applies live to both Tema Settings and the desktop shell"),
-                        s,
+                        11.0 * s,
+                        false,
+                        theme.muted,
                     ),
                     theme_row,
                 ],
                 s,
-                border_w,
+            );
+            let theme_section = section_group(
+                section_header_row(theme, "Theme Preset", None, s),
+                grouped_card(theme, vec![padded_theme_row], s, border_w),
+                s,
             );
 
             let anim_pills = segmented_pills(
@@ -178,25 +183,32 @@ pub(super) fn build_page_content(
                 hits,
             );
 
-            vec![
-                theme_card,
-                setting_row_card(
+            let animations_row = row_with_control(
+                theme,
+                "Animations",
+                Some("Motion curve used across popups and overlays"),
+                anim_pills,
+                s,
+            );
+            let bar_pos_row = row_with_control(
+                theme,
+                "Bar Position",
+                Some("Quick toggle for the panel screen edge"),
+                bar_pos_pills,
+                s,
+            );
+            let motion_section = section_group(
+                section_header_row(theme, "Motion & Shell", None, s),
+                grouped_card(
                     theme,
-                    "Animations",
-                    Some("Motion curve used across popups and overlays"),
-                    anim_pills,
+                    vec![card_row(vec![animations_row], s), card_row(vec![bar_pos_row], s)],
                     s,
                     border_w,
                 ),
-                setting_row_card(
-                    theme,
-                    "Bar Position",
-                    Some("Quick toggle for the panel screen edge"),
-                    bar_pos_pills,
-                    s,
-                    border_w,
-                ),
-            ]
+                s,
+            );
+
+            vec![theme_section, motion_section]
         }
         SettingsPage::Bar => {
             let pos_pills = segmented_pills(
@@ -219,11 +231,18 @@ pub(super) fn build_page_content(
                 &mut next_hit_id,
                 hits,
             );
+            let position_row = row_with_control(
+                theme,
+                "Position",
+                Some("Screen edge where the status bar anchors"),
+                pos_pills,
+                s,
+            );
 
             let height_ratio = ((config.bar.height as f32 - BAR_HEIGHT_MIN as f32)
                 / (BAR_HEIGHT_MAX - BAR_HEIGHT_MIN) as f32)
                 .clamp(0.0, 1.0);
-            let height_card = slider_card(
+            let height_slider = slider_block(
                 theme,
                 "Height",
                 Some("Panel thickness in logical pixels (24–96 px)"),
@@ -236,7 +255,7 @@ pub(super) fn build_page_content(
             );
 
             let radius_ratio = (config.bar.radius as f32 / BAR_RADIUS_MAX as f32).clamp(0.0, 1.0);
-            let radius_card = slider_card(
+            let corner_radius_slider = slider_block(
                 theme,
                 "Corner Radius",
                 Some("Outer corner rounding of the bar surface (0–32 px)"),
@@ -248,18 +267,20 @@ pub(super) fn build_page_content(
                 border_w,
             );
 
-            vec![
-                setting_row_card(
+            vec![section_group(
+                section_header_row(theme, "Panel", None, s),
+                grouped_card(
                     theme,
-                    "Position",
-                    Some("Screen edge where the status bar anchors"),
-                    pos_pills,
+                    vec![
+                        card_row(vec![position_row], s),
+                        card_row(vec![height_slider], s),
+                        card_row(vec![corner_radius_slider], s),
+                    ],
                     s,
                     border_w,
                 ),
-                height_card,
-                radius_card,
-            ]
+                s,
+            )]
         }
         SettingsPage::Launcher => {
             let layout_pills = segmented_pills(
@@ -297,7 +318,7 @@ pub(super) fn build_page_content(
                 - LAUNCHER_MAX_RESULTS_MIN as f32)
                 / (LAUNCHER_MAX_RESULTS_MAX - LAUNCHER_MAX_RESULTS_MIN) as f32)
                 .clamp(0.0, 1.0);
-            let max_results_card = slider_card(
+            let max_results_slider = slider_block(
                 theme,
                 "Max Results",
                 Some("Maximum search results shown in the launcher (1–50)"),
@@ -386,8 +407,26 @@ pub(super) fn build_page_content(
                 content: UiContent::Container(terminal_pill_nodes),
             };
 
-            let terminal_card = setting_card(
+            let padded_layout_row = padded_column(
+                vec![
+                    setting_header(
+                        theme,
+                        "Layout",
+                        Some("Visual arrangement of the application launcher"),
+                        s,
+                    ),
+                    layout_pills,
+                ],
+                s,
+            );
+            let system_actions_row = row_with_control(
                 theme,
+                "Show System Actions",
+                Some("Include lock, suspend, reboot, and power actions in results"),
+                toggle,
+                s,
+            );
+            let padded_terminal_row = padded_column(
                 vec![
                     setting_header(
                         theme,
@@ -398,35 +437,23 @@ pub(super) fn build_page_content(
                     terminal_group,
                 ],
                 s,
-                border_w,
             );
 
-            vec![
-                setting_card(
+            vec![section_group(
+                section_header_row(theme, "Launcher", None, s),
+                grouped_card(
                     theme,
                     vec![
-                        setting_header(
-                            theme,
-                            "Layout",
-                            Some("Visual arrangement of the application launcher"),
-                            s,
-                        ),
-                        layout_pills,
+                        padded_layout_row,
+                        card_row(vec![max_results_slider], s),
+                        card_row(vec![system_actions_row], s),
+                        padded_terminal_row,
                     ],
                     s,
                     border_w,
                 ),
-                max_results_card,
-                setting_row_card(
-                    theme,
-                    "Show System Actions",
-                    Some("Include lock, suspend, reboot, and power actions in results"),
-                    toggle,
-                    s,
-                    border_w,
-                ),
-                terminal_card,
-            ]
+                s,
+            )]
         }
         SettingsPage::WindowSwitcher => {
             let style_pills = segmented_pills(
@@ -485,7 +512,7 @@ pub(super) fn build_page_content(
                 - SWITCHER_CARD_WIDTH_MIN as f32)
                 / (SWITCHER_CARD_WIDTH_MAX - SWITCHER_CARD_WIDTH_MIN) as f32)
                 .clamp(0.0, 1.0);
-            let card_width_card = slider_card(
+            let card_width_slider = slider_block(
                 theme,
                 "Strip Card Width",
                 Some("Thumbnail card width in logical pixels for Thumbnail Strip (140–360 px)"),
@@ -497,37 +524,45 @@ pub(super) fn build_page_content(
                 border_w,
             );
 
-            vec![
-                setting_card(
+            let padded_layout_row = padded_column(
+                vec![
+                    setting_header(
+                        theme,
+                        "Switcher Layout",
+                        Some("Visual style of the Alt+Tab window switcher overlay"),
+                        s,
+                    ),
+                    style_pills,
+                ],
+                s,
+            );
+            let padded_animation_row = padded_column(
+                vec![
+                    setting_header(
+                        theme,
+                        "Selection Animation",
+                        Some("Transition style when cycling windows in Thumbnail Strip"),
+                        s,
+                    ),
+                    animation_pills,
+                ],
+                s,
+            );
+
+            vec![section_group(
+                section_header_row(theme, "Window Switcher", None, s),
+                grouped_card(
                     theme,
                     vec![
-                        setting_header(
-                            theme,
-                            "Switcher Layout",
-                            Some("Visual style of the Alt+Tab window switcher overlay"),
-                            s,
-                        ),
-                        style_pills,
+                        padded_layout_row,
+                        padded_animation_row,
+                        card_row(vec![card_width_slider], s),
                     ],
                     s,
                     border_w,
                 ),
-                setting_card(
-                    theme,
-                    vec![
-                        setting_header(
-                            theme,
-                            "Selection Animation",
-                            Some("Transition style when cycling windows in Thumbnail Strip"),
-                            s,
-                        ),
-                        animation_pills,
-                    ],
-                    s,
-                    border_w,
-                ),
-                card_width_card,
-            ]
+                s,
+            )]
         }
         SettingsPage::Displays => super::displays::build_displays_page(
             theme,
@@ -543,7 +578,7 @@ pub(super) fn build_page_content(
                 .clamp(0.0, 1.0);
             let inner_ratio = (compositor.settings.inner_gap.min(GAP_MAX) as f32 / GAP_MAX as f32)
                 .clamp(0.0, 1.0);
-            let outer_gap_card = slider_card(
+            let outer_gap_slider = slider_block(
                 theme,
                 "Outer Gap",
                 Some("Spacing between tiled windows and screen edges (0–64 px)"),
@@ -554,7 +589,7 @@ pub(super) fn build_page_content(
                 s,
                 border_w,
             );
-            let inner_gap_card = slider_card(
+            let inner_gap_slider = slider_block(
                 theme,
                 "Inner Gap",
                 Some("Spacing between adjacent tiled windows (0–64 px)"),
@@ -566,7 +601,16 @@ pub(super) fn build_page_content(
                 border_w,
             );
 
-            vec![outer_gap_card, inner_gap_card]
+            vec![section_group(
+                section_header_row(theme, "Window Gaps", None, s),
+                grouped_card(
+                    theme,
+                    vec![card_row(vec![outer_gap_slider], s), card_row(vec![inner_gap_slider], s)],
+                    s,
+                    border_w,
+                ),
+                s,
+            )]
         }
         SettingsPage::MouseTouchpad => super::input::build_input_page(
             theme,
@@ -606,5 +650,30 @@ pub(super) fn build_page_content(
             hits,
         ),
         SettingsPage::UsersAbout => super::about::build_about_page(theme, about, s, border_w),
+    }
+}
+
+fn padded_column(children: Vec<UiNode>, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(11.0 * s),
+                bottom: LengthPercentage::length(11.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
     }
 }

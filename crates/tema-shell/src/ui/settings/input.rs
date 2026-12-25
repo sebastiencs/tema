@@ -8,8 +8,8 @@ use crate::{
 
 use super::{
     widgets::{
-        row_with_control, segmented_pills, setting_card, setting_header, slider_block,
-        toggle_switch,
+        card_row, grouped_card, row_with_control, section_group, section_header_row,
+        segmented_pills, slider_block, toggle_switch,
     },
     CompositorUiData, HoverTarget, SettingsAction, SettingsSlider,
 };
@@ -99,11 +99,14 @@ pub(super) fn build_input_page(
         next_hit_id,
         hits,
     );
-    let tp_scroll_row = row_with_control(
-        theme,
-        "Scroll Method",
-        Some("Gesture used for scrolling on the touchpad"),
-        tp_scroll_pills,
+    let tp_scroll_row = card_row(
+        vec![row_with_control(
+            theme,
+            "Scroll Method",
+            Some("Gesture used for scrolling on the touchpad"),
+            tp_scroll_pills,
+            s,
+        )],
         s,
     );
     let tp_accel_row = accel_profile_row(
@@ -125,25 +128,23 @@ pub(super) fn build_input_page(
         border_w,
     );
 
-    let touchpad_card = setting_card(
-        theme,
-        vec![
-            setting_header(
-                theme,
-                "Touchpad",
-                Some("Configure tap, scrolling, and pointer behavior"),
-                s,
-            ),
-            tp_tap,
-            tp_natural_scroll,
-            tp_dwt,
-            tp_left_handed,
-            tp_scroll_row,
-            tp_accel_row,
-            tp_speed_slider,
-        ],
+    let touchpad_section = section_group(
+        section_header_row(theme, "Touchpad", None, s),
+        grouped_card(
+            theme,
+            vec![
+                tp_tap,
+                tp_natural_scroll,
+                tp_dwt,
+                tp_left_handed,
+                tp_scroll_row,
+                tp_accel_row,
+                tp_speed_slider,
+            ],
+            s,
+            border_w,
+        ),
         s,
-        border_w,
     );
 
     let mouse_natural_scroll = toggle_row(
@@ -189,25 +190,18 @@ pub(super) fn build_input_page(
         border_w,
     );
 
-    let mouse_card = setting_card(
-        theme,
-        vec![
-            setting_header(
-                theme,
-                "Mouse",
-                Some("Configure scrolling, button layout, and pointer speed"),
-                s,
-            ),
-            mouse_natural_scroll,
-            mouse_left_handed,
-            mouse_accel_row,
-            mouse_speed_slider,
-        ],
+    let mouse_section = section_group(
+        section_header_row(theme, "Mouse", None, s),
+        grouped_card(
+            theme,
+            vec![mouse_natural_scroll, mouse_left_handed, mouse_accel_row, mouse_speed_slider],
+            s,
+            border_w,
+        ),
         s,
-        border_w,
     );
 
-    vec![touchpad_card, mouse_card]
+    vec![touchpad_section, mouse_section]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -224,7 +218,7 @@ fn toggle_row(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
     let toggle = toggle_switch(theme, enabled, action, hovered, s, border_w, next_hit_id, hits);
-    row_with_control(theme, title, subtitle, toggle, s)
+    card_row(vec![row_with_control(theme, title, subtitle, toggle, s)], s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,11 +244,14 @@ fn accel_profile_row(
         next_hit_id,
         hits,
     );
-    row_with_control(
-        theme,
-        "Acceleration Profile",
-        Some("Dynamic pointer speed curve or constant 1:1 tracking"),
-        pills,
+    card_row(
+        vec![row_with_control(
+            theme,
+            "Acceleration Profile",
+            Some("Dynamic pointer speed curve or constant 1:1 tracking"),
+            pills,
+            s,
+        )],
         s,
     )
 }
@@ -270,15 +267,18 @@ fn pointer_speed_slider(
     let clamped = if raw_speed.is_finite() { raw_speed.clamp(-1.0, 1.0) } else { 0.0 };
     let display = if clamped.abs() < 1e-4 { 0.0 } else { clamped };
     let ratio = ((clamped + 1.0) * 0.5).clamp(0.0, 1.0);
-    slider_block(
-        theme,
-        "Pointer Speed",
-        Some("libinput acceleration speed (-1.00 to +1.00)"),
-        format!("{display:+.2}"),
-        slider,
-        ratio,
-        hovered,
+    card_row(
+        vec![slider_block(
+            theme,
+            "Pointer Speed",
+            Some("libinput acceleration speed (-1.00 to +1.00)"),
+            format!("{display:+.2}"),
+            slider,
+            ratio,
+            hovered,
+            s,
+            border_w,
+        )],
         s,
-        border_w,
     )
 }

@@ -324,42 +324,6 @@ pub(super) fn theme_swatch_card(
     }
 }
 
-pub(super) fn setting_card(
-    theme: &ThemeConfig,
-    children: Vec<UiNode>,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(16.0 * s),
-                right: LengthPercentage::length(16.0 * s),
-                top: LengthPercentage::length(14.0 * s),
-                bottom: LengthPercentage::length(14.0 * s),
-            },
-            border: uniform_padding(border_w),
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(12.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            12.0 * s,
-            border_w,
-            fade_rgba(theme.text, 0.08),
-        )),
-        hit_id: None,
-        content: UiContent::Container(children),
-    }
-}
-
 pub(super) fn setting_header(
     theme: &ThemeConfig,
     title: &str,
@@ -429,18 +393,6 @@ pub(super) fn row_with_control(
             control,
         ]),
     }
-}
-
-pub(super) fn setting_row_card(
-    theme: &ThemeConfig,
-    title: &str,
-    subtitle: Option<&str>,
-    control: UiNode,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    let row = row_with_control(theme, title, subtitle, control, s);
-    setting_card(theme, vec![row], s, border_w)
 }
 
 pub(super) fn hairline_divider(theme: &ThemeConfig, s: f32) -> UiNode {
@@ -1221,23 +1173,6 @@ pub(super) fn slider_block(
         hit_id: None,
         content: UiContent::Container(vec![top_row, track]),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn slider_card(
-    theme: &ThemeConfig,
-    title: &str,
-    subtitle: Option<&str>,
-    value_label: String,
-    slider: SettingsSlider,
-    ratio: f32,
-    hovered: Option<&HoverTarget>,
-    s: f32,
-    border_w: f32,
-) -> UiNode {
-    let block =
-        slider_block(theme, title, subtitle, value_label, slider, ratio, hovered, s, border_w);
-    setting_card(theme, vec![block], s, border_w)
 }
 
 #[allow(clippy::too_many_arguments)]

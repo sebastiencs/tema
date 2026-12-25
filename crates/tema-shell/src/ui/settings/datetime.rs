@@ -13,8 +13,9 @@ use crate::{
 
 use super::{
     widgets::{
-        pill_button, rounded_style, segmented_pills, setting_card, setting_header,
-        setting_row_card, text_node, toggle_switch, uniform_padding,
+        card_row, grouped_card, growing_column, icon_badge, icon_leading, mono_text_node,
+        pill_button, rounded_style, row_with_control, section_group, section_header_row,
+        segmented_pills, setting_header, text_node, toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction,
 };
@@ -75,26 +76,44 @@ pub(super) fn build_datetime_page(
             next_hit_id,
             hits,
         );
-        cards.push(setting_row_card(
-            theme,
-            "Automatic Time (NTP)",
-            Some("Synchronize system clock automatically via systemd-timedated"),
-            ntp_toggle,
+        let row = card_row(
+            vec![
+                icon_leading(
+                    icon_badge("\u{f0954}", theme, dt.available && dt.ntp, s, border_w),
+                    growing_column(
+                        vec![setting_header(
+                            theme,
+                            "Automatic Time (NTP)",
+                            Some("Synchronize system clock automatically via systemd-timedated"),
+                            s,
+                        )],
+                        0.0,
+                    ),
+                    s,
+                ),
+                ntp_toggle,
+            ],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![row], s, border_w));
     } else {
-        cards.push(setting_card(
-            theme,
-            vec![setting_header(
-                theme,
-                "Automatic Time (NTP)",
-                Some("systemd-timedated (org.freedesktop.timedate1) is unavailable."),
+        let row = card_row(
+            vec![icon_leading(
+                icon_badge("\u{f0954}", theme, false, s, border_w),
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Automatic Time (NTP)",
+                        Some("systemd-timedated (org.freedesktop.timedate1) is unavailable."),
+                        s,
+                    )],
+                    0.0,
+                ),
                 s,
             )],
             s,
-            border_w,
-        ));
+        );
+        cards.push(grouped_card(theme, vec![row], s, border_w));
     }
 
     if let Some(err) = dt.last_error.as_deref().filter(|e| !e.is_empty()) {
@@ -152,17 +171,22 @@ pub(super) fn build_datetime_page(
     } else {
         "Clock format displayed in the bar".to_string()
     };
-    cards.push(setting_row_card(
-        theme,
-        "Clock Format",
-        Some(&clock_subtitle),
-        format_pills,
+    let clock_row = card_row(
+        vec![row_with_control(theme, "Bar Clock", Some(&clock_subtitle), format_pills, s)],
         s,
-        border_w,
+    );
+    cards.push(section_group(
+        section_header_row(theme, "Clock Format", None, s),
+        grouped_card(theme, vec![clock_row], s, border_w),
+        s,
     ));
 
     if dt.available {
-        let tz_subtitle = if dt.timezone.is_empty() { "Not set" } else { dt.timezone.as_str() };
+        let tz_trailing = if dt.timezone.is_empty() {
+            text_node("Not set", theme, 11.5 * s, false, theme.muted)
+        } else {
+            mono_text_node(&dt.timezone, theme, 11.5 * s, false, theme.muted)
+        };
         let mut tz_pills: Vec<UiNode> = COMMON_TIMEZONES
             .iter()
             .map(|&tz| {
@@ -199,7 +223,14 @@ pub(super) fn build_datetime_page(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::Wrap,
+                box_sizing: BoxSizing::BorderBox,
                 size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(16.0 * s),
+                    right: LengthPercentage::length(16.0 * s),
+                    top: LengthPercentage::length(11.0 * s),
+                    bottom: LengthPercentage::length(11.0 * s),
+                },
                 gap: Size {
                     width: LengthPercentage::length(8.0 * s),
                     height: LengthPercentage::length(8.0 * s),
@@ -211,11 +242,10 @@ pub(super) fn build_datetime_page(
             content: UiContent::Container(tz_pills),
         };
 
-        cards.push(setting_card(
-            theme,
-            vec![setting_header(theme, "Time Zone", Some(tz_subtitle), s), tz_group],
+        cards.push(section_group(
+            section_header_row(theme, "Time Zone", Some(tz_trailing), s),
+            grouped_card(theme, vec![tz_group], s, border_w),
             s,
-            border_w,
         ));
     }
 
