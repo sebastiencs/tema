@@ -15,10 +15,11 @@ use {
     crate::{
         battery::{apply_upower_properties, UPOWER_DEST, UPOWER_DEVICE_IFACE, UPOWER_DISPLAY_PATH},
         system::{
-            read_system_backlight, PowerProfileState, SystemCommand, LOGIN1_DEST,
+            read_system_backlight, DateTimeState, PowerProfileState, SystemCommand, LOGIN1_DEST,
             LOGIN1_MANAGER_IFACE, LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH,
             LOGIN1_SESSION_IFACE, PPD_HADESS_DEST, PPD_HADESS_IFACE, PPD_HADESS_PATH,
-            PPD_UPOWER_DEST, PPD_UPOWER_IFACE, PPD_UPOWER_PATH,
+            PPD_UPOWER_DEST, PPD_UPOWER_IFACE, PPD_UPOWER_PATH, TIMEDATE1_DEST, TIMEDATE1_IFACE,
+            TIMEDATE1_PATH,
         },
     },
 };
@@ -29,6 +30,8 @@ const PPD_UPOWER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(PPD_UPOWER_IFACE);
 const PPD_HADESS_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(PPD_HADESS_IFACE);
+const TIMEDATE1_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(TIMEDATE1_IFACE);
 
 pub(super) async fn setup_upower(
     conn: &Connection,
@@ -201,6 +204,66 @@ pub(super) async fn refresh_power_profile(
     });
 }
 
+async fn fetch_datetime(conn: &Connection) -> DateTimeState {
+    let Ok(proxy) = PropertiesProxy::builder(conn)
+        .destination(TIMEDATE1_DEST)
+        .path(TIMEDATE1_PATH)
+        .build()
+        .await
+    else {
+        return DateTimeState::default();
+    };
+    let Ok(ntp_val) = proxy.get(TIMEDATE1_IFACE_NAME, "NTP").await else {
+        return DateTimeState::default();
+    };
+    let ntp = bool::try_from(&*ntp_val).unwrap_or(false);
+    let Ok(tz_val) = proxy.get(TIMEDATE1_IFACE_NAME, "Timezone").await else {
+        return DateTimeState::default();
+    };
+    let timezone = extract_str(&tz_val).unwrap_or_default();
+    DateTimeState { available: true, ntp, timezone, last_error: None }
+}
+
+pub(super) async fn refresh_datetime(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    let next = match system_conn {
+        Some(conn) => fetch_datetime(conn).await,
+        None => DateTimeState::default(),
+    };
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.datetime != next {
+            snap.datetime = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+async fn finish_datetime_command(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd_error: Option<String>,
+) {
+    let mut next = match system_conn {
+        Some(conn) => fetch_datetime(conn).await,
+        None => DateTimeState::default(),
+    };
+    next.last_error = cmd_error;
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.datetime != next {
+            snap.datetime = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 pub(super) async fn handle_system_command(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -240,6 +303,53 @@ pub(super) async fn handle_system_command(
         }
         SystemCommand::RefreshPowerProfile => {
             refresh_power_profile(system_conn, snapshot, wakeup_write_fd).await;
+        }
+        SystemCommand::RefreshDateTime => {
+            refresh_datetime(system_conn, snapshot, wakeup_write_fd).await;
+        }
+        SystemCommand::SetNtp(enabled) => {
+            let mut cmd_error: Option<String> = None;
+            if let Some(conn) = system_conn {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(TIMEDATE1_DEST),
+                        TIMEDATE1_PATH,
+                        Some(TIMEDATE1_IFACE),
+                        "SetNTP",
+                        &(enabled, true),
+                    )
+                    .await
+                {
+                    log::warn!("timedate1 SetNTP({enabled}, true) failed: {err}");
+                    cmd_error = Some(format!("Failed to update automatic time: {err}"));
+                }
+            } else {
+                log::warn!("timedate1 SetNTP skipped: system D-Bus unavailable");
+                cmd_error = Some("System D-Bus unavailable".to_string());
+            }
+            finish_datetime_command(system_conn, snapshot, wakeup_write_fd, cmd_error).await;
+        }
+        SystemCommand::SetTimezone(tz) => {
+            let mut cmd_error: Option<String> = None;
+            if let Some(conn) = system_conn {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(TIMEDATE1_DEST),
+                        TIMEDATE1_PATH,
+                        Some(TIMEDATE1_IFACE),
+                        "SetTimezone",
+                        &(tz.as_str(), true),
+                    )
+                    .await
+                {
+                    log::warn!("timedate1 SetTimezone({tz:?}, true) failed: {err}");
+                    cmd_error = Some(format!("Failed to set time zone \"{tz}\": {err}"));
+                }
+            } else {
+                log::warn!("timedate1 SetTimezone skipped: system D-Bus unavailable");
+                cmd_error = Some("System D-Bus unavailable".to_string());
+            }
+            finish_datetime_command(system_conn, snapshot, wakeup_write_fd, cmd_error).await;
         }
         SystemCommand::SetPowerProfile(profile) => {
             if let Some(conn) = system_conn {

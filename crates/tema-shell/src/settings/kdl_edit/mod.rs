@@ -782,4 +782,214 @@ shell {
             );
         }
     }
+
+    #[test]
+    fn shell_patch_updates_bar_clock_format_standalone_and_unified() {
+        // 1. Existing `clock` child node is updated in place, preserving siblings.
+        let existing_src = r#"bar position="bottom" height=38 {
+    right {
+        stats
+        clock format="%H:%M"
+        control-center
+    }
+}
+"#;
+        let updated_existing = apply_shell_patch_to_str(
+            existing_src,
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update existing clock");
+        let cfg_existing = parse_kdl(&updated_existing).expect("parse updated existing");
+        assert_eq!(
+            cfg_existing.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::Clock { format: "%I:%M %p".into() },
+                BarModule::ControlCenter,
+            ]
+        );
+
+        // 2. `clock` nested inside `pill { ... }` in `left` / `center` / `right` is updated.
+        let pill_src = r#"bar {
+    left {
+        pill spacing=8 {
+            clock format="%H:%M"
+        }
+    }
+}
+"#;
+        let updated_pill = apply_shell_patch_to_str(
+            pill_src,
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update clock inside pill");
+        let cfg_pill = parse_kdl(&updated_pill).expect("parse updated pill");
+        assert_eq!(
+            cfg_pill.bar.left,
+            vec![BarModule::Pill {
+                spacing: 8,
+                children: vec![BarModule::Clock { format: "%I:%M %p".into() }],
+            }]
+        );
+
+        // 3. Positional `"clock"` shorthand is converted into a child `clock format="..."` node
+        //    without duplicate `clock` entries.
+        let shorthand_src = r#"bar {
+    right "stats" "clock" "control-center"
+}
+"#;
+        let updated_shorthand = apply_shell_patch_to_str(
+            shorthand_src,
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("convert positional clock");
+        let cfg_shorthand = parse_kdl(&updated_shorthand).expect("parse converted shorthand");
+        assert_eq!(
+            cfg_shorthand.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::ControlCenter,
+                BarModule::Clock { format: "%I:%M %p".into() },
+            ]
+        );
+
+        // 4. Existing `bar` with `right` lacking `clock` appends `clock` inside `right`.
+        let right_no_clock = r#"bar {
+    right {
+        stats
+        control-center
+    }
+}
+"#;
+        let updated_right = apply_shell_patch_to_str(
+            right_no_clock,
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("append clock to existing right");
+        let cfg_right = parse_kdl(&updated_right).expect("parse appended right");
+        assert_eq!(
+            cfg_right.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::ControlCenter,
+                BarModule::Clock { format: "%I:%M %p".into() },
+            ]
+        );
+
+        // 5. Missing `bar` or missing `bar.right` creates `bar { right { ... } }` with the
+        //    full default right module set (standalone + unified).
+        let created_standalone = apply_shell_patch_to_str(
+            "bar position=\"top\" {\n    left \"tray\"\n}\n",
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("create missing bar.right standalone");
+        let cfg_created_standalone =
+            parse_kdl(&created_standalone).expect("parse created standalone");
+        assert_eq!(cfg_created_standalone.bar.position, BarPosition::Top);
+        assert_eq!(cfg_created_standalone.bar.left, vec![BarModule::Tray]);
+        assert_eq!(
+            cfg_created_standalone.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::Pill {
+                    spacing: 12,
+                    children: vec![
+                        BarModule::Audio { step: 3 },
+                        BarModule::Battery { warn_below: 20 },
+                    ],
+                },
+                BarModule::Clock { format: "%I:%M %p".into() },
+                BarModule::ControlCenter,
+            ]
+        );
+
+        let unified_src = "general {\n    outer-gap 8\n}\n";
+        let created_unified = apply_unified_shell_patch_to_str(
+            unified_src,
+            &ShellSettingsPatch {
+                bar_clock_format: Some("%I:%M %p".into()),
+                ..Default::default()
+            },
+        )
+        .expect("create missing bar.right unified");
+        let (cfg_unified, saw_shell) =
+            crate::config::parse_unified_kdl(&created_unified).expect("parse created unified");
+        assert!(saw_shell);
+        assert_eq!(
+            cfg_unified.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::Pill {
+                    spacing: 12,
+                    children: vec![
+                        BarModule::Audio { step: 3 },
+                        BarModule::Battery { warn_below: 20 },
+                    ],
+                },
+                BarModule::Clock { format: "%I:%M %p".into() },
+                BarModule::ControlCenter,
+            ]
+        );
+
+        // 6. Empty / whitespace format is rejected.
+        for bad_fmt in ["", "   "] {
+            let err = apply_shell_patch_to_str(
+                "",
+                &ShellSettingsPatch {
+                    bar_clock_format: Some(bad_fmt.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue for {bad_fmt:?}, got {err:?}"
+            );
+        }
+    }
 }

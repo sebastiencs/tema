@@ -33,6 +33,24 @@ pub const PPD_HADESS_PATH: &str = "/net/hadess/PowerProfiles";
 /// `power-profiles-daemon` (legacy `net.hadess`) D-Bus interface name.
 pub const PPD_HADESS_IFACE: &str = "net.hadess.PowerProfiles";
 
+/// `systemd-timedated` well-known D-Bus service name.
+pub const TIMEDATE1_DEST: &str = "org.freedesktop.timedate1";
+
+/// `systemd-timedated` object path.
+pub const TIMEDATE1_PATH: &str = "/org/freedesktop/timedate1";
+
+/// `systemd-timedated` D-Bus interface name.
+pub const TIMEDATE1_IFACE: &str = "org.freedesktop.timedate1";
+
+/// Snapshot of `systemd-timedated` (`org.freedesktop.timedate1`) NTP and timezone state.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DateTimeState {
+    pub available: bool,
+    pub ntp: bool,
+    pub timezone: String,
+    pub last_error: Option<String>,
+}
+
 /// Snapshot of `power-profiles-daemon` active profile and supported profiles.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PowerProfileState {
@@ -114,6 +132,9 @@ pub enum SystemCommand {
     SetBrightnessPct(u8),
     RefreshPowerProfile,
     SetPowerProfile(String),
+    RefreshDateTime,
+    SetNtp(bool),
+    SetTimezone(String),
     Power(PowerAction),
 }
 

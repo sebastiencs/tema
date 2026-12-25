@@ -24,7 +24,7 @@ use crate::{
     network::{NetworkCommand, WifiState},
     notifications::{NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
-    system::{BrightnessState, PowerProfileState, SystemCommand},
+    system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
 
@@ -50,6 +50,7 @@ pub struct DbusSnapshot {
     pub polkit: PolkitState,
     pub brightness: BrightnessState,
     pub power_profile: PowerProfileState,
+    pub datetime: DateTimeState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
 }
@@ -425,6 +426,7 @@ async fn run_dbus_loop(
     };
 
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
+    system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
 
@@ -949,6 +951,7 @@ mod tests {
         assert!(!snap.power_profile.available);
         assert!(snap.power_profile.active.is_empty());
         assert!(snap.power_profile.profiles.is_empty());
+        assert_eq!(snap.datetime, DateTimeState::default());
         assert_eq!(snap.wifi, WifiState::default());
         assert!(!snap.wifi.available);
         assert!(!snap.wifi.enabled);

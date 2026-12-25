@@ -1,6 +1,6 @@
 use std::{fs, io::ErrorKind, path::Path};
 
-use kdl::{KdlDocument, KdlValue};
+use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
     AnimationStyle, BarPosition, LauncherLayout, SwitcherAnimation, SwitcherStyle, ThemePreset,
@@ -8,8 +8,8 @@ use crate::config::{
 
 use super::{
     ast::{
-        ensure_block_node, find_or_append_top_node, normalize_shell_key, parse_doc_v2,
-        remove_property, upsert_property, write_atomic_preserving_symlink,
+        ensure_block_node, ensure_nested_block, find_or_append_top_node, normalize_shell_key,
+        parse_doc_v2, remove_property, upsert_property, write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
@@ -20,6 +20,7 @@ pub struct ShellSettingsPatch {
     pub bar_position: Option<BarPosition>,
     pub bar_height: Option<u32>,
     pub bar_radius: Option<u32>,
+    pub bar_clock_format: Option<String>,
     pub animations_style: Option<AnimationStyle>,
     pub launcher_layout: Option<LauncherLayout>,
     pub launcher_max_results: Option<u32>,
@@ -96,6 +97,14 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             });
         }
     }
+    if let Some(format) = &patch.bar_clock_format {
+        if format.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "bar.clock.format".into(),
+                message: "clock format must not be empty".into(),
+            });
+        }
+    }
     if let Some(max_results) = patch.launcher_max_results {
         if !(1..=50).contains(&max_results) {
             return Err(SettingsEditError::InvalidValue {
@@ -128,6 +137,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.bar_position.is_some()
         || patch.bar_height.is_some()
         || patch.bar_radius.is_some()
+        || patch.bar_clock_format.is_some()
         || patch.animations_style.is_some()
         || patch.launcher_layout.is_some()
         || patch.launcher_max_results.is_some()
@@ -136,6 +146,190 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.switcher_style.is_some()
         || patch.switcher_card_width.is_some()
         || patch.switcher_animation.is_some()
+}
+
+fn build_plain_node(name: &str, indent: &str) -> KdlNode {
+    let mut node = KdlNode::new(name);
+    node.set_format(KdlNodeFormat {
+        leading: indent.into(),
+        terminator: "\n".into(),
+        ..Default::default()
+    });
+    node
+}
+
+fn build_clock_node(fmt: &str, indent: &str) -> KdlNode {
+    let mut node = build_plain_node("clock", indent);
+    node.entries_mut()
+        .push(KdlEntry::new_prop(KdlIdentifier::from("format"), KdlValue::String(fmt.to_string())));
+    node
+}
+
+fn build_default_pill_node(indent: &str, child_indent: &str) -> KdlNode {
+    let mut pill = KdlNode::new("pill");
+    let mut children = KdlDocument::new();
+    children
+        .nodes_mut()
+        .push(build_plain_node("audio", child_indent));
+    children
+        .nodes_mut()
+        .push(build_plain_node("battery", child_indent));
+    pill.set_children(children);
+    pill.set_format(KdlNodeFormat {
+        leading: indent.into(),
+        before_children: " ".into(),
+        terminator: "\n".into(),
+        ..Default::default()
+    });
+    pill
+}
+
+fn ensure_last_child_terminated(doc: &mut KdlDocument) {
+    if let Some(last) = doc.nodes_mut().last_mut() {
+        let has_children = last.children().is_some();
+        match last.format_mut() {
+            None => {
+                last.set_format(KdlNodeFormat {
+                    terminator: "\n".into(),
+                    before_children: if has_children { " ".into() } else { String::new() },
+                    ..Default::default()
+                });
+            }
+            Some(fmt) => {
+                if fmt.terminator.trim() != ";" && !fmt.terminator.ends_with('\n') {
+                    fmt.terminator.push('\n');
+                }
+            }
+        }
+    }
+}
+
+fn append_clock_child(doc: &mut KdlDocument, fmt: &str, indent: &str) {
+    ensure_last_child_terminated(doc);
+    doc.nodes_mut().push(build_clock_node(fmt, indent));
+}
+
+fn update_clock_in_children(doc: &mut KdlDocument, fmt: &str) -> bool {
+    let mut found = false;
+    for node in doc.nodes_mut() {
+        let key = normalize_shell_key(node.name().value());
+        if key == "clock" {
+            upsert_property(node, "format", KdlValue::String(fmt.to_string()));
+            found = true;
+        } else if key == "pill" {
+            if let Some(children) = node.children_mut() {
+                if update_clock_in_children(children, fmt) {
+                    found = true;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn update_clock_in_section(section_node: &mut KdlNode, fmt: &str, module_indent: &str) -> bool {
+    let mut section_has_child_clock = false;
+    if let Some(children) = section_node.children_mut() {
+        section_has_child_clock = update_clock_in_children(children, fmt);
+    }
+
+    let has_positional_clock = section_node.entries().iter().any(|e| {
+        e.name().is_none()
+            && e.value()
+                .as_string()
+                .is_some_and(|s| normalize_shell_key(s) == "clock")
+    });
+
+    if !has_positional_clock {
+        return section_has_child_clock;
+    }
+
+    section_node.entries_mut().retain(|e| {
+        !(e.name().is_none()
+            && e.value()
+                .as_string()
+                .is_some_and(|s| normalize_shell_key(s) == "clock"))
+    });
+
+    if !section_has_child_clock {
+        if section_node.children().is_none() {
+            if let Some(node_fmt) = section_node.format_mut() {
+                if node_fmt.before_children.is_empty() {
+                    node_fmt.before_children = " ".into();
+                }
+            }
+        }
+        let section_children = section_node.ensure_children();
+        append_clock_child(section_children, fmt, module_indent);
+    }
+
+    true
+}
+
+fn apply_bar_clock_format(doc: &mut KdlDocument, fmt: &str, indent: &str) {
+    let section_indent = format!("{indent}    ");
+    let module_indent = format!("{indent}        ");
+    let pill_indent = format!("{indent}            ");
+
+    let mut found_clock = false;
+    for node in doc.nodes_mut() {
+        if normalize_shell_key(node.name().value()) != "bar" {
+            continue;
+        }
+        if let Some(bar_children) = node.children_mut() {
+            for child in bar_children.nodes_mut() {
+                if matches!(child.name().value(), "left" | "center" | "right")
+                    && update_clock_in_section(child, fmt, &module_indent)
+                {
+                    found_clock = true;
+                }
+            }
+        }
+    }
+    if found_clock {
+        return;
+    }
+
+    for node in doc.nodes_mut().iter_mut().rev() {
+        if normalize_shell_key(node.name().value()) != "bar" {
+            continue;
+        }
+        if let Some(bar_children) = node.children_mut() {
+            if let Some(right_node) = bar_children
+                .nodes_mut()
+                .iter_mut()
+                .rev()
+                .find(|n| n.name().value() == "right")
+            {
+                if right_node.children().is_none() {
+                    if let Some(node_fmt) = right_node.format_mut() {
+                        if node_fmt.before_children.is_empty() {
+                            node_fmt.before_children = " ".into();
+                        }
+                    }
+                }
+                let right_children = right_node.ensure_children();
+                append_clock_child(right_children, fmt, &module_indent);
+                return;
+            }
+        }
+    }
+
+    let bar_children = ensure_nested_block(doc, "bar", indent);
+    let right_children = ensure_nested_block(bar_children, "right", &section_indent);
+    ensure_last_child_terminated(right_children);
+    right_children
+        .nodes_mut()
+        .push(build_plain_node("stats", &module_indent));
+    right_children
+        .nodes_mut()
+        .push(build_default_pill_node(&module_indent, &pill_indent));
+    right_children
+        .nodes_mut()
+        .push(build_clock_node(fmt, &module_indent));
+    right_children
+        .nodes_mut()
+        .push(build_plain_node("control-center", &module_indent));
 }
 
 fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, indent: &str) {
@@ -155,6 +349,10 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
         if let Some(radius) = patch.bar_radius {
             upsert_property(node, "radius", KdlValue::Integer(i128::from(radius)));
         }
+    }
+
+    if let Some(fmt) = &patch.bar_clock_format {
+        apply_bar_clock_format(doc, fmt, indent);
     }
 
     if let Some(style) = patch.animations_style {
