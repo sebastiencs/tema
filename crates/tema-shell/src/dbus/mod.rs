@@ -12,59 +12,33 @@ use std::{
 use {
     futures_lite::{future, stream::StreamExt},
     zbus::{
-        fdo::{
-            DBusProxy, NameOwnerChangedStream, ObjectManagerProxy, PropertiesChangedStream,
-            PropertiesProxy,
-        },
-        names::InterfaceName,
-        Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
+        fdo::{DBusProxy, NameOwnerChangedStream, PropertiesChangedStream},
+        Connection, Variant,
     },
 };
 
 use crate::{
-    battery::{
-        apply_upower_properties, BatteryState, UPOWER_DEST, UPOWER_DEVICE_IFACE,
-        UPOWER_DISPLAY_PATH,
-    },
-    bluetooth::{
-        sort_bt_devices, BluetoothCommand, BluetoothDevice, BluetoothState, BLUEZ_ADAPTER_IFACE,
-        BLUEZ_DEST, BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
-    },
+    battery::{apply_upower_properties, BatteryState},
+    bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
-    network::{
-        ap_is_secured, decode_ssid, dedup_and_sort_aps, NetworkCommand, WifiAccessPoint, WifiState,
-        NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_PATH,
-        NM_SETTINGS_CONN_IFACE, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NM_WIRELESS_IFACE,
-    },
+    network::{NetworkCommand, WifiState},
     notifications::{NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
-    system::{
-        read_system_backlight, BrightnessState, SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE,
-        LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE,
-    },
+    system::{BrightnessState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
 
+mod bluetooth;
 mod mpris;
+mod network;
 mod notifications;
 mod polkit;
+mod system;
 mod tray;
 
 pub use polkit::{
     PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
 };
-
-const UPOWER_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(UPOWER_DEVICE_IFACE);
-const NM_IFACE_NAME: InterfaceName<'static> = InterfaceName::from_static_str_unchecked(NM_IFACE);
-const NM_DEVICE_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(NM_DEVICE_IFACE);
-const NM_WIRELESS_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(NM_WIRELESS_IFACE);
-const NM_AP_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(NM_AP_IFACE);
-const BLUEZ_ADAPTER_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(BLUEZ_ADAPTER_IFACE);
 
 /// Combined snapshot of D-Bus-backed shell state published to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -283,47 +257,6 @@ where
     }
 }
 
-async fn setup_upower(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    write_fd: Option<&OwnedFd>,
-) -> Option<PropertiesChangedStream> {
-    let proxy = match PropertiesProxy::builder(conn)
-        .destination(UPOWER_DEST)
-        .path(UPOWER_DISPLAY_PATH)
-        .build()
-        .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("upower properties proxy unavailable: {err}");
-            return None;
-        }
-    };
-
-    match proxy.get_all(UPOWER_IFACE_NAME).await {
-        Ok(props) => {
-            update_snapshot(snapshot, write_fd, |snap| {
-                apply_upower_properties(
-                    &mut snap.battery,
-                    props.iter().map(|(k, v)| (k.as_str(), &**v)),
-                )
-            });
-        }
-        Err(err) => {
-            log::debug!("upower DisplayDevice get_all failed: {err}");
-        }
-    }
-
-    match proxy.receive_properties_changed().await {
-        Ok(stream) => Some(stream),
-        Err(err) => {
-            log::debug!("upower receive_properties_changed failed: {err}");
-            None
-        }
-    }
-}
-
 async fn run_dbus_loop(
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
@@ -361,7 +294,7 @@ async fn run_dbus_loop(
     };
 
     let mut upower_stream = match system_conn.as_ref() {
-        Some(conn) => setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
+        Some(conn) => system::setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
         None => None,
     };
 
@@ -399,9 +332,9 @@ async fn run_dbus_loop(
             _ => None,
         };
 
-    refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
-    refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
-    refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
+    network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -447,7 +380,7 @@ async fn run_dbus_loop(
                     );
                 }
                 RuntimeCommand::System(sys_cmd) => {
-                    handle_system_command(
+                    system::handle_system_command(
                         system_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -456,7 +389,7 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Network(net_cmd) => {
-                    handle_network_command(
+                    network::handle_network_command(
                         system_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -465,7 +398,7 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Bluetooth(bt_cmd) => {
-                    handle_bluetooth_command(
+                    bluetooth::handle_bluetooth_command(
                         system_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
@@ -573,7 +506,7 @@ async fn run_dbus_loop(
                 );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
-                handle_system_command(
+                system::handle_system_command(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -582,7 +515,7 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Network(net_cmd))) => {
-                handle_network_command(
+                network::handle_network_command(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -591,7 +524,7 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Bluetooth(bt_cmd))) => {
-                handle_bluetooth_command(
+                bluetooth::handle_bluetooth_command(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
@@ -614,7 +547,7 @@ async fn run_dbus_loop(
             }
             LoopEvent::Upower(Some(signal)) => {
                 if let Ok(args) = signal.args() {
-                    if args.interface_name == UPOWER_IFACE_NAME {
+                    if args.interface_name == system::UPOWER_IFACE_NAME {
                         update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
                             apply_upower_properties(
                                 &mut snap.battery,
@@ -783,616 +716,6 @@ fn extract_bytes(v: &Variant<'_>) -> Option<Vec<u8>> {
         return Some(out);
     }
     None
-}
-
-fn refresh_brightness(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
-    let next = read_system_backlight();
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if snap.brightness != next {
-            snap.brightness = next;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-async fn handle_system_command(
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: SystemCommand,
-) {
-    match cmd {
-        SystemCommand::RefreshBrightness => {
-            refresh_brightness(snapshot, wakeup_write_fd);
-        }
-        SystemCommand::SetBrightnessPct(pct) => {
-            let current_brightness = snapshot
-                .lock()
-                .map(|s| s.brightness.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().brightness.clone());
-            let Some(device) = current_brightness.device.as_deref() else {
-                return;
-            };
-            let value = current_brightness.value_for_percent(pct);
-            if let Some(conn) = system_conn {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(LOGIN1_DEST),
-                        LOGIN1_SESSION_AUTO_PATH,
-                        Some(LOGIN1_SESSION_IFACE),
-                        "SetBrightness",
-                        &("backlight", device, value),
-                    )
-                    .await
-                {
-                    log::warn!("login1 SetBrightness({device}, {value}) failed: {err}");
-                }
-            } else {
-                log::warn!("login1 SetBrightness skipped: system D-Bus unavailable");
-            }
-            refresh_brightness(snapshot, wakeup_write_fd);
-        }
-        SystemCommand::Power(action) => {
-            let Some(method) = action.login1_method() else {
-                return;
-            };
-            let Some(conn) = system_conn else {
-                log::warn!("login1 {method} skipped: system D-Bus unavailable");
-                return;
-            };
-            if let Err(err) = conn
-                .call_method(
-                    Some(LOGIN1_DEST),
-                    LOGIN1_MANAGER_PATH,
-                    Some(LOGIN1_MANAGER_IFACE),
-                    method,
-                    &(false,),
-                )
-                .await
-            {
-                log::warn!("login1 Manager.{method}(false) failed: {err}");
-            }
-        }
-    }
-}
-
-async fn fetch_wifi_state(conn: &Connection) -> WifiState {
-    let nm_props = match PropertiesProxy::builder(conn)
-        .destination(NM_DEST)
-        .path(NM_PATH)
-        .build()
-        .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("networkmanager properties proxy unavailable: {err}");
-            return WifiState::default();
-        }
-    };
-
-    let enabled = match nm_props.get(NM_IFACE_NAME, "WirelessEnabled").await {
-        Ok(val) => bool::try_from(&*val).unwrap_or(false),
-        Err(err) => {
-            log::debug!("networkmanager WirelessEnabled unavailable: {err}");
-            return WifiState::default();
-        }
-    };
-
-    let devices_reply = match conn
-        .call_method(Some(NM_DEST), NM_PATH, Some(NM_IFACE), "GetDevices", &())
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            log::debug!("networkmanager GetDevices failed: {err}");
-            return WifiState::default();
-        }
-    };
-
-    let device_paths: Vec<OwnedObjectPath> = match devices_reply.body().deserialize() {
-        Ok(paths) => paths,
-        Err(err) => {
-            log::debug!("networkmanager GetDevices deserialize failed: {err}");
-            return WifiState::default();
-        }
-    };
-
-    let mut wifi_device_path: Option<OwnedObjectPath> = None;
-    for dev_path in device_paths {
-        let Ok(dev_props) = PropertiesProxy::builder(conn)
-            .destination(NM_DEST)
-            .path(dev_path.as_str())
-            .build()
-            .await
-        else {
-            continue;
-        };
-        let Ok(dev_type) = dev_props.get(NM_DEVICE_IFACE_NAME, "DeviceType").await else {
-            continue;
-        };
-        if u32::try_from(&*dev_type).ok() == Some(NM_DEVICE_TYPE_WIFI) {
-            wifi_device_path = Some(dev_path);
-            break;
-        }
-    }
-
-    let Some(dev_path) = wifi_device_path else {
-        return WifiState::default();
-    };
-
-    if !enabled {
-        return WifiState {
-            available: true,
-            enabled: false,
-            device_path: Some(dev_path.to_string()),
-            active_ssid: None,
-            access_points: Vec::new(),
-        };
-    }
-
-    let active_ap_path = match PropertiesProxy::builder(conn)
-        .destination(NM_DEST)
-        .path(dev_path.as_str())
-        .build()
-        .await
-    {
-        Ok(wireless_props) => wireless_props
-            .get(NM_WIRELESS_IFACE_NAME, "ActiveAccessPoint")
-            .await
-            .ok()
-            .and_then(|v| extract_str(&v))
-            .filter(|p| !p.is_empty() && p != "/"),
-        Err(_) => None,
-    };
-
-    let ap_paths: Vec<OwnedObjectPath> = match conn
-        .call_method(
-            Some(NM_DEST),
-            dev_path.as_str(),
-            Some(NM_WIRELESS_IFACE),
-            "GetAllAccessPoints",
-            &(),
-        )
-        .await
-    {
-        Ok(reply) => reply.body().deserialize().unwrap_or_default(),
-        Err(err) => {
-            log::debug!("networkmanager GetAllAccessPoints failed: {err}");
-            Vec::new()
-        }
-    };
-
-    let mut raw_aps = Vec::with_capacity(ap_paths.len());
-    let mut active_ssid: Option<String> = None;
-
-    for ap_path in ap_paths {
-        let Ok(ap_props_proxy) = PropertiesProxy::builder(conn)
-            .destination(NM_DEST)
-            .path(ap_path.as_str())
-            .build()
-            .await
-        else {
-            continue;
-        };
-        let Ok(props) = ap_props_proxy.get_all(NM_AP_IFACE_NAME).await else {
-            continue;
-        };
-        let Some(raw_ssid) = props.get("Ssid").and_then(|v| extract_bytes(v)) else {
-            continue;
-        };
-        let Some(ssid) = decode_ssid(&raw_ssid) else {
-            continue;
-        };
-        let strength = props
-            .get("Strength")
-            .and_then(|v| u8::try_from(&**v).ok())
-            .unwrap_or(0)
-            .min(100);
-        let flags = props
-            .get("Flags")
-            .and_then(|v| u32::try_from(&**v).ok())
-            .unwrap_or(0);
-        let wpa_flags = props
-            .get("WpaFlags")
-            .and_then(|v| u32::try_from(&**v).ok())
-            .unwrap_or(0);
-        let rsn_flags = props
-            .get("RsnFlags")
-            .and_then(|v| u32::try_from(&**v).ok())
-            .unwrap_or(0);
-        let secured = ap_is_secured(flags, wpa_flags, rsn_flags);
-        let active = active_ap_path.as_deref() == Some(ap_path.as_str());
-        if active && active_ssid.is_none() {
-            active_ssid = Some(ssid.clone());
-        }
-        raw_aps.push(WifiAccessPoint { ssid, strength, secured, active });
-    }
-
-    WifiState {
-        available: true,
-        enabled: true,
-        device_path: Some(dev_path.to_string()),
-        active_ssid,
-        access_points: dedup_and_sort_aps(raw_aps),
-    }
-}
-
-async fn refresh_wifi(
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-) {
-    let next = match system_conn {
-        Some(conn) => fetch_wifi_state(conn).await,
-        None => WifiState::default(),
-    };
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if snap.wifi != next {
-            snap.wifi = next;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-async fn handle_network_command(
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: NetworkCommand,
-) {
-    match cmd {
-        NetworkCommand::Refresh => {}
-        NetworkCommand::SetWifiEnabled(enabled) => {
-            if let Some(conn) = system_conn {
-                match PropertiesProxy::builder(conn)
-                    .destination(NM_DEST)
-                    .path(NM_PATH)
-                    .build()
-                    .await
-                {
-                    Ok(proxy) => {
-                        if let Err(err) = proxy
-                            .set(NM_IFACE_NAME, "WirelessEnabled", &Variant::from(enabled))
-                            .await
-                        {
-                            log::warn!(
-                                "networkmanager set WirelessEnabled={enabled} failed: {err}"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("networkmanager properties proxy failed: {err}");
-                    }
-                }
-            }
-        }
-        NetworkCommand::Scan => {
-            let device_path = snapshot
-                .lock()
-                .map(|s| s.wifi.device_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
-            if let (Some(conn), Some(dev_path)) = (system_conn, device_path.as_deref()) {
-                let options: HashMap<&str, Variant<'_>> = HashMap::new();
-                if let Err(err) = conn
-                    .call_method(
-                        Some(NM_DEST),
-                        dev_path,
-                        Some(NM_WIRELESS_IFACE),
-                        "RequestScan",
-                        &(&options,),
-                    )
-                    .await
-                {
-                    log::debug!("networkmanager RequestScan on {dev_path} failed: {err}");
-                }
-            }
-        }
-        NetworkCommand::ConnectSsid(ssid) => {
-            let device_path = snapshot
-                .lock()
-                .map(|s| s.wifi.device_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
-            if let (Some(conn), Some(dev_path_str)) = (system_conn, device_path.as_deref()) {
-                match ObjectPath::try_from(dev_path_str) {
-                    Ok(dev_path) => {
-                        let list_reply = conn
-                            .call_method(
-                                Some(NM_DEST),
-                                NM_SETTINGS_PATH,
-                                Some(NM_SETTINGS_IFACE),
-                                "ListConnections",
-                                &(),
-                            )
-                            .await;
-                        let conn_paths: Vec<OwnedObjectPath> = match list_reply {
-                            Ok(r) => r.body().deserialize().unwrap_or_default(),
-                            Err(err) => {
-                                log::warn!("networkmanager ListConnections failed: {err}");
-                                Vec::new()
-                            }
-                        };
-
-                        let mut matched_conn: Option<OwnedObjectPath> = None;
-                        for conn_path in conn_paths {
-                            let Ok(reply) = conn
-                                .call_method(
-                                    Some(NM_DEST),
-                                    conn_path.as_str(),
-                                    Some(NM_SETTINGS_CONN_IFACE),
-                                    "GetSettings",
-                                    &(),
-                                )
-                                .await
-                            else {
-                                continue;
-                            };
-                            let Ok(settings) = reply
-                                .body()
-                                .deserialize::<HashMap<String, HashMap<String, OwnedVariant>>>()
-                            else {
-                                continue;
-                            };
-                            let is_match = settings
-                                .get("802-11-wireless")
-                                .and_then(|wireless| wireless.get("ssid"))
-                                .and_then(|v| extract_bytes(v))
-                                .is_some_and(|bytes| bytes == ssid.as_bytes());
-                            if is_match {
-                                matched_conn = Some(conn_path);
-                                break;
-                            }
-                        }
-
-                        if let Some(conn_path) = matched_conn {
-                            if let Err(err) = conn
-                                .call_method(
-                                    Some(NM_DEST),
-                                    NM_PATH,
-                                    Some(NM_IFACE),
-                                    "ActivateConnection",
-                                    &(
-                                        &conn_path,
-                                        &dev_path,
-                                        ObjectPath::from_static_str_unchecked("/"),
-                                    ),
-                                )
-                                .await
-                            {
-                                log::warn!(
-                                    "networkmanager ActivateConnection for SSID {ssid:?} failed: {err}"
-                                );
-                            }
-                        } else {
-                            log::debug!(
-                                "no saved NetworkManager connection found for SSID {ssid:?}"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
-                    }
-                }
-            }
-        }
-        NetworkCommand::Disconnect => {
-            let device_path = snapshot
-                .lock()
-                .map(|s| s.wifi.device_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
-            if let (Some(conn), Some(dev_path)) = (system_conn, device_path.as_deref()) {
-                if let Err(err) = conn
-                    .call_method(Some(NM_DEST), dev_path, Some(NM_DEVICE_IFACE), "Disconnect", &())
-                    .await
-                {
-                    log::warn!("networkmanager Device.Disconnect on {dev_path} failed: {err}");
-                }
-            }
-        }
-    }
-
-    refresh_wifi(system_conn, snapshot, wakeup_write_fd).await;
-}
-
-async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
-    let obj_mgr = match ObjectManagerProxy::builder(conn)
-        .destination(BLUEZ_DEST)
-        .path(BLUEZ_ROOT_PATH)
-        .build()
-        .await
-    {
-        Ok(proxy) => proxy,
-        Err(err) => {
-            log::debug!("bluez ObjectManagerProxy unavailable: {err}");
-            return BluetoothState::default();
-        }
-    };
-
-    let objects = match obj_mgr.get_managed_objects().await {
-        Ok(objs) => objs,
-        Err(err) => {
-            log::debug!("bluez GetManagedObjects failed: {err}");
-            return BluetoothState::default();
-        }
-    };
-
-    let mut selected_adapter: Option<(String, bool, bool)> = None;
-    let mut devices = Vec::new();
-
-    for (obj_path, ifaces) in &objects {
-        let path_str = obj_path.as_str();
-        if let Some((_, props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == BLUEZ_ADAPTER_IFACE)
-        {
-            let powered = props
-                .get("Powered")
-                .and_then(|v| bool::try_from(&**v).ok())
-                .unwrap_or(false);
-            let discovering = props
-                .get("Discovering")
-                .and_then(|v| bool::try_from(&**v).ok())
-                .unwrap_or(false);
-            if selected_adapter
-                .as_ref()
-                .is_none_or(|(best_path, _, _)| path_str < best_path.as_str())
-            {
-                selected_adapter = Some((path_str.to_string(), powered, discovering));
-            }
-        }
-
-        if let Some((_, props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == BLUEZ_DEVICE_IFACE)
-        {
-            let address = props
-                .get("Address")
-                .and_then(|v| extract_str(v))
-                .unwrap_or_default();
-            let alias = props
-                .get("Alias")
-                .and_then(|v| extract_str(v))
-                .filter(|s| !s.is_empty());
-            let dev_name = props
-                .get("Name")
-                .and_then(|v| extract_str(v))
-                .filter(|s| !s.is_empty());
-            let name = alias.or(dev_name).unwrap_or_else(|| address.clone());
-            let paired = props
-                .get("Paired")
-                .and_then(|v| bool::try_from(&**v).ok())
-                .unwrap_or(false);
-            let connected = props
-                .get("Connected")
-                .and_then(|v| bool::try_from(&**v).ok())
-                .unwrap_or(false);
-            devices.push(BluetoothDevice {
-                object_path: path_str.to_string(),
-                address,
-                name,
-                paired,
-                connected,
-            });
-        }
-    }
-
-    let Some((adapter_path, powered, discovering)) = selected_adapter else {
-        return BluetoothState::default();
-    };
-
-    sort_bt_devices(&mut devices);
-
-    BluetoothState {
-        available: true,
-        powered,
-        discovering,
-        adapter_path: Some(adapter_path),
-        devices,
-    }
-}
-
-async fn refresh_bluetooth(
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-) {
-    let next = match system_conn {
-        Some(conn) => fetch_bluetooth_state(conn).await,
-        None => BluetoothState::default(),
-    };
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if snap.bluetooth != next {
-            snap.bluetooth = next;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-async fn handle_bluetooth_command(
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: BluetoothCommand,
-) {
-    match cmd {
-        BluetoothCommand::Refresh => {}
-        BluetoothCommand::SetPowered(powered) => {
-            let adapter_path = snapshot
-                .lock()
-                .map(|s| s.bluetooth.adapter_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.adapter_path.clone());
-            if let (Some(conn), Some(path)) = (system_conn, adapter_path.as_deref()) {
-                match PropertiesProxy::builder(conn)
-                    .destination(BLUEZ_DEST)
-                    .path(path)
-                    .build()
-                    .await
-                {
-                    Ok(proxy) => {
-                        if let Err(err) = proxy
-                            .set(BLUEZ_ADAPTER_IFACE_NAME, "Powered", &Variant::from(powered))
-                            .await
-                        {
-                            log::warn!("bluez set Powered={powered} on {path} failed: {err}");
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("bluez properties proxy failed for {path}: {err}");
-                    }
-                }
-            }
-        }
-        BluetoothCommand::ToggleDiscovery => {
-            let (adapter_path, discovering) = snapshot
-                .lock()
-                .map(|s| (s.bluetooth.adapter_path.clone(), s.bluetooth.discovering))
-                .unwrap_or_else(|poisoned| {
-                    let guard = poisoned.into_inner();
-                    (guard.bluetooth.adapter_path.clone(), guard.bluetooth.discovering)
-                });
-            if let (Some(conn), Some(path)) = (system_conn, adapter_path.as_deref()) {
-                let method = if discovering { "StopDiscovery" } else { "StartDiscovery" };
-                if let Err(err) = conn
-                    .call_method(Some(BLUEZ_DEST), path, Some(BLUEZ_ADAPTER_IFACE), method, &())
-                    .await
-                {
-                    log::warn!("bluez Adapter1.{method} on {path} failed: {err}");
-                }
-            }
-        }
-        BluetoothCommand::Connect(path) => {
-            call_bt_device_method(system_conn, &path, "Connect").await;
-        }
-        BluetoothCommand::Disconnect(path) => {
-            call_bt_device_method(system_conn, &path, "Disconnect").await;
-        }
-    }
-
-    refresh_bluetooth(system_conn, snapshot, wakeup_write_fd).await;
-}
-
-async fn call_bt_device_method(system_conn: Option<&Connection>, path: &str, method: &str) {
-    let Some(conn) = system_conn else {
-        return;
-    };
-    match ObjectPath::try_from(path) {
-        Ok(dev_path) => {
-            if let Err(err) = conn
-                .call_method(Some(BLUEZ_DEST), dev_path, Some(BLUEZ_DEVICE_IFACE), method, &())
-                .await
-            {
-                log::warn!("bluez Device1.{method} on {path} failed: {err}");
-            }
-        }
-        Err(err) => {
-            log::warn!("invalid BlueZ device object path {path:?}: {err}");
-        }
-    }
 }
 
 #[cfg(test)]
