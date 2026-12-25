@@ -35,8 +35,8 @@ use crate::{
     },
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
     state::{
-        drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId,
-        OutputMode, RootSurfaceClip, State, WorkspaceId,
+        drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId,
+        OutputBackend, OutputId, OutputMode, RootSurfaceClip, State, WorkspaceId,
     },
     sync::BufferReleaseToken,
     transform::{self, OutputPresentationTransform},
@@ -4465,8 +4465,8 @@ impl Drm {
         DrmOutputModel { drm_id, output_id }
     }
 
-    pub fn make_output_scheduler(&self, drm_id: DrmId, output_id: OutputId) -> OutputScheduler {
-        OutputScheduler::new(drm_id, output_id)
+    pub fn make_output_scheduler(&self, output_id: OutputId) -> OutputScheduler {
+        OutputScheduler::new(output_id)
     }
 
     pub fn fd(&self) -> DrmFd {
@@ -9156,13 +9156,67 @@ pub fn sync_output_nodes_for_backend(state: &mut State, drm_id: DrmId) -> Vec<Ou
     state.refresh_outputs_for_backend(BackendOutputRef::new(drm_id))
 }
 
+pub(crate) fn dispatch_output_render_frame(
+    state: &State,
+    output_id: OutputId,
+    decision: ClockDecision,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::RenderFrame { decision });
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_session_changed(
+    state: &State,
+    output_id: OutputId,
+    active: bool,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::SessionChanged { active });
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_flip_watchdog(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::FlipWatchdog);
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_sync_power(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        }
+        None => {}
+    }
+}
+
 pub fn request_output_frame(
     state: &State,
     output_id: OutputId,
     reason: RequestFrameReason,
     dispatcher: &mut Dispatcher,
 ) {
-    if state.backend_for_output(output_id).is_none() {
+    if state.outputs.try_get(output_id).is_none() {
         log::warn!("request_output: invalid logical output {:?}", output_id);
         return;
     }

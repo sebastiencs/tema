@@ -2450,7 +2450,7 @@ mod session_release_tests {
             1080,
             "lifecycle",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = crate::runner::Dispatcher::default();
         state.seats.seat0.keyboard.update_key(30, true);
 

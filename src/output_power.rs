@@ -4,7 +4,6 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    drm::DrmAction,
     runner::Dispatcher,
     state::{OutputId, State},
 };
@@ -28,7 +27,7 @@ pub(crate) fn set_output_power(
     }
     output.powered = on;
     log::info!("output {}: power {}", output.name, if on { "on" } else { "off" });
-    dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    crate::drm::dispatch_output_sync_power(state, output_id, dispatcher);
     dispatcher.dispatch(crate::clients::ClientManagerAction::OutputPowerChanged {
         output_id,
         powered: on,
@@ -137,7 +136,10 @@ pub(crate) fn wake_on_input(state: &mut State, dispatcher: &mut Dispatcher) {
 mod tests {
     use {
         super::*,
-        crate::test_support::{state_for_tests, test_output_drm1, test_output_drm1_crtc},
+        crate::{
+            drm::DrmAction,
+            test_support::{state_for_tests, test_output_drm1, test_output_drm1_crtc},
+        },
     };
 
     fn power_all_off(state: &mut State, dispatcher: &mut Dispatcher) {

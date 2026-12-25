@@ -6054,6 +6054,15 @@ impl State {
         self.outputs.try_get(output_id).and_then(Output::drm_ref)
     }
 
+    pub fn output_is_waiting_for_flip(&self, output_id: OutputId) -> bool {
+        self.output_drm_ref(output_id)
+            .is_some_and(|(drm_id, crtc_id)| {
+                self.drm
+                    .try_get(drm_id)
+                    .is_some_and(|drm| drm.output_is_waiting_for_flip(crtc_id))
+            })
+    }
+
     pub fn output_gamma_lut_size(&self, output_id: OutputId) -> Option<u32> {
         self.outputs
             .try_get(output_id)

@@ -654,10 +654,7 @@ impl Udev {
             let output_id = state.insert_output(output);
             self.place_output_automatically(output_id, state);
             publish_output_global(state, dispatcher, output_id);
-            let output_scheduler = state
-                .drm
-                .get(drm_id)
-                .make_output_scheduler(drm_id, output_id);
+            let output_scheduler = state.drm.get(drm_id).make_output_scheduler(output_id);
             let drm_model = state.drm.get(drm_id).make_output_model(drm_id, output_id);
             dispatcher
                 .start_model(crate::scheduler::output_scheduler_id(output_id), output_scheduler);
