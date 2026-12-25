@@ -369,6 +369,35 @@ struct TexturedProgram {
     u_clip_radius: gl::GLint,
 }
 
+/// Compute `[u0, v0, uw, vh]` (origin + extent, matching `TEXTURED_VERT_SHADER`'s
+/// `v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw`) UV coordinates to cover-fill `target`
+/// with a `tex_w × tex_h` texture without distortion or letterboxing.
+///
+/// - When the texture is taller than `target` (vertical crop), anchors to the top (`v0 = 0.0`)
+///   so window headers and terminal prompts stay visible.
+/// - When the texture is wider than `target` (horizontal crop), centers horizontally.
+/// - Returns `[0.0, 0.0, 1.0, 1.0]` when dimensions are invalid or aspect ratios match.
+pub fn cover_uv_rect(target: RectF, tex_w: u32, tex_h: u32) -> [f32; 4] {
+    if target.width <= 0.0 || target.height <= 0.0 || tex_w == 0 || tex_h == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let target_ar = target.width / target.height;
+    let tex_ar = tex_w as f32 / tex_h as f32;
+    if !target_ar.is_finite() || !tex_ar.is_finite() || (target_ar - tex_ar).abs() < 1e-3 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    if tex_ar > target_ar {
+        // Texture is wider than target: crop left & right symmetrically.
+        let vis_u = (target_ar / tex_ar).clamp(0.0, 1.0);
+        let u0 = (1.0 - vis_u) * 0.5;
+        [u0, 0.0, vis_u, 1.0]
+    } else {
+        // Texture is taller than target: anchor top so titlebar/prompt stays visible.
+        let vis_v = (tex_ar / target_ar).clamp(0.0, 1.0);
+        [0.0, 0.0, 1.0, vis_v]
+    }
+}
+
 /// Convert an `Rgba` color to premultiplied `[f32; 4]` in `[0.0, 1.0]`.
 pub fn rgba_to_premul_f32(color: Rgba) -> [f32; 4] {
     let a = f32::from(color.a) / 255.0;
@@ -905,6 +934,18 @@ impl GlesRenderer {
     }
 
     pub fn draw_texture(&mut self, rect: RectF, radius: f32, tex: &GlesTexture, tint: Rgba) {
+        self.draw_texture_uv(rect, radius, tex, [0.0, 0.0, 1.0, 1.0], tint);
+    }
+
+    /// Draw `tex` inside `rect` sampling UV origin+extent `uv_rect = [u0, v0, uw, vh]`.
+    pub fn draw_texture_uv(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        tex: &GlesTexture,
+        uv_rect: [f32; 4],
+        tint: Rgba,
+    ) {
         if rect.width <= 0.0
             || rect.height <= 0.0
             || tex.texture == 0
@@ -924,7 +965,7 @@ impl GlesRenderer {
             gl::Uniform1i(prog.u_tex, 0);
             gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
             gl::Uniform4f(prog.u_quad_rect, rect.x, rect.y, rect.width, rect.height);
-            gl::Uniform4f(prog.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
+            gl::Uniform4f(prog.u_uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
             gl::Uniform4f(prog.u_color, color[0], color[1], color[2], color[3]);
             gl::Uniform4f(prog.u_clip_rect, rect.x, rect.y, rect.width, rect.height);
             gl::Uniform1f(prog.u_clip_radius, radius.max(0.0));
@@ -1280,5 +1321,34 @@ mod tests {
         assert!(TEXTURED_FRAG_SHADER.contains("dFdx("));
         assert!(TEXTURED_FRAG_SHADER.contains("dFdy("));
         assert!(TEXTURED_FRAG_SHADER.contains("textureSize("));
+    }
+
+    #[test]
+    fn cover_uv_rect_preserves_matching_aspect_centers_wide_and_top_anchors_tall() {
+        let box_1x1 = RectF { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        // Exact aspect match -> full UV.
+        assert_eq!(cover_uv_rect(box_1x1, 200, 200), [0.0, 0.0, 1.0, 1.0]);
+
+        // 2:1 texture in 1:1 box -> horizontally centered 50% slice.
+        assert_eq!(cover_uv_rect(box_1x1, 200, 100), [0.25, 0.0, 0.5, 1.0]);
+
+        // 1:2 texture in 1:1 box -> top-anchored 50% vertical slice.
+        assert_eq!(cover_uv_rect(box_1x1, 100, 200), [0.0, 0.0, 1.0, 0.5]);
+
+        // Zero or invalid dimensions -> safe full UV fallback.
+        assert_eq!(cover_uv_rect(box_1x1, 0, 100), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(cover_uv_rect(box_1x1, 100, 0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            cover_uv_rect(RectF { x: 0.0, y: 0.0, width: 0.0, height: 100.0 }, 100, 100),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            cover_uv_rect(RectF { x: 0.0, y: 0.0, width: 100.0, height: -5.0 }, 100, 100),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            cover_uv_rect(RectF { x: 0.0, y: 0.0, width: f32::NAN, height: 100.0 }, 100, 100),
+            [0.0, 0.0, 1.0, 1.0]
+        );
     }
 }
