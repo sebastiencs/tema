@@ -472,6 +472,8 @@ struct MediaArtTextureCache {
 }
 
 struct DmabufCaptureBuffer {
+    // Keep `texture` before `bo` so GL texture / EGLImage drops before the GBM backing buffer.
+    texture: Option<Rc<GlesTexture>>,
     bo: GbmBo,
     buffer_id: u32,
     width: u32,
@@ -540,7 +542,7 @@ struct PreviewSurface {
     scale_120: u32,
     cards: Vec<PreviewCardData>,
     card_width: u32,
-    textures: HashMap<String, GlesTexture>,
+    textures: HashMap<String, Rc<GlesTexture>>,
     refreshed_toplevels: HashSet<String>,
     targets: Vec<Option<EglRenderTarget>>,
     swapchain: DmabufSwapchain,
@@ -567,7 +569,7 @@ struct WindowSwitcherSurface {
     scale_120: u32,
     cards: Vec<SwitcherCardData>,
     selected_index: usize,
-    textures: HashMap<String, GlesTexture>,
+    textures: HashMap<String, Rc<GlesTexture>>,
     capture_jobs: Vec<CaptureJob>,
     // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
     targets: Vec<Option<EglRenderTarget>>,
@@ -2210,11 +2212,24 @@ fn try_prepare_dmabuf_capture(
         .import_dmabuf_buffer(bo.width(), bo.height(), bo.fourcc(), bo.modifier(), &planes)
         .map_err(|e| format!("import_dmabuf_buffer: {e}"))?;
     Ok(Some(DmabufCaptureBuffer {
+        texture: None,
         bo,
         buffer_id,
         width: constraints.width,
         height: constraints.height,
     }))
+}
+
+fn cached_dmabuf_texture(
+    buf: &mut DmabufCaptureBuffer,
+    renderer: &GlesRenderer,
+) -> Result<Rc<GlesTexture>, tema_shell::render::RenderError> {
+    if let Some(tex) = buf.texture.as_ref() {
+        return Ok(Rc::clone(tex));
+    }
+    let tex = Rc::new(renderer.import_dmabuf_texture(&buf.bo)?);
+    buf.texture = Some(Rc::clone(&tex));
+    Ok(tex)
 }
 
 fn next_preview_capture_deadline(closing: bool, jobs: &[CaptureJob]) -> Option<Instant> {
@@ -2375,7 +2390,7 @@ fn stash_preview_textures<T>(
 
 fn cleanup_preview(
     preview: &mut PreviewSurface,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     client: &mut WaylandClient,
 ) {
     for job in preview.capture_jobs.drain(..) {
@@ -2392,7 +2407,7 @@ fn cleanup_preview(
 
 fn close_preview_popup(
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut preview) = preview_popup.take() {
@@ -2402,7 +2417,7 @@ fn close_preview_popup(
 
 fn request_close_preview(
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4320,7 +4335,7 @@ fn open_pinentry_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -4659,7 +4674,7 @@ fn sync_polkit_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -5159,7 +5174,7 @@ fn sync_window_switcher(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
@@ -5344,7 +5359,7 @@ fn handle_bar_hover(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     preview_aspect_ratios: &HashMap<String, f32>,
@@ -5546,7 +5561,7 @@ fn handle_bar_monitor_hover(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -5663,7 +5678,7 @@ fn open_monitor_popup(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -5860,7 +5875,7 @@ fn toggle_monitor_popup(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -5951,7 +5966,7 @@ fn handle_bar_media_hover(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -6012,7 +6027,7 @@ fn open_media_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -6206,7 +6221,7 @@ fn toggle_media_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -6294,7 +6309,7 @@ fn toggle_control_center(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
@@ -6598,7 +6613,7 @@ fn sync_open_tray_menu(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
@@ -6801,7 +6816,7 @@ fn reload_config(
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     media_popup: &mut Option<MediaSurface>,
@@ -7129,7 +7144,7 @@ fn open_launcher(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
@@ -7295,7 +7310,7 @@ fn apply_reload_config(
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     media_popup: &mut Option<MediaSurface>,
@@ -7419,7 +7434,7 @@ fn execute_launcher_activation(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     notif_surface: &mut Option<NotificationSurface>,
     pending_screenshot: &mut Option<PendingScreenshot>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
@@ -7693,7 +7708,7 @@ fn handle_launcher_key_dispatch(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     preview_popup: &mut Option<PreviewSurface>,
-    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     notif_surface: &mut Option<NotificationSurface>,
     pending_screenshot: &mut Option<PendingScreenshot>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
@@ -7892,7 +7907,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut switcher_popup: Option<WindowSwitcherSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
-    let mut preview_texture_cache: HashMap<String, GlesTexture> = HashMap::new();
+    let mut preview_texture_cache: HashMap<String, Rc<GlesTexture>> = HashMap::new();
     let mut tray_menu_popup: Option<TrayMenuSurface> = None;
     let mut pending_tray_menu_anchor: Option<TrayMenuAnchor> = None;
     let mut tray_icon_textures: HashMap<String, GlesTexture> = HashMap::new();
@@ -13885,9 +13900,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             client.destroy_capture_frame(frame_id);
                             let job = &mut preview.capture_jobs[pos];
                             job.frame_id = None;
-                            let buf = job.dmabuf_slots[active_slot].as_ref().expect("checked");
+                            let buf = job.dmabuf_slots[active_slot].as_mut().expect("checked");
                             if let Some(gpu_state) = gpu.as_ref() {
-                                match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
+                                match cached_dmabuf_texture(buf, &gpu_state.renderer) {
                                     Ok(tex) => {
                                         preview.textures.insert(toplevel_id.clone(), tex);
                                     }
@@ -13912,7 +13927,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
                                     match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
                                         Ok(tex) => {
-                                            preview.textures.insert(toplevel_id.clone(), tex);
+                                            preview
+                                                .textures
+                                                .insert(toplevel_id.clone(), Rc::new(tex));
                                         }
                                         Err(err) => {
                                             log::debug!(
@@ -13976,9 +13993,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             client.destroy_capture_frame(frame_id);
                             let job = &mut switcher.capture_jobs[pos];
                             job.frame_id = None;
-                            let buf = job.dmabuf_slots[active_slot].as_ref().expect("checked");
+                            let buf = job.dmabuf_slots[active_slot].as_mut().expect("checked");
                             if let Some(gpu_state) = gpu.as_ref() {
-                                match gpu_state.renderer.import_dmabuf_texture(&buf.bo) {
+                                match cached_dmabuf_texture(buf, &gpu_state.renderer) {
                                     Ok(tex) => {
                                         switcher.textures.insert(toplevel_id.clone(), tex);
                                         switcher.dirty = true;
@@ -14004,7 +14021,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
                                     match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
                                         Ok(tex) => {
-                                            switcher.textures.insert(toplevel_id.clone(), tex);
+                                            switcher
+                                                .textures
+                                                .insert(toplevel_id.clone(), Rc::new(tex));
                                             switcher.dirty = true;
                                         }
                                         Err(err) => {

@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -902,7 +903,7 @@ impl WindowSwitcherView {
         config: &ShellConfig,
         cards: &[SwitcherCardData],
         selected_index: usize,
-        thumbnails: &HashMap<String, GlesTexture>,
+        thumbnails: &HashMap<String, Rc<GlesTexture>>,
         icons: &mut LauncherIconCache,
         phys_w: u32,
         phys_h: u32,
@@ -1024,7 +1025,7 @@ impl WindowSwitcherView {
                     renderer.draw_texture_uv(
                         inner,
                         (card_radius - border_width).max(0.0),
-                        tex,
+                        tex.as_ref(),
                         uv,
                         tint,
                     );
@@ -1170,7 +1171,7 @@ impl WindowSwitcherView {
                     renderer.draw_texture_uv(
                         inner,
                         (thumb_radius - thumb_border_w).max(0.0),
-                        tex,
+                        tex.as_ref(),
                         uv,
                         tint,
                     );
