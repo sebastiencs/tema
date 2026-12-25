@@ -1,0 +1,661 @@
+use std::collections::HashMap;
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
+};
+
+use crate::{
+    config::{Rgba, ThemeConfig, ThemePreset},
+    render::RoundedRectStyle,
+    ui::layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
+};
+
+use super::{HoverTarget, SettingsAction, SettingsSlider};
+
+pub(super) fn alloc_hit(
+    next_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+    action: SettingsAction,
+) -> HitId {
+    let id = HitId(*next_id);
+    *next_id += 1;
+    hits.insert(id, action);
+    id
+}
+
+pub(super) fn is_action_hovered(hovered: Option<&HoverTarget>, action: &SettingsAction) -> bool {
+    matches!(hovered, Some(HoverTarget::Action(h)) if h == action)
+}
+
+fn is_slider_hovered(hovered: Option<&HoverTarget>, slider: SettingsSlider) -> bool {
+    matches!(hovered, Some(HoverTarget::Slider(s)) if *s == slider)
+}
+
+pub(super) fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+    taffy::Rect {
+        left: LengthPercentage::length(v),
+        right: LengthPercentage::length(v),
+        top: LengthPercentage::length(v),
+        bottom: LengthPercentage::length(v),
+    }
+}
+
+pub(super) fn zero_rgba() -> Rgba {
+    Rgba::new(0, 0, 0, 0)
+}
+
+pub(super) fn rounded_style(
+    fill: Rgba,
+    radius: f32,
+    border_width: f32,
+    border_color: Rgba,
+) -> RoundedRectStyle {
+    RoundedRectStyle {
+        fill,
+        radius,
+        border_width,
+        border_color,
+        shadow_radius: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_color: zero_rgba(),
+    }
+}
+
+pub(super) fn text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
+            color,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn theme_swatch_card(
+    preset: ThemePreset,
+    label: &str,
+    active_theme: &ThemeConfig,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let preview = ThemeConfig::from_preset(preset);
+    let active = active_theme.preset == preset;
+    let action = SettingsAction::SetThemePreset(preset);
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let (border_width, border_color, fill) = if active {
+        (2.0 * s, active_theme.highlight, fade_rgba(active_theme.highlight, 0.12))
+    } else if is_hovered {
+        (border_w, active_theme.highlight, fade_rgba(active_theme.accent, 0.35))
+    } else {
+        (border_w, active_theme.accent, fade_rgba(active_theme.background, 0.7))
+    };
+
+    let swatch_colors = [preview.background, preview.surface, preview.highlight, preview.accent];
+    let swatch_dots: Vec<UiNode> = swatch_colors
+        .into_iter()
+        .map(|color| UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(16.0 * s),
+                    height: Dimension::length(16.0 * s),
+                },
+                border: uniform_padding(border_w),
+                box_sizing: BoxSizing::BorderBox,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                color,
+                999.0 * s,
+                border_w,
+                fade_rgba(preview.text, 0.2),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        })
+        .collect();
+
+    let preview_banner = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(42.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            preview.background,
+            8.0 * s,
+            border_w,
+            preview.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(swatch_dots),
+    };
+
+    let label_color = if active { active_theme.text } else { active_theme.secondary_text };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            box_sizing: BoxSizing::BorderBox,
+            padding: uniform_padding(10.0 * s),
+            border: uniform_padding(border_width),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fill,
+            10.0 * s,
+            border_width,
+            border_color,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![
+            preview_banner,
+            text_node(label, active_theme, 12.0 * s, active, label_color),
+        ]),
+    }
+}
+
+pub(super) fn setting_card(
+    theme: &ThemeConfig,
+    children: Vec<UiNode>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: uniform_padding(16.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            12.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn setting_header(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    s: f32,
+) -> UiNode {
+    let mut children = vec![text_node(title, theme, 13.0 * s, true, theme.text)];
+    if let Some(sub) = subtitle {
+        children.push(text_node(sub, theme, 11.0 * s, false, theme.muted));
+    }
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+pub(super) fn row_with_control(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    control: UiNode,
+    s: f32,
+) -> UiNode {
+    let header = setting_header(theme, title, subtitle, s);
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(16.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    min_size: Size {
+                        width: LengthPercentageAuto::length(0.0),
+                        height: LengthPercentageAuto::auto(),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![header]),
+            },
+            control,
+        ]),
+    }
+}
+
+pub(super) fn setting_row_card(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    control: UiNode,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let row = row_with_control(theme, title, subtitle, control, s);
+    setting_card(theme, vec![row], s, border_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn segmented_pills(
+    theme: &ThemeConfig,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let pills: Vec<UiNode> = options
+        .iter()
+        .map(|(label, active, action)| {
+            pill_button(
+                theme,
+                label,
+                *active,
+                Some(action.clone()),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            )
+        })
+        .collect();
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(pills),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pill_button(
+    theme: &ThemeConfig,
+    label: &str,
+    active: bool,
+    action: Option<SettingsAction>,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let is_hovered = action
+        .as_ref()
+        .is_some_and(|act| is_action_hovered(hovered, act));
+    let hit_id = action.map(|act| alloc_hit(next_hit_id, hits, act));
+
+    let (fill, border_color, text_color) = if active {
+        (fade_rgba(theme.highlight, 0.22), theme.highlight, theme.text)
+    } else if is_hovered {
+        (fade_rgba(theme.accent, 0.65), theme.highlight, theme.text)
+    } else {
+        (theme.background, theme.accent, theme.secondary_text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(30.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border_color)),
+        hit_id,
+        content: UiContent::Container(vec![text_node(label, theme, 11.5 * s, active, text_color)]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn toggle_switch(
+    theme: &ThemeConfig,
+    enabled: bool,
+    action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let track_fill = if enabled { theme.highlight } else { theme.background };
+    let border_color = if is_hovered || enabled { theme.highlight } else { theme.accent };
+    let knob_color = if enabled { theme.background } else { theme.text };
+
+    let knob = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(18.0 * s),
+                height: Dimension::length(18.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            knob_color,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: if enabled {
+                JustifyContent::FLEX_END
+            } else {
+                JustifyContent::FLEX_START
+            },
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(44.0 * s),
+                height: Dimension::length(24.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(3.0 * s),
+                right: LengthPercentage::length(3.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            track_fill,
+            999.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![knob]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider_block(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    value_label: String,
+    slider: SettingsSlider,
+    ratio: f32,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let clamped = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.0 };
+    let is_hovered = is_slider_hovered(hovered, slider);
+
+    let top_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            setting_header(theme, title, subtitle, s),
+            UiNode {
+                style: Style {
+                    box_sizing: BoxSizing::BorderBox,
+                    flex_shrink: 0.0,
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(10.0 * s),
+                        right: LengthPercentage::length(10.0 * s),
+                        top: LengthPercentage::length(4.0 * s),
+                        bottom: LengthPercentage::length(4.0 * s),
+                    },
+                    border: uniform_padding(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    6.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    value_label,
+                    theme,
+                    11.5 * s,
+                    true,
+                    theme.highlight,
+                )]),
+            },
+        ]),
+    };
+
+    let thumb_d = 16.0 * s;
+    let track_h = 22.0 * s;
+    let thumb = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(thumb_d),
+                height: Dimension::length(thumb_d),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.text,
+            999.0 * s,
+            border_w,
+            fade_rgba(theme.background, 0.45),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let fill_node = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(clamped),
+                height: Dimension::percent(1.0),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::length(thumb_d + 6.0 * s),
+                height: LengthPercentageAuto::auto(),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(3.0 * s),
+                right: LengthPercentage::length(3.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            999.0 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![thumb]),
+    };
+
+    let track_border = if is_hovered { theme.highlight } else { theme.accent };
+    let track = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(track_h),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            999.0 * s,
+            border_w,
+            track_border,
+        )),
+        hit_id: Some(slider.hit_id()),
+        content: UiContent::Container(vec![fill_node]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(10.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![top_row, track]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider_card(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    value_label: String,
+    slider: SettingsSlider,
+    ratio: f32,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let block =
+        slider_block(theme, title, subtitle, value_label, slider, ratio, hovered, s, border_w);
+    setting_card(theme, vec![block], s, border_w)
+}
