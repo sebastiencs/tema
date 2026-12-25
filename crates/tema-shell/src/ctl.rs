@@ -48,6 +48,7 @@ pub enum CtlRequest {
         #[serde(default)]
         delay_secs: u8,
     },
+    Inspect,
     Quit,
 }
 
@@ -96,9 +97,10 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
         "toggle-launcher" => Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All }),
+        "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)"
         )),
     }
 }
@@ -106,7 +108,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)".to_string(),
         );
     };
 
@@ -420,6 +422,7 @@ mod tests {
         assert_eq!(parse_ctl_cli_arg("toggle-control-center"), Ok(CtlRequest::ToggleControlCenter));
         assert_eq!(parse_ctl_cli_arg("toggle-dnd"), Ok(CtlRequest::ToggleDnd));
         assert_eq!(parse_ctl_cli_arg("toggle-stats"), Ok(CtlRequest::ToggleStats));
+        assert_eq!(parse_ctl_cli_arg("inspect"), Ok(CtlRequest::Inspect));
         assert_eq!(parse_ctl_cli_arg("quit"), Ok(CtlRequest::Quit));
         assert!(parse_ctl_cli_arg("unknown").is_err());
         assert!(parse_ctl_cli_arg("").is_err());
@@ -605,5 +608,21 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_ctl_cli_arg("inspect"), Ok(CtlRequest::Inspect));
+        assert_eq!(parse_ctl_cli_args(&to_args(&["inspect"])), Ok(CtlRequest::Inspect));
+        assert!(parse_ctl_cli_args(&to_args(&["inspect", "extra"])).is_err());
+
+        let json = serde_json::to_string(&CtlRequest::Inspect).expect("serialize inspect");
+        assert_eq!(json, r#"{"command":"inspect"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(r#"{"command":"inspect"}"#).expect("deserialize inspect");
+        assert_eq!(decoded, CtlRequest::Inspect);
     }
 }

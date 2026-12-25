@@ -89,6 +89,7 @@ pub enum ControlCenterAction {
     SetBrightnessPct(u8),
     SetScreenshotDelay(u8),
     TakeScreenshot { mode: ScreenshotMode, delay_secs: u8 },
+    InspectWindow,
     OpenSettings,
     Power(PowerAction),
 }
@@ -704,6 +705,38 @@ fn build_header(
         .to_string()
     };
 
+    let inspect_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::InspectWindow);
+    let inspect_pill = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(26.0 * s),
+                height: Dimension::length(22.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            8.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(inspect_hit),
+        content: UiContent::Container(vec![text_node(
+            "\u{f01a4}",
+            theme,
+            12.0 * s,
+            false,
+            theme.text,
+        )]),
+    };
+
     let camera_active = expanded == Some(ControlCenterDrawer::Screenshot);
     let camera_hit = alloc_hit_id(
         next_hit_id,
@@ -761,6 +794,7 @@ fn build_header(
         hit_id: None,
         content: UiContent::Container(vec![
             text_node(right_text, theme, 10.0 * s, false, theme.muted),
+            inspect_pill,
             camera_pill,
         ]),
     };
@@ -3072,13 +3106,16 @@ mod tests {
         let collapsed_h = view.preferred_height(&audio, &dbus);
         assert_eq!(collapsed_h, 292 + 56 + 24);
 
-        // Header camera pill is present while collapsed and adds 0 px height.
+        // Header inspect pill and camera pill are present while collapsed and add 0 px height.
         view.layout(&config, &audio, &dbus, &tema, phys_w, collapsed_h as f32, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, collapsed_h as f32);
+        let (inspect_x, inspect_y) = hit_center_for(&view, &ControlCenterAction::InspectWindow);
+        assert_eq!(view.hit_test(inspect_x, inspect_y), Some(ControlCenterAction::InspectWindow));
         let (cam_x, cam_y) = hit_center_for(
             &view,
             &ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot),
         );
+        assert!(inspect_x < cam_x, "inspect pill should sit before camera pill");
         assert_eq!(
             view.hit_test(cam_x, cam_y),
             Some(ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot))
