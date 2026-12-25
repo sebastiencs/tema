@@ -1,4 +1,5 @@
 mod allocator;
+mod async_shm;
 mod command;
 mod descriptor;
 mod device;
