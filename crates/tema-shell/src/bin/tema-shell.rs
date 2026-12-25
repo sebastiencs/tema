@@ -43,12 +43,12 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
-        ControlCenterDrawer, ControlCenterView, MediaPopupAction, MediaPopupView, MonitorAction,
-        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, ToastAction, TrayMenuAction, TrayMenuView,
-        WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        ControlCenterDrawer, ControlCenterSlider, ControlCenterView, MediaPopupAction,
+        MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, ToastAction,
+        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget, WorkspacePreviewView,
+        BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
         COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
@@ -71,6 +71,7 @@ const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 const MAX_PREVIEW_TEXTURE_CACHE: usize = 24;
 const NOTIF_MARGIN_GAP: i32 = 12;
 const POPUP_BAR_GAP: i32 = 8;
+const BRIGHTNESS_DRAG_THROTTLE: Duration = Duration::from_millis(30);
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -600,6 +601,9 @@ struct ControlCenterSurface {
     pointer_pos: Option<(f64, f64)>,
     frame_pending: bool,
     closing: bool,
+    dirty: bool,
+    brightness_last_sent: Option<Instant>,
+    brightness_pending_pct: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2292,14 +2296,45 @@ fn cleanup_control_center(cc: &mut ControlCenterSurface, client: &mut WaylandCli
     client.destroy_layer_surface(&cc.ids);
 }
 
+fn should_send_throttled_brightness(last_sent: Option<Instant>, now: Instant) -> bool {
+    last_sent.is_none_or(|t| now.saturating_duration_since(t) >= BRIGHTNESS_DRAG_THROTTLE)
+}
+
+fn next_brightness_flush_deadline(
+    last_sent: Option<Instant>,
+    pending_pct: Option<u8>,
+) -> Option<Instant> {
+    pending_pct?;
+    Some(last_sent.map_or_else(Instant::now, |t| t + BRIGHTNESS_DRAG_THROTTLE))
+}
+
+fn step_clamped_pct(current: u8, delta: i8) -> u8 {
+    (i16::from(current) + i16::from(delta)).clamp(0, 100) as u8
+}
+
+fn finish_control_center_slider_drag(
+    cc: &mut ControlCenterSurface,
+    dbus: &DbusRuntime,
+    now: Instant,
+) -> bool {
+    let was_dragging = cc.view.end_slider_drag(now).is_some();
+    if let Some(pct) = cc.brightness_pending_pct.take() {
+        dbus.send_system(SystemCommand::SetBrightnessPct(pct));
+    }
+    cc.brightness_last_sent = None;
+    was_dragging
+}
+
 fn close_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     client: &mut WaylandClient,
+    dbus: &DbusRuntime,
 ) {
     if let Some(mut cc) = control_center.take() {
+        finish_control_center_slider_drag(&mut cc, dbus, Instant::now());
         cleanup_control_center(&mut cc, client);
         close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
     }
@@ -2315,6 +2350,7 @@ fn request_close_control_center(
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
     audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
     tema: &TemaState,
     now: Instant,
@@ -2323,16 +2359,17 @@ fn request_close_control_center(
         return Ok(());
     };
     let Some((w, h)) = cc.configured else {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
         return Ok(());
     };
     if cc.closing {
         return Ok(());
     }
+    finish_control_center_slider_drag(cc, dbus, now);
     cc.closing = true;
     cc.view.set_open(false, config.animations.style, now);
     if cc.view.is_fully_closed() {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
         return Ok(());
     }
     present_control_center(
@@ -2361,7 +2398,7 @@ fn close_backdrop_popups(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
 ) {
     if control_center.is_some() {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
     }
     if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
         close_tray_menu_popup(
@@ -2406,6 +2443,7 @@ fn request_close_backdrop_popups(
             gpu.as_deref_mut(),
             config,
             audio,
+            dbus,
             dbus_snap,
             tema,
             now,
@@ -3095,6 +3133,7 @@ fn present_control_center(
             phys_h,
         )?
         else {
+            cc.dirty = true;
             return Ok(());
         };
 
@@ -3141,6 +3180,7 @@ fn present_control_center(
         cc.shm_buffers.push(buf);
     }
 
+    cc.dirty = false;
     Ok(())
 }
 
@@ -3562,7 +3602,7 @@ fn sync_polkit_modal(
     if !same_cookie {
         close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
         close_preview_popup(preview_popup, preview_texture_cache, client);
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
         close_media_popup(media_popup, media_hover, client);
         close_tray_menu_popup(
@@ -4115,7 +4155,7 @@ fn open_monitor_popup(
     if media_popup.is_some() {
         close_media_popup(media_popup, media_hover, client);
     }
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
     close_tray_menu_popup(
         tray_menu_popup,
         backdrop,
@@ -4446,7 +4486,7 @@ fn open_media_popup(
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
     close_tray_menu_popup(
         tray_menu_popup,
         backdrop,
@@ -4700,6 +4740,7 @@ fn toggle_control_center(
             gpu,
             config,
             audio,
+            dbus,
             dbus_snap,
             tema,
             now,
@@ -4816,6 +4857,9 @@ fn toggle_control_center(
         pointer_pos: None,
         frame_pending: false,
         closing: false,
+        dirty: false,
+        brightness_last_sent: None,
+        brightness_pending_pct: None,
     });
 
     log::info!(
@@ -5028,7 +5072,7 @@ fn sync_open_tray_menu(
         false,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client, dbus);
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
@@ -5332,6 +5376,7 @@ fn reload_config(
                         polkit_modal,
                         tray_menu_popup,
                         client,
+                        dbus,
                     );
                 } else {
                     client.set_layer_margins(
@@ -5616,6 +5661,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
+        if let Some(deadline) = control_center.as_ref().and_then(|cc| {
+            next_brightness_flush_deadline(cc.brightness_last_sent, cc.brightness_pending_pct)
+        }) {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if let Some(deadline) = control_center
+            .as_ref()
+            .and_then(|cc| cc.view.slider_override_deadline())
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
         match poll(&mut pollfds, poll_timeout) {
@@ -5873,6 +5929,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &tray_menu_popup,
                             &mut client,
+                            &dbus,
                         );
                     }
                     if preview_popup
@@ -6044,6 +6101,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &tray_menu_popup,
                                 &mut client,
+                                &dbus,
                             );
                         } else {
                             let audio_state = audio.state();
@@ -6304,6 +6362,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &tray_menu_popup,
                             &mut client,
+                            &dbus,
                         );
                         continue;
                     }
@@ -6969,7 +7028,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     if released_cc {
                         if let Some(cc) = control_center.as_mut() {
-                            if (cc.view.has_active_animations() || cc.closing) && !cc.frame_pending
+                            if (cc.view.has_active_animations() || cc.closing || cc.dirty)
+                                && !cc.frame_pending
                             {
                                 let changed = cc.view.step_animations(Instant::now());
                                 if cc.view.is_fully_closed() {
@@ -6979,10 +7039,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &polkit_modal,
                                         &tray_menu_popup,
                                         &mut client,
+                                        &dbus,
                                     );
                                 } else {
                                     let active = cc.view.has_active_animations();
-                                    if changed || active {
+                                    if changed || active || cc.dirty {
                                         if let Some((w, h)) = cc.configured {
                                             let audio_state = audio.state();
                                             present_control_center(
@@ -6996,7 +7057,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 None,
                                                 w,
                                                 h,
-                                                active,
+                                                active || cc.view.dragging_slider().is_some(),
                                             )?;
                                         }
                                     }
@@ -7386,7 +7447,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         cc.pointer_pos = Some((x, y));
                         let scale = effective_scale(&cc.ids, cc.scale_120);
                         let hit = cc.view.hit_test((x as f32) * scale, (y as f32) * scale);
-                        let shape = if hit.is_some() {
+                        let shape = if hit.is_some() || cc.view.dragging_slider().is_some() {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
                         } else {
                             wp_cursor_shape_device_v1::SHAPE_DEFAULT
@@ -7844,16 +7905,74 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         cc.pointer_pos = Some((x, y));
                         let scale = effective_scale(&cc.ids, cc.scale_120);
-                        let hit = cc.view.hit_test((x as f32) * scale, (y as f32) * scale);
-                        if let Some(serial) = cc.pointer_enter_serial {
-                            let shape = if hit.is_some() {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if cc.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                cc.last_cursor_shape = Some(shape);
+                        if !cc.closing && cc.view.dragging_slider().is_some() {
+                            if let Some(serial) = cc.pointer_enter_serial {
+                                let shape = wp_cursor_shape_device_v1::SHAPE_POINTER;
+                                if cc.last_cursor_shape != Some(shape) {
+                                    client.set_cursor_shape(serial, shape);
+                                    cc.last_cursor_shape = Some(shape);
+                                }
+                            }
+                            if let Some((slider, pct)) =
+                                cc.view.update_slider_drag((x as f32) * scale)
+                            {
+                                match slider {
+                                    ControlCenterSlider::Volume => {
+                                        if let Some(node_id) =
+                                            audio.state().default_sink().map(|d| d.id)
+                                        {
+                                            audio.send(AudioCommand::SetVolume {
+                                                node_id,
+                                                volume_pct: pct,
+                                            });
+                                        }
+                                    }
+                                    ControlCenterSlider::Brightness => {
+                                        let drag_now = Instant::now();
+                                        if should_send_throttled_brightness(
+                                            cc.brightness_last_sent,
+                                            drag_now,
+                                        ) {
+                                            dbus.send_system(SystemCommand::SetBrightnessPct(pct));
+                                            cc.brightness_last_sent = Some(drag_now);
+                                            cc.brightness_pending_pct = None;
+                                        } else {
+                                            cc.brightness_pending_pct = Some(pct);
+                                        }
+                                    }
+                                }
+                                cc.dirty = true;
+                                if !cc.frame_pending {
+                                    if let Some((w, h)) = cc.configured {
+                                        let audio_state = audio.state();
+                                        present_control_center(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            cc,
+                                            &config,
+                                            &audio_state,
+                                            &dbus_snap,
+                                            tema_ipc.state(),
+                                            None,
+                                            w,
+                                            h,
+                                            true,
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else {
+                            let hit = cc.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                            if let Some(serial) = cc.pointer_enter_serial {
+                                let shape = if hit.is_some() {
+                                    wp_cursor_shape_device_v1::SHAPE_POINTER
+                                } else {
+                                    wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                                };
+                                if cc.last_cursor_shape != Some(shape) {
+                                    client.set_cursor_shape(serial, shape);
+                                    cc.last_cursor_shape = Some(shape);
+                                }
                             }
                         }
                     } else if let Some(menu) = tray_menu_popup
@@ -8023,6 +8142,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     log::info!(
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
+                    if !pressed && button == wl_pointer::BTN_LEFT {
+                        if let Some(cc) = control_center.as_mut() {
+                            finish_control_center_slider_drag(cc, &dbus, Instant::now());
+                        }
+                    }
                     if screenshot_overlay
                         .as_ref()
                         .is_some_and(|ov| ov.ids.surface_id == surface_id)
@@ -8615,6 +8739,31 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         volume_pct: pct,
                                                     });
                                                 }
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    cc.view.begin_slider_drag(
+                                                        ControlCenterSlider::Volume,
+                                                        pct,
+                                                    );
+                                                    cc.dirty = true;
+                                                    if !cc.frame_pending {
+                                                        if let Some((w, h)) = cc.configured {
+                                                            let audio_state = audio.state();
+                                                            present_control_center(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                cc,
+                                                                &config,
+                                                                &audio_state,
+                                                                &dbus_snap,
+                                                                tema_ipc.state(),
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                true,
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
                                             }
                                             ControlCenterAction::SelectSink(name) => {
                                                 audio.send(AudioCommand::SetDefaultSink { name });
@@ -8626,6 +8775,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 dbus.send_system(SystemCommand::SetBrightnessPct(
                                                     pct,
                                                 ));
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    cc.view.begin_slider_drag(
+                                                        ControlCenterSlider::Brightness,
+                                                        pct,
+                                                    );
+                                                    cc.brightness_last_sent = Some(Instant::now());
+                                                    cc.brightness_pending_pct = None;
+                                                    cc.dirty = true;
+                                                    if !cc.frame_pending {
+                                                        if let Some((w, h)) = cc.configured {
+                                                            let audio_state = audio.state();
+                                                            present_control_center(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                cc,
+                                                                &config,
+                                                                &audio_state,
+                                                                &dbus_snap,
+                                                                tema_ipc.state(),
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                true,
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
                                             }
                                             ControlCenterAction::SetScreenshotDelay(secs) => {
                                                 if let Some(cc) = control_center.as_mut() {
@@ -8685,6 +8861,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     gpu.as_mut(),
                                                     &config,
                                                     &audio_state,
+                                                    &dbus,
                                                     &dbus_snap,
                                                     tema_ipc.state(),
                                                     click_now,
@@ -8719,6 +8896,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &tray_menu_popup,
                                                     &mut client,
+                                                    &dbus,
                                                 );
                                                 spawn_lock_screen();
                                             }
@@ -8729,6 +8907,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &tray_menu_popup,
                                                     &mut client,
+                                                    &dbus,
                                                 );
                                                 dbus.send_system(SystemCommand::Power(act));
                                             }
@@ -8943,6 +9122,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &tray_menu_popup,
                                                     &mut client,
+                                                    &dbus,
                                                 );
                                                 if monitor_popup.is_some() {
                                                     close_monitor_popup(
@@ -9072,6 +9252,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     let delta_pct =
                                         if value < 0.0 { step as i8 } else { -(step as i8) };
                                     audio.send(AudioCommand::StepDefaultSinkVolume { delta_pct });
+                                }
+                            }
+                        } else if let Some(cc) = control_center.as_mut().filter(|c| {
+                            c.ids.surface_id == surface_id
+                                && !c.closing
+                                && c.view.dragging_slider().is_none()
+                        }) {
+                            if let Some((x, y)) = cc.pointer_pos {
+                                let scale = effective_scale(&cc.ids, cc.scale_120);
+                                let delta: i8 = if value < 0.0 { 5 } else { -5 };
+                                match cc.view.slider_at((x as f32) * scale, (y as f32) * scale) {
+                                    Some(ControlCenterSlider::Volume) => {
+                                        cc.view.clear_slider_override(ControlCenterSlider::Volume);
+                                        audio.send(AudioCommand::StepDefaultSinkVolume {
+                                            delta_pct: delta,
+                                        });
+                                    }
+                                    Some(ControlCenterSlider::Brightness) => {
+                                        let scroll_now = Instant::now();
+                                        let cur = cc.view.displayed_brightness_pct(
+                                            dbus_snap.brightness.percent(),
+                                        );
+                                        let next = step_clamped_pct(cur, delta);
+                                        cc.view.set_slider_optimistic(
+                                            ControlCenterSlider::Brightness,
+                                            next,
+                                            scroll_now,
+                                        );
+                                        dbus.send_system(SystemCommand::SetBrightnessPct(next));
+                                        cc.dirty = true;
+                                        if !cc.frame_pending {
+                                            if let Some((w, h)) = cc.configured {
+                                                let audio_state = audio.state();
+                                                present_control_center(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    cc,
+                                                    &config,
+                                                    &audio_state,
+                                                    &dbus_snap,
+                                                    tema_ipc.state(),
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    cc.view.has_active_animations(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    None => {}
                                 }
                             }
                         }
@@ -9283,10 +9513,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &tray_menu_popup,
                                 &mut client,
+                                &dbus,
                             );
                         } else {
                             let active = cc.view.has_active_animations();
-                            if changed || active {
+                            if changed || active || cc.dirty {
                                 if let Some((w, h)) = cc.configured {
                                     let audio_state = audio.state();
                                     present_control_center(
@@ -9300,7 +9531,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         None,
                                         w,
                                         h,
-                                        active,
+                                        active || cc.view.dragging_slider().is_some(),
                                     )?;
                                 }
                             }
@@ -10050,6 +10281,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 )?;
             }
         }
+        if let Some(cc) = control_center.as_mut() {
+            if cc.brightness_pending_pct.is_some()
+                && should_send_throttled_brightness(cc.brightness_last_sent, grace_now)
+            {
+                if let Some(pct) = cc.brightness_pending_pct.take() {
+                    dbus.send_system(SystemCommand::SetBrightnessPct(pct));
+                    cc.brightness_last_sent = Some(grace_now);
+                }
+            }
+            let actual_vol = audio
+                .state()
+                .default_sink()
+                .map(|d| d.volume_pct)
+                .unwrap_or(0);
+            if cc
+                .view
+                .expire_slider_override(grace_now, actual_vol, dbus_snap.brightness.percent())
+            {
+                cc.dirty = true;
+                if !cc.frame_pending {
+                    if let Some((w, h)) = cc.configured {
+                        let audio_state = audio.state();
+                        present_control_center(
+                            &mut client,
+                            gpu.as_mut(),
+                            cc,
+                            &config,
+                            &audio_state,
+                            &dbus_snap,
+                            tema_ipc.state(),
+                            None,
+                            w,
+                            h,
+                            cc.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+        }
 
         if audio.drain_wakeup() {
             let state = audio.state();
@@ -10657,6 +10927,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &polkit_modal,
         &tray_menu_popup,
         &mut client,
+        &dbus,
     );
     close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
     close_media_popup(&mut media_popup, &mut media_hover, &mut client);
@@ -11461,5 +11732,24 @@ mod tests {
         let mut outside = MonitorHoverState { pinned: true, ..Default::default() };
         assert!(!outside.toggle_pin());
         assert!(!outside.pinned);
+    }
+
+    #[test]
+    fn brightness_drag_throttle_and_scroll_step_clamp() {
+        let t0 = Instant::now();
+        assert!(should_send_throttled_brightness(None, t0));
+        assert!(!should_send_throttled_brightness(Some(t0), t0 + Duration::from_millis(10),));
+        assert!(should_send_throttled_brightness(Some(t0), t0 + BRIGHTNESS_DRAG_THROTTLE,));
+
+        assert_eq!(next_brightness_flush_deadline(None, None), None);
+        assert_eq!(next_brightness_flush_deadline(Some(t0), None), None);
+        assert_eq!(
+            next_brightness_flush_deadline(Some(t0), Some(42)),
+            Some(t0 + BRIGHTNESS_DRAG_THROTTLE),
+        );
+
+        assert_eq!(step_clamped_pct(0, -5), 0);
+        assert_eq!(step_clamped_pct(98, 5), 100);
+        assert_eq!(step_clamped_pct(50, 5), 55);
     }
 }
