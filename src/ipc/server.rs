@@ -296,6 +296,8 @@ impl Model for IpcServer {
                 );
             }
             IpcServerAction::FocusWindow { id } => {
+                let target_seat = crate::window_switcher::cancel(state, dispatcher)
+                    .unwrap_or(crate::seats::SeatId::SEAT0);
                 if let Some(key) = state
                     .window_from_ipc_id(id)
                     .and_then(|window| crate::capture::toplevel_key_for_window(state, window))
@@ -304,7 +306,7 @@ impl Model for IpcServer {
                         key,
                         state,
                         dispatcher,
-                        crate::seats::SeatId::SEAT0,
+                        target_seat,
                     );
                 }
             }
@@ -938,6 +940,43 @@ mod tests {
             vec![encoded_event(&inactive, proto::Topic::WindowSwitcher)]
         );
         assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
+    }
+
+    #[test]
+    fn focus_window_cancels_active_window_switcher() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut manager = ClientManager::bind(dir.path.join("wl")).unwrap();
+        let mut fixture = open_toplevel();
+        fixture
+            .root
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(999usize), 0, 0, 100, 100);
+        capture::map_window(&mut fixture.state, &mut fixture.dispatcher, fixture.window);
+        drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
+        fixture.state.ipc_enabled = true;
+
+        fixture.state.window_switcher = Some(crate::window_switcher::WindowSwitcherSession {
+            seat: crate::seats::SeatId::SEAT0,
+            trigger_mods: 8,
+            window_ids: vec![fixture.window],
+            selected: 0,
+            output: Some("DP-1".to_string()),
+        });
+        server
+            .process(
+                &mut fixture.state,
+                IpcServerAction::FocusWindow { id: fixture.window.as_u64() },
+                &mut fixture.dispatcher,
+            )
+            .unwrap();
+        assert!(fixture.state.window_switcher.is_none());
+        assert_eq!(
+            fixture
+                .state
+                .focused_window_for_seat(crate::seats::SeatId::SEAT0),
+            Some(fixture.window)
+        );
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

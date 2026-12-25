@@ -1752,7 +1752,7 @@ impl SeatState {
         self.cursor.test_install_default_cursor()
     }
 
-    fn intercept_keyboard_key(&mut self, key: u32) {
+    pub(crate) fn intercept_keyboard_key(&mut self, key: u32) {
         self.intercepted_keyboard_keys.insert(key);
     }
 
@@ -2325,6 +2325,13 @@ pub(crate) fn release_seat_input(
     if state.seats[seat].pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, seat, time);
     }
+    if state
+        .window_switcher
+        .as_ref()
+        .is_some_and(|s| s.seat == seat)
+    {
+        crate::window_switcher::cancel(state, dispatcher);
+    }
     let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
     for key in keys {
@@ -2371,6 +2378,13 @@ fn quiesce_seat_for_session_pause(
     let time = now.msec();
     if state.seats[seat].pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, seat, time);
+    }
+    if state
+        .window_switcher
+        .as_ref()
+        .is_some_and(|s| s.seat == seat)
+    {
+        crate::window_switcher::cancel(state, dispatcher);
     }
     let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
@@ -2471,10 +2485,14 @@ pub fn handle_keyboard_key_at(
         }
     }
 
+    if crate::window_switcher::handle_key(state, dispatcher, seat, key, key_state) {
+        return;
+    }
+
     if key_state == 1 && !state.session_lock.input_gated() {
-        if let Some(action) = state
+        if let Some((action, trigger_mods)) = state
             .config
-            .binding_for_key(&state.seats[seat].keyboard, key)
+            .binding_match_for_key(&state.seats[seat].keyboard, key)
         {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
@@ -2491,7 +2509,7 @@ pub fn handle_keyboard_key_at(
             } else {
                 log::info!("seat executing compositor binding key={} action={:?}", key, action);
                 state.seats[seat].intercept_keyboard_key(key);
-                config::execute_action(state, dispatcher, seat, action);
+                config::execute_action_with_mods(state, dispatcher, seat, action, trigger_mods);
                 return;
             }
         }

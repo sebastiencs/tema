@@ -2452,6 +2452,16 @@ pub fn execute_action(
     seat: crate::seats::SeatId,
     action: CompositorAction,
 ) {
+    execute_action_with_mods(state, dispatcher, seat, action, 0);
+}
+
+pub fn execute_action_with_mods(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    action: CompositorAction,
+    trigger_mods: u32,
+) {
     match action {
         CompositorAction::Spawn { command } => {
             spawn_shell_command(command, dispatcher);
@@ -2552,10 +2562,10 @@ pub fn execute_action(
             move_focused_window_to_workspace(state, dispatcher, seat, index);
         }
         CompositorAction::WindowSwitcherNext => {
-            log::debug!("window-switcher-next triggered (pending Phase 3 wiring)");
+            crate::window_switcher::open_or_step(state, dispatcher, seat, 1, trigger_mods);
         }
         CompositorAction::WindowSwitcherPrev => {
-            log::debug!("window-switcher-prev triggered (pending Phase 3 wiring)");
+            crate::window_switcher::open_or_step(state, dispatcher, seat, -1, trigger_mods);
         }
     }
 }

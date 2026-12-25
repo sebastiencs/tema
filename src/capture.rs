@@ -3462,6 +3462,7 @@ pub(crate) fn map_window(state: &mut State, dispatcher: &mut Dispatcher, window:
 
 /// Stop listing and capturing a window that unmapped or was destroyed.
 pub(crate) fn unmap_window(state: &mut State, dispatcher: &mut Dispatcher, window: WindowId) {
+    crate::window_switcher::prune_unmapped_window(state, dispatcher, window);
     let Some(key) = state.capture.by_window.remove(&window) else {
         return;
     };
