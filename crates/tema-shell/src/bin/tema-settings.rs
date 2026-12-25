@@ -7,7 +7,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nix::{
@@ -39,7 +39,7 @@ use tema_shell::{
     },
     system::SystemCommand,
     ui::{
-        settings::{find_bar_clock_format, DesktopUiData},
+        settings::{find_bar_clock_format, output_logical_size, DesktopUiData},
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
     },
@@ -427,6 +427,13 @@ fn apply_shell_action(
         | SettingsAction::SetInnerGap(_)
         | SettingsAction::SetVrr(_)
         | SettingsAction::SetOutputScale(_, _)
+        | SettingsAction::SelectDisplayOutput(_)
+        | SettingsAction::SetOutputMode(_, _)
+        | SettingsAction::SetOutputPosition(_, _, _)
+        | SettingsAction::AlignOutputsSideBySide
+        | SettingsAction::SetOutputEnabled(_, _)
+        | SettingsAction::KeepDisplayChanges
+        | SettingsAction::RevertDisplayChanges
         | SettingsAction::SetNightLightEnabled(_)
         | SettingsAction::SetNightLightTemperature(_)
         | SettingsAction::SetNightLightBrightness(_)
@@ -519,6 +526,85 @@ fn output_scale_equal(current: Option<&OutputScaleSetting>, target: OutputScaleS
     }
 }
 
+fn capture_live_display_patch(compositor: &CompositorUiData) -> CompositorSettingsPatch {
+    let mut patch = CompositorSettingsPatch::default();
+    for o in &compositor.outputs {
+        let enabled = compositor
+            .settings
+            .output_enabled
+            .get(&o.name)
+            .copied()
+            .unwrap_or(o.enabled);
+        patch.output_enabled.insert(o.name.clone(), enabled);
+
+        let pos = compositor
+            .settings
+            .output_positions
+            .get(&o.name)
+            .copied()
+            .unwrap_or((o.x, o.y));
+        patch.output_positions.insert(o.name.clone(), pos);
+
+        let mode = compositor
+            .settings
+            .output_modes
+            .get(&o.name)
+            .cloned()
+            .or_else(|| {
+                (o.width > 0 && o.height > 0).then(|| {
+                    if o.refresh_mhz > 0 {
+                        format!("{}x{}@{}", o.width, o.height, (o.refresh_mhz + 500) / 1000)
+                    } else {
+                        format!("{}x{}", o.width, o.height)
+                    }
+                })
+            });
+        if let Some(mode) = mode {
+            patch.output_modes.insert(o.name.clone(), mode);
+        }
+    }
+    patch
+}
+
+fn revert_pending_display_changes(
+    pending_display_revert: &mut Option<(CompositorSettingsPatch, Instant)>,
+    compositor_ui: &mut CompositorUiData,
+    tema_config_path: &Path,
+    status: &mut SettingsStatus,
+    dirty: &mut bool,
+) {
+    let Some((prior_patch, _)) = pending_display_revert.take() else {
+        return;
+    };
+    match edit_compositor_config_file(tema_config_path, &prior_patch) {
+        Ok(_) => {
+            if let Ok(reloaded) = read_compositor_settings(tema_config_path) {
+                compositor_ui.settings = reloaded;
+            } else {
+                for (conn, mode) in prior_patch.output_modes {
+                    compositor_ui.settings.output_modes.insert(conn, mode);
+                }
+                for (conn, pos) in prior_patch.output_positions {
+                    compositor_ui.settings.output_positions.insert(conn, pos);
+                }
+                for (conn, enabled) in prior_patch.output_enabled {
+                    compositor_ui.settings.output_enabled.insert(conn, enabled);
+                }
+            }
+            *status = SettingsStatus {
+                message: Some("Display changes reverted".into()),
+                is_error: false,
+            };
+        }
+        Err(err) => {
+            log::warn!("failed to revert compositor config {}: {err}", tema_config_path.display());
+            *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
+        }
+    }
+    compositor_ui.display_revert_secs_left = None;
+    *dirty = true;
+}
+
 fn apply_compositor_action(
     action: SettingsAction,
     compositor: &mut CompositorUiData,
@@ -551,6 +637,62 @@ fn apply_compositor_action(
                 return false;
             }
             patch.output_scales.insert(conn, scale);
+        }
+        SettingsAction::SetOutputMode(conn, mode) => {
+            let trimmed = mode.trim();
+            if compositor
+                .settings
+                .output_modes
+                .get(&conn)
+                .map(String::as_str)
+                == Some(trimmed)
+            {
+                return false;
+            }
+            patch.output_modes.insert(conn, trimmed.to_string());
+        }
+        SettingsAction::SetOutputPosition(conn, x, y) => {
+            if compositor.settings.output_positions.get(&conn).copied() == Some((x, y)) {
+                return false;
+            }
+            patch.output_positions.insert(conn, (x, y));
+        }
+        SettingsAction::AlignOutputsSideBySide => {
+            let mut cursor_x: i32 = 0;
+            let mut any_changed = false;
+            for o in &compositor.outputs {
+                let eff_enabled = compositor
+                    .settings
+                    .output_enabled
+                    .get(&o.name)
+                    .copied()
+                    .unwrap_or(o.enabled);
+                if !eff_enabled {
+                    continue;
+                }
+                let cur_pos = compositor
+                    .settings
+                    .output_positions
+                    .get(&o.name)
+                    .copied()
+                    .unwrap_or((o.x, o.y));
+                let next_pos = (cursor_x, 0);
+                if cur_pos != next_pos {
+                    any_changed = true;
+                }
+                patch.output_positions.insert(o.name.clone(), next_pos);
+                let logical_w = output_logical_size(o).0.round().max(1.0) as i32;
+                cursor_x = cursor_x.saturating_add(logical_w);
+            }
+            if !any_changed {
+                return false;
+            }
+        }
+        SettingsAction::SetOutputEnabled(conn, enabled) => {
+            if compositor.settings.output_enabled.get(&conn).copied() == Some(enabled) {
+                return false;
+            }
+            patch.output_enabled.insert(conn, enabled);
         }
         SettingsAction::SetNightLightEnabled(enabled) => {
             if compositor.settings.night_light_enabled == enabled {
@@ -651,6 +793,9 @@ fn apply_compositor_action(
         | SettingsAction::SetSwitcherStyle(_)
         | SettingsAction::SetSwitcherAnimation(_)
         | SettingsAction::SetSwitcherCardWidth(_)
+        | SettingsAction::SelectDisplayOutput(_)
+        | SettingsAction::KeepDisplayChanges
+        | SettingsAction::RevertDisplayChanges
         | SettingsAction::ToggleWifi(_)
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
@@ -750,6 +895,15 @@ fn apply_compositor_action(
             for (conn, scale) in patch.output_scales {
                 compositor.settings.output_scales.insert(conn, scale);
             }
+            for (conn, mode) in patch.output_modes {
+                compositor.settings.output_modes.insert(conn, mode);
+            }
+            for (conn, pos) in patch.output_positions {
+                compositor.settings.output_positions.insert(conn, pos);
+            }
+            for (conn, enabled) in patch.output_enabled {
+                compositor.settings.output_enabled.insert(conn, enabled);
+            }
             *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
         }
         Err(err) => {
@@ -775,6 +929,10 @@ fn apply_setting_action(
         | SettingsAction::SetInnerGap(_)
         | SettingsAction::SetVrr(_)
         | SettingsAction::SetOutputScale(_, _)
+        | SettingsAction::SetOutputMode(_, _)
+        | SettingsAction::SetOutputPosition(_, _, _)
+        | SettingsAction::AlignOutputsSideBySide
+        | SettingsAction::SetOutputEnabled(_, _)
         | SettingsAction::SetNightLightEnabled(_)
         | SettingsAction::SetNightLightTemperature(_)
         | SettingsAction::SetNightLightBrightness(_)
@@ -1105,7 +1263,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         settings: compositor_settings,
         outputs: Vec::new(),
         ipc_connected: false,
+        selected_output: None,
+        display_revert_secs_left: None,
     };
+    let mut pending_display_revert: Option<(CompositorSettingsPatch, Instant)> = None;
     sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
 
     let same_config_path = opts.config_path == opts.tema_config_path;
@@ -1521,6 +1682,56 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                     window.dirty = true;
                                 }
+                                SettingsAction::SelectDisplayOutput(name) => {
+                                    compositor_ui.selected_output = Some(name);
+                                    window.dirty = true;
+                                }
+                                SettingsAction::KeepDisplayChanges => {
+                                    pending_display_revert = None;
+                                    compositor_ui.display_revert_secs_left = None;
+                                    window.dirty = true;
+                                }
+                                SettingsAction::RevertDisplayChanges => {
+                                    revert_pending_display_changes(
+                                        &mut pending_display_revert,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        &mut window.status,
+                                        &mut window.dirty,
+                                    );
+                                }
+                                act @ (SettingsAction::SetOutputMode(_, _)
+                                | SettingsAction::SetOutputPosition(_, _, _)
+                                | SettingsAction::AlignOutputsSideBySide
+                                | SettingsAction::SetOutputEnabled(_, _)) => {
+                                    let prior_patch = if pending_display_revert.is_none() {
+                                        Some(capture_live_display_patch(&compositor_ui))
+                                    } else {
+                                        None
+                                    };
+                                    let changed = apply_setting_action(
+                                        act,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                        &mut window.status,
+                                    );
+                                    window.dirty |= changed;
+                                    if changed && !window.status.is_error {
+                                        let deadline = Instant::now() + Duration::from_secs(15);
+                                        if let Some((_, existing_deadline)) =
+                                            &mut pending_display_revert
+                                        {
+                                            *existing_deadline = deadline;
+                                        } else if let Some(prior) = prior_patch {
+                                            pending_display_revert = Some((prior, deadline));
+                                        }
+                                        compositor_ui.display_revert_secs_left = Some(15);
+                                        window.dirty = true;
+                                    }
+                                }
                                 other => {
                                     window.dirty |= apply_setting_action(
                                         other,
@@ -1569,6 +1780,27 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             }
         }
 
+        if let Some((_, deadline)) = pending_display_revert {
+            let now = Instant::now();
+            if now >= deadline {
+                revert_pending_display_changes(
+                    &mut pending_display_revert,
+                    &mut compositor_ui,
+                    &opts.tema_config_path,
+                    &mut window.status,
+                    &mut window.dirty,
+                );
+            } else {
+                let secs = (deadline.saturating_duration_since(now).as_millis() as u64)
+                    .div_ceil(1000)
+                    .clamp(1, 15) as u8;
+                if compositor_ui.display_revert_secs_left != Some(secs) {
+                    compositor_ui.display_revert_secs_left = Some(secs);
+                    window.dirty = true;
+                }
+            }
+        }
+
         if window.configured && window.dirty {
             if let Err(err) = present_window(
                 &mut client,
@@ -1586,6 +1818,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             }
         }
     };
+
+    if pending_display_revert.is_some() {
+        revert_pending_display_changes(
+            &mut pending_display_revert,
+            &mut compositor_ui,
+            &opts.tema_config_path,
+            &mut window.status,
+            &mut window.dirty,
+        );
+    }
 
     window.targets.clear();
     window.swapchain.clear(&mut client);
@@ -1767,6 +2009,8 @@ mod tests {
             settings: read_compositor_settings(&config_path).expect("load compositor settings"),
             outputs: Vec::new(),
             ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
         };
         let mut status = SettingsStatus::default();
 
@@ -1859,6 +2103,8 @@ mod tests {
             settings: read_compositor_settings(&tema_config_path).expect("load seeded tema config"),
             outputs: Vec::new(),
             ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
         };
         let mut status = SettingsStatus::default();
 
@@ -1952,6 +2198,8 @@ mod tests {
             settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
             outputs: Vec::new(),
             ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: None,
         };
         let mut status = SettingsStatus::default();
 
@@ -2032,5 +2280,140 @@ mod tests {
         assert_eq!(physical_size(true, 920, 640, 180), (1380, 960));
         assert_eq!(physical_size(true, 920, 640, 240), (1840, 1280));
         assert_eq!(physical_size(false, 920, 640, 240), (920, 640));
+    }
+
+    #[test]
+    fn display_actions_apply_align_and_revert_via_kdl() {
+        let dir = TempDir::new("display-revert");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&tema_config_path, "general {\n    outer-gap 4\n}\n").expect("seed tema config");
+
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: vec![
+                tema_shell::tema_ipc::Output {
+                    name: "eDP-1".to_string(),
+                    make: "BOE".to_string(),
+                    model: "Panel".to_string(),
+                    description: "Built-in".to_string(),
+                    enabled: true,
+                    x: 100,
+                    y: 50,
+                    width: 2560,
+                    height: 1600,
+                    refresh_mhz: 120_000,
+                    scale: 2.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                },
+                tema_shell::tema_ipc::Output {
+                    name: "HDMI-A-1".to_string(),
+                    make: "Dell".to_string(),
+                    model: "External".to_string(),
+                    description: "Monitor".to_string(),
+                    enabled: true,
+                    x: 2000,
+                    y: 300,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                },
+            ],
+            ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: Some(15),
+        };
+        let mut status = SettingsStatus::default();
+        let mut dirty = false;
+
+        let prior = capture_live_display_patch(&compositor);
+        assert_eq!(prior.output_modes.get("eDP-1").map(String::as_str), Some("2560x1600@120"));
+        assert_eq!(prior.output_positions.get("eDP-1").copied(), Some((100, 50)));
+        assert_eq!(prior.output_enabled.get("eDP-1").copied(), Some(true));
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetOutputMode("eDP-1".into(), "1920x1200@60".into()),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!apply_compositor_action(
+            SettingsAction::SetOutputMode("eDP-1".into(), "1920x1200@60".into()),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(apply_compositor_action(
+            SettingsAction::AlignOutputsSideBySide,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!apply_compositor_action(
+            SettingsAction::AlignOutputsSideBySide,
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(compositor.settings.output_positions.get("eDP-1").copied(), Some((0, 0)));
+        // eDP-1 logical width = 2560 / 2.0 = 1280
+        assert_eq!(
+            compositor
+                .settings
+                .output_positions
+                .get("HDMI-A-1")
+                .copied(),
+            Some((1280, 0))
+        );
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetOutputEnabled("HDMI-A-1".into(), false),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(compositor.settings.output_enabled.get("HDMI-A-1").copied(), Some(false));
+
+        let mut pending = Some((prior, Instant::now() + Duration::from_secs(15)));
+        revert_pending_display_changes(
+            &mut pending,
+            &mut compositor,
+            &tema_config_path,
+            &mut status,
+            &mut dirty,
+        );
+        assert!(pending.is_none());
+        assert!(dirty);
+        assert_eq!(compositor.display_revert_secs_left, None);
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Display changes reverted"));
+        assert_eq!(
+            compositor
+                .settings
+                .output_modes
+                .get("eDP-1")
+                .map(String::as_str),
+            Some("2560x1600@120")
+        );
+        assert_eq!(compositor.settings.output_positions.get("eDP-1").copied(), Some((100, 50)));
+        assert_eq!(
+            compositor
+                .settings
+                .output_positions
+                .get("HDMI-A-1")
+                .copied(),
+            Some((2000, 300))
+        );
+        assert_eq!(compositor.settings.output_enabled.get("HDMI-A-1").copied(), Some(true));
     }
 }

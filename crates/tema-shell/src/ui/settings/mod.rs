@@ -34,7 +34,7 @@ mod bluetooth;
 mod chrome;
 mod datetime;
 mod desktop;
-pub use datetime::find_bar_clock_format;
+mod displays;
 mod input;
 mod pages;
 mod power;
@@ -42,6 +42,7 @@ mod sound;
 mod widgets;
 mod wifi;
 use widgets::{rounded_style, uniform_padding};
+pub use {datetime::find_bar_clock_format, displays::output_logical_size};
 
 const SIDEBAR_WIDTH_LOGICAL: f32 = 210.0;
 const HEADER_HEIGHT_LOGICAL: f32 = 52.0;
@@ -94,8 +95,8 @@ pub enum SettingsPage {
     Bar,
     Launcher,
     WindowSwitcher,
-    DisplaysGaps,
-    NightLightInput,
+    TilingGaps,
+    Displays,
     MouseTouchpad,
     NotificationsApps,
     DateTime,
@@ -113,8 +114,8 @@ impl SettingsPage {
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
             Self::WindowSwitcher => "Window Switcher",
-            Self::DisplaysGaps => "Displays & Gaps",
-            Self::NightLightInput => "Night Light",
+            Self::TilingGaps => "Tiling & Gaps",
+            Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::NotificationsApps => "Notifications & Apps",
             Self::DateTime => "Date & Time",
@@ -146,6 +147,8 @@ pub struct CompositorUiData {
     pub settings: CompositorSettings,
     pub outputs: Vec<tema_ipc::Output>,
     pub ipc_connected: bool,
+    pub selected_output: Option<String>,
+    pub display_revert_secs_left: Option<u8>,
 }
 
 /// Desktop notifications and default-applications state shown in [`SettingsView`].
@@ -234,6 +237,13 @@ pub enum SettingsAction {
     SetInnerGap(u32),
     SetVrr(VrrMode),
     SetOutputScale(String, OutputScaleSetting),
+    SelectDisplayOutput(String),
+    SetOutputMode(String, String),
+    SetOutputPosition(String, i32, i32),
+    AlignOutputsSideBySide,
+    SetOutputEnabled(String, bool),
+    KeepDisplayChanges,
+    RevertDisplayChanges,
     SetNightLightEnabled(bool),
     SetNightLightTemperature(u32),
     SetNightLightBrightness(f32),
@@ -1073,32 +1083,91 @@ mod tests {
     }
 
     #[test]
-    fn displays_gaps_page_exposes_output_scales_vrr_and_gap_sliders() {
+    fn displays_page_emits_mode_position_enable_revert_and_night_light_actions() {
         let mut view = SettingsView::new();
-        view.set_active_page(SettingsPage::DisplaysGaps);
+        view.set_active_page(SettingsPage::Displays);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
-        let mut compositor = CompositorUiData::default();
-        compositor.ipc_connected = true;
-        compositor.outputs.push(tema_ipc::Output {
-            name: "eDP-1".to_string(),
-            make: "BOE".to_string(),
-            model: "Panel".to_string(),
-            description: "Built-in display".to_string(),
-            enabled: true,
-            x: 0,
-            y: 0,
-            width: 2560,
-            height: 1600,
-            refresh_mhz: 120_000,
-            scale: 1.5,
-            active_workspace: None,
-            powered: true,
-            modes: Vec::new(),
-        });
         let dbus = DbusSnapshot::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
+
+        // Empty outputs renders gracefully while still exposing VRR and Night Light controls.
+        let empty_comp = CompositorUiData::default();
+        view.layout(
+            &mut text,
+            &config,
+            &empty_comp,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1000,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::AlignOutputsSideBySide).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetVrr(VrrMode::Auto)).is_some());
+        assert!(hit_center(&view, &SettingsAction::SetNightLightEnabled(true)).is_some());
+
+        let mut compositor = CompositorUiData {
+            ipc_connected: true,
+            display_revert_secs_left: Some(12),
+            outputs: vec![
+                tema_ipc::Output {
+                    name: "eDP-1".to_string(),
+                    make: "BOE".to_string(),
+                    model: "Panel".to_string(),
+                    description: "Built-in display".to_string(),
+                    enabled: true,
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1600,
+                    refresh_mhz: 120_000,
+                    scale: 1.5,
+                    active_workspace: None,
+                    powered: true,
+                    modes: vec![
+                        tema_ipc::OutputModeInfo {
+                            width: 2560,
+                            height: 1600,
+                            refresh_mhz: 120_000,
+                            preferred: true,
+                        },
+                        tema_ipc::OutputModeInfo {
+                            width: 1920,
+                            height: 1200,
+                            refresh_mhz: 60_000,
+                            preferred: false,
+                        },
+                    ],
+                },
+                tema_ipc::Output {
+                    name: "HDMI-A-1".to_string(),
+                    make: "Dell".to_string(),
+                    model: "U2723QE".to_string(),
+                    description: "External monitor".to_string(),
+                    enabled: true,
+                    x: 1707,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: vec![tema_ipc::OutputModeInfo {
+                        width: 1920,
+                        height: 1080,
+                        refresh_mhz: 60_000,
+                        preferred: true,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
 
         view.layout(
             &mut text,
@@ -1110,85 +1179,32 @@ mod tests {
             &DesktopUiData::default(),
             &status,
             920,
-            640,
+            1200,
             1.0,
         );
 
         for target in [
+            SettingsAction::KeepDisplayChanges,
+            SettingsAction::RevertDisplayChanges,
+            SettingsAction::SelectDisplayOutput("eDP-1".to_string()),
+            SettingsAction::SelectDisplayOutput("HDMI-A-1".to_string()),
+            SettingsAction::SetOutputPosition("eDP-1".to_string(), -100, 0),
+            SettingsAction::SetOutputPosition("eDP-1".to_string(), 100, 0),
+            SettingsAction::SetOutputPosition("eDP-1".to_string(), 0, -100),
+            SettingsAction::SetOutputPosition("eDP-1".to_string(), 0, 100),
+            SettingsAction::AlignOutputsSideBySide,
+            SettingsAction::SetOutputEnabled("eDP-1".to_string(), false),
+            SettingsAction::SetOutputMode("eDP-1".to_string(), "2560x1600@120".to_string()),
+            SettingsAction::SetOutputMode("eDP-1".to_string(), "1920x1200@60".to_string()),
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Auto),
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Factor(1.5)),
             SettingsAction::SetVrr(VrrMode::Auto),
+            SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
-            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
-            assert_eq!(view.hit_test(cx, cy), Some(target));
-        }
-
-        let outer_rect = view
-            .slider_rects
-            .iter()
-            .find_map(|(s, r)| (*s == SettingsSlider::OuterGap).then_some(*r))
-            .expect("missing OuterGap slider rect");
-        let outer_cy = outer_rect.y + outer_rect.height * 0.5;
-        assert_eq!(
-            view.slider_at(outer_rect.x, outer_cy),
-            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(0)))
-        );
-        assert_eq!(
-            view.slider_at(outer_rect.x + outer_rect.width - 0.1, outer_cy),
-            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(64)))
-        );
-
-        let inner_rect = view
-            .slider_rects
-            .iter()
-            .find_map(|(s, r)| (*s == SettingsSlider::InnerGap).then_some(*r))
-            .expect("missing InnerGap slider rect");
-        let inner_cy = inner_rect.y + inner_rect.height * 0.5;
-        assert_eq!(
-            view.slider_at(inner_rect.x, inner_cy),
-            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(0)))
-        );
-        assert_eq!(
-            view.slider_at(inner_rect.x + inner_rect.width - 0.1, inner_cy),
-            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(64)))
-        );
-    }
-
-    #[test]
-    fn night_light_input_page_exposes_toggles_and_sliders() {
-        let mut view = SettingsView::new();
-        view.set_active_page(SettingsPage::NightLightInput);
-        let mut text = TextEngine::new();
-        let config = ShellConfig::default();
-        let compositor = CompositorUiData::default();
-        let dbus = DbusSnapshot::default();
-        let audio = AudioState::default();
-        let status = SettingsStatus::default();
-
-        view.layout(
-            &mut text,
-            &config,
-            &compositor,
-            &dbus,
-            &audio,
-            &SystemAboutInfo::default(),
-            &DesktopUiData::default(),
-            &status,
-            920,
-            640,
-            1.0,
-        );
-
-        for target in
-            [SettingsAction::SetNightLightEnabled(!compositor.settings.night_light_enabled)]
-        {
-            let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
-            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
-            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert!(cy >= 0.0 && cy < 1200.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
 
@@ -1232,6 +1248,87 @@ mod tests {
                 SettingsSlider::NightLightBrightness,
                 SettingsAction::SetNightLightBrightness(1.0)
             ))
+        );
+
+        // Selecting HDMI-A-1 updates the Selected Output card controls to target HDMI-A-1.
+        compositor.selected_output = Some("HDMI-A-1".to_string());
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+        for target in [
+            SettingsAction::SetOutputEnabled("HDMI-A-1".to_string(), false),
+            SettingsAction::SetOutputMode("HDMI-A-1".to_string(), "1920x1080@60".to_string()),
+            SettingsAction::SetOutputPosition("HDMI-A-1".to_string(), 1807, 0),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn tiling_gaps_page_emits_gap_sliders() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::TilingGaps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let outer_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::OuterGap).then_some(*r))
+            .expect("missing OuterGap slider rect");
+        let outer_cy = outer_rect.y + outer_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(outer_rect.x, outer_cy),
+            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(0)))
+        );
+        assert_eq!(
+            view.slider_at(outer_rect.x + outer_rect.width - 0.1, outer_cy),
+            Some((SettingsSlider::OuterGap, SettingsAction::SetOuterGap(64)))
+        );
+
+        let inner_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::InnerGap).then_some(*r))
+            .expect("missing InnerGap slider rect");
+        let inner_cy = inner_rect.y + inner_rect.height * 0.5;
+        assert_eq!(
+            view.slider_at(inner_rect.x, inner_cy),
+            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(0)))
+        );
+        assert_eq!(
+            view.slider_at(inner_rect.x + inner_rect.width - 0.1, inner_cy),
+            Some((SettingsSlider::InnerGap, SettingsAction::SetInnerGap(64)))
         );
     }
 
@@ -1462,9 +1559,10 @@ mod tests {
             labels.iter().any(|t| t == "Power & Brightness"),
             "missing Power & Brightness nav pill: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "Displays"), "missing Displays nav pill: {labels:?}");
         assert!(
-            labels.iter().any(|t| t == "Night Light"),
-            "missing Night Light nav pill: {labels:?}"
+            labels.iter().any(|t| t == "Tiling & Gaps"),
+            "missing Tiling & Gaps nav pill: {labels:?}"
         );
         assert!(
             labels.iter().any(|t| t == "Mouse & Touchpad"),
@@ -1488,8 +1586,7 @@ mod tests {
             SettingsPage::Bluetooth,
             SettingsPage::Sound,
             SettingsPage::Power,
-            SettingsPage::DisplaysGaps,
-            SettingsPage::NightLightInput,
+            SettingsPage::Displays,
             SettingsPage::MouseTouchpad,
             SettingsPage::NotificationsApps,
             SettingsPage::DateTime,
@@ -1498,6 +1595,7 @@ mod tests {
             SettingsPage::Bar,
             SettingsPage::Launcher,
             SettingsPage::WindowSwitcher,
+            SettingsPage::TilingGaps,
         ] {
             let target = SettingsAction::SelectPage(page);
             let (cx, cy) = hit_center(&view, &target)
