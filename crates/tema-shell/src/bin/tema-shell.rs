@@ -8,7 +8,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nix::{
@@ -22,9 +22,13 @@ use tema_shell::{
     bluetooth::BluetoothCommand,
     clock,
     config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
-    ctl::{self, CtlReply, CtlRequest, CtlServer},
+    ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
+    launcher::{
+        calc, desktop, frecency, DesktopEntry, DesktopWatcher, FrecencyStore, LauncherCommand,
+        LauncherItem, LauncherItemKind, LauncherState, QueryContext, ShellActionKind,
+    },
     media_art::{ArtEntry, MediaArtLoader},
     mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
@@ -43,16 +47,18 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
-        ControlCenterDrawer, ControlCenterView, MediaPopupAction, MediaPopupView, MonitorAction,
-        NotificationStackView, PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, ToastAction, TrayMenuAction, TrayMenuView,
-        WallpaperRenderer, WindowPickTarget, WorkspacePreviewView, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
-        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        ControlCenterDrawer, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
+        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
+        PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction,
+        PreviewCardData, ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowPickTarget,
+        WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H,
+        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, LAUNCHER_PALETTE_H, LAUNCHER_PALETTE_W,
+        MEDIA_LOGICAL_W, PALETTE_MAX_VISIBLE_ROWS, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        TOAST_LOGICAL_W,
     },
     wayland::{
-        client::{CaptureConstraints, LayerSurfaceIds, ShellEvent, WaylandClient},
+        client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
             ext_image_copy_capture_frame_v1, wl_pointer, wl_shm, wp_cursor_shape_device_v1,
             zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888,
@@ -600,6 +606,139 @@ struct ControlCenterSurface {
     pointer_pos: Option<(f64, f64)>,
     frame_pending: bool,
     closing: bool,
+}
+
+struct LauncherSurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    last_frame_at: Instant,
+    state: LauncherState,
+    view: LauncherView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveRepeatKey {
+    keysym: u32,
+    utf8: String,
+    modifiers: KeyModifiers,
+    next_fire: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyRepeatState {
+    rate_hz: i32,
+    delay_ms: i32,
+    active: Option<ActiveRepeatKey>,
+}
+
+impl Default for KeyRepeatState {
+    fn default() -> Self {
+        Self { rate_hz: 25, delay_ms: 400, active: None }
+    }
+}
+
+fn is_repeatable_keysym(keysym: u32) -> bool {
+    !matches!(keysym, 0xffe1..=0xffee | 0xfe03 | 0xff1b | 0xff09 | 0xff0d | 0xff8d)
+}
+
+impl KeyRepeatState {
+    fn update_info(&mut self, rate: i32, delay: i32) {
+        self.rate_hz = rate;
+        self.delay_ms = delay;
+        if self.rate_hz <= 0 {
+            self.active = None;
+        }
+    }
+
+    fn on_press(&mut self, keysym: u32, utf8: &str, modifiers: KeyModifiers, now: Instant) {
+        if self.rate_hz > 0 && is_repeatable_keysym(keysym) {
+            let delay = Duration::from_millis(self.delay_ms.max(0) as u64);
+            self.active = Some(ActiveRepeatKey {
+                keysym,
+                utf8: utf8.to_string(),
+                modifiers,
+                next_fire: now + delay,
+            });
+        }
+    }
+
+    fn on_release(&mut self, keysym: u32) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.keysym == keysym)
+        {
+            self.active = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        if self.rate_hz <= 0 {
+            return None;
+        }
+        self.active.as_ref().map(|active| active.next_fire)
+    }
+
+    fn poll_due(&mut self, now: Instant) -> Option<(u32, String, KeyModifiers)> {
+        if self.rate_hz <= 0 {
+            self.active = None;
+            return None;
+        }
+        let active = self.active.as_mut()?;
+        if now < active.next_fire {
+            return None;
+        }
+        let interval = Duration::from_millis((1000 / self.rate_hz.max(1)).max(1) as u64);
+        active.next_fire += interval;
+        Some((active.keysym, active.utf8.clone(), active.modifiers))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LauncherToggleAction {
+    Open(LauncherMode),
+    SwitchMode(LauncherMode),
+    Close,
+}
+
+fn decide_launcher_toggle(
+    open_mode: Option<LauncherMode>,
+    closing: bool,
+    requested: LauncherMode,
+) -> LauncherToggleAction {
+    match open_mode {
+        Some(active_mode) if !closing => {
+            if active_mode == requested {
+                LauncherToggleAction::Close
+            } else {
+                LauncherToggleAction::SwitchMode(requested)
+            }
+        }
+        _ => LauncherToggleAction::Open(requested),
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1994,9 +2133,14 @@ fn close_backdrop_if_unused(
     polkit_modal: &Option<PolkitModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
 ) {
-    if polkit_modal.is_none() && control_center.is_none() && tray_menu_popup.is_none() {
+    if polkit_modal.is_none()
+        && control_center.is_none()
+        && tray_menu_popup.is_none()
+        && launcher_popup.is_none()
+    {
         backdrop.close(client);
     }
 }
@@ -2071,6 +2215,7 @@ fn close_tray_menu_popup(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     control_center: &Option<ControlCenterSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_anchor: &mut Option<TrayMenuAnchor>,
@@ -2079,7 +2224,14 @@ fn close_tray_menu_popup(
     let had_pending = pending_anchor.take().is_some();
     let had_menu = if let Some(mut menu) = tray_menu_popup.take() {
         cleanup_tray_menu(&mut menu, client);
-        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         true
     } else {
         false
@@ -2095,6 +2247,7 @@ fn request_close_tray_menu(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     control_center: &Option<ControlCenterSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -2116,6 +2269,7 @@ fn request_close_tray_menu(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
             dbus,
             pending_anchor,
@@ -2140,6 +2294,7 @@ fn request_close_tray_menu(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
             dbus,
             pending_anchor,
@@ -2275,11 +2430,19 @@ fn close_polkit_modal(
     backdrop: &mut PopupBackdrop,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = polkit_modal.take() {
         cleanup_polkit_modal(&mut modal, client);
-        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
     }
 }
 
@@ -2297,11 +2460,19 @@ fn close_control_center(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut cc) = control_center.take() {
         cleanup_control_center(&mut cc, client);
-        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
     }
 }
 
@@ -2311,6 +2482,7 @@ fn request_close_control_center(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -2323,7 +2495,14 @@ fn request_close_control_center(
         return Ok(());
     };
     let Some((w, h)) = cc.configured else {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         return Ok(());
     };
     if cc.closing {
@@ -2332,7 +2511,14 @@ fn request_close_control_center(
     cc.closing = true;
     cc.view.set_open(false, config.animations.style, now);
     if cc.view.is_fully_closed() {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         return Ok(());
     }
     present_control_center(
@@ -2350,10 +2536,183 @@ fn request_close_control_center(
     )
 }
 
+fn cleanup_launcher(launcher: &mut LauncherSurface, client: &mut WaylandClient) {
+    launcher.targets.clear();
+    launcher.swapchain.clear(client);
+    for buf in launcher.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&launcher.ids);
+}
+
+fn close_launcher(
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+) {
+    key_repeat.clear();
+    if let Some(mut launcher) = launcher_popup.take() {
+        cleanup_launcher(&mut launcher, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_launcher(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    launcher: &mut LauncherSurface,
+    config: &ShellConfig,
+    icons: &mut LauncherIconCache,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&launcher.ids, launcher.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            launcher.ids.surface_id,
+            &mut launcher.swapchain,
+            &mut launcher.swapchain_generation,
+            &mut launcher.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = launcher.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        launcher.view.build_and_render(
+            config,
+            &launcher.state,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+            icons,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !launcher.frame_pending {
+            client.request_frame(launcher.ids.surface_id);
+            launcher.frame_pending = true;
+            launcher.last_frame_at = Instant::now();
+        }
+
+        let wl_buffer_id = launcher.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &launcher.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !launcher.frame_pending {
+            client.request_frame(launcher.ids.surface_id);
+            launcher.frame_pending = true;
+            launcher.last_frame_at = Instant::now();
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &launcher.ids,
+                serial,
+                logical_w,
+                logical_h,
+                launcher.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid launcher: {e}"))?;
+        launcher.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_launcher(
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    icons: &mut LauncherIconCache,
+    now: Instant,
+) -> Result<(), String> {
+    key_repeat.clear();
+    let Some(launcher) = launcher_popup.as_mut() else {
+        return Ok(());
+    };
+    let Some((w, h)) = launcher.configured else {
+        close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
+        );
+        return Ok(());
+    };
+    if launcher.view.is_closing() {
+        return Ok(());
+    }
+    launcher.view.start_close(config.animations.style, now);
+    let active = launcher.view.tick(now);
+    if launcher.view.close_complete() {
+        close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
+        );
+        return Ok(());
+    }
+    present_launcher(client, gpu, launcher, config, icons, None, w, h, active)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn close_backdrop_popups(
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     client: &mut WaylandClient,
@@ -2361,7 +2720,14 @@ fn close_backdrop_popups(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
 ) {
     if control_center.is_some() {
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
     }
     if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
         close_tray_menu_popup(
@@ -2369,10 +2735,22 @@ fn close_backdrop_popups(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
             true,
+        );
+    }
+    if launcher_popup.is_some() {
+        close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
         );
     }
     if backdrop.is_open() {
@@ -2384,6 +2762,8 @@ fn close_backdrop_popups(
 fn request_close_backdrop_popups(
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     client: &mut WaylandClient,
@@ -2394,6 +2774,7 @@ fn request_close_backdrop_popups(
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
     tema: &TemaState,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_icons: &mut LauncherIconCache,
     now: Instant,
 ) -> Result<(), String> {
     if control_center.is_some() {
@@ -2402,6 +2783,7 @@ fn request_close_backdrop_popups(
             backdrop,
             polkit_modal,
             tray_menu_popup,
+            launcher_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -2417,8 +2799,9 @@ fn request_close_backdrop_popups(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
-            gpu,
+            gpu.as_deref_mut(),
             config,
             dbus,
             pending_tray_menu_anchor,
@@ -2426,7 +2809,29 @@ fn request_close_backdrop_popups(
             now,
         )?;
     }
-    close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+    if launcher_popup.is_some() {
+        request_close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
+            gpu,
+            config,
+            launcher_icons,
+            now,
+        )?;
+    }
+    close_backdrop_if_unused(
+        backdrop,
+        polkit_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
     Ok(())
 }
 
@@ -3537,6 +3942,8 @@ fn sync_polkit_modal(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
@@ -3546,7 +3953,14 @@ fn sync_polkit_modal(
 ) -> Result<(), String> {
     let Some(req) = polkit.active.as_ref() else {
         *cancelled_polkit_cookie = None;
-        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
+        close_polkit_modal(
+            polkit_modal,
+            backdrop,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         return Ok(());
     };
 
@@ -3560,9 +3974,23 @@ fn sync_polkit_modal(
         .is_some_and(|m| m.request.cookie == req.cookie);
 
     if !same_cookie {
-        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
+        close_polkit_modal(
+            polkit_modal,
+            backdrop,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         close_preview_popup(preview_popup, preview_texture_cache, client);
-        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
         close_media_popup(media_popup, media_hover, client);
         close_tray_menu_popup(
@@ -3570,10 +3998,20 @@ fn sync_polkit_modal(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
             true,
+        );
+        close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
         );
 
         backdrop
@@ -3971,6 +4409,7 @@ fn handle_bar_monitor_hover(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -3996,6 +4435,7 @@ fn handle_bar_monitor_hover(
                 preview_texture_cache,
                 tray_menu_popup,
                 pending_tray_menu_anchor,
+                launcher_popup,
                 backdrop,
                 polkit_modal,
                 collector,
@@ -4084,6 +4524,7 @@ fn open_monitor_popup(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4115,12 +4556,20 @@ fn open_monitor_popup(
     if media_popup.is_some() {
         close_media_popup(media_popup, media_hover, client);
     }
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
     close_tray_menu_popup(
         tray_menu_popup,
         backdrop,
         polkit_modal,
         control_center,
+        launcher_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -4268,6 +4717,7 @@ fn toggle_monitor_popup(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4322,6 +4772,7 @@ fn toggle_monitor_popup(
         preview_texture_cache,
         tray_menu_popup,
         pending_tray_menu_anchor,
+        launcher_popup,
         backdrop,
         polkit_modal,
         collector,
@@ -4355,6 +4806,7 @@ fn handle_bar_media_hover(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4380,6 +4832,7 @@ fn handle_bar_media_hover(
                 preview_texture_cache,
                 tray_menu_popup,
                 pending_tray_menu_anchor,
+                launcher_popup,
                 backdrop,
                 polkit_modal,
                 collector,
@@ -4412,6 +4865,7 @@ fn open_media_popup(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4446,12 +4900,20 @@ fn open_media_popup(
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
     close_tray_menu_popup(
         tray_menu_popup,
         backdrop,
         polkit_modal,
         control_center,
+        launcher_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -4592,6 +5054,7 @@ fn toggle_media_popup(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4649,6 +5112,7 @@ fn toggle_media_popup(
         preview_texture_cache,
         tray_menu_popup,
         pending_tray_menu_anchor,
+        launcher_popup,
         backdrop,
         polkit_modal,
         collector,
@@ -4676,6 +5140,7 @@ fn toggle_control_center(
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
@@ -4696,6 +5161,7 @@ fn toggle_control_center(
             backdrop,
             polkit_modal,
             tray_menu_popup,
+            launcher_popup,
             client,
             gpu,
             config,
@@ -4718,6 +5184,7 @@ fn toggle_control_center(
         backdrop,
         polkit_modal,
         control_center,
+        launcher_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -4784,6 +5251,7 @@ fn toggle_control_center(
                 polkit_modal,
                 control_center,
                 tray_menu_popup,
+                launcher_popup,
                 client,
             );
             return Err(format!("create_layer_surface control center: {err}"));
@@ -4959,6 +5427,7 @@ fn sync_open_tray_menu(
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    launcher_popup: &Option<LauncherSurface>,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
@@ -4977,6 +5446,7 @@ fn sync_open_tray_menu(
             backdrop,
             polkit_modal,
             control_center,
+            launcher_popup,
             client,
             gpu,
             config,
@@ -5022,13 +5492,21 @@ fn sync_open_tray_menu(
         backdrop,
         polkit_modal,
         control_center,
+        launcher_popup,
         client,
         dbus,
         &mut None,
         false,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
-    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
@@ -5089,6 +5567,7 @@ fn sync_open_tray_menu(
                 polkit_modal,
                 control_center,
                 tray_menu_popup,
+                launcher_popup,
                 client,
             );
             return Err(format!("create_layer_surface tray menu: {err}"));
@@ -5150,6 +5629,10 @@ fn reload_config(
     control_center: &mut Option<ControlCenterSurface>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
+    launcher_popup: &mut Option<LauncherSurface>,
+    launcher_icons: &mut LauncherIconCache,
+    desktop_entries: &[DesktopEntry],
+    frecency: &FrecencyStore,
     polkit_modal: &Option<PolkitModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
@@ -5253,6 +5736,7 @@ fn reload_config(
                         backdrop,
                         polkit_modal,
                         control_center,
+                        launcher_popup,
                         client,
                         dbus,
                         pending_tray_menu_anchor,
@@ -5331,6 +5815,7 @@ fn reload_config(
                         backdrop,
                         polkit_modal,
                         tray_menu_popup,
+                        launcher_popup,
                         client,
                     );
                 } else {
@@ -5408,12 +5893,700 @@ fn reload_config(
                     }
                 }
             }
+            if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) {
+                launcher.state.visible_rows =
+                    (config.launcher.max_results as usize).clamp(1, PALETTE_MAX_VISIBLE_ROWS);
+                let ctx = QueryContext {
+                    entries: desktop_entries,
+                    windows: &tema.windows,
+                    workspaces: &tema.workspaces,
+                    frecency,
+                    show_actions: config.launcher.show_actions,
+                    now_unix_secs: unix_now_secs(),
+                };
+                launcher.state.refresh(&ctx);
+                if let Some((w, h)) = launcher.configured {
+                    let active = launcher.view.tick(Instant::now());
+                    present_launcher(
+                        client,
+                        gpu.as_deref_mut(),
+                        launcher,
+                        config,
+                        launcher_icons,
+                        None,
+                        w,
+                        h,
+                        active,
+                    )?;
+                }
+            }
             Ok(true)
         }
         Err(err) => {
             log::error!("config reload error (keeping previous config): {err}");
             Ok(false)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_launcher(
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    tema: &TemaState,
+    bars: &[BarSurface],
+    desktop_entries: &[DesktopEntry],
+    frecency: &FrecencyStore,
+    mode: LauncherMode,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some() {
+        return Ok(());
+    }
+
+    if launcher_popup.is_some() {
+        close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
+        );
+    }
+
+    // Dismiss non-modal popups before opening the backdrop so close_backdrop_if_unused
+    // never tears down the newly opened backdrop.
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
+    }
+    if screenshot_overlay.is_some() {
+        cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        launcher_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    let focused_output_id = tema
+        .focused_window
+        .as_ref()
+        .and_then(|w| w.output.as_deref())
+        .and_then(|name| {
+            client
+                .outputs()
+                .iter()
+                .find(|o| o.name.as_deref() == Some(name))
+                .map(|o| o.wl_output_id)
+        });
+    let output_id = focused_output_id
+        .or_else(|| bars.first().map(|b| b.output_id))
+        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open launcher backdrop: {e}"))?;
+
+    let (w, h) = (LAUNCHER_PALETTE_W, LAUNCHER_PALETTE_H);
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-launcher",
+        w,
+        h,
+        Anchor::empty(),
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                client,
+            );
+            return Err(format!("create_layer_surface launcher: {err}"));
+        }
+    };
+
+    let initial_scale_120 = resolved_output_scale_120(output_id, None, bars, tema, client);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+
+    let visible_rows = (config.launcher.max_results as usize).min(PALETTE_MAX_VISIBLE_ROWS);
+    let mut state = LauncherState::new(mode, visible_rows);
+    let ctx = QueryContext {
+        entries: desktop_entries,
+        windows: &tema.windows,
+        workspaces: &tema.workspaces,
+        frecency,
+        show_actions: config.launcher.show_actions,
+        now_unix_secs: unix_now_secs(),
+    };
+    state.refresh(&ctx);
+
+    let mut view = LauncherView::new();
+    view.start_open(config.animations.style, now);
+
+    *launcher_popup = Some(LauncherSurface {
+        ids,
+        output_id,
+        logical_size: (w, h),
+        scale_120: initial_scale_120,
+        configured: None,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        last_frame_at: now,
+        state,
+        view,
+    });
+
+    log::info!("opened launcher mode={mode:?} output={output_id:?} {w}x{h}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_reload_config(
+    config_path: &Path,
+    config: &mut ShellConfig,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    bars: &mut [BarSurface],
+    wallpapers: &mut [WallpaperSurface],
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    control_center: &mut Option<ControlCenterSurface>,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    launcher_icons: &mut LauncherIconCache,
+    desktop_entries: &[DesktopEntry],
+    frecency: &FrecencyStore,
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    dbus: &DbusRuntime,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    media_art_tex: &MediaArtTextureCache,
+    notif_surface: &mut Option<NotificationSurface>,
+    audio: &AudioBackend,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    collector: &TelemetryCollector,
+    next_clock_tick: &mut Instant,
+    next_sample_at: &mut Instant,
+    bars_dirty: &mut bool,
+) -> Result<(), String> {
+    if reload_config(
+        config_path,
+        config,
+        client,
+        gpu.as_deref_mut(),
+        bars,
+        wallpapers,
+        preview_popup,
+        preview_texture_cache,
+        tray_menu_popup,
+        control_center,
+        media_popup,
+        media_hover,
+        launcher_popup,
+        launcher_icons,
+        desktop_entries,
+        frecency,
+        polkit_modal,
+        backdrop,
+        dbus,
+        pending_tray_menu_anchor,
+        tray_icon_textures,
+        media_art_tex,
+        notif_surface,
+        audio,
+        dbus_snap,
+        tema,
+    )? {
+        let now = Instant::now();
+        *next_clock_tick =
+            now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(config)));
+        *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
+        if let Some(monitor) = monitor_popup.as_mut() {
+            if let Some((w, h)) = monitor.configured {
+                present_monitor(
+                    client,
+                    gpu.as_deref_mut(),
+                    monitor,
+                    config,
+                    collector,
+                    None,
+                    w,
+                    h,
+                    monitor.view.has_active_animations(),
+                )?;
+            }
+        }
+        if let Some(modal) = polkit_modal.as_mut() {
+            if let Some((w, h)) = modal.configured {
+                present_polkit_modal(
+                    client,
+                    gpu,
+                    modal,
+                    config,
+                    None,
+                    w,
+                    h,
+                    modal.password.is_animating(),
+                )?;
+            }
+        }
+        *bars_dirty = false;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_launcher_activation(
+    item: LauncherItem,
+    action_idx: Option<usize>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    control_center: &mut Option<ControlCenterSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    notif_surface: &mut Option<NotificationSurface>,
+    pending_screenshot: &mut Option<PendingScreenshot>,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    screenshot_feedback: &mut Option<ScreenshotFeedbackSurface>,
+    config_path: &Path,
+    config: &mut ShellConfig,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    bars: &mut [BarSurface],
+    wallpapers: &mut [WallpaperSurface],
+    collector: &mut TelemetryCollector,
+    audio: &AudioBackend,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema_ipc: &TemaIpcClient,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    media_art_tex: &MediaArtTextureCache,
+    desktop_entries: &[DesktopEntry],
+    frecency: &mut FrecencyStore,
+    launcher_icons: &mut LauncherIconCache,
+    next_clock_tick: &mut Instant,
+    next_sample_at: &mut Instant,
+    bars_dirty: &mut bool,
+) -> Result<(), String> {
+    if let LauncherItemKind::ShellRun { command } = &item.kind {
+        if command.trim().is_empty() {
+            return Ok(());
+        }
+    }
+
+    let launcher_output_id = launcher_popup.as_ref().and_then(|l| l.output_id);
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        control_center,
+        tray_menu_popup,
+        client,
+    );
+    let _ = client.flush();
+
+    if matches!(item.kind, LauncherItemKind::App { .. } | LauncherItemKind::Action(_)) {
+        frecency.record_use(&item.id, unix_now_secs());
+    }
+
+    let target_output = launcher_output_id
+        .and_then(|id| {
+            bars.iter()
+                .find(|b| b.output_id == id)
+                .map(|b| (b.output_id, b.output_name.clone()))
+                .or_else(|| {
+                    client
+                        .outputs()
+                        .iter()
+                        .find(|o| o.wl_output_id == id)
+                        .map(|o| (o.wl_output_id, o.name.clone()))
+                })
+        })
+        .or_else(|| bars.first().map(|b| (b.output_id, b.output_name.clone())))
+        .or_else(|| {
+            client
+                .outputs()
+                .first()
+                .map(|o| (o.wl_output_id, o.name.clone()))
+        });
+
+    match item.kind {
+        LauncherItemKind::App { desktop_id, .. } => {
+            if let Some(entry) = desktop_entries.iter().find(|e| e.id == desktop_id) {
+                let action_exec = match action_idx {
+                    Some(idx) => {
+                        let Some(act) = entry.actions.get(idx) else {
+                            log::warn!("desktop action {idx} missing for {desktop_id}");
+                            return Ok(());
+                        };
+                        Some(act.exec.as_str())
+                    }
+                    None => None,
+                };
+                if let Err(err) =
+                    desktop::spawn_desktop_entry(entry, action_exec, &config.launcher.terminal)
+                {
+                    log::warn!("failed to launch desktop entry {desktop_id}: {err}");
+                }
+            } else {
+                log::warn!("desktop entry not found for activation: {desktop_id}");
+            }
+        }
+        LauncherItemKind::Window { window_id, .. } => {
+            if let Err(err) = tema_ipc.focus_window(window_id) {
+                log::warn!("focus_window({window_id}) failed: {err}");
+            }
+        }
+        LauncherItemKind::Calc(res) => {
+            calc::copy_text_to_clipboard(&res.formatted);
+        }
+        LauncherItemKind::ShellRun { command } => {
+            if let Err(err) = desktop::spawn_shell_command(&command) {
+                log::warn!("failed to spawn shell command: {err}");
+            }
+        }
+        LauncherItemKind::Action(kind) => match kind {
+            ShellActionKind::Power(PowerAction::Lock) => {
+                spawn_lock_screen();
+            }
+            ShellActionKind::Power(other) => {
+                dbus.send_system(SystemCommand::Power(other));
+            }
+            ShellActionKind::ToggleNightLight => {
+                if let Err(err) = tema_ipc.toggle_night_light() {
+                    log::warn!("toggle_night_light failed: {err}");
+                }
+            }
+            ShellActionKind::ToggleDnd => {
+                dbus.send_notification(NotificationCommand::ToggleDnd);
+            }
+            ShellActionKind::Screenshot(mode) => {
+                if screenshot_overlay.is_some() {
+                    cleanup_screenshot_overlay(screenshot_overlay, client);
+                }
+                if screenshot_countdown.is_some() {
+                    cleanup_screenshot_countdown(screenshot_countdown, client);
+                }
+                if screenshot_feedback.is_some() {
+                    cleanup_screenshot_feedback(screenshot_feedback, client);
+                }
+                let _ = client.flush();
+                let output_id = resolve_screenshot_output_id(launcher_output_id, bars, client);
+                let act_now = Instant::now();
+                let delay = screenshot_initial_delay(mode, 0, true);
+                *pending_screenshot = Some(PendingScreenshot {
+                    mode,
+                    output_id,
+                    run_at: act_now + delay,
+                    delay_secs: 0,
+                    target_toplevel_id: None,
+                    crop: None,
+                    feedback_source_rect: None,
+                });
+                sync_screenshot_countdown(
+                    screenshot_countdown,
+                    pending_screenshot.as_ref(),
+                    client,
+                    gpu,
+                    config,
+                    bars,
+                    tema_ipc.state(),
+                    act_now,
+                )?;
+            }
+            ShellActionKind::ToggleControlCenter => {
+                let audio_state = audio.state();
+                toggle_control_center(
+                    control_center,
+                    monitor_popup,
+                    monitor_hover,
+                    media_popup,
+                    media_hover,
+                    preview_popup,
+                    preview_texture_cache,
+                    tray_menu_popup,
+                    pending_tray_menu_anchor,
+                    launcher_popup,
+                    backdrop,
+                    polkit_modal,
+                    collector,
+                    client,
+                    gpu,
+                    config,
+                    &audio_state,
+                    dbus,
+                    dbus_snap,
+                    tema_ipc.state(),
+                    bars,
+                    target_output,
+                    Instant::now(),
+                )?;
+            }
+            ShellActionKind::ToggleStats => {
+                toggle_monitor_popup(
+                    monitor_popup,
+                    monitor_hover,
+                    media_popup,
+                    media_hover,
+                    control_center,
+                    preview_popup,
+                    preview_texture_cache,
+                    tray_menu_popup,
+                    pending_tray_menu_anchor,
+                    launcher_popup,
+                    backdrop,
+                    polkit_modal,
+                    collector,
+                    client,
+                    gpu,
+                    config,
+                    dbus,
+                    target_output,
+                    next_sample_at,
+                    bars,
+                    bars_dirty,
+                    Instant::now(),
+                )?;
+            }
+            ShellActionKind::ReloadConfig => {
+                apply_reload_config(
+                    config_path,
+                    config,
+                    client,
+                    gpu,
+                    bars,
+                    wallpapers,
+                    preview_popup,
+                    preview_texture_cache,
+                    tray_menu_popup,
+                    control_center,
+                    media_popup,
+                    media_hover,
+                    monitor_popup,
+                    launcher_popup,
+                    launcher_icons,
+                    desktop_entries,
+                    frecency,
+                    polkit_modal,
+                    backdrop,
+                    dbus,
+                    pending_tray_menu_anchor,
+                    tray_icon_textures,
+                    media_art_tex,
+                    notif_surface,
+                    audio,
+                    dbus_snap,
+                    tema_ipc.state(),
+                    collector,
+                    next_clock_tick,
+                    next_sample_at,
+                    bars_dirty,
+                )?;
+            }
+        },
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_launcher_key_dispatch(
+    keysym: u32,
+    utf8: &str,
+    modifiers: KeyModifiers,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    control_center: &mut Option<ControlCenterSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, GlesTexture>,
+    notif_surface: &mut Option<NotificationSurface>,
+    pending_screenshot: &mut Option<PendingScreenshot>,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    screenshot_feedback: &mut Option<ScreenshotFeedbackSurface>,
+    config_path: &Path,
+    config: &mut ShellConfig,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    bars: &mut [BarSurface],
+    wallpapers: &mut [WallpaperSurface],
+    collector: &mut TelemetryCollector,
+    audio: &AudioBackend,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema_ipc: &TemaIpcClient,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    media_art_tex: &MediaArtTextureCache,
+    desktop_entries: &[DesktopEntry],
+    frecency: &mut FrecencyStore,
+    launcher_icons: &mut LauncherIconCache,
+    next_clock_tick: &mut Instant,
+    next_sample_at: &mut Instant,
+    bars_dirty: &mut bool,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) else {
+        return Ok(());
+    };
+    let cmd = {
+        let ctx = QueryContext {
+            entries: desktop_entries,
+            windows: &tema_ipc.state().windows,
+            workspaces: &tema_ipc.state().workspaces,
+            frecency,
+            show_actions: config.launcher.show_actions,
+            now_unix_secs: unix_now_secs(),
+        };
+        launcher
+            .state
+            .handle_key(keysym, utf8, true, modifiers, &ctx)
+    };
+    match cmd {
+        LauncherCommand::None => Ok(()),
+        LauncherCommand::Redraw => {
+            if let Some((w, h)) = launcher.configured {
+                let active = launcher.view.tick(now);
+                present_launcher(
+                    client,
+                    gpu,
+                    launcher,
+                    config,
+                    launcher_icons,
+                    None,
+                    w,
+                    h,
+                    active,
+                )?;
+            }
+            Ok(())
+        }
+        LauncherCommand::Close => request_close_launcher(
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            client,
+            gpu,
+            config,
+            launcher_icons,
+            now,
+        ),
+        LauncherCommand::Activate { item, action_idx } => execute_launcher_activation(
+            item,
+            action_idx,
+            launcher_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            control_center,
+            tray_menu_popup,
+            pending_tray_menu_anchor,
+            monitor_popup,
+            monitor_hover,
+            media_popup,
+            media_hover,
+            preview_popup,
+            preview_texture_cache,
+            notif_surface,
+            pending_screenshot,
+            screenshot_overlay,
+            screenshot_countdown,
+            screenshot_feedback,
+            config_path,
+            config,
+            client,
+            gpu.as_deref_mut(),
+            bars,
+            wallpapers,
+            collector,
+            audio,
+            dbus,
+            dbus_snap,
+            tema_ipc,
+            tray_icon_textures,
+            media_art_tex,
+            desktop_entries,
+            frecency,
+            launcher_icons,
+            next_clock_tick,
+            next_sample_at,
+            bars_dirty,
+        ),
     }
 }
 
@@ -5485,6 +6658,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut screenshot_countdown: Option<ScreenshotCountdownSurface> = None;
     let mut screenshot_feedback: Option<ScreenshotFeedbackSurface> = None;
 
+    let desktop_dirs = desktop::xdg_application_dirs();
+    let mut desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
+    let mut desktop_watcher = match DesktopWatcher::new(&desktop_dirs) {
+        Ok(dw) => Some(dw),
+        Err(err) => {
+            log::warn!("desktop watcher unavailable: {err}");
+            None
+        }
+    };
+    let mut frecency = FrecencyStore::load(frecency::default_frecency_path());
+    let mut launcher_icons = LauncherIconCache::new();
+    let mut launcher_popup: Option<LauncherSurface> = None;
+    let mut key_repeat = KeyRepeatState::default();
+
     sync_media_art_texture(
         dbus_snap.media.art_url.as_deref(),
         &media_art,
@@ -5543,7 +6730,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let media_art_fd = media_art
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(7);
+        let desktop_watcher_fd = desktop_watcher
+            .as_ref()
+            .map(|dw| unsafe { BorrowedFd::borrow_raw(dw.as_raw_fd()) });
+        let mut pollfds = Vec::with_capacity(8);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -5561,6 +6751,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(fd) = media_art_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
+        let desktop_poll_idx = desktop_watcher_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
 
         let now = Instant::now();
         let clock_timeout_ms = ms_until_deadline(next_clock_tick, now);
@@ -5616,6 +6811,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
+        if launcher_popup
+            .as_ref()
+            .is_some_and(|l| !l.view.is_closing())
+        {
+            if let Some(deadline) = key_repeat.next_deadline() {
+                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            }
+        }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
         match poll(&mut pollfds, poll_timeout) {
@@ -5625,6 +6828,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        let desktop_ready = desktop_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        if desktop_ready {
+            if let Some(dw) = desktop_watcher.as_mut() {
+                if dw.drain_changed() {
+                    desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
+                    if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing())
+                    {
+                        let ctx = QueryContext {
+                            entries: &desktop_entries,
+                            windows: &tema_ipc.state().windows,
+                            workspaces: &tema_ipc.state().workspaces,
+                            frecency: &frecency,
+                            show_actions: config.launcher.show_actions,
+                            now_unix_secs: unix_now_secs(),
+                        };
+                        launcher.state.refresh(&ctx);
+                        if let Some((w, h)) = launcher.configured {
+                            let active = launcher.view.tick(now);
+                            present_launcher(
+                                &mut client,
+                                gpu.as_mut(),
+                                launcher,
+                                &config,
+                                &mut launcher_icons,
+                                None,
+                                w,
+                                h,
+                                active,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
         let ipc_ready = ipc_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| {
@@ -5704,6 +6943,83 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
             }
+            if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) {
+                let ctx = QueryContext {
+                    entries: &desktop_entries,
+                    windows: &tema_ipc.state().windows,
+                    workspaces: &tema_ipc.state().workspaces,
+                    frecency: &frecency,
+                    show_actions: config.launcher.show_actions,
+                    now_unix_secs: unix_now_secs(),
+                };
+                launcher.state.refresh(&ctx);
+                if let Some((w, h)) = launcher.configured {
+                    let active = launcher.view.tick(now);
+                    present_launcher(
+                        &mut client,
+                        gpu.as_mut(),
+                        launcher,
+                        &config,
+                        &mut launcher_icons,
+                        None,
+                        w,
+                        h,
+                        active,
+                    )?;
+                }
+            }
+        }
+        if launcher_popup
+            .as_ref()
+            .is_some_and(|l| !l.view.is_closing())
+        {
+            if let Some((keysym, utf8, modifiers)) = key_repeat.poll_due(now) {
+                handle_launcher_key_dispatch(
+                    keysym,
+                    &utf8,
+                    modifiers,
+                    &mut launcher_popup,
+                    &mut key_repeat,
+                    &mut backdrop,
+                    &mut polkit_modal,
+                    &mut control_center,
+                    &mut tray_menu_popup,
+                    &mut pending_tray_menu_anchor,
+                    &mut monitor_popup,
+                    &mut monitor_hover,
+                    &mut media_popup,
+                    &mut media_hover,
+                    &mut preview_popup,
+                    &mut preview_texture_cache,
+                    &mut notif_surface,
+                    &mut pending_screenshot,
+                    &mut screenshot_overlay,
+                    &mut screenshot_countdown,
+                    &mut screenshot_feedback,
+                    &config_path,
+                    &mut config,
+                    &mut client,
+                    gpu.as_mut(),
+                    &mut bars,
+                    &mut wallpapers,
+                    &mut collector,
+                    &audio,
+                    &dbus,
+                    &dbus_snap,
+                    &tema_ipc,
+                    &tray_icon_textures,
+                    &media_art_tex,
+                    &desktop_entries,
+                    &mut frecency,
+                    &mut launcher_icons,
+                    &mut next_clock_tick,
+                    &mut next_sample_at,
+                    &mut bars_dirty,
+                    now,
+                )?;
+            }
+        } else if key_repeat.active.is_some() {
+            key_repeat.clear();
         }
         if now >= next_clock_tick {
             next_clock_tick =
@@ -5872,6 +7188,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut backdrop,
                             &polkit_modal,
                             &tray_menu_popup,
+                            &launcher_popup,
                             &mut client,
                         );
                     }
@@ -5894,10 +7211,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut backdrop,
                             &polkit_modal,
                             &control_center,
+                            &launcher_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
                             true,
+                        );
+                    }
+                    if launcher_popup
+                        .as_ref()
+                        .is_some_and(|l| l.output_id == Some(wl_output_id))
+                    {
+                        close_launcher(
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &mut client,
                         );
                     }
                     let removed_notif_output = notif_surface
@@ -6043,6 +7375,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &tray_menu_popup,
+                                &launcher_popup,
                                 &mut client,
                             );
                         } else {
@@ -6075,6 +7408,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &control_center,
+                                &launcher_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -6171,6 +7505,37 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             h,
                             modal.password.is_animating(),
                         )?;
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { launcher.logical_size.0 } else { width }.max(1);
+                        let h = if height == 0 { launcher.logical_size.1 } else { height }.max(1);
+                        launcher.configured = Some((w, h));
+                        let active = launcher.view.tick(Instant::now());
+                        if launcher.view.close_complete() {
+                            close_launcher(
+                                &mut launcher_popup,
+                                &mut key_repeat,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            present_launcher(
+                                &mut client,
+                                gpu.as_mut(),
+                                launcher,
+                                &config,
+                                &mut launcher_icons,
+                                Some(serial),
+                                w,
+                                h,
+                                active,
+                            )?;
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -6258,6 +7623,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &control_center,
                                 &tray_menu_popup,
+                                &launcher_popup,
                                 &mut client,
                             );
                             continue;
@@ -6267,6 +7633,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         close_backdrop_popups(
                             &mut control_center,
                             &mut tray_menu_popup,
+                            &mut launcher_popup,
+                            &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
                             &mut client,
@@ -6303,6 +7671,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut backdrop,
                             &polkit_modal,
                             &tray_menu_popup,
+                            &launcher_popup,
                             &mut client,
                         );
                         continue;
@@ -6316,10 +7685,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut backdrop,
                             &polkit_modal,
                             &control_center,
+                            &launcher_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
                             true,
+                        );
+                        continue;
+                    }
+                    if launcher_popup
+                        .as_ref()
+                        .is_some_and(|l| l.ids.surface_id == surface_id)
+                    {
+                        close_launcher(
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &mut client,
                         );
                         continue;
                     }
@@ -6549,6 +7934,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 modal.password.is_animating(),
                             )?;
                         }
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        launcher.scale_120 = scale_120;
+                        if let Some((w, h)) = launcher.configured {
+                            let active = launcher.view.tick(Instant::now());
+                            present_launcher(
+                                &mut client,
+                                gpu.as_mut(),
+                                launcher,
+                                &config,
+                                &mut launcher_icons,
+                                None,
+                                w,
+                                h,
+                                active,
+                            )?;
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -6633,6 +8037,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_preview = false;
                     let mut released_notif = false;
                     let mut released_polkit = false;
+                    let mut released_launcher = false;
                     let mut released_screenshot_overlay = false;
                     let mut released_screenshot_countdown = false;
                     let mut released_screenshot_feedback = false;
@@ -6705,6 +8110,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if modal.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_polkit = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(launcher) = launcher_popup.as_mut() {
+                                if launcher.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_launcher = true;
                                 }
                             }
                         }
@@ -6861,6 +8274,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     if !handled {
+                        if let Some(launcher) = launcher_popup.as_mut() {
+                            if let Some(pos) = launcher
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                launcher.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_launcher = true;
+                            }
+                        }
+                    }
+                    if !handled {
                         if let Some(ov) = screenshot_overlay.as_mut() {
                             if let Some(pos) = ov
                                 .shm_buffers
@@ -6978,6 +8405,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut backdrop,
                                         &polkit_modal,
                                         &tray_menu_popup,
+                                        &launcher_popup,
                                         &mut client,
                                     );
                                 } else {
@@ -7016,6 +8444,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut backdrop,
                                         &polkit_modal,
                                         &control_center,
+                                        &launcher_popup,
                                         &mut client,
                                         &dbus,
                                         &mut pending_tray_menu_anchor,
@@ -7134,6 +8563,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             w,
                                             h,
                                             active,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_launcher {
+                        if let Some(launcher) = launcher_popup.as_mut() {
+                            if !launcher.frame_pending {
+                                let release_now = Instant::now();
+                                let active = launcher.view.tick(release_now);
+                                if launcher.view.close_complete() {
+                                    close_launcher(
+                                        &mut launcher_popup,
+                                        &mut key_repeat,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &control_center,
+                                        &tray_menu_popup,
+                                        &mut client,
+                                    );
+                                } else if active {
+                                    if let Some((w, h)) = launcher.configured {
+                                        present_launcher(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            launcher,
+                                            &config,
+                                            &mut launcher_icons,
+                                            None,
+                                            w,
+                                            h,
+                                            true,
                                         )?;
                                     }
                                 }
@@ -7270,6 +8732,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
+                            &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &mut collector,
@@ -7294,6 +8757,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
+                            &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &mut collector,
@@ -7493,6 +8957,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         modal.last_cursor_shape = Some(shape);
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        launcher.pointer_enter_serial = Some(serial);
+                        launcher.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&launcher.ids, launcher.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hit = launcher.view.hit_test(phys_x, phys_y);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        launcher.last_cursor_shape = Some(shape);
+                        if !launcher.view.is_closing() && launcher.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = launcher.configured {
+                                let active = launcher.view.tick(Instant::now());
+                                present_launcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    launcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -7669,6 +9166,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.pointer_enter_serial = None;
                         modal.last_cursor_shape = None;
                         modal.pointer_pos = None;
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        launcher.pointer_enter_serial = None;
+                        launcher.last_cursor_shape = None;
+                        launcher.pointer_pos = None;
+                        if launcher.view.clear_hover() {
+                            if let Some((w, h)) = launcher.configured {
+                                let active = launcher.view.tick(leave_now);
+                                present_launcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    launcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -7768,6 +9288,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
+                            &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &mut collector,
@@ -7792,6 +9313,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
+                            &launcher_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &mut collector,
@@ -7946,6 +9468,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if modal.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 modal.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        launcher.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&launcher.ids, launcher.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hit = launcher.view.hit_test(phys_x, phys_y);
+                        if let Some(serial) = launcher.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if launcher.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                launcher.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if !launcher.view.is_closing() && launcher.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = launcher.configured {
+                                let active = launcher.view.tick(Instant::now());
+                                present_launcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    launcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
                             }
                         }
                     } else if let Some(ov) = screenshot_overlay
@@ -8257,6 +9815,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &control_center,
                                 &tray_menu_popup,
+                                &launcher_popup,
                                 &mut client,
                             );
                         } else {
@@ -8264,6 +9823,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             request_close_backdrop_popups(
                                 &mut control_center,
                                 &mut tray_menu_popup,
+                                &mut launcher_popup,
+                                &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
                                 &mut client,
@@ -8274,6 +9835,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &dbus_snap,
                                 tema_ipc.state(),
                                 &mut pending_tray_menu_anchor,
+                                &mut launcher_icons,
                                 Instant::now(),
                             )?;
                         }
@@ -8300,6 +9862,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut backdrop,
                                                 &control_center,
                                                 &tray_menu_popup,
+                                                &launcher_popup,
                                                 &mut client,
                                             );
                                         }
@@ -8329,6 +9892,111 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                         }
                                         None => {}
+                                    }
+                                }
+                            }
+                        } else if let Some(launcher) = launcher_popup
+                            .as_mut()
+                            .filter(|l| l.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !launcher.view.is_closing() {
+                                if let Some((x, y)) = launcher.pointer_pos {
+                                    let scale = effective_scale(&launcher.ids, launcher.scale_120);
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    if let Some(ui_action) = launcher.view.hit_test(phys_x, phys_y)
+                                    {
+                                        let mut selection_changed = false;
+                                        let activation = match ui_action {
+                                            LauncherUiAction::SelectAndActivate(idx) => {
+                                                selection_changed =
+                                                    launcher.state.select_index(idx);
+                                                launcher
+                                                    .state
+                                                    .selected_item()
+                                                    .cloned()
+                                                    .map(|item| (item, None))
+                                            }
+                                            LauncherUiAction::ActivateDesktopAction(action_idx) => {
+                                                if action_idx
+                                                    < launcher.state.selected_app_actions().len()
+                                                {
+                                                    launcher
+                                                        .state
+                                                        .selected_item()
+                                                        .cloned()
+                                                        .map(|item| (item, Some(action_idx)))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            LauncherUiAction::SelectBentoTab(tab) => {
+                                                launcher.state.bento_tab = tab;
+                                                selection_changed = true;
+                                                None
+                                            }
+                                        };
+                                        if let Some((item, action_idx)) = activation {
+                                            execute_launcher_activation(
+                                                item,
+                                                action_idx,
+                                                &mut launcher_popup,
+                                                &mut key_repeat,
+                                                &mut backdrop,
+                                                &mut polkit_modal,
+                                                &mut control_center,
+                                                &mut tray_menu_popup,
+                                                &mut pending_tray_menu_anchor,
+                                                &mut monitor_popup,
+                                                &mut monitor_hover,
+                                                &mut media_popup,
+                                                &mut media_hover,
+                                                &mut preview_popup,
+                                                &mut preview_texture_cache,
+                                                &mut notif_surface,
+                                                &mut pending_screenshot,
+                                                &mut screenshot_overlay,
+                                                &mut screenshot_countdown,
+                                                &mut screenshot_feedback,
+                                                &config_path,
+                                                &mut config,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &mut bars,
+                                                &mut wallpapers,
+                                                &mut collector,
+                                                &audio,
+                                                &dbus,
+                                                &dbus_snap,
+                                                &tema_ipc,
+                                                &tray_icon_textures,
+                                                &media_art_tex,
+                                                &desktop_entries,
+                                                &mut frecency,
+                                                &mut launcher_icons,
+                                                &mut next_clock_tick,
+                                                &mut next_sample_at,
+                                                &mut bars_dirty,
+                                            )?;
+                                        }
+                                        if selection_changed {
+                                            if let Some(launcher) = launcher_popup.as_mut() {
+                                                if let Some((w, h)) = launcher.configured {
+                                                    let active = launcher.view.tick(Instant::now());
+                                                    present_launcher(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        launcher,
+                                                        &config,
+                                                        &mut launcher_icons,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        active,
+                                                    )?;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -8681,6 +10349,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &tray_menu_popup,
+                                                    &launcher_popup,
                                                     &mut client,
                                                     gpu.as_mut(),
                                                     &config,
@@ -8718,6 +10387,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &tray_menu_popup,
+                                                    &launcher_popup,
                                                     &mut client,
                                                 );
                                                 spawn_lock_screen();
@@ -8728,6 +10398,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &tray_menu_popup,
+                                                    &launcher_popup,
                                                     &mut client,
                                                 );
                                                 dbus.send_system(SystemCommand::Power(act));
@@ -8756,6 +10427,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &control_center,
+                                            &launcher_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -8897,6 +10569,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut preview_texture_cache,
                                                 &mut tray_menu_popup,
                                                 &mut pending_tray_menu_anchor,
+                                                &launcher_popup,
                                                 &mut backdrop,
                                                 &polkit_modal,
                                                 &mut collector,
@@ -8942,6 +10615,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &tray_menu_popup,
+                                                    &launcher_popup,
                                                     &mut client,
                                                 );
                                                 if monitor_popup.is_some() {
@@ -8964,6 +10638,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &control_center,
+                                                    &launcher_popup,
                                                     &mut client,
                                                     &dbus,
                                                     &mut pending_tray_menu_anchor,
@@ -9013,6 +10688,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
+                                                    &launcher_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &mut collector,
@@ -9042,6 +10718,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
+                                                    &launcher_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &mut collector,
@@ -9066,7 +10743,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::PointerAxis { surface_id, axis, value } => {
                     if axis == wl_pointer::AXIS_VERTICAL_SCROLL && value != 0.0 {
-                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
+                        if let Some(launcher) = launcher_popup
+                            .as_mut()
+                            .filter(|l| l.ids.surface_id == surface_id && !l.view.is_closing())
+                        {
+                            let delta_rows = if value > 0.0 { 1 } else { -1 };
+                            if launcher.state.scroll_by(delta_rows) {
+                                if let Some((w, h)) = launcher.configured {
+                                    let active = launcher.view.tick(Instant::now());
+                                    present_launcher(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        launcher,
+                                        &config,
+                                        &mut launcher_icons,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        } else if let Some(bar) =
+                            bars.iter().find(|b| b.ids.surface_id == surface_id)
+                        {
                             if let Some(hit) = bar.view.hovered() {
                                 if let Some(step) = bar.view.audio_step_for_hit(hit) {
                                     let delta_pct =
@@ -9077,7 +10777,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                 }
-                ShellEvent::Key { keysym, utf8, pressed, .. } => {
+                ShellEvent::Key { keysym, utf8, pressed, modifiers } => {
                     if let Some(modal) = polkit_modal.as_mut() {
                         if pressed && keysym == 0xff1b {
                             let cookie = modal.request.cookie.clone();
@@ -9088,6 +10788,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &control_center,
                                 &tray_menu_popup,
+                                &launcher_popup,
                                 &mut client,
                             );
                             continue;
@@ -9128,6 +10829,65 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                         continue;
                     }
+                    if !pressed {
+                        key_repeat.on_release(keysym);
+                        if launcher_popup
+                            .as_ref()
+                            .is_some_and(|l| !l.view.is_closing())
+                        {
+                            continue;
+                        }
+                    } else if launcher_popup
+                        .as_ref()
+                        .is_some_and(|l| !l.view.is_closing())
+                    {
+                        let key_now = Instant::now();
+                        key_repeat.on_press(keysym, &utf8, modifiers, key_now);
+                        handle_launcher_key_dispatch(
+                            keysym,
+                            &utf8,
+                            modifiers,
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &mut polkit_modal,
+                            &mut control_center,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut media_popup,
+                            &mut media_hover,
+                            &mut preview_popup,
+                            &mut preview_texture_cache,
+                            &mut notif_surface,
+                            &mut pending_screenshot,
+                            &mut screenshot_overlay,
+                            &mut screenshot_countdown,
+                            &mut screenshot_feedback,
+                            &config_path,
+                            &mut config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut bars,
+                            &mut wallpapers,
+                            &mut collector,
+                            &audio,
+                            &dbus,
+                            &dbus_snap,
+                            &tema_ipc,
+                            &tray_icon_textures,
+                            &media_art_tex,
+                            &desktop_entries,
+                            &mut frecency,
+                            &mut launcher_icons,
+                            &mut next_clock_tick,
+                            &mut next_sample_at,
+                            &mut bars_dirty,
+                            key_now,
+                        )?;
+                        continue;
+                    }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
                         if screenshot_overlay.is_some() {
@@ -9139,6 +10899,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         request_close_backdrop_popups(
                             &mut control_center,
                             &mut tray_menu_popup,
+                            &mut launcher_popup,
+                            &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
                             &mut client,
@@ -9149,6 +10911,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus_snap,
                             tema_ipc.state(),
                             &mut pending_tray_menu_anchor,
+                            &mut launcher_icons,
                             esc_now,
                         )?;
                         if monitor_popup.is_some() {
@@ -9282,6 +11045,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &tray_menu_popup,
+                                &launcher_popup,
                                 &mut client,
                             );
                         } else {
@@ -9318,6 +11082,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &control_center,
+                                &launcher_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -9432,6 +11197,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     w,
                                     h,
                                     active,
+                                )?;
+                            }
+                        }
+                    } else if let Some(launcher) = launcher_popup
+                        .as_mut()
+                        .filter(|l| l.ids.surface_id == surface_id)
+                    {
+                        launcher.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let active = launcher.view.tick(frame_now);
+                        if launcher.view.close_complete() {
+                            close_launcher(
+                                &mut launcher_popup,
+                                &mut key_repeat,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else if active {
+                            if let Some((w, h)) = launcher.configured {
+                                present_launcher(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    launcher,
+                                    &config,
+                                    &mut launcher_icons,
+                                    None,
+                                    w,
+                                    h,
+                                    true,
                                 )?;
                             }
                         }
@@ -9896,12 +11693,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         );
                     }
                 }
+                ShellEvent::KeyboardLeave => {
+                    key_repeat.clear();
+                }
+                ShellEvent::KeyboardRepeatInfo { rate, delay } => {
+                    key_repeat.update_info(rate, delay);
+                }
                 ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
                 | ShellEvent::LockSurfaceConfigured { .. }
-                | ShellEvent::ToplevelUpdated(_)
-                | ShellEvent::KeyboardLeave
-                | ShellEvent::KeyboardRepeatInfo { .. } => {}
+                | ShellEvent::ToplevelUpdated(_) => {}
             }
         }
 
@@ -10157,6 +11958,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut preview_texture_cache,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
+                &mut launcher_popup,
+                &mut key_repeat,
                 &mut backdrop,
                 &mut collector,
                 &mut client,
@@ -10176,6 +11979,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut control_center,
                 &mut preview_popup,
                 &mut preview_texture_cache,
+                &launcher_popup,
                 &mut backdrop,
                 &mut collector,
                 &mut client,
@@ -10289,8 +12093,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
-        if watcher.drain_changed()
-            && reload_config(
+        if watcher.drain_changed() {
+            apply_reload_config(
                 &config_path,
                 &mut config,
                 &mut client,
@@ -10303,7 +12107,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut control_center,
                 &mut media_popup,
                 &mut media_hover,
-                &polkit_modal,
+                &mut monitor_popup,
+                &mut launcher_popup,
+                &mut launcher_icons,
+                &desktop_entries,
+                &frecency,
+                &mut polkit_modal,
                 &mut backdrop,
                 &dbus,
                 &mut pending_tray_menu_anchor,
@@ -10313,49 +12122,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &audio,
                 &dbus_snap,
                 tema_ipc.state(),
-            )?
-        {
-            let now = Instant::now();
-            next_clock_tick =
-                now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
-            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
-            if let Some(monitor) = monitor_popup.as_mut() {
-                if let Some((w, h)) = monitor.configured {
-                    present_monitor(
-                        &mut client,
-                        gpu.as_mut(),
-                        monitor,
-                        &config,
-                        &collector,
-                        None,
-                        w,
-                        h,
-                        monitor.view.has_active_animations(),
-                    )?;
-                }
-            }
-            if let Some(modal) = polkit_modal.as_mut() {
-                if let Some((w, h)) = modal.configured {
-                    present_polkit_modal(
-                        &mut client,
-                        gpu.as_mut(),
-                        modal,
-                        &config,
-                        None,
-                        w,
-                        h,
-                        modal.password.is_animating(),
-                    )?;
-                }
-            }
-            bars_dirty = false;
+                &collector,
+                &mut next_clock_tick,
+                &mut next_sample_at,
+                &mut bars_dirty,
+            )?;
         }
 
         for req in ctl_server.drain_requests() {
             match req {
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
-                    if reload_config(
+                    apply_reload_config(
                         &config_path,
                         &mut config,
                         &mut client,
@@ -10368,7 +12146,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut control_center,
                         &mut media_popup,
                         &mut media_hover,
-                        &polkit_modal,
+                        &mut monitor_popup,
+                        &mut launcher_popup,
+                        &mut launcher_icons,
+                        &desktop_entries,
+                        &frecency,
+                        &mut polkit_modal,
                         &mut backdrop,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -10378,49 +12161,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &audio,
                         &dbus_snap,
                         tema_ipc.state(),
-                    )? {
-                        let now = Instant::now();
-                        next_clock_tick = now
-                            + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(
-                                &config,
-                            )));
-                        next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
-                        if let Some(monitor) = monitor_popup.as_mut() {
-                            if let Some((w, h)) = monitor.configured {
-                                present_monitor(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    monitor,
-                                    &config,
-                                    &collector,
-                                    None,
-                                    w,
-                                    h,
-                                    monitor.view.has_active_animations(),
-                                )?;
-                            }
-                        }
-                        if let Some(modal) = polkit_modal.as_mut() {
-                            if let Some((w, h)) = modal.configured {
-                                present_polkit_modal(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    modal,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    modal.password.is_animating(),
-                                )?;
-                            }
-                        }
-                        bars_dirty = false;
-                    }
+                        &collector,
+                        &mut next_clock_tick,
+                        &mut next_sample_at,
+                        &mut bars_dirty,
+                    )?;
                 }
                 CtlRequest::ToggleStats => {
                     if polkit_modal.is_some() {
                         log::debug!("ignoring ctl toggle-stats while polkit modal is open");
                         continue;
+                    }
+                    if launcher_popup.is_some() {
+                        close_launcher(
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
                     }
                     let target_output = bars
                         .first()
@@ -10441,6 +12202,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
+                        &launcher_popup,
                         &mut backdrop,
                         &polkit_modal,
                         &mut collector,
@@ -10460,7 +12222,88 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     dbus.send_notification(NotificationCommand::ToggleDnd);
                 }
                 CtlRequest::ToggleLauncher { mode } => {
-                    log::debug!("ctl toggle-launcher ({mode:?}) not yet wired (M15b)");
+                    if polkit_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-launcher while polkit modal is open");
+                        continue;
+                    }
+                    let ctl_now = Instant::now();
+                    match decide_launcher_toggle(
+                        launcher_popup.as_ref().map(|l| l.state.base_mode),
+                        launcher_popup.as_ref().is_some_and(|l| l.view.is_closing()),
+                        mode,
+                    ) {
+                        LauncherToggleAction::Close => {
+                            request_close_launcher(
+                                &mut launcher_popup,
+                                &mut key_repeat,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                &mut launcher_icons,
+                                ctl_now,
+                            )?;
+                        }
+                        LauncherToggleAction::SwitchMode(new_mode) => {
+                            if let Some(launcher) = launcher_popup.as_mut() {
+                                launcher.state.set_mode(new_mode);
+                                let ctx = QueryContext {
+                                    entries: &desktop_entries,
+                                    windows: &tema_ipc.state().windows,
+                                    workspaces: &tema_ipc.state().workspaces,
+                                    frecency: &frecency,
+                                    show_actions: config.launcher.show_actions,
+                                    now_unix_secs: unix_now_secs(),
+                                };
+                                launcher.state.refresh(&ctx);
+                                if let Some((w, h)) = launcher.configured {
+                                    let active = launcher.view.tick(ctl_now);
+                                    present_launcher(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        launcher,
+                                        &config,
+                                        &mut launcher_icons,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                        LauncherToggleAction::Open(new_mode) => {
+                            open_launcher(
+                                &mut launcher_popup,
+                                &mut key_repeat,
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut media_popup,
+                                &mut media_hover,
+                                &mut control_center,
+                                &mut preview_popup,
+                                &mut preview_texture_cache,
+                                &mut tray_menu_popup,
+                                &mut pending_tray_menu_anchor,
+                                &mut screenshot_overlay,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &mut collector,
+                                &mut client,
+                                &config,
+                                &dbus,
+                                tema_ipc.state(),
+                                &bars,
+                                &desktop_entries,
+                                &frecency,
+                                new_mode,
+                                ctl_now,
+                            )?;
+                        }
+                    }
                 }
                 CtlRequest::ToggleControlCenter => {
                     if polkit_modal.is_some() {
@@ -10468,6 +12311,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             "ignoring ctl toggle-control-center while polkit modal is open"
                         );
                         continue;
+                    }
+                    if launcher_popup.is_some() {
+                        close_launcher(
+                            &mut launcher_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
                     }
                     let target_output = bars
                         .first()
@@ -10489,6 +12343,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
+                        &launcher_popup,
                         &mut backdrop,
                         &polkit_modal,
                         &mut collector,
@@ -10516,6 +12371,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         || monitor_popup.is_some()
                         || media_popup.is_some()
                         || preview_popup.is_some()
+                        || launcher_popup.is_some()
                         || screenshot_overlay.is_some()
                         || screenshot_countdown.is_some()
                         || screenshot_feedback.is_some();
@@ -10524,6 +12380,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         request_close_backdrop_popups(
                             &mut control_center,
                             &mut tray_menu_popup,
+                            &mut launcher_popup,
+                            &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
                             &mut client,
@@ -10534,6 +12392,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus_snap,
                             tema_ipc.state(),
                             &mut pending_tray_menu_anchor,
+                            &mut launcher_icons,
                             ctl_now,
                         )?;
                         if monitor_popup.is_some() {
@@ -10653,6 +12512,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &control_center,
         &tray_menu_popup,
+        &launcher_popup,
+        &mut client,
+    );
+    close_launcher(
+        &mut launcher_popup,
+        &mut key_repeat,
+        &mut backdrop,
+        &polkit_modal,
+        &control_center,
+        &tray_menu_popup,
         &mut client,
     );
     close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
@@ -10661,6 +12530,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &polkit_modal,
         &tray_menu_popup,
+        &launcher_popup,
         &mut client,
     );
     close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
@@ -10670,6 +12540,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &polkit_modal,
         &control_center,
+        &launcher_popup,
         &mut client,
         &dbus,
         &mut pending_tray_menu_anchor,
@@ -10680,6 +12551,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
     cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
+    launcher_icons.clear();
     tray_icon_textures.clear();
     preview_texture_cache.clear();
     media_art_tex.url = None;
@@ -10691,9 +12563,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         cleanup_wallpaper(wp, &mut client);
     }
     let _ = client.flush();
+    drop(launcher_icons);
     drop(tray_icon_textures);
     drop(preview_texture_cache);
     drop(media_art_tex);
+    drop(launcher_popup);
     drop(screenshot_overlay);
     drop(screenshot_countdown);
     drop(screenshot_feedback);
@@ -11466,5 +13340,75 @@ mod tests {
         let mut outside = MonitorHoverState { pinned: true, ..Default::default() };
         assert!(!outside.toggle_pin());
         assert!(!outside.pinned);
+    }
+
+    #[test]
+    fn key_repeat_state_arms_fires_and_cancels_cleanly() {
+        let t0 = Instant::now();
+        let no_mods = KeyModifiers::default();
+        let mut repeat = KeyRepeatState::default();
+
+        // Non-repeatable keysyms (modifiers, Escape, Tab, Return, KP_Enter) never arm repeat.
+        for keysym in [0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03, 0xff1b, 0xff09, 0xff0d, 0xff8d] {
+            assert!(!is_repeatable_keysym(keysym));
+            repeat.on_press(keysym, "", no_mods, t0);
+            assert_eq!(repeat.next_deadline(), None);
+        }
+
+        // Repeatable key arms with delay_ms (default 400ms) and fires at rate_hz (default 25Hz -> 40ms).
+        assert!(is_repeatable_keysym(0x0061));
+        repeat.on_press(0x0061, "a", no_mods, t0);
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(400)));
+        assert_eq!(repeat.poll_due(t0 + Duration::from_millis(399)), None);
+        assert_eq!(
+            repeat.poll_due(t0 + Duration::from_millis(400)),
+            Some((0x0061, "a".to_string(), no_mods))
+        );
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(440)));
+
+        // Releasing an unrelated keysym (e.g. Super) does not cancel the active repeat.
+        repeat.on_release(0xffeb);
+        assert!(repeat.next_deadline().is_some());
+
+        // Releasing the active keysym cancels repeat.
+        repeat.on_release(0x0061);
+        assert_eq!(repeat.next_deadline(), None);
+
+        // RepeatInfo updates rate/delay and disables repeat when rate <= 0.
+        repeat.update_info(50, 250);
+        repeat.on_press(0xff08, "", no_mods, t0);
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(250)));
+        assert_eq!(
+            repeat.poll_due(t0 + Duration::from_millis(250)),
+            Some((0xff08, String::new(), no_mods))
+        );
+        assert_eq!(repeat.next_deadline(), Some(t0 + Duration::from_millis(270)));
+
+        repeat.clear();
+        assert_eq!(repeat.next_deadline(), None);
+
+        repeat.update_info(0, 250);
+        repeat.on_press(0x0061, "a", no_mods, t0);
+        assert_eq!(repeat.next_deadline(), None);
+    }
+
+    #[test]
+    fn launcher_toggle_transitions_between_open_switch_and_close() {
+        assert_eq!(
+            decide_launcher_toggle(None, false, LauncherMode::All),
+            LauncherToggleAction::Open(LauncherMode::All)
+        );
+        assert_eq!(
+            decide_launcher_toggle(Some(LauncherMode::Apps), true, LauncherMode::Apps),
+            LauncherToggleAction::Open(LauncherMode::Apps)
+        );
+        assert_eq!(
+            decide_launcher_toggle(Some(LauncherMode::Apps), false, LauncherMode::Apps),
+            LauncherToggleAction::Close
+        );
+        assert_eq!(
+            decide_launcher_toggle(Some(LauncherMode::Apps), false, LauncherMode::Windows),
+            LauncherToggleAction::SwitchMode(LauncherMode::Windows)
+        );
     }
 }
