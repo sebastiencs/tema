@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     io::Write,
     os::fd::BorrowedFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -16,13 +16,16 @@ use nix::{
 };
 
 use tema_shell::{
-    config::{self, ShellConfig},
+    config::{self, ConfigWatcher, ShellConfig},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
+        TextEngine,
     },
+    settings::kdl_edit::{edit_shell_config_file, ShellSettingsPatch},
+    ui::{SettingsAction, SettingsSlider, SettingsStatus, SettingsView},
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
-        proto::{wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
+        proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
         shm::ShmBuffer,
     },
 };
@@ -130,6 +133,7 @@ fn print_usage() {
 struct GpuState {
     _gbm: Rc<GbmAllocator>,
     renderer: GlesRenderer,
+    text: TextEngine,
 }
 
 impl GpuState {
@@ -175,7 +179,7 @@ fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
     };
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { _gbm: gbm, renderer })
+    Some(GpuState { _gbm: gbm, renderer, text: TextEngine::new() })
 }
 
 struct WindowState {
@@ -185,6 +189,10 @@ struct WindowState {
     logical_h: u32,
     scale_120: u32,
     dirty: bool,
+    view: SettingsView,
+    status: SettingsStatus,
+    pointer_pos: Option<(f64, f64)>,
+    dragging_slider: Option<SettingsSlider>,
     shm_buffers: Vec<ShmBuffer>,
     // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
     targets: Vec<Option<EglRenderTarget>>,
@@ -203,6 +211,10 @@ impl WindowState {
             logical_h: DEFAULT_WINDOW_HEIGHT,
             scale_120: 120,
             dirty: false,
+            view: SettingsView::new(),
+            status: SettingsStatus::default(),
+            pointer_pos: None,
+            dragging_slider: None,
             shm_buffers: Vec::new(),
             targets: Vec::new(),
             swapchain,
@@ -216,6 +228,14 @@ fn resolve_configured_size(width: u32, height: u32, current_w: u32, current_h: u
         if width == 0 { current_w.max(MIN_WINDOW_WIDTH) } else { width.max(MIN_WINDOW_WIDTH) },
         if height == 0 { current_h.max(MIN_WINDOW_HEIGHT) } else { height.max(MIN_WINDOW_HEIGHT) },
     )
+}
+
+fn effective_scale(has_viewport: bool, scale_120: u32) -> f32 {
+    if has_viewport {
+        scale_120.max(1) as f32 / 120.0
+    } else {
+        1.0
+    }
 }
 
 fn physical_size(has_viewport: bool, logical_w: u32, logical_h: u32, scale_120: u32) -> (u32, u32) {
@@ -274,6 +294,99 @@ fn acquire_gpu_slot(
     Ok(Some(slot_idx))
 }
 
+fn apply_shell_action(
+    action: SettingsAction,
+    config: &mut ShellConfig,
+    config_path: &Path,
+    status: &mut SettingsStatus,
+) -> bool {
+    let patch = match action {
+        SettingsAction::SetThemePreset(preset) => {
+            if config.theme.preset == preset {
+                return false;
+            }
+            ShellSettingsPatch { theme_preset: Some(preset), ..Default::default() }
+        }
+        SettingsAction::SetAnimationStyle(style) => {
+            if config.animations.style == style {
+                return false;
+            }
+            ShellSettingsPatch { animations_style: Some(style), ..Default::default() }
+        }
+        SettingsAction::SetBarPosition(position) => {
+            if config.bar.position == position {
+                return false;
+            }
+            ShellSettingsPatch { bar_position: Some(position), ..Default::default() }
+        }
+        SettingsAction::SetBarHeight(height) => {
+            if config.bar.height == height {
+                return false;
+            }
+            ShellSettingsPatch { bar_height: Some(height), ..Default::default() }
+        }
+        SettingsAction::SetBarRadius(radius) => {
+            if config.bar.radius == radius {
+                return false;
+            }
+            ShellSettingsPatch { bar_radius: Some(radius), ..Default::default() }
+        }
+        SettingsAction::SetLauncherLayout(layout) => {
+            if config.launcher.layout == layout {
+                return false;
+            }
+            ShellSettingsPatch { launcher_layout: Some(layout), ..Default::default() }
+        }
+        SettingsAction::SetLauncherMaxResults(max_results) => {
+            if config.launcher.max_results == max_results {
+                return false;
+            }
+            ShellSettingsPatch {
+                launcher_max_results: Some(max_results),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetLauncherShowActions(show_actions) => {
+            if config.launcher.show_actions == show_actions {
+                return false;
+            }
+            ShellSettingsPatch {
+                launcher_show_actions: Some(show_actions),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetLauncherTerminal(terminal) => {
+            let normalized = terminal.as_deref().map(str::trim).map(str::to_string);
+            if config.launcher.terminal == normalized {
+                return false;
+            }
+            ShellSettingsPatch { launcher_terminal: Some(normalized), ..Default::default() }
+        }
+        SettingsAction::SelectPage(_)
+        | SettingsAction::CloseWindow
+        | SettingsAction::DragWindow => return false,
+    };
+
+    match edit_shell_config_file(config_path, &patch) {
+        Ok(updated) => match config::parse_kdl(&updated) {
+            Ok(parsed) => {
+                *config = parsed;
+                *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
+            }
+            Err(err) => {
+                log::warn!("failed to parse updated config {}: {err}", config_path.display());
+                *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
+            }
+        },
+        Err(err) => {
+            log::warn!("failed to update config {}: {err}", config_path.display());
+            *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
+        }
+    }
+
+    true
+}
+
 fn present_window(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -303,10 +416,20 @@ fn present_window(
             return Ok(());
         };
 
+        let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
         let target = window.targets[slot_idx]
             .as_ref()
             .expect("render target initialized");
         gpu.renderer.begin_frame(target, config.theme.background);
+        window.view.paint(
+            &mut gpu.renderer,
+            &mut gpu.text,
+            config,
+            &window.status,
+            phys_w,
+            phys_h,
+            scale,
+        );
         gpu.renderer.end_frame();
 
         let wl_buffer_id = window.swapchain.slot(slot_idx).wl_buffer_id;
@@ -343,7 +466,7 @@ fn present_window(
 fn run_settings(opts: CliOptions) -> Result<(), String> {
     install_signal_handlers()?;
 
-    let config = match config::load_from_path(&opts.config_path) {
+    let mut config = match config::load_from_path(&opts.config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             log::warn!(
@@ -351,6 +474,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 opts.config_path.display()
             );
             ShellConfig::default()
+        }
+    };
+    let mut watcher = match ConfigWatcher::new(opts.config_path.clone()) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            log::warn!(
+                "failed to initialize config watcher for {}: {err}; continuing without hot-reload",
+                opts.config_path.display()
+            );
+            None
         }
     };
 
@@ -378,7 +511,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             PollFlags::POLLIN
         };
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
-        let mut pollfds = [PollFd::new(wl_fd, wl_events)];
+        let watcher_fd = watcher
+            .as_ref()
+            .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
+        let mut pollfds = Vec::with_capacity(2);
+        pollfds.push(PollFd::new(wl_fd, wl_events));
+        if let Some(fd) = watcher_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
 
         match poll(&mut pollfds, PollTimeout::from(100u16)) {
             Ok(_) => {}
@@ -388,6 +528,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
+        }
+
+        if let Some(watcher) = watcher.as_mut() {
+            if watcher.drain_changed() {
+                match config::load_from_path(&opts.config_path) {
+                    Ok(new_cfg) => {
+                        if new_cfg != config {
+                            config = new_cfg;
+                            window.dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("failed to reload config {}: {err}", opts.config_path.display());
+                    }
+                }
+            }
         }
 
         let events = match client.dispatch_pending() {
@@ -434,16 +590,94 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 {
                     break 'main_loop Ok(());
                 }
-                ShellEvent::PointerEnter { serial, .. } => {
+                ShellEvent::PointerEnter { surface_id, serial, x, y }
+                    if surface_id == ids.surface_id =>
+                {
+                    window.pointer_pos = Some((x, y));
                     client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
+                    let phys_x = x as f32 * scale;
+                    let phys_y = y as f32 * scale;
+                    window.dirty |= window.view.set_hovered(phys_x, phys_y);
+                }
+                ShellEvent::PointerLeave { surface_id } if surface_id == ids.surface_id => {
+                    window.pointer_pos = None;
+                    window.dragging_slider = None;
+                    window.dirty |= window.view.clear_hover();
+                }
+                ShellEvent::PointerMotion { surface_id, x, y } if surface_id == ids.surface_id => {
+                    window.pointer_pos = Some((x, y));
+                    let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
+                    let phys_x = x as f32 * scale;
+                    let phys_y = y as f32 * scale;
+                    if let Some(slider) = window.dragging_slider {
+                        if let Some(act) = window.view.slider_value_for_x(slider, phys_x) {
+                            window.dirty |= apply_shell_action(
+                                act,
+                                &mut config,
+                                &opts.config_path,
+                                &mut window.status,
+                            );
+                        }
+                    } else {
+                        window.dirty |= window.view.set_hovered(phys_x, phys_y);
+                    }
+                }
+                ShellEvent::PointerButton { surface_id, button, pressed } => {
+                    if !pressed {
+                        window.dragging_slider = None;
+                    } else if surface_id == ids.surface_id && button == wl_pointer::BTN_LEFT {
+                        let Some((x, y)) = window.pointer_pos else {
+                            continue;
+                        };
+                        let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
+                        let phys_x = x as f32 * scale;
+                        let phys_y = y as f32 * scale;
+                        if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
+                            window.dragging_slider = Some(slider);
+                            window.dirty |= apply_shell_action(
+                                act,
+                                &mut config,
+                                &opts.config_path,
+                                &mut window.status,
+                            );
+                        } else if let Some(action) = window.view.hit_test(phys_x, phys_y) {
+                            match action {
+                                SettingsAction::SelectPage(page) => {
+                                    window.view.set_active_page(page);
+                                    window.dirty = true;
+                                }
+                                SettingsAction::CloseWindow => break 'main_loop Ok(()),
+                                SettingsAction::DragWindow => {
+                                    if let Some(serial) = client.last_pointer_button_serial() {
+                                        client.start_xdg_move(ids.toplevel_id, serial);
+                                    }
+                                }
+                                other => {
+                                    window.dirty |= apply_shell_action(
+                                        other,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut window.status,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::PointerAxis { surface_id, axis, value }
+                    if surface_id == ids.surface_id && axis == wl_pointer::AXIS_VERTICAL_SCROLL =>
+                {
+                    let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
+                    window.dirty |= window.view.scroll_by(value as f32 * scale);
                 }
                 ShellEvent::OutputReady(_)
                 | ShellEvent::OutputRemoved { .. }
                 | ShellEvent::LayerConfigured { .. }
                 | ShellEvent::LayerClosed { .. }
+                | ShellEvent::PointerEnter { .. }
                 | ShellEvent::PointerLeave { .. }
                 | ShellEvent::PointerMotion { .. }
-                | ShellEvent::PointerButton { .. }
                 | ShellEvent::PointerAxis { .. }
                 | ShellEvent::Key { .. }
                 | ShellEvent::KeyboardLeave
@@ -509,7 +743,87 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        sync::atomic::AtomicU64,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use tema_shell::config::ThemePreset;
+
     use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("tema-settings-{label}-{}-{nanos}-{seq}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn apply_shell_action_writes_kdl_and_updates_in_memory_config() {
+        let dir = TempDir::new("apply");
+        let config_path = dir.path().join("config.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\nbar height=38\n")
+            .expect("seed config.kdl");
+
+        let mut config = config::load_from_path(&config_path).expect("load seeded config");
+        let mut status = SettingsStatus::default();
+
+        // No-op write should short-circuit without touching status.
+        assert!(!apply_shell_action(
+            SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
+            &mut config,
+            &config_path,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        assert!(apply_shell_action(
+            SettingsAction::SetThemePreset(ThemePreset::TokyoNight),
+            &mut config,
+            &config_path,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+        assert_eq!(config.theme.preset, ThemePreset::TokyoNight);
+
+        assert!(apply_shell_action(
+            SettingsAction::SetBarHeight(48),
+            &mut config,
+            &config_path,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(config.bar.height, 48);
+
+        let reloaded = config::load_from_path(&config_path).expect("reload config.kdl");
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(reloaded.bar.height, 48);
+    }
 
     #[test]
     fn cli_parses_default_config_and_help() {

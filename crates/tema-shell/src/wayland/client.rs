@@ -343,6 +343,7 @@ pub struct WaylandClient {
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
+    last_pointer_button_serial: Option<u32>,
     xkb: ClientXkb,
 }
 
@@ -389,6 +390,7 @@ impl WaylandClient {
             outputs: Vec::new(),
             output_versions: HashMap::new(),
             pointer_surface_id: None,
+            last_pointer_button_serial: None,
             xkb: ClientXkb::new(),
         };
 
@@ -1219,6 +1221,10 @@ impl WaylandClient {
         }
     }
 
+    pub fn last_pointer_button_serial(&self) -> Option<u32> {
+        self.last_pointer_button_serial
+    }
+
     pub fn dispatch_pending(&mut self) -> Result<Vec<ShellEvent>, WireError> {
         let messages = self.socket.read_messages()?;
         let mut events = Vec::new();
@@ -1362,7 +1368,10 @@ impl WaylandClient {
                                     });
                                 }
                             }
-                            wl_pointer::Event::Button { button, state, .. } => {
+                            wl_pointer::Event::Button { serial, button, state, .. } => {
+                                if state == wl_pointer::BUTTON_PRESSED {
+                                    self.last_pointer_button_serial = Some(serial);
+                                }
                                 events.push(ShellEvent::PointerButton {
                                     surface_id: self.pointer_surface_id.unwrap_or(0),
                                     button,
@@ -2828,6 +2837,95 @@ mod tests {
                     && *axis == wl_pointer::AXIS_VERTICAL_SCROLL
                     && (*value - (-15.0)).abs() < f64::EPSILON
         )));
+    }
+
+    #[test]
+    fn client_tracks_last_pointer_button_serial_on_press_only() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, seat_id) = server_thread.join().unwrap();
+        assert_eq!(client.last_pointer_button_serial(), None);
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        let ptr_id = msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        let mut press = MsgBuilder::new();
+        press
+            .u32(42)
+            .u32(100)
+            .u32(wl_pointer::BTN_LEFT)
+            .u32(wl_pointer::BUTTON_PRESSED);
+        send_evt(&mut server, press.finish(ptr_id, wl_pointer::evt::BUTTON));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_pointer_button_serial(), Some(42));
+
+        let mut release = MsgBuilder::new();
+        release
+            .u32(43)
+            .u32(110)
+            .u32(wl_pointer::BTN_LEFT)
+            .u32(wl_pointer::BUTTON_RELEASED);
+        send_evt(&mut server, release.finish(ptr_id, wl_pointer::evt::BUTTON));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_pointer_button_serial(), Some(42));
     }
 
     #[test]
