@@ -42,12 +42,14 @@ define_kms_id!(PropId);
 define_kms_id!(BlobId);
 define_kms_id!(SyncobjId);
 define_kms_id!(GemHandle);
+define_kms_id!(ColoropId);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KmsObject {
     Crtc(CrtcId),
     Plane(PlaneId),
     Connector(ConnectorId),
+    Colorop(ColoropId),
 }
 
 impl KmsObject {
@@ -56,6 +58,7 @@ impl KmsObject {
             Self::Crtc(id) => id.raw(),
             Self::Plane(id) => id.raw(),
             Self::Connector(id) => id.raw(),
+            Self::Colorop(id) => id.raw(),
         }
     }
 
@@ -64,6 +67,7 @@ impl KmsObject {
             Self::Crtc(_) => abi::DRM_MODE_OBJECT_CRTC,
             Self::Plane(_) => abi::DRM_MODE_OBJECT_PLANE,
             Self::Connector(_) => abi::DRM_MODE_OBJECT_CONNECTOR,
+            Self::Colorop(_) => abi::DRM_MODE_OBJECT_COLOROP,
         }
     }
 }
@@ -83,6 +87,12 @@ impl From<PlaneId> for KmsObject {
 impl From<ConnectorId> for KmsObject {
     fn from(id: ConnectorId) -> Self {
         Self::Connector(id)
+    }
+}
+
+impl From<ColoropId> for KmsObject {
+    fn from(id: ColoropId) -> Self {
+        Self::Colorop(id)
     }
 }
 
@@ -157,6 +167,8 @@ impl TryFrom<u32> for DrmFourcc {
 pub type ModeInfo = crate::kms::abi::drm_mode_modeinfo;
 pub type ColorCtm = crate::kms::abi::drm_color_ctm;
 pub type ColorLut = crate::kms::abi::drm_color_lut;
+pub type ColorCtm3x4 = crate::kms::abi::drm_color_ctm_3x4;
+pub type ColorLut32 = crate::kms::abi::drm_color_lut32;
 pub type ModeRect = crate::kms::abi::drm_mode_rect;
 pub type FormatModifierBlobHeader = crate::kms::abi::drm_format_modifier_blob;
 pub type FormatModifierEntry = crate::kms::abi::drm_format_modifier;
@@ -293,6 +305,7 @@ pub enum ClientCap {
     UniversalPlanes,
     Atomic,
     CursorPlaneHotspot,
+    PlaneColorPipeline,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -476,6 +489,10 @@ impl sealed::Sealed for ColorCtm {}
 impl KmsBlobElement for ColorCtm {}
 impl sealed::Sealed for ColorLut {}
 impl KmsBlobElement for ColorLut {}
+impl sealed::Sealed for ColorCtm3x4 {}
+impl KmsBlobElement for ColorCtm3x4 {}
+impl sealed::Sealed for ColorLut32 {}
+impl KmsBlobElement for ColorLut32 {}
 impl sealed::Sealed for ModeRect {}
 impl KmsBlobElement for ModeRect {}
 
@@ -541,14 +558,17 @@ mod tests {
         check_id!(BlobId);
         check_id!(SyncobjId);
         check_id!(GemHandle);
+        check_id!(ColoropId);
 
         let crtc = CrtcId::new(1).unwrap();
         let plane = PlaneId::new(2).unwrap();
         let conn = ConnectorId::new(3).unwrap();
+        let colorop = ColoropId::new(4).unwrap();
 
         let obj_crtc: KmsObject = crtc.into();
         let obj_plane: KmsObject = plane.into();
         let obj_conn: KmsObject = conn.into();
+        let obj_colorop: KmsObject = colorop.into();
 
         assert_eq!(obj_crtc.id(), 1);
         assert_eq!(obj_crtc.object_type(), abi::DRM_MODE_OBJECT_CRTC);
@@ -556,7 +576,9 @@ mod tests {
         assert_eq!(obj_plane.object_type(), abi::DRM_MODE_OBJECT_PLANE);
         assert_eq!(obj_conn.id(), 3);
         assert_eq!(obj_conn.object_type(), abi::DRM_MODE_OBJECT_CONNECTOR);
-        assert!(obj_crtc < obj_plane && obj_plane < obj_conn);
+        assert_eq!(obj_colorop.id(), 4);
+        assert_eq!(obj_colorop.object_type(), abi::DRM_MODE_OBJECT_COLOROP);
+        assert!(obj_crtc < obj_plane && obj_plane < obj_conn && obj_conn < obj_colorop);
     }
 
     #[test]

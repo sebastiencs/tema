@@ -117,6 +117,7 @@ impl<'a> KmsFd<'a> {
             ClientCap::UniversalPlanes => abi::DRM_CLIENT_CAP_UNIVERSAL_PLANES,
             ClientCap::Atomic => abi::DRM_CLIENT_CAP_ATOMIC,
             ClientCap::CursorPlaneHotspot => abi::DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT,
+            ClientCap::PlaneColorPipeline => abi::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE,
         };
         let arg = abi::drm_set_client_cap { capability, value: u64::from(value) };
         abi::ioctl_result(unsafe { abi::drm_ioctl_set_client_cap(self.as_raw_fd(), &arg) })
