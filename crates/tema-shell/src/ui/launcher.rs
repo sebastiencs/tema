@@ -10,7 +10,13 @@ use taffy::{
 
 use crate::{
     config::{AnimationStyle, LauncherLayout, Rgba, ShellConfig, ThemeConfig},
-    launcher::{EffectiveMode, LauncherItem, LauncherItemKind, LauncherSection, LauncherState},
+    launcher::{
+        state::{
+            BENTO_GRID_COLUMNS, BENTO_GRID_MAX_TILES, BENTO_LIST_MAX_VISIBLE_ROWS,
+            MINIMAL_MAX_VISIBLE_ROWS, SPLIT_MAX_QUICK_ACTIONS, SPLIT_MAX_VISIBLE_ROWS,
+        },
+        EffectiveMode, LauncherItem, LauncherItemKind, LauncherSection, LauncherState,
+    },
     render::{GlesRenderer, GlesTexture, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
@@ -215,7 +221,7 @@ impl LauncherView {
         &self.last_layout
     }
 
-    /// Compute the Command Palette (`palette`) `taffy` layout for `(phys_w, phys_h)` at `scale`.
+    /// Compute the active launcher layout's `taffy` tree for `(phys_w, phys_h)` at `scale`.
     pub fn layout(
         &mut self,
         config: &ShellConfig,
@@ -237,55 +243,64 @@ impl LauncherView {
         let inner_w = (w - 2.0 * border_w).max(80.0);
         let mut next_hit_id = 1u64;
 
-        let search_bar = build_search_bar(theme, state, inner_w, s, border_w, text);
-        let divider = build_divider(theme, s);
-        let results = build_results_list(
-            theme,
-            state,
-            self.hover_item,
-            inner_w,
-            s,
-            border_w,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            &mut self.icon_slots,
-            text,
-        );
-        let footer = build_footer(theme, state, s);
-
-        let mut root_children = vec![search_bar, divider, results, footer];
-        if state.actions_popover_open && !state.selected_app_actions().is_empty() {
-            let popover_hit_id = HitId(900_000);
-            self.popover_hit_id = Some(popover_hit_id);
-            root_children.push(build_actions_popover(
+        let root = match config.launcher.layout {
+            LauncherLayout::Palette => build_palette_root(
                 theme,
                 state,
+                self.hover_item,
+                w,
+                h,
+                inner_w,
                 s,
                 border_w,
-                popover_hit_id,
+                &mut self.popover_hit_id,
                 &mut next_hit_id,
                 &mut self.hit_actions,
+                &mut self.icon_slots,
                 text,
-            ));
-        }
-
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                border: uniform_rect(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                14.0 * s,
+            ),
+            LauncherLayout::Split => build_split_root(
+                theme,
+                state,
+                self.hover_item,
+                w,
+                h,
+                inner_w,
+                s,
                 border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(root_children),
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                &mut self.icon_slots,
+                text,
+            ),
+            LauncherLayout::Bento => build_bento_root(
+                theme,
+                state,
+                self.hover_item,
+                w,
+                h,
+                inner_w,
+                s,
+                border_w,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                &mut self.icon_slots,
+                text,
+            ),
+            LauncherLayout::Minimal => build_minimal_root(
+                theme,
+                state,
+                self.hover_item,
+                w,
+                h,
+                inner_w,
+                s,
+                border_w,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                &mut self.icon_slots,
+                text,
+            ),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
@@ -303,7 +318,7 @@ impl LauncherView {
         }
     }
 
-    /// Recompute layout, paint all `palette` nodes, and render cached icons or monograms.
+    /// Recompute layout, paint all nodes, and render cached icons or monograms.
     #[allow(clippy::too_many_arguments)]
     pub fn build_and_render(
         &mut self,
@@ -355,7 +370,7 @@ impl LauncherView {
                 let shaped = text.shape_line(
                     monogram,
                     &config.theme.font,
-                    14.0 * s * anim_scale,
+                    (rect.height * 0.45).max(6.0),
                     true,
                     None,
                 );
@@ -375,18 +390,1275 @@ impl LauncherView {
     }
 }
 
-fn build_search_bar(
+#[allow(clippy::too_many_arguments)]
+fn build_palette_root(
     theme: &ThemeConfig,
     state: &LauncherState,
+    hover_item: Option<usize>,
+    w: f32,
+    h: f32,
     inner_w: f32,
+    s: f32,
+    border_w: f32,
+    popover_hit_id_out: &mut Option<HitId>,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let search_bar = build_search_bar(theme, state, inner_w, 48.0, s, border_w, text);
+    let divider = build_divider(theme, s);
+    let results = build_results_list(
+        theme,
+        state,
+        hover_item,
+        inner_w,
+        state.visible_rows.min(PALETTE_MAX_VISIBLE_ROWS),
+        s,
+        border_w,
+        next_hit_id,
+        hit_actions,
+        icon_slots,
+        text,
+    );
+    let footer = build_footer(theme, state, s);
+
+    let mut root_children = vec![search_bar, divider, results, footer];
+    if state.actions_popover_open && !state.selected_app_actions().is_empty() {
+        let popover_hit_id = HitId(900_000);
+        *popover_hit_id_out = Some(popover_hit_id);
+        root_children.push(build_actions_popover(
+            theme,
+            state,
+            s,
+            border_w,
+            popover_hit_id,
+            next_hit_id,
+            hit_actions,
+            text,
+        ));
+    }
+
+    build_card_root(theme, w, h, border_w, 14.0 * s, root_children)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_split_root(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    hover_item: Option<usize>,
+    w: f32,
+    h: f32,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let search_bar = build_search_bar(theme, state, inner_w, 46.0, s, border_w, text);
+    let divider = build_divider(theme, s);
+
+    let left_w = (inner_w * 0.55).max(80.0);
+    let right_w = (inner_w - left_w - border_w).max(80.0);
+
+    let left_pane = build_split_left_pane(
+        theme,
+        state,
+        hover_item,
+        left_w,
+        s,
+        border_w,
+        next_hit_id,
+        hit_actions,
+        icon_slots,
+        text,
+    );
+    let v_divider = build_vertical_divider(theme, s);
+    let right_pane = build_split_inspector(
+        theme,
+        state,
+        right_w,
+        s,
+        border_w,
+        next_hit_id,
+        hit_actions,
+        icon_slots,
+        text,
+    );
+
+    let body = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![left_pane, v_divider, right_pane]),
+    };
+
+    build_card_root(theme, w, h, border_w, 14.0 * s, vec![search_bar, divider, body])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_split_left_pane(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    hover_item: Option<usize>,
+    pane_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let pad_x = 10.0 * s;
+    let pad_y = 8.0 * s;
+    let row_w = (pane_w - 2.0 * pad_x).max(60.0 * s);
+
+    if state.items.is_empty() {
+        return UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::CENTER,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::percent(0.55),
+                    height: Dimension::percent(1.0),
+                },
+                padding: uniform_rect(pad_x),
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "No matches",
+                theme,
+                13.0 * s,
+                false,
+                theme.muted,
+            )]),
+        };
+    }
+
+    let max_rows = state.visible_rows.min(SPLIT_MAX_VISIBLE_ROWS);
+    let start = state.scroll_offset.min(state.items.len());
+    let end = (start + max_rows).min(state.items.len());
+    let mut children = Vec::with_capacity(end - start);
+
+    for idx in start..end {
+        let item = &state.items[idx];
+        let row_hit_id = HitId(*next_hit_id);
+        *next_hit_id += 1;
+        hit_actions.insert(row_hit_id, LauncherUiAction::SelectAndActivate(idx));
+
+        let icon_hit_id = HitId(*next_hit_id);
+        *next_hit_id += 1;
+        icon_slots.push((icon_hit_id, item.icon_name.clone(), monogram_for_item(item)));
+
+        let is_selected = idx == state.selected;
+        let is_hovered = !is_selected && hover_item == Some(idx);
+
+        children.push(build_compact_row(
+            theme,
+            item,
+            row_hit_id,
+            icon_hit_id,
+            is_selected,
+            is_hovered,
+            row_w,
+            38.0,
+            24.0,
+            5.0,
+            13.0,
+            10.0,
+            8.0,
+            8.0,
+            s,
+            border_w,
+            text,
+        ));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(0.55),
+                height: Dimension::percent(1.0),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_split_inspector(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    pane_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let margin = 8.0 * s;
+    let pad = 12.0 * s;
+    let content_w = (pane_w - 2.0 * (margin + pad)).max(60.0 * s);
+
+    let Some(item) = state.selected_item() else {
+        return UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::CENTER,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                margin: uniform_rect_auto(margin),
+                padding: uniform_rect(pad),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(theme.surface, 0.45),
+                10.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "No selection",
+                theme,
+                12.5 * s,
+                false,
+                theme.muted,
+            )]),
+        };
+    };
+
+    let mut top_sections: Vec<UiNode> = Vec::new();
+    let button_label: &'static str;
+
+    match &item.kind {
+        LauncherItemKind::Calc(res) => {
+            button_label = "Copy Result (↵)";
+            top_sections.push(text_node("CALCULATOR RESULT", theme, 10.5 * s, true, theme.muted));
+            let formatted = truncate_single_line_to_width(
+                &res.formatted,
+                &theme.font,
+                24.0 * s,
+                true,
+                content_w,
+                text,
+            );
+            top_sections.push(text_node(formatted, theme, 24.0 * s, true, theme.highlight));
+            let expr = truncate_single_line_to_width(
+                &res.expression,
+                &theme.font,
+                12.5 * s,
+                false,
+                content_w,
+                text,
+            );
+            top_sections.push(text_node(expr, theme, 12.5 * s, false, theme.secondary_text));
+
+            if res.hex.is_some() || res.bin.is_some() {
+                let card_gap = 8.0 * s;
+                let col_count = usize::from(res.hex.is_some()) + usize::from(res.bin.is_some());
+                let card_w = ((content_w - card_gap * (col_count.saturating_sub(1) as f32))
+                    / col_count.max(1) as f32
+                    - 16.0 * s)
+                    .max(40.0 * s);
+                let mut cards = Vec::new();
+                if let Some(hex) = res.hex.as_deref() {
+                    cards.push(build_inspector_kv_card(
+                        "HEX", hex, theme, card_w, s, border_w, text,
+                    ));
+                }
+                if let Some(bin) = res.bin.as_deref() {
+                    cards.push(build_inspector_kv_card(
+                        "BIN", bin, theme, card_w, s, border_w, text,
+                    ));
+                }
+                top_sections.push(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        gap: Size {
+                            width: LengthPercentage::length(card_gap),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(cards),
+                });
+            }
+        }
+        LauncherItemKind::App { exec, actions, .. } => {
+            button_label = "Launch App (↵)";
+            top_sections.push(build_inspector_header(
+                theme,
+                item,
+                content_w,
+                s,
+                border_w,
+                next_hit_id,
+                icon_slots,
+                text,
+            ));
+
+            let exec_str = truncate_single_line_to_width(
+                &format!("$ {exec}"),
+                &theme.font,
+                11.5 * s,
+                false,
+                (content_w - 16.0 * s).max(40.0 * s),
+                text,
+            );
+            top_sections.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(8.0 * s),
+                        right: LengthPercentage::length(8.0 * s),
+                        top: LengthPercentage::length(5.0 * s),
+                        bottom: LengthPercentage::length(5.0 * s),
+                    },
+                    border: uniform_rect(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.surface,
+                    6.0 * s,
+                    border_w,
+                    fade_rgba(theme.accent, 0.45),
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    exec_str,
+                    theme,
+                    11.5 * s,
+                    false,
+                    theme.secondary_text,
+                )]),
+            });
+
+            if !actions.is_empty() {
+                top_sections.push(text_node("QUICK ACTIONS", theme, 10.5 * s, true, theme.muted));
+                let max_action_w = (content_w - 20.0 * s).max(40.0 * s);
+                let mut action_rows = Vec::new();
+                for (action_idx, action) in actions.iter().enumerate().take(SPLIT_MAX_QUICK_ACTIONS)
+                {
+                    let action_hit_id = HitId(*next_hit_id);
+                    *next_hit_id += 1;
+                    hit_actions
+                        .insert(action_hit_id, LauncherUiAction::ActivateDesktopAction(action_idx));
+
+                    let is_focused =
+                        state.split_actions_focused && action_idx == state.action_selected;
+                    let (fill, row_border_color) = if is_focused {
+                        (theme.accent, fade_rgba(theme.highlight, 0.65))
+                    } else {
+                        (fade_rgba(theme.surface, 0.75), fade_rgba(theme.accent, 0.4))
+                    };
+                    let label = truncate_single_line_to_width(
+                        &action.name,
+                        &theme.font,
+                        12.0 * s,
+                        is_focused,
+                        max_action_w,
+                        text,
+                    );
+                    action_rows.push(UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::CENTER,
+                            box_sizing: BoxSizing::BorderBox,
+                            flex_shrink: 0.0,
+                            size: Size {
+                                width: Dimension::percent(1.0),
+                                height: Dimension::length(28.0 * s),
+                            },
+                            padding: taffy::Rect {
+                                left: LengthPercentage::length(10.0 * s),
+                                right: LengthPercentage::length(10.0 * s),
+                                top: LengthPercentage::ZERO,
+                                bottom: LengthPercentage::ZERO,
+                            },
+                            border: uniform_rect(border_w),
+                            ..Default::default()
+                        },
+                        background: UiBackground::RoundedRect(rounded_style(
+                            fill,
+                            6.0 * s,
+                            border_w,
+                            row_border_color,
+                        )),
+                        hit_id: Some(action_hit_id),
+                        content: UiContent::Container(vec![text_node(
+                            label,
+                            theme,
+                            12.0 * s,
+                            is_focused,
+                            theme.text,
+                        )]),
+                    });
+                }
+                top_sections.push(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        gap: Size {
+                            width: LengthPercentage::ZERO,
+                            height: LengthPercentage::length(3.0 * s),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(action_rows),
+                });
+            }
+        }
+        LauncherItemKind::Window { app_id, workspace_badge, .. } => {
+            button_label = "Focus Window (↵)";
+            top_sections.push(build_inspector_header(
+                theme,
+                item,
+                content_w,
+                s,
+                border_w,
+                next_hit_id,
+                icon_slots,
+                text,
+            ));
+
+            let ws_val = workspace_badge.as_deref().unwrap_or("—");
+            let app_val = if app_id.is_empty() { "—" } else { app_id.as_str() };
+            let meta_val_w = (content_w - 96.0 * s).max(40.0 * s);
+            let meta_card = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    padding: uniform_rect(10.0 * s),
+                    border: uniform_rect(border_w),
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(6.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.surface,
+                    8.0 * s,
+                    border_w,
+                    fade_rgba(theme.accent, 0.5),
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    build_metadata_row("Workspace", ws_val, theme, meta_val_w, s, text),
+                    build_metadata_row("App ID", app_val, theme, meta_val_w, s, text),
+                ]),
+            };
+            top_sections.push(meta_card);
+        }
+        LauncherItemKind::Action(_) | LauncherItemKind::ShellRun { .. } => {
+            button_label = "Run (↵)";
+            top_sections.push(build_inspector_header(
+                theme,
+                item,
+                content_w,
+                s,
+                border_w,
+                next_hit_id,
+                icon_slots,
+                text,
+            ));
+        }
+    }
+
+    let top_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(top_sections),
+    };
+
+    let btn_hit_id = HitId(*next_hit_id);
+    *next_hit_id += 1;
+    hit_actions.insert(btn_hit_id, LauncherUiAction::SelectAndActivate(state.selected));
+    let primary_button = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(34.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            8.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: Some(btn_hit_id),
+        content: UiContent::Container(vec![text_node(
+            button_label,
+            theme,
+            12.5 * s,
+            true,
+            theme.background,
+        )]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            margin: uniform_rect_auto(margin),
+            padding: uniform_rect(pad),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.surface, 0.45),
+            10.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![top_group, primary_button]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inspector_header(
+    theme: &ThemeConfig,
+    item: &LauncherItem,
+    content_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let icon_dim = 44.0 * s;
+    let gap = 10.0 * s;
+    let icon_hit_id = HitId(*next_hit_id);
+    *next_hit_id += 1;
+    icon_slots.push((icon_hit_id, item.icon_name.clone(), monogram_for_item(item)));
+
+    let icon_slot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(icon_dim),
+                height: Dimension::length(icon_dim),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            9.0 * s,
+            border_w,
+            fade_rgba(theme.accent, 0.55),
+        )),
+        hit_id: Some(icon_hit_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let max_text_w = (content_w - icon_dim - gap).max(40.0 * s);
+    let title =
+        truncate_single_line_to_width(&item.title, &theme.font, 14.5 * s, true, max_text_w, text);
+    let mut text_children = vec![text_node(title, theme, 14.5 * s, true, theme.text)];
+    if !item.subtitle.is_empty() {
+        let subtitle = truncate_single_line_to_width(
+            &item.subtitle,
+            &theme.font,
+            12.0 * s,
+            false,
+            max_text_w,
+            text,
+        );
+        if !subtitle.is_empty() {
+            text_children.push(text_node(subtitle, theme, 12.0 * s, false, theme.muted));
+        }
+    }
+
+    let text_col = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(text_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(gap),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![icon_slot, text_col]),
+    }
+}
+
+fn build_inspector_kv_card(
+    label: &str,
+    value: &str,
+    theme: &ThemeConfig,
+    max_val_w: f32,
     s: f32,
     border_w: f32,
     text: &mut TextEngine,
 ) -> UiNode {
-    let pad_x = 16.0 * s;
+    let val = truncate_single_line_to_width(value, &theme.font, 12.0 * s, true, max_val_w, text);
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            padding: uniform_rect(8.0 * s),
+            border: uniform_rect(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.accent, 0.5),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(label, theme, 10.0 * s, true, theme.muted),
+            text_node(val, theme, 12.0 * s, true, theme.text),
+        ]),
+    }
+}
+
+fn build_metadata_row(
+    label: &str,
+    value: &str,
+    theme: &ThemeConfig,
+    max_val_w: f32,
+    s: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let val = truncate_single_line_to_width(value, &theme.font, 12.0 * s, true, max_val_w, text);
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(label, theme, 11.5 * s, false, theme.muted),
+            text_node(val, theme, 12.0 * s, true, theme.text),
+        ]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bento_root(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    hover_item: Option<usize>,
+    w: f32,
+    h: f32,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let search_bar = build_search_bar(theme, state, inner_w, 46.0, s, border_w, text);
+    let top_divider = build_divider(theme, s);
+    let mode_bar = build_bento_mode_bar(theme, state, s, border_w, next_hit_id, hit_actions);
+    let mid_divider = build_divider(theme, s);
+
+    let body = if state.is_bento_grid_active() {
+        build_bento_grid(
+            theme,
+            state,
+            hover_item,
+            inner_w,
+            s,
+            border_w,
+            next_hit_id,
+            hit_actions,
+            icon_slots,
+            text,
+        )
+    } else {
+        build_results_list(
+            theme,
+            state,
+            hover_item,
+            inner_w,
+            state.visible_rows.min(BENTO_LIST_MAX_VISIBLE_ROWS),
+            s,
+            border_w,
+            next_hit_id,
+            hit_actions,
+            icon_slots,
+            text,
+        )
+    };
+
+    build_card_root(
+        theme,
+        w,
+        h,
+        border_w,
+        14.0 * s,
+        vec![search_bar, top_divider, mode_bar, mid_divider, body],
+    )
+}
+
+fn build_bento_mode_bar(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+) -> UiNode {
+    const TABS: [(EffectiveMode, &str); 5] = [
+        (EffectiveMode::All, "All"),
+        (EffectiveMode::Apps, "Apps"),
+        (EffectiveMode::Windows, "Windows"),
+        (EffectiveMode::Calc, "Calc"),
+        (EffectiveMode::Actions, "Actions"),
+    ];
+
+    let active_tab = if has_explicit_prefix(state.input.text()) {
+        state.effective_mode
+    } else {
+        state.bento_tab
+    };
+
+    let mut pills = Vec::with_capacity(TABS.len());
+    for (tab, label) in TABS {
+        let hit_id = HitId(*next_hit_id);
+        *next_hit_id += 1;
+        hit_actions.insert(hit_id, LauncherUiAction::SelectBentoTab(tab));
+
+        let is_active = tab == active_tab;
+        let (fill, pill_border_w, border_color, text_color) = if is_active {
+            (theme.highlight, 0.0, Rgba::new(0, 0, 0, 0), theme.background)
+        } else {
+            (theme.surface, border_w, fade_rgba(theme.accent, 0.65), theme.secondary_text)
+        };
+
+        pills.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                flex_shrink: 0.0,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(12.0 * s),
+                    right: LengthPercentage::length(12.0 * s),
+                    top: LengthPercentage::length(4.0 * s),
+                    bottom: LengthPercentage::length(4.0 * s),
+                },
+                border: uniform_rect(pill_border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fill,
+                999.0 * s,
+                pill_border_w,
+                border_color,
+            )),
+            hit_id: Some(hit_id),
+            content: UiContent::Container(vec![text_node(
+                label,
+                theme,
+                11.5 * s,
+                is_active,
+                text_color,
+            )]),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(14.0 * s),
+                right: LengthPercentage::length(14.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            0.0,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(pills),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bento_grid(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    hover_item: Option<usize>,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let pad_x = 14.0 * s;
+    let pad_y = 14.0 * s;
+    let gap = 10.0 * s;
+
+    if state.items.is_empty() {
+        return build_empty_results(theme, pad_x, pad_y, s);
+    }
+
+    let max_tiles = state.visible_rows.min(BENTO_GRID_MAX_TILES);
+    let start = state.scroll_offset.min(state.items.len());
+    let end = (start + max_tiles).min(state.items.len());
+
+    let tile_w = ((inner_w - 2.0 * pad_x - (BENTO_GRID_COLUMNS as f32 - 1.0) * gap)
+        / BENTO_GRID_COLUMNS as f32)
+        .max(60.0 * s);
+    let tile_pad_x = 10.0 * s;
+    let tile_text_w = (tile_w - 2.0 * tile_pad_x).max(40.0 * s);
+
+    let mut rows = Vec::new();
+    let indices: Vec<usize> = (start..end).collect();
+    for chunk in indices.chunks(BENTO_GRID_COLUMNS) {
+        let mut row_tiles = Vec::with_capacity(BENTO_GRID_COLUMNS);
+        for &idx in chunk {
+            let item = &state.items[idx];
+            let tile_hit_id = HitId(*next_hit_id);
+            *next_hit_id += 1;
+            hit_actions.insert(tile_hit_id, LauncherUiAction::SelectAndActivate(idx));
+
+            let icon_hit_id = HitId(*next_hit_id);
+            *next_hit_id += 1;
+            icon_slots.push((icon_hit_id, item.icon_name.clone(), monogram_for_item(item)));
+
+            let is_selected = idx == state.selected;
+            let is_hovered = !is_selected && hover_item == Some(idx);
+
+            row_tiles.push(build_bento_tile(
+                theme,
+                item,
+                tile_hit_id,
+                icon_hit_id,
+                is_selected,
+                is_hovered,
+                tile_text_w,
+                tile_pad_x,
+                s,
+                border_w,
+                text,
+            ));
+        }
+
+        // Pad incomplete final rows so remaining tiles preserve 4-column width.
+        for _ in chunk.len()..BENTO_GRID_COLUMNS {
+            row_tiles.push(UiNode {
+                style: Style {
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            });
+        }
+
+        rows.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(170.0 * s),
+                },
+                gap: Size {
+                    width: LengthPercentage::length(gap),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(row_tiles),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(gap),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(rows),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bento_tile(
+    theme: &ThemeConfig,
+    item: &LauncherItem,
+    tile_hit_id: HitId,
+    icon_hit_id: HitId,
+    is_selected: bool,
+    is_hovered: bool,
+    tile_text_w: f32,
+    tile_pad_x: f32,
+    s: f32,
+    border_w: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let (fill, border_color) = if is_selected {
+        (theme.accent, fade_rgba(theme.highlight, 0.7))
+    } else if is_hovered {
+        (fade_rgba(theme.surface, 0.95), fade_rgba(theme.accent, 0.65))
+    } else {
+        (fade_rgba(theme.surface, 0.6), fade_rgba(theme.accent, 0.35))
+    };
+
+    let icon_dim = 36.0 * s;
+    let icon_slot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(icon_dim),
+                height: Dimension::length(icon_dim),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.accent, 0.5),
+        )),
+        hit_id: Some(icon_hit_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let title =
+        truncate_single_line_to_width(&item.title, &theme.font, 12.5 * s, true, tile_text_w, text);
+    let mut tile_children = vec![icon_slot, text_node(title, theme, 12.5 * s, true, theme.text)];
+
+    if !item.badge.is_empty() {
+        let (badge_fill, badge_border, badge_text) = item_badge_colors(theme, &item.kind);
+        tile_children.push(pill_badge_node(
+            &item.badge,
+            badge_fill,
+            badge_border,
+            badge_text,
+            theme,
+            9.5 * s,
+            s,
+            border_w,
+        ));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(tile_pad_x),
+                right: LengthPercentage::length(tile_pad_x),
+                top: LengthPercentage::length(10.0 * s),
+                bottom: LengthPercentage::length(10.0 * s),
+            },
+            border: uniform_rect(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fill,
+            10.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: Some(tile_hit_id),
+        content: UiContent::Container(tile_children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_minimal_root(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    hover_item: Option<usize>,
+    w: f32,
+    h: f32,
+    inner_w: f32,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, LauncherUiAction>,
+    icon_slots: &mut Vec<(HitId, Option<String>, String)>,
+    text: &mut TextEngine,
+) -> UiNode {
+    let search_bar = build_search_bar(theme, state, inner_w, 40.0, s, border_w, text);
+    let divider = build_divider(theme, s);
+
+    let pad_x = 8.0 * s;
+    let pad_y = 8.0 * s;
+    let row_w = (inner_w - 2.0 * pad_x).max(60.0 * s);
+
+    let body = if state.items.is_empty() {
+        build_empty_results(theme, pad_x, pad_y, s)
+    } else {
+        let max_rows = state.visible_rows.min(MINIMAL_MAX_VISIBLE_ROWS);
+        let start = state.scroll_offset.min(state.items.len());
+        let end = (start + max_rows).min(state.items.len());
+        let mut rows = Vec::with_capacity(end - start);
+
+        for idx in start..end {
+            let item = &state.items[idx];
+            let row_hit_id = HitId(*next_hit_id);
+            *next_hit_id += 1;
+            hit_actions.insert(row_hit_id, LauncherUiAction::SelectAndActivate(idx));
+
+            let icon_hit_id = HitId(*next_hit_id);
+            *next_hit_id += 1;
+            icon_slots.push((icon_hit_id, item.icon_name.clone(), monogram_for_item(item)));
+
+            let is_selected = idx == state.selected;
+            let is_hovered = !is_selected && hover_item == Some(idx);
+
+            rows.push(build_compact_row(
+                theme,
+                item,
+                row_hit_id,
+                icon_hit_id,
+                is_selected,
+                is_hovered,
+                row_w,
+                34.0,
+                20.0,
+                4.0,
+                13.0,
+                9.5,
+                8.0,
+                8.0,
+                s,
+                border_w,
+                text,
+            ));
+        }
+
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                box_sizing: BoxSizing::BorderBox,
+                flex_grow: 1.0,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(pad_x),
+                    right: LengthPercentage::length(pad_x),
+                    top: LengthPercentage::length(pad_y),
+                    bottom: LengthPercentage::length(pad_y),
+                },
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(2.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(rows),
+        }
+    };
+
+    build_card_root(theme, w, h, border_w, 12.0 * s, vec![search_bar, divider, body])
+}
+
+fn build_card_root(
+    theme: &ThemeConfig,
+    w: f32,
+    h: f32,
+    border_w: f32,
+    radius: f32,
+    children: Vec<UiNode>,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            border: uniform_rect(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            radius,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn has_explicit_prefix(query: &str) -> bool {
+    query.starts_with('>') || query.starts_with('=') || query.starts_with("w ")
+}
+
+fn build_search_bar(
+    theme: &ThemeConfig,
+    state: &LauncherState,
+    inner_w: f32,
+    height_px: f32,
+    s: f32,
+    border_w: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let pad_x = if height_px <= 42.0 { 12.0 * s } else { 16.0 * s };
     let gap_x = 10.0 * s;
     let icon_glyph = "󰍉";
-    let icon_size = 16.0 * s;
+    let icon_size = if height_px <= 42.0 { 14.5 * s } else { 16.0 * s };
     let icon_w = text
         .shape_line(icon_glyph, &theme.font, icon_size, false, None)
         .width;
@@ -402,7 +1674,7 @@ fn build_search_bar(
     };
 
     let avail_text_w = (inner_w - 2.0 * pad_x - icon_w - gap_x - pill_w).max(60.0 * s);
-    let input_font_size = 14.5 * s;
+    let input_font_size = if height_px <= 42.0 { 13.5 * s } else { 14.5 * s };
     let (display_text, display_color) = if state.input.is_empty() {
         (
             truncate_single_line_to_width(
@@ -458,7 +1730,7 @@ fn build_search_bar(
             flex_shrink: 0.0,
             size: Size {
                 width: Dimension::percent(1.0),
-                height: Dimension::length(48.0 * s),
+                height: Dimension::length(height_px * s),
             },
             padding: taffy::Rect {
                 left: LengthPercentage::length(pad_x),
@@ -542,12 +1814,63 @@ fn build_divider(theme: &ThemeConfig, s: f32) -> UiNode {
     }
 }
 
+fn build_vertical_divider(theme: &ThemeConfig, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length((1.0 * s).max(1.0)),
+                height: Dimension::percent(1.0),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.accent,
+            0.0,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    }
+}
+
+fn build_empty_results(theme: &ThemeConfig, pad_x: f32, pad_y: f32, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_grow: 1.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            "No matches",
+            theme,
+            13.5 * s,
+            false,
+            theme.muted,
+        )]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_results_list(
     theme: &ThemeConfig,
     state: &LauncherState,
     hover_item: Option<usize>,
     inner_w: f32,
+    max_visible_rows: usize,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
@@ -560,35 +1883,10 @@ fn build_results_list(
     let row_inner_base_w = (inner_w - 2.0 * pad_x).max(60.0 * s);
 
     if state.items.is_empty() {
-        return UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::CENTER,
-                align_items: AlignItems::CENTER,
-                box_sizing: BoxSizing::BorderBox,
-                flex_grow: 1.0,
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(pad_x),
-                    right: LengthPercentage::length(pad_x),
-                    top: LengthPercentage::length(pad_y),
-                    bottom: LengthPercentage::length(pad_y),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(vec![text_node(
-                "No matches",
-                theme,
-                13.5 * s,
-                false,
-                theme.muted,
-            )]),
-        };
+        return build_empty_results(theme, pad_x, pad_y, s);
     }
 
-    let max_rows = state.visible_rows.min(PALETTE_MAX_VISIBLE_ROWS);
+    let max_rows = max_visible_rows.max(1);
     let start = state.scroll_offset.min(state.items.len());
     let end = (start + max_rows).min(state.items.len());
     let show_headers = state.effective_mode == EffectiveMode::All;
@@ -828,6 +2126,149 @@ fn build_result_row(
         background: UiBackground::RoundedRect(rounded_style(
             row_fill,
             8.0 * s,
+            row_border_w,
+            row_border_color,
+        )),
+        hit_id: Some(row_hit_id),
+        content: UiContent::Container(row_children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compact_row(
+    theme: &ThemeConfig,
+    item: &LauncherItem,
+    row_hit_id: HitId,
+    icon_hit_id: HitId,
+    is_selected: bool,
+    is_hovered: bool,
+    row_w: f32,
+    row_height_px: f32,
+    icon_dim_px: f32,
+    icon_radius_px: f32,
+    title_font_px: f32,
+    badge_font_px: f32,
+    row_pad_x_px: f32,
+    row_gap_px: f32,
+    s: f32,
+    border_w: f32,
+    text: &mut TextEngine,
+) -> UiNode {
+    let row_pad_x = row_pad_x_px * s;
+    let row_gap = row_gap_px * s;
+    let icon_dim = icon_dim_px * s;
+    let title_font = title_font_px * s;
+    let badge_font = badge_font_px * s;
+
+    let (row_fill, row_border_w, row_border_color) = if is_selected {
+        (theme.accent, border_w, fade_rgba(theme.highlight, 0.55))
+    } else if is_hovered {
+        (fade_rgba(theme.surface, 0.85), border_w, fade_rgba(theme.accent, 0.5))
+    } else {
+        (Rgba::new(0, 0, 0, 0), 0.0, Rgba::new(0, 0, 0, 0))
+    };
+
+    let badge_w = if item.badge.is_empty() {
+        0.0
+    } else {
+        let tw = text
+            .shape_line(&item.badge, &theme.font, badge_font, true, None)
+            .width;
+        tw + 16.0 * s + 2.0 * border_w + row_gap
+    };
+
+    let max_text_w = (row_w - 2.0 * row_pad_x - icon_dim - row_gap - badge_w).max(40.0 * s);
+    let title_str = truncate_single_line_to_width(
+        &item.title,
+        &theme.font,
+        title_font,
+        is_selected,
+        max_text_w,
+        text,
+    );
+
+    let icon_slot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(icon_dim),
+                height: Dimension::length(icon_dim),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            icon_radius_px * s,
+            border_w,
+            fade_rgba(theme.accent, 0.5),
+        )),
+        hit_id: Some(icon_hit_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let title_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            title_str,
+            theme,
+            title_font,
+            is_selected,
+            theme.text,
+        )]),
+    };
+
+    let mut row_children = vec![icon_slot, title_box];
+    if !item.badge.is_empty() {
+        let (fill, border_color, text_color) = item_badge_colors(theme, &item.kind);
+        row_children.push(pill_badge_node(
+            &item.badge,
+            fill,
+            border_color,
+            text_color,
+            theme,
+            badge_font,
+            s,
+            border_w,
+        ));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(row_height_px * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(row_pad_x),
+                right: LengthPercentage::length(row_pad_x),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_rect(row_border_w),
+            gap: Size {
+                width: LengthPercentage::length(row_gap),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            row_fill,
+            7.0 * s,
             row_border_w,
             row_border_color,
         )),
@@ -1131,6 +2572,15 @@ fn uniform_rect(v: f32) -> taffy::Rect<LengthPercentage> {
         right: LengthPercentage::length(v),
         top: LengthPercentage::length(v),
         bottom: LengthPercentage::length(v),
+    }
+}
+
+fn uniform_rect_auto(v: f32) -> taffy::Rect<LengthPercentageAuto> {
+    taffy::Rect {
+        left: LengthPercentageAuto::length(v),
+        right: LengthPercentageAuto::length(v),
+        top: LengthPercentageAuto::length(v),
+        bottom: LengthPercentageAuto::length(v),
     }
 }
 
@@ -1585,5 +3035,380 @@ mod tests {
         assert_eq!((LAUNCHER_SPLIT_W, LAUNCHER_SPLIT_H), (760, 440));
         assert_eq!((LAUNCHER_BENTO_W, LAUNCHER_BENTO_H), (660, 480));
         assert_eq!((LAUNCHER_MINIMAL_W, LAUNCHER_MINIMAL_H), (480, 360));
+    }
+
+    fn test_window_and_workspace() -> (Vec<tema_ipc::Window>, Vec<tema_ipc::Workspace>) {
+        let windows = vec![tema_ipc::Window {
+            id: 42,
+            app_id: "ghostty".to_string(),
+            title: "cargo test".to_string(),
+            workspace: Some("ws-1".to_string()),
+            workspace_index: Some(1),
+            output: Some("DP-1".to_string()),
+            floating: false,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            foreign_toplevel_id: None,
+            rect: None,
+            xwayland: false,
+        }];
+        let workspaces = vec![tema_ipc::Workspace {
+            id: "ws-1".to_string(),
+            name: "1".to_string(),
+            index: 1,
+            coordinates: vec![1],
+            outputs: vec!["DP-1".to_string()],
+            focused: true,
+            active: true,
+            windows: 1,
+        }];
+        (windows, workspaces)
+    }
+
+    fn sample_entries_many() -> Vec<DesktopEntry> {
+        let many_actions: Vec<DesktopAction> = (1..=5)
+            .map(|i| DesktopAction {
+                id: format!("act-{i}"),
+                name: format!("Action {i}"),
+                icon: None,
+                exec: format!("firefox --act-{i}"),
+            })
+            .collect();
+        let mut entries = vec![sample_entry("org.mozilla.firefox", "Firefox", many_actions)];
+        for i in 1..=9 {
+            entries.push(sample_entry(
+                &format!("org.example.app{i}"),
+                &format!("Example App {i}"),
+                Vec::new(),
+            ));
+        }
+        entries
+    }
+
+    fn assert_draw_ops_within(view: &LauncherView, max_w: f32, max_h: f32) {
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, .. } = op {
+                assert!(
+                    rect.x >= 0.0
+                        && rect.y >= 0.0
+                        && rect.x + rect.width <= max_w + 0.5
+                        && rect.y + rect.height <= max_h + 0.5,
+                    "draw op out of ({max_w}x{max_h}) bounds: {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_layout_emits_list_inspector_and_action_hit_targets() {
+        let entries = sample_entries_many();
+        let (windows, workspaces) = test_window_and_workspace();
+        let frecency = empty_frecency();
+        let ctx = QueryContext {
+            entries: &entries,
+            windows: &windows,
+            workspaces: &workspaces,
+            frecency: &frecency,
+            show_actions: true,
+            now_unix_secs: 1_700_000_000,
+        };
+
+        let mut config = ShellConfig::default();
+        config.launcher.layout = LauncherLayout::Split;
+        let mut state = LauncherState::new(LauncherMode::All, 8);
+        state.set_layout(LauncherLayout::Split, 8);
+        state.refresh(&ctx);
+
+        let firefox_idx = state
+            .items
+            .iter()
+            .position(|item| item.id == "app:org.mozilla.firefox")
+            .expect("firefox item");
+        assert!(state.select_index(firefox_idx));
+        state.split_actions_focused = true;
+        state.action_selected = 1;
+
+        let mut text = TextEngine::new();
+        let mut view = LauncherView::new();
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_SPLIT_W as f32,
+            LAUNCHER_SPLIT_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_draw_ops_within(&view, LAUNCHER_SPLIT_W as f32, LAUNCHER_SPLIT_H as f32);
+
+        // Left pane caps at SPLIT_MAX_VISIBLE_ROWS (7) + 1 primary inspector button = 8 SelectAndActivate targets.
+        let select_targets: Vec<_> = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .filter_map(|hr| match view.hit_actions.get(&hr.id) {
+                Some(LauncherUiAction::SelectAndActivate(idx)) => Some((*idx, hr.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(select_targets.len(), SPLIT_MAX_VISIBLE_ROWS + 1);
+        assert_eq!(
+            select_targets.last().map(|(idx, _)| *idx),
+            Some(firefox_idx),
+            "primary inspector button should activate selected index"
+        );
+
+        // Left pane 24x24 icon slots (7) + right inspector 44x44 icon slot (1) = 8 icon slots.
+        assert_eq!(view.icon_slots.len(), SPLIT_MAX_VISIBLE_ROWS + 1);
+        let inspector_slot_id = view.icon_slots.last().expect("inspector icon slot").0;
+        let inspector_slot_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == inspector_slot_id)
+            .map(|hr| hr.rect)
+            .expect("inspector icon slot rect");
+        assert!((inspector_slot_rect.width - 44.0).abs() < 0.5);
+        assert!((inspector_slot_rect.height - 44.0).abs() < 0.5);
+
+        // Quick Actions in inspector are capped at SPLIT_MAX_QUICK_ACTIONS (4).
+        let action_targets: Vec<_> = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .filter_map(|hr| match view.hit_actions.get(&hr.id) {
+                Some(LauncherUiAction::ActivateDesktopAction(idx)) => Some((*idx, hr.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(action_targets.len(), SPLIT_MAX_QUICK_ACTIONS);
+        for (action_idx, rect) in action_targets {
+            assert_eq!(
+                view.hit_test(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                Some(LauncherUiAction::ActivateDesktopAction(action_idx))
+            );
+        }
+
+        // Calc query renders Calc inspector without Quick Actions and keeps Copy Result button clickable.
+        state.input.set_text("= 255");
+        state.refresh(&ctx);
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_SPLIT_W as f32,
+            LAUNCHER_SPLIT_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_draw_ops_within(&view, LAUNCHER_SPLIT_W as f32, LAUNCHER_SPLIT_H as f32);
+        assert!(view
+            .hit_actions
+            .values()
+            .all(|a| !matches!(a, LauncherUiAction::ActivateDesktopAction(_))));
+        assert!(view
+            .hit_actions
+            .values()
+            .any(|a| *a == LauncherUiAction::SelectAndActivate(state.selected)));
+
+        // Empty result renders cleanly with zero hit targets and zero icon slots.
+        state.input.set_text("zzzznonexistentapp12345");
+        state.refresh(&ctx);
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_SPLIT_W as f32,
+            LAUNCHER_SPLIT_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert!(view.hit_actions.is_empty());
+        assert!(view.icon_slots.is_empty());
+    }
+
+    #[test]
+    fn bento_layout_emits_mode_tab_and_grid_tile_hit_targets() {
+        let entries = sample_entries_many();
+        let (windows, workspaces) = test_window_and_workspace();
+        let frecency = empty_frecency();
+        let ctx = QueryContext {
+            entries: &entries,
+            windows: &windows,
+            workspaces: &workspaces,
+            frecency: &frecency,
+            show_actions: true,
+            now_unix_secs: 1_700_000_000,
+        };
+
+        let mut config = ShellConfig::default();
+        config.launcher.layout = LauncherLayout::Bento;
+        let mut state = LauncherState::new(LauncherMode::All, 8);
+        state.set_layout(LauncherLayout::Bento, 8);
+        state.refresh(&ctx);
+        assert!(state.is_bento_grid_active());
+
+        let mut text = TextEngine::new();
+        let mut view = LauncherView::new();
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_BENTO_W as f32,
+            LAUNCHER_BENTO_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_draw_ops_within(&view, LAUNCHER_BENTO_W as f32, LAUNCHER_BENTO_H as f32);
+
+        // 5 mode tab pills.
+        let tab_targets: Vec<_> = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .filter_map(|hr| match view.hit_actions.get(&hr.id) {
+                Some(LauncherUiAction::SelectBentoTab(tab)) => Some((*tab, hr.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tab_targets.len(), 5);
+        for (tab, rect) in tab_targets {
+            assert_eq!(
+                view.hit_test(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                Some(LauncherUiAction::SelectBentoTab(tab))
+            );
+        }
+
+        // 8 grid tiles in 2 rows x 4 columns with 36x36 icon slots.
+        let tile_targets: Vec<_> = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .filter_map(|hr| match view.hit_actions.get(&hr.id) {
+                Some(LauncherUiAction::SelectAndActivate(idx)) => Some((*idx, hr.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tile_targets.len(), BENTO_GRID_MAX_TILES);
+        assert_eq!(view.icon_slots.len(), BENTO_GRID_MAX_TILES);
+
+        // Verify 4-column layout: tiles 0..4 share row y, tile 4 starts on second row.
+        assert!((tile_targets[0].1.y - tile_targets[3].1.y).abs() < 0.5);
+        assert!(tile_targets[3].1.x > tile_targets[0].1.x);
+        assert!(tile_targets[4].1.y > tile_targets[0].1.y + 50.0);
+
+        let first_slot_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == view.icon_slots[0].0)
+            .map(|hr| hr.rect)
+            .expect("bento icon slot");
+        assert!((first_slot_rect.width - 36.0).abs() < 0.5);
+        assert!((first_slot_rect.height - 36.0).abs() < 0.5);
+        assert_eq!(
+            view.hit_test(
+                first_slot_rect.x + first_slot_rect.width * 0.5,
+                first_slot_rect.y + first_slot_rect.height * 0.5,
+            ),
+            Some(LauncherUiAction::SelectAndActivate(0))
+        );
+
+        // Non-empty query switches Bento to list mode capped at BENTO_LIST_MAX_VISIBLE_ROWS (6).
+        state.input.set_text("Example");
+        state.refresh(&ctx);
+        assert!(!state.is_bento_grid_active());
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_BENTO_W as f32,
+            LAUNCHER_BENTO_H as f32,
+            1.0,
+            &mut text,
+        );
+        let list_count = view
+            .hit_actions
+            .values()
+            .filter(|a| matches!(a, LauncherUiAction::SelectAndActivate(_)))
+            .count();
+        assert_eq!(list_count, BENTO_LIST_MAX_VISIBLE_ROWS);
+    }
+
+    #[test]
+    fn minimal_layout_emits_compact_row_hit_targets() {
+        let entries = sample_entries_many();
+        let (windows, workspaces) = test_window_and_workspace();
+        let frecency = empty_frecency();
+        let ctx = QueryContext {
+            entries: &entries,
+            windows: &windows,
+            workspaces: &workspaces,
+            frecency: &frecency,
+            show_actions: true,
+            now_unix_secs: 1_700_000_000,
+        };
+
+        let mut config = ShellConfig::default();
+        config.launcher.layout = LauncherLayout::Minimal;
+        let mut state = LauncherState::new(LauncherMode::All, 8);
+        state.set_layout(LauncherLayout::Minimal, 8);
+        state.refresh(&ctx);
+
+        let mut text = TextEngine::new();
+        let mut view = LauncherView::new();
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_MINIMAL_W as f32,
+            LAUNCHER_MINIMAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_draw_ops_within(&view, LAUNCHER_MINIMAL_W as f32, LAUNCHER_MINIMAL_H as f32);
+
+        let row_targets: Vec<_> = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .filter_map(|hr| match view.hit_actions.get(&hr.id) {
+                Some(LauncherUiAction::SelectAndActivate(idx)) => Some((*idx, hr.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(row_targets.len(), MINIMAL_MAX_VISIBLE_ROWS);
+        assert_eq!(view.icon_slots.len(), MINIMAL_MAX_VISIBLE_ROWS);
+        assert_eq!(view.hit_actions.len(), MINIMAL_MAX_VISIBLE_ROWS);
+
+        let first_slot_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == view.icon_slots[0].0)
+            .map(|hr| hr.rect)
+            .expect("minimal icon slot");
+        assert!((first_slot_rect.width - 20.0).abs() < 0.5);
+        assert!((first_slot_rect.height - 20.0).abs() < 0.5);
+        assert_eq!(
+            view.hit_test(
+                first_slot_rect.x + first_slot_rect.width * 0.5,
+                first_slot_rect.y + first_slot_rect.height * 0.5,
+            ),
+            Some(LauncherUiAction::SelectAndActivate(0))
+        );
+
+        // Empty query emits zero hit targets and zero icon slots.
+        state.input.set_text("zzzznonexistentapp12345");
+        state.refresh(&ctx);
+        view.layout(
+            &config,
+            &state,
+            LAUNCHER_MINIMAL_W as f32,
+            LAUNCHER_MINIMAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert!(view.hit_actions.is_empty());
+        assert!(view.icon_slots.is_empty());
     }
 }
