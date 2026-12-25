@@ -72,6 +72,8 @@ enum LoopEvent {
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
+    BtAdded(Option<zbus::fdo::InterfacesAdded>),
+    BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -360,6 +362,10 @@ async fn run_dbus_loop(
         Some(conn) => network::setup_network_stream(conn).await,
         None => None,
     };
+    let (mut bt_added_stream, mut bt_removed_stream) = match system_conn.as_ref() {
+        Some(conn) => bluetooth::setup_bluetooth_streams(conn).await,
+        None => (None, None),
+    };
 
     let dbus_proxy = if daemon {
         match session_conn.as_ref() {
@@ -540,7 +546,19 @@ async fn run_dbus_loop(
                             async { LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await) },
                             future::or(
                                 async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
-                                async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
+                                future::or(
+                                    async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
+                                    future::or(
+                                        async {
+                                            LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await)
+                                        },
+                                        async {
+                                            LoopEvent::BtRemoved(
+                                                next_opt(&mut bt_removed_stream).await,
+                                            )
+                                        },
+                                    ),
+                                ),
                             ),
                         ),
                     ),
@@ -797,6 +815,28 @@ async fn run_dbus_loop(
                 network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref())
                     .await;
             }
+            LoopEvent::BtAdded(None) => {
+                bt_added_stream = None;
+            }
+            LoopEvent::BtAdded(Some(_)) => {
+                bluetooth::refresh_bluetooth(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                )
+                .await;
+            }
+            LoopEvent::BtRemoved(None) => {
+                bt_removed_stream = None;
+            }
+            LoopEvent::BtRemoved(Some(_)) => {
+                bluetooth::refresh_bluetooth(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                )
+                .await;
+            }
         }
     }
 
@@ -893,6 +933,7 @@ mod tests {
         assert!(!snap.bluetooth.discovering);
         assert_eq!(snap.bluetooth.adapter_path, None);
         assert!(snap.bluetooth.devices.is_empty());
+        assert_eq!(snap.bluetooth.last_error, None);
     }
 
     #[test]

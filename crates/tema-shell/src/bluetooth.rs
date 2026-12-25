@@ -10,14 +10,20 @@ pub const BLUEZ_ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 /// BlueZ Device1 D-Bus interface name.
 pub const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
 
+/// BlueZ Battery1 D-Bus interface name.
+pub const BLUEZ_BATTERY_IFACE: &str = "org.bluez.Battery1";
+
 /// Snapshot of a BlueZ Bluetooth device from `org.bluez.Device1`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BluetoothDevice {
     pub object_path: String,
     pub address: String,
     pub name: String,
+    pub icon: Option<String>,
     pub paired: bool,
+    pub trusted: bool,
     pub connected: bool,
+    pub battery_pct: Option<u8>,
 }
 
 /// Snapshot of BlueZ adapter and known device state.
@@ -28,6 +34,7 @@ pub struct BluetoothState {
     pub discovering: bool,
     pub adapter_path: Option<String>,
     pub devices: Vec<BluetoothDevice>,
+    pub last_error: Option<String>,
 }
 
 /// Bluetooth command dispatched to the background D-Bus runtime.
@@ -38,6 +45,9 @@ pub enum BluetoothCommand {
     ToggleDiscovery,
     Connect(String),
     Disconnect(String),
+    Pair(String),
+    SetTrusted { path: String, trusted: bool },
+    Remove(String),
 }
 
 /// Sort Bluetooth devices with `connected` first, then `paired`, then lexicographically by `name`.
@@ -62,36 +72,51 @@ mod tests {
                 object_path: "/org/bluez/hci0/dev_4".to_string(),
                 address: "00:00:00:00:00:04".to_string(),
                 name: "Alpha Discovered".to_string(),
+                icon: None,
                 paired: false,
+                trusted: false,
                 connected: false,
+                battery_pct: None,
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_3".to_string(),
                 address: "00:00:00:00:00:03".to_string(),
                 name: "Zebra Paired".to_string(),
+                icon: None,
                 paired: true,
+                trusted: false,
                 connected: false,
+                battery_pct: None,
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_2".to_string(),
                 address: "00:00:00:00:00:02".to_string(),
                 name: "Beta Paired".to_string(),
+                icon: None,
                 paired: true,
+                trusted: false,
                 connected: false,
+                battery_pct: None,
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_1".to_string(),
                 address: "00:00:00:00:00:01".to_string(),
                 name: "Headphones".to_string(),
+                icon: None,
                 paired: true,
+                trusted: false,
                 connected: true,
+                battery_pct: None,
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_0".to_string(),
                 address: "00:00:00:00:00:00".to_string(),
                 name: "Earbuds".to_string(),
+                icon: None,
                 paired: true,
+                trusted: false,
                 connected: true,
+                battery_pct: None,
             },
         ];
 
