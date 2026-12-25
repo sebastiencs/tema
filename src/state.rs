@@ -11,7 +11,8 @@ use crate::{
     object::Object,
     protocol_generated::{
         ExtIdleNotificationV1Id, HyprlandCtmControlManagerV1Id, WlDataOfferId, WlDataSourceId,
-        WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id,
+        WlSurfaceId, WpDrmLeaseDeviceV1Id, WpDrmLeaseV1Id, ZwlrGammaControlV1Id,
+        ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id,
     },
     region::{DamageRegion, RectI},
     render::{
@@ -1273,6 +1274,9 @@ pub struct State {
     pub data_offers_by_source: BTreeMap<ObjectId, BTreeSet<Resolved<WlDataOfferId>>>,
     pub next_workspace_serial: u32,
     pub backend_syncobj_globals: BTreeMap<DrmId, GlobalName>,
+    pub backend_drm_lease_globals: BTreeMap<DrmId, GlobalName>,
+    pub drm_lease_devices: Vec<Resolved<WpDrmLeaseDeviceV1Id>>,
+    pub drm_leases: Vec<Resolved<WpDrmLeaseV1Id>>,
     pub session_active: bool,
     /// After a failed power-on TEST_ONLY, input before this instant does not retry.
     pub output_power_retry_after: Option<Instant>,
@@ -1510,6 +1514,9 @@ impl State {
             data_offers_by_source: Default::default(),
             next_workspace_serial: 1,
             backend_syncobj_globals: Default::default(),
+            backend_drm_lease_globals: Default::default(),
+            drm_lease_devices: Vec::new(),
+            drm_leases: Vec::new(),
             session_active: true,
             output_power_retry_after: None,
             idle_notifications: Vec::new(),
