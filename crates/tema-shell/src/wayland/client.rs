@@ -19,9 +19,9 @@ use {
             ext_session_lock_surface_v1, ext_session_lock_v1, wl_buffer, wl_callback, wl_display,
             wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
             wp_cursor_shape_manager_v1, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
-            wp_viewport, wp_viewporter, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-            zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor,
-            SeatCapabilities,
+            wp_viewport, wp_viewporter, xdg_surface, xdg_toplevel, xdg_wm_base,
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
+            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -57,6 +57,15 @@ pub struct LockSurfaceIds {
     pub viewport_id: Option<u32>,
     pub fractional_scale_id: Option<u32>,
     pub output_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XdgToplevelIds {
+    pub surface_id: u32,
+    pub xdg_surface_id: u32,
+    pub toplevel_id: u32,
+    pub fractional_scale_id: Option<u32>,
+    pub viewport_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +257,8 @@ pub enum ShellEvent {
     CaptureFrameReady { frame_id: u32 },
     CaptureFrameFailed { frame_id: u32, reason: u32 },
     CaptureSessionStopped { session_id: u32 },
+    XdgToplevelConfigured { surface_id: u32, serial: u32, width: u32, height: u32 },
+    XdgToplevelClosed { surface_id: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -293,6 +304,9 @@ enum ObjectKind {
     Surface,
     LayerSurface { surface_id: u32 },
     LockSurface { surface_id: u32 },
+    XdgWmBase,
+    XdgSurface { surface_id: u32 },
+    XdgToplevel { surface_id: u32, xdg_surface_id: u32 },
     Buffer,
 }
 
@@ -311,6 +325,8 @@ pub struct WaylandClient {
     viewporter_id: Option<u32>,
     layer_shell_id: Option<u32>,
     layer_shell_version: u32,
+    xdg_wm_base_id: Option<u32>,
+    pending_xdg_sizes: HashMap<u32, (u32, u32)>,
     session_lock_manager_id: Option<u32>,
     dmabuf_id: Option<u32>,
     dmabuf_feedback_id: Option<u32>,
@@ -355,6 +371,8 @@ impl WaylandClient {
             viewporter_id: None,
             layer_shell_id: None,
             layer_shell_version: 0,
+            xdg_wm_base_id: None,
+            pending_xdg_sizes: HashMap::new(),
             session_lock_manager_id: None,
             dmabuf_id: None,
             dmabuf_feedback_id: None,
@@ -390,11 +408,6 @@ impl WaylandClient {
         }
         if client.shm_id.is_none() {
             return Err(WireError::InvalidMessage("missing Wayland global wl_shm".into()));
-        }
-        if client.layer_shell_id.is_none() {
-            return Err(WireError::InvalidMessage(
-                "missing Wayland global zwlr_layer_shell_v1".into(),
-            ));
         }
 
         Ok(client)
@@ -585,6 +598,60 @@ impl WaylandClient {
         Ok(LayerSurfaceIds {
             surface_id,
             layer_surface_id,
+            fractional_scale_id,
+            viewport_id,
+        })
+    }
+
+    pub fn create_xdg_toplevel(
+        &mut self,
+        title: &str,
+        app_id: &str,
+        min_width: u32,
+        min_height: u32,
+    ) -> Result<XdgToplevelIds, WireError> {
+        let compositor_id = self
+            .compositor_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_compositor".into()))?;
+        let xdg_wm_base_id = self
+            .xdg_wm_base_id
+            .ok_or_else(|| WireError::InvalidMessage("missing xdg_wm_base".into()))?;
+
+        let surface_id = self.socket.alloc_id();
+        self.objects.insert(surface_id, ObjectKind::Surface);
+        self.socket
+            .send(proto::wl_compositor::create_surface(compositor_id, surface_id));
+
+        let xdg_surface_id = self.socket.alloc_id();
+        self.objects
+            .insert(xdg_surface_id, ObjectKind::XdgSurface { surface_id });
+        self.socket
+            .send(xdg_wm_base::get_xdg_surface(xdg_wm_base_id, xdg_surface_id, surface_id));
+
+        let toplevel_id = self.socket.alloc_id();
+        self.objects
+            .insert(toplevel_id, ObjectKind::XdgToplevel { surface_id, xdg_surface_id });
+        self.socket
+            .send(xdg_surface::get_toplevel(xdg_surface_id, toplevel_id));
+        self.socket
+            .send(xdg_toplevel::set_title(toplevel_id, title));
+        self.socket
+            .send(xdg_toplevel::set_app_id(toplevel_id, app_id));
+        self.socket.send(xdg_toplevel::set_min_size(
+            toplevel_id,
+            min_width as i32,
+            min_height as i32,
+        ));
+
+        let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
+
+        // Initial empty commit triggers the compositor's first configure sequence.
+        self.socket.send(wl_surface::commit(surface_id));
+
+        Ok(XdgToplevelIds {
+            surface_id,
+            xdg_surface_id,
+            toplevel_id,
             fractional_scale_id,
             viewport_id,
         })
@@ -892,6 +959,34 @@ impl WaylandClient {
         }
     }
 
+    pub fn destroy_xdg_toplevel(&mut self, ids: &XdgToplevelIds) {
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::destroy(viewport_id));
+            self.objects.remove(&viewport_id);
+        }
+        if let Some(fs_id) = ids.fractional_scale_id {
+            self.socket.send(wp_fractional_scale_v1::destroy(fs_id));
+            self.objects.remove(&fs_id);
+        }
+        self.socket.send(xdg_toplevel::destroy(ids.toplevel_id));
+        self.objects.remove(&ids.toplevel_id);
+        self.socket.send(xdg_surface::destroy(ids.xdg_surface_id));
+        self.objects.remove(&ids.xdg_surface_id);
+        self.pending_xdg_sizes.remove(&ids.xdg_surface_id);
+        self.socket.send(wl_surface::destroy(ids.surface_id));
+        self.objects.remove(&ids.surface_id);
+        if self.pointer_surface_id == Some(ids.surface_id) {
+            self.pointer_surface_id = None;
+        }
+    }
+
+    pub fn start_xdg_move(&mut self, toplevel_id: u32, serial: u32) {
+        if let Some(seat_id) = self.seat_id {
+            self.socket
+                .send(xdg_toplevel::move_surface(toplevel_id, seat_id, serial));
+        }
+    }
+
     pub fn unlock_and_destroy_lock(&mut self, lock_id: u32) {
         self.socket
             .send(ext_session_lock_v1::unlock_and_destroy(lock_id));
@@ -1031,6 +1126,32 @@ impl WaylandClient {
         if let Some(serial) = serial {
             self.socket
                 .send(ext_session_lock_surface_v1::ack_configure(ids.lock_surface_id, serial));
+        }
+        self.present_surface_buffer(
+            ids.surface_id,
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_xdg_buffer(
+        &mut self,
+        ids: &XdgToplevelIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(xdg_surface::ack_configure(ids.xdg_surface_id, serial));
         }
         self.present_surface_buffer(
             ids.surface_id,
@@ -1339,6 +1460,44 @@ impl WaylandClient {
                             }
                             zwlr_layer_surface_v1::Event::Closed => {
                                 events.push(ShellEvent::LayerClosed { surface_id });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::XdgWmBase => {
+                    if let Some(xdg_wm_base::Event::Ping { serial }) =
+                        xdg_wm_base::decode(msg.opcode, &msg.payload)?
+                    {
+                        self.socket.send(xdg_wm_base::pong(msg.object_id, serial));
+                    }
+                }
+                ObjectKind::XdgSurface { surface_id } => {
+                    if let Some(xdg_surface::Event::Configure { serial }) =
+                        xdg_surface::decode(msg.opcode, &msg.payload)?
+                    {
+                        let (width, height) = self
+                            .pending_xdg_sizes
+                            .remove(&msg.object_id)
+                            .unwrap_or((0, 0));
+                        events.push(ShellEvent::XdgToplevelConfigured {
+                            surface_id,
+                            serial,
+                            width,
+                            height,
+                        });
+                    }
+                }
+                ObjectKind::XdgToplevel { surface_id, xdg_surface_id } => {
+                    if let Some(evt) = xdg_toplevel::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            xdg_toplevel::Event::Configure { width, height } => {
+                                self.pending_xdg_sizes.insert(
+                                    xdg_surface_id,
+                                    (width.max(0) as u32, height.max(0) as u32),
+                                );
+                            }
+                            xdg_toplevel::Event::Close => {
+                                events.push(ShellEvent::XdgToplevelClosed { surface_id });
                             }
                         }
                     }
@@ -1773,6 +1932,14 @@ impl WaylandClient {
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.layer_shell_id = Some(id);
                 self.layer_shell_version = bind_ver;
+            }
+            xdg_wm_base::INTERFACE if self.xdg_wm_base_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(6);
+                self.objects.insert(id, ObjectKind::XdgWmBase);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.xdg_wm_base_id = Some(id);
             }
             ext_session_lock_manager_v1::INTERFACE if self.session_lock_manager_id.is_none() => {
                 let id = self.socket.alloc_id();
@@ -3263,5 +3430,174 @@ mod tests {
         assert_eq!(constraints.width, 320);
         assert_eq!(constraints.height, 200);
         assert_eq!(constraints.dmabuf_device, None);
+    }
+
+    fn setup_xdg_client_for_test() -> (WaylandClient, WaylandSocket, u32) {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "xdg_wm_base", 6));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut wm_base_id = None;
+            let mut sync2_id = None;
+            while wm_base_id.is_none() || sync2_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == xdg_wm_base::INTERFACE {
+                            wm_base_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            send_evt(&mut server, evt_callback_done(sync2_id.unwrap()));
+            (server, wm_base_id.unwrap())
+        });
+
+        let client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (server, wm_base_id) = server_thread.join().unwrap();
+        (client, server, wm_base_id)
+    }
+
+    #[test]
+    fn connect_succeeds_without_layer_shell_when_xdg_wm_base_present() {
+        let (mut client, _server, _wm_base_id) = setup_xdg_client_for_test();
+        let err = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "test",
+                100,
+                100,
+                Anchor::empty(),
+                0,
+                zwlr_layer_surface_v1::KB_NONE,
+            )
+            .unwrap_err();
+        assert!(matches!(err, WireError::InvalidMessage(_)));
+    }
+
+    #[test]
+    fn xdg_wm_base_ping_sends_pong() {
+        let (mut client, mut server, wm_base_id) = setup_xdg_client_for_test();
+
+        let mut b = MsgBuilder::new();
+        b.u32(42);
+        send_evt(&mut server, b.finish(wm_base_id, xdg_wm_base::evt::PING));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.is_empty());
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == wm_base_id
+                && m.opcode == xdg_wm_base::req::PONG
+                && MsgReader::new(&m.payload).u32().unwrap() == 42
+        }));
+    }
+
+    #[test]
+    fn xdg_toplevel_configure_buffers_size_until_xdg_surface_configure_and_handles_close() {
+        let (mut client, mut server, wm_base_id) = setup_xdg_client_for_test();
+
+        let ids = client
+            .create_xdg_toplevel("Tema Settings", "tema-settings", 720, 480)
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == wm_base_id && m.opcode == xdg_wm_base::req::GET_XDG_SURFACE && {
+                let mut r = MsgReader::new(&m.payload);
+                r.u32().unwrap() == ids.xdg_surface_id && r.u32().unwrap() == ids.surface_id
+            }
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == ids.xdg_surface_id
+                && m.opcode == xdg_surface::req::GET_TOPLEVEL
+                && MsgReader::new(&m.payload).u32().unwrap() == ids.toplevel_id
+        }));
+
+        // 1) xdg_toplevel::configure(920, 640) followed by xdg_surface::configure(7)
+        let mut b = MsgBuilder::new();
+        b.i32(920).i32(640).array(&[]);
+        send_evt(&mut server, b.finish(ids.toplevel_id, xdg_toplevel::evt::CONFIGURE));
+        let mut b = MsgBuilder::new();
+        b.u32(7);
+        send_evt(&mut server, b.finish(ids.xdg_surface_id, xdg_surface::evt::CONFIGURE));
+
+        let events = client.dispatch_pending().unwrap();
+        assert_eq!(
+            events,
+            vec![ShellEvent::XdgToplevelConfigured {
+                surface_id: ids.surface_id,
+                serial: 7,
+                width: 920,
+                height: 640,
+            }]
+        );
+
+        // 2) xdg_surface::configure(8) alone emits (0, 0)
+        let mut b = MsgBuilder::new();
+        b.u32(8);
+        send_evt(&mut server, b.finish(ids.xdg_surface_id, xdg_surface::evt::CONFIGURE));
+
+        let events = client.dispatch_pending().unwrap();
+        assert_eq!(
+            events,
+            vec![ShellEvent::XdgToplevelConfigured {
+                surface_id: ids.surface_id,
+                serial: 8,
+                width: 0,
+                height: 0,
+            }]
+        );
+
+        // 3) xdg_toplevel::close emits XdgToplevelClosed
+        send_evt(&mut server, MsgBuilder::new().finish(ids.toplevel_id, xdg_toplevel::evt::CLOSE));
+
+        let events = client.dispatch_pending().unwrap();
+        assert_eq!(events, vec![ShellEvent::XdgToplevelClosed { surface_id: ids.surface_id }]);
+
+        // Verify destroy order: toplevel -> xdg_surface -> wl_surface
+        client.destroy_xdg_toplevel(&ids);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        let destroy_order: Vec<(u32, u16)> = msgs.iter().map(|m| (m.object_id, m.opcode)).collect();
+        assert_eq!(
+            destroy_order,
+            vec![
+                (ids.toplevel_id, xdg_toplevel::req::DESTROY),
+                (ids.xdg_surface_id, xdg_surface::req::DESTROY),
+                (ids.surface_id, wl_surface::req::DESTROY),
+            ]
+        );
     }
 }

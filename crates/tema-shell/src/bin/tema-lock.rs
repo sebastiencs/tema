@@ -1056,7 +1056,9 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 | ShellEvent::CaptureFrameFailed { .. }
                 | ShellEvent::CaptureSessionStopped { .. }
                 | ShellEvent::KeyboardLeave
-                | ShellEvent::KeyboardRepeatInfo { .. } => {}
+                | ShellEvent::KeyboardRepeatInfo { .. }
+                | ShellEvent::XdgToplevelConfigured { .. }
+                | ShellEvent::XdgToplevelClosed { .. } => {}
             }
         }
 
