@@ -632,6 +632,21 @@ fn text_node(
     }
 }
 
+fn icon_node(glyph: impl Into<String>, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold: false,
+            color,
+        }),
+    }
+}
+
 fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     let clean: String = raw
         .chars()
@@ -728,13 +743,7 @@ fn build_header(
             theme.accent,
         )),
         hit_id: Some(inspect_hit),
-        content: UiContent::Container(vec![text_node(
-            "\u{f01a4}",
-            theme,
-            12.0 * s,
-            false,
-            theme.text,
-        )]),
+        content: UiContent::Container(vec![icon_node("\u{f01a4}", theme, 12.0 * s, theme.text)]),
     };
 
     let camera_active = expanded == Some(ControlCenterDrawer::Screenshot);
@@ -770,11 +779,10 @@ fn build_header(
             cam_border,
         )),
         hit_id: Some(camera_hit),
-        content: UiContent::Container(vec![text_node(
+        content: UiContent::Container(vec![icon_node(
             "\u{f0100}",
             theme,
             12.0 * s,
-            false,
             cam_icon_color,
         )]),
     };
@@ -997,7 +1005,7 @@ fn build_tile_icon_box(
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![text_node(icon, theme, size_px, false, color)]),
+        content: UiContent::Container(vec![icon_node(icon, theme, size_px, color)]),
     }
 }
 
@@ -1807,7 +1815,7 @@ fn build_pill_slider(
 
     let mut fill_children = Vec::with_capacity(2);
     if icon_inside_fill {
-        fill_children.push(text_node(icon, theme, 12.0 * s, false, theme.background));
+        fill_children.push(icon_node(icon, theme, 12.0 * s, theme.background));
     }
     fill_children.push(thumb_node);
 
@@ -1858,7 +1866,7 @@ fn build_pill_slider(
             },
             background: UiBackground::None,
             hit_id: None,
-            content: UiContent::Text(TextSpec {
+            content: UiContent::Icon(TextSpec {
                 text: icon.to_string(),
                 font_family: theme.font.clone(),
                 font_size_px: 12.0 * s,
@@ -2408,7 +2416,7 @@ fn build_power_button(
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 10.0 * s, border_w, border)),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![text_node(icon, theme, 14.0 * s, false, icon_color)]),
+        content: UiContent::Container(vec![icon_node(icon, theme, 14.0 * s, icon_color)]),
     }
 }
 

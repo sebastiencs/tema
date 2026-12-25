@@ -698,14 +698,7 @@ fn build_transport_button(
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 999.0 * s, border_w, border)),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![text_node(
-            glyph,
-            theme,
-            12.0 * s,
-            false,
-            text_color,
-            None,
-        )]),
+        content: UiContent::Container(vec![icon_node(glyph, theme, 12.0 * s, text_color)]),
     }
 }
 
@@ -883,6 +876,21 @@ fn rounded_style(
         shadow_radius: 0.0,
         shadow_offset_y: 0.0,
         shadow_color: Rgba::new(0, 0, 0, 0),
+    }
+}
+
+fn icon_node(glyph: impl Into<String>, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold: false,
+            color,
+        }),
     }
 }
 
