@@ -11,6 +11,7 @@ pub mod polkit_modal;
 pub mod preview;
 pub mod screenshot_feedback;
 pub mod screenshot_overlay;
+pub mod text_input;
 pub mod tray_menu;
 pub mod wallpaper;
 
@@ -39,6 +40,7 @@ pub use {
         COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
     },
     screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
+    text_input::{TextInput, TextInputEvent},
     tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };

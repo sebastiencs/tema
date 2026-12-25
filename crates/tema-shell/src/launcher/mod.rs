@@ -3,6 +3,7 @@ pub mod calc;
 pub mod desktop;
 pub mod frecency;
 pub mod query;
+pub mod state;
 
 pub use {
     actions::{BuiltinAction, ShellActionKind},
@@ -13,4 +14,5 @@ pub use {
         run_query, run_query_for_mode, EffectiveMode, LauncherItem, LauncherItemKind,
         LauncherSection, QueryContext, QueryOutput,
     },
+    state::{LauncherCommand, LauncherState},
 };
