@@ -40,10 +40,19 @@ pub(crate) fn parse_config_file_from_path(
     path: &Path,
     input: &str,
 ) -> anyhow::Result<(ConfigFile, Vec<PathBuf>)> {
+    parse_config_file_with_base(path, input)
+}
+
+/// Parse `input` resolving relative `include` paths against `base_file` (used both
+/// for normal loading and for loading a cached snapshot with the original config dir).
+pub(crate) fn parse_config_file_with_base(
+    base_file: &Path,
+    input: &str,
+) -> anyhow::Result<(ConfigFile, Vec<PathBuf>)> {
     let mut config = ConfigFile::default();
     let mut active_stack = Vec::new();
     let mut included_paths = Vec::new();
-    apply_file_recursive(path, input, 0, &mut active_stack, &mut included_paths, &mut config)?;
+    apply_file_recursive(base_file, input, 0, &mut active_stack, &mut included_paths, &mut config)?;
     Ok((config, included_paths))
 }
 

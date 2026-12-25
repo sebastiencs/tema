@@ -1168,16 +1168,81 @@ pub(crate) struct GeneralConfigFile {
 
 impl RuntimeConfig {
     pub fn load_initial(xkb: &Xkb) -> Self {
-        let path = default_config_path();
-        match Self::load_from_path(&path, xkb) {
-            Ok(config) => config,
-            Err(error) => {
+        Self::load_initial_with_errors(xkb).0
+    }
+
+    /// Load startup config with snapshot fallback, returning `(config, errors)`.
+    pub fn load_initial_with_errors(xkb: &Xkb) -> (Self, Vec<String>) {
+        Self::load_initial_from_paths(
+            &default_config_path(),
+            last_good_snapshot_path().as_deref(),
+            xkb,
+        )
+    }
+
+    /// Testable core of `load_initial_with_errors` with explicit primary and snapshot paths.
+    pub(crate) fn load_initial_from_paths(
+        path: &Path,
+        snapshot_path: Option<&Path>,
+        xkb: &Xkb,
+    ) -> (Self, Vec<String>) {
+        match Self::load_from_path(path, xkb) {
+            Ok(config) => {
+                if path.exists() {
+                    if let Some(snap) = snapshot_path {
+                        match fs::read_to_string(path) {
+                            Ok(contents) => {
+                                if let Err(err) = save_last_good_snapshot(snap, &contents) {
+                                    log::warn!(
+                                        "failed to save last-good config snapshot {}: {err}",
+                                        snap.display()
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "failed to re-read {} for snapshot: {err}",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                (config, Vec::new())
+            }
+            Err(primary_err) => {
+                let mut errors = vec![format!("{primary_err:#}")];
+                if let Some(snap) = snapshot_path {
+                    if let Ok(snap_contents) = fs::read_to_string(snap) {
+                        let snap_result =
+                            crate::kdl_config::parse_config_file_with_base(path, &snap_contents)
+                                .with_context(|| format!("failed to parse {}", snap.display()))
+                                .and_then(|(parsed, included_paths)| {
+                                    let mut cfg = Self::compile(path.to_path_buf(), parsed, xkb)?;
+                                    cfg.included_paths = included_paths;
+                                    Ok(cfg)
+                                });
+                        match snap_result {
+                            Ok(cfg) => {
+                                log::warn!(
+                                    "failed to load config from {}: {primary_err:#}. Loaded last-known-good snapshot from {}",
+                                    path.display(),
+                                    snap.display()
+                                );
+                                return (cfg, errors);
+                            }
+                            Err(snap_err) => {
+                                errors
+                                    .push(format!("last-good snapshot also failed: {snap_err:#}"));
+                            }
+                        }
+                    }
+                }
                 log::warn!(
-                    "failed to load config from {}: {:#}. Using defaults.",
-                    path.display(),
-                    error
+                    "failed to load config from {}: {primary_err:#}. Using defaults.",
+                    path.display()
                 );
-                Self::default()
+                (Self::defaults_with_path(path.to_path_buf()), errors)
             }
         }
     }
@@ -2236,7 +2301,35 @@ pub fn reload_from_disk(
     trigger: ReloadTrigger,
 ) -> anyhow::Result<bool> {
     let path = state.config.path().to_path_buf();
-    let mut next = RuntimeConfig::reload_from_path(&path, &state.xkb)?;
+    let mut next = match RuntimeConfig::reload_from_path(&path, &state.xkb) {
+        Ok(next) => next,
+        Err(err) => {
+            state.config_errors = vec![format!("{err:#}")];
+            crate::ipc::mark_dirty(state, dispatcher);
+            return Err(err);
+        }
+    };
+    if !state.config_errors.is_empty() {
+        state.config_errors.clear();
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
+    if path == default_config_path() {
+        if let Some(snap) = last_good_snapshot_path() {
+            match fs::read_to_string(&path) {
+                Ok(contents) => {
+                    if let Err(err) = save_last_good_snapshot(&snap, &contents) {
+                        log::warn!(
+                            "failed to save last-good config snapshot {}: {err}",
+                            snap.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!("failed to re-read {} for snapshot: {err}", path.display());
+                }
+            }
+        }
+    }
     if next.general.renderer != state.config.general.renderer {
         log::warn!(
             "general.renderer is {requested} in {path} and the running renderer is {running}; restart the compositor to change it",
@@ -3222,6 +3315,37 @@ pub fn default_config_path() -> PathBuf {
         }
     }
     PathBuf::from(CONFIG_FILE_NAME)
+}
+
+/// Resolve `$XDG_STATE_HOME/tema/last-good-config.kdl` (fallback `$HOME/.local/state/tema/last-good-config.kdl`).
+pub(crate) fn last_good_snapshot_path() -> Option<PathBuf> {
+    if let Some(xdg_state_home) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(xdg_state_home)
+                .join(CONFIG_DIR_NAME)
+                .join("last-good-config.kdl"),
+        );
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join(CONFIG_DIR_NAME)
+                .join("last-good-config.kdl"),
+        );
+    }
+    None
+}
+
+/// Atomically copy `contents` to `snapshot_path` (create parent dirs, write `.tmp`, rename).
+fn save_last_good_snapshot(snapshot_path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = snapshot_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = snapshot_path.with_extension("kdl.tmp");
+    fs::write(&tmp_path, contents)?;
+    fs::rename(&tmp_path, snapshot_path)
 }
 
 fn parse_gesture_binding(description: &str) -> anyhow::Result<(u32, SwipeDirection)> {
@@ -7376,5 +7500,84 @@ mod tests {
 
         // Non-existent keycode returns KEY_NoSymbol -> None.
         assert_eq!(config.binding_match_for_key(&keyboard, u32::MAX - 16), None);
+    }
+
+    #[test]
+    fn load_initial_saves_snapshot_and_falls_back_on_syntax_error() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        let snap = temp_dir
+            .to_path_buf()
+            .join("state/tema/last-good-config.kdl");
+        fs::write(
+            &path,
+            r#"
+            general {
+                outer-gap 12
+            }
+
+            binds {
+                "Super+Return" { spawn "alacritty"; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let (config, errors) = RuntimeConfig::load_initial_from_paths(&path, Some(&snap), &xkb);
+        assert!(errors.is_empty(), "expected no errors on clean load, got {errors:?}");
+        assert!(snap.exists(), "expected snapshot file to be created");
+        assert_eq!(config.general.outer_gap, 12);
+        assert_eq!(config.bindings.len(), 1);
+        assert_eq!(config.path(), path);
+
+        // Overwrite primary config with broken KDL syntax.
+        fs::write(&path, "general { outer-gap 12\n").unwrap();
+        let (fallback, errors) = RuntimeConfig::load_initial_from_paths(&path, Some(&snap), &xkb);
+        assert!(!errors.is_empty(), "expected syntax error to be recorded");
+        assert_eq!(fallback.general.outer_gap, 12);
+        assert_eq!(fallback.bindings.len(), 1);
+        assert_eq!(fallback.bindings[0].trigger.description, "Super+Return");
+        assert_eq!(fallback.path(), path);
+    }
+
+    #[test]
+    fn reload_failure_populates_state_config_errors_and_clean_reload_clears_them() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        let valid = r#"
+            general {
+                outer-gap 10
+            }
+
+            binds {
+                "Super+Escape" { quit; }
+            }
+        "#;
+        fs::write(&path, valid).unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        // Break config.kdl and reload: returns Err, populates config_errors, retains previous config.
+        fs::write(&path, "general { outer-gap 99\n").unwrap();
+        let err = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding);
+        assert!(err.is_err());
+        assert!(!state.config_errors.is_empty());
+        assert!(state.ipc_dirty);
+        assert_eq!(state.config.general.outer_gap, 10);
+        assert_eq!(state.config.bindings.len(), 1);
+
+        // Fix config.kdl and reload: returns Ok, clears config_errors, marks IPC dirty.
+        state.ipc_dirty = false;
+        fs::write(&path, "general { outer-gap 20; }\nbinds { \"Super+Escape\" { quit; } }\n")
+            .unwrap();
+        reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert!(state.config_errors.is_empty());
+        assert!(state.ipc_dirty);
+        assert_eq!(state.config.general.outer_gap, 20);
     }
 }

@@ -351,7 +351,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
 
     let xkb = xkb::Xkb::try_new().map_err(StartupError::Xkb)?;
     let keyboard = xkb.create_keyboard_state();
-    let config = config::RuntimeConfig::load_initial(&xkb);
+    let (config, config_errors) = config::RuntimeConfig::load_initial_with_errors(&xkb);
 
     let mut globals = Globals::new();
     globals.initialize();
@@ -360,6 +360,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     }
 
     let mut state = State::new(globals, config, keyboard, xkb);
+    state.config_errors = config_errors;
     let mut startup_dispatcher = Dispatcher::default();
     config::apply_general_settings(&mut state, &mut startup_dispatcher);
 

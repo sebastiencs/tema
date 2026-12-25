@@ -1314,6 +1314,7 @@ pub struct State {
     /// xdg-foreign v1/v2 exports and imports, shared by both versions.
     pub(crate) xdg_foreign: crate::wayland_objects::xdg_foreign::XdgForeignRegistry,
     pub config: RuntimeConfig,
+    pub config_errors: Vec<String>,
     /// One integer scale for the Xwayland wire. `ONE` in `default` mode.
     pub(crate) xwayland_wire_scale: WireScale,
     pub seats: crate::seats::Seats,
@@ -1535,6 +1536,7 @@ impl State {
             activation_tokens: Default::default(),
             xdg_foreign: Default::default(),
             config,
+            config_errors: Vec::new(),
             xwayland_wire_scale: WireScale::ONE,
             seats: crate::seats::Seats::new(keyboard, xkb.create_keyboard_state()),
             xkb,
