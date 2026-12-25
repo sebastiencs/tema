@@ -247,6 +247,109 @@ pub(super) enum VulkanTransferStage {
     CancelledInFlight,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StageFailure {
+    Truncated,
+    DeviceOrUpload,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StageTransition {
+    Wait(VulkanTransferStage),
+    SubmitTransfer,
+    CompleteTransfer,
+    Fail {
+        error: StageFailure,
+        invalidate_back_if_non_graphics: bool,
+        invalidate_back: bool,
+        retain_tombstone: bool,
+    },
+}
+
+impl VulkanTransferStage {
+    fn on_event(self, event: AsyncShmEvent) -> StageTransition {
+        match (self, event) {
+            (Self::CancelledInFlight, AsyncShmEvent::CpuJobDone(_)) => StageTransition::Fail {
+                error: StageFailure::DeviceOrUpload,
+                invalidate_back_if_non_graphics: false,
+                invalidate_back: false,
+                retain_tombstone: false,
+            },
+            (Self::CancelledInFlight, AsyncShmEvent::SyncFileReady { .. }) => {
+                StageTransition::Wait(Self::CancelledInFlight)
+            }
+            (Self::Staging { cpu_ready, .. }, AsyncShmEvent::SyncFileReady { ok }) => {
+                if !ok {
+                    return StageTransition::Fail {
+                        error: StageFailure::DeviceOrUpload,
+                        invalidate_back_if_non_graphics: false,
+                        invalidate_back: true,
+                        retain_tombstone: !cpu_ready,
+                    };
+                }
+                if !cpu_ready {
+                    StageTransition::Wait(Self::Staging { gfx_ready: true, cpu_ready: false })
+                } else {
+                    StageTransition::SubmitTransfer
+                }
+            }
+            (Self::Staging { gfx_ready, .. }, AsyncShmEvent::CpuJobDone(outcome)) => {
+                match outcome {
+                    CpuJobOutcome::Failed(ShmCopyError::Truncated) => StageTransition::Fail {
+                        error: StageFailure::Truncated,
+                        invalidate_back_if_non_graphics: true,
+                        invalidate_back: false,
+                        retain_tombstone: false,
+                    },
+                    CpuJobOutcome::Failed(_) | CpuJobOutcome::Cancelled => StageTransition::Fail {
+                        error: StageFailure::DeviceOrUpload,
+                        invalidate_back_if_non_graphics: true,
+                        invalidate_back: false,
+                        retain_tombstone: false,
+                    },
+                    CpuJobOutcome::Completed => {
+                        if !gfx_ready {
+                            StageTransition::Wait(Self::Staging {
+                                gfx_ready: false,
+                                cpu_ready: true,
+                            })
+                        } else {
+                            StageTransition::SubmitTransfer
+                        }
+                    }
+                }
+            }
+            (Self::Transferring, AsyncShmEvent::SyncFileReady { ok }) => {
+                if !ok {
+                    StageTransition::Fail {
+                        error: StageFailure::DeviceOrUpload,
+                        invalidate_back_if_non_graphics: false,
+                        invalidate_back: true,
+                        retain_tombstone: false,
+                    }
+                } else {
+                    StageTransition::CompleteTransfer
+                }
+            }
+            (Self::Transferring, AsyncShmEvent::CpuJobDone(_)) => StageTransition::Fail {
+                error: StageFailure::DeviceOrUpload,
+                invalidate_back_if_non_graphics: false,
+                invalidate_back: true,
+                retain_tombstone: false,
+            },
+        }
+    }
+
+    fn on_cancel(self) -> Option<Self> {
+        match self {
+            Self::Staging { cpu_ready: false, .. } | Self::CancelledInFlight => {
+                Some(Self::CancelledInFlight)
+            }
+            Self::Staging { cpu_ready: true, .. } | Self::Transferring => None,
+        }
+    }
+}
+
 pub(super) struct VulkanAsyncShmState {
     pub surfaces: BoundedLruCache<ShmTextureKey, VulkanSurfaceShm>,
     pub transfers: BTreeMap<AsyncShmTransferId, VulkanAsyncTransfer>,
@@ -597,75 +700,46 @@ impl VulkanAsyncShmState {
             return AsyncShmStep::Failed(device_or_upload_error(device));
         };
 
-        match (transfer.stage, event) {
-            (VulkanTransferStage::CancelledInFlight, AsyncShmEvent::CpuJobDone(_)) => {
-                AsyncShmStep::Failed(device_or_upload_error(device))
-            }
-            (VulkanTransferStage::CancelledInFlight, AsyncShmEvent::SyncFileReady { .. }) => {
+        match transfer.stage.on_event(event) {
+            StageTransition::Wait(next_stage) => {
+                transfer.stage = next_stage;
                 self.transfers.insert(transfer_id, transfer);
-                if device.is_lost() {
+                if matches!(next_stage, VulkanTransferStage::CancelledInFlight) && device.is_lost()
+                {
                     AsyncShmStep::Failed(AsyncShmError::DeviceLost)
                 } else {
                     AsyncShmStep::Waiting
                 }
             }
-            (
-                VulkanTransferStage::Staging { cpu_ready, .. },
-                AsyncShmEvent::SyncFileReady { ok },
-            ) => {
-                if !ok {
-                    self.invalidate_matching_back(transfer.key, &transfer.back_texture);
-                    if !cpu_ready {
-                        transfer.stage = VulkanTransferStage::CancelledInFlight;
-                        self.transfers.insert(transfer_id, transfer);
-                    }
-                    return AsyncShmStep::Failed(device_or_upload_error(device));
-                }
-                if !cpu_ready {
-                    transfer.stage =
-                        VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false };
-                    self.transfers.insert(transfer_id, transfer);
-                    return AsyncShmStep::Waiting;
-                }
+            StageTransition::SubmitTransfer => {
                 self.submit_transfer(device, pending_frames, transfer_id, transfer)
             }
-            (
-                VulkanTransferStage::Staging { gfx_ready, .. },
-                AsyncShmEvent::CpuJobDone(outcome),
-            ) => match outcome {
-                CpuJobOutcome::Failed(ShmCopyError::Truncated) => {
-                    if transfer.back_texture.ownership().get() != QueueOwnership::Graphics {
-                        self.invalidate_matching_back(transfer.key, &transfer.back_texture);
-                    }
-                    AsyncShmStep::Failed(AsyncShmError::Truncated)
-                }
-                CpuJobOutcome::Failed(_) | CpuJobOutcome::Cancelled => {
-                    if transfer.back_texture.ownership().get() != QueueOwnership::Graphics {
-                        self.invalidate_matching_back(transfer.key, &transfer.back_texture);
-                    }
-                    AsyncShmStep::Failed(device_or_upload_error(device))
-                }
-                CpuJobOutcome::Completed => {
-                    if !gfx_ready {
-                        transfer.stage =
-                            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: true };
-                        self.transfers.insert(transfer_id, transfer);
-                        return AsyncShmStep::Waiting;
-                    }
-                    self.submit_transfer(device, pending_frames, transfer_id, transfer)
-                }
-            },
-            (VulkanTransferStage::Transferring, AsyncShmEvent::SyncFileReady { ok }) => {
-                if !ok {
-                    self.invalidate_matching_back(transfer.key, &transfer.back_texture);
-                    return AsyncShmStep::Failed(device_or_upload_error(device));
-                }
+            StageTransition::CompleteTransfer => {
                 self.clear_matching_back_damage(transfer.key, &transfer.back_texture);
                 AsyncShmStep::Ready
             }
-            (VulkanTransferStage::Transferring, AsyncShmEvent::CpuJobDone(_)) => {
-                self.invalidate_matching_back(transfer.key, &transfer.back_texture);
-                AsyncShmStep::Failed(device_or_upload_error(device))
+            StageTransition::Fail {
+                error,
+                invalidate_back_if_non_graphics,
+                invalidate_back,
+                retain_tombstone,
+            } => {
+                if invalidate_back
+                    || (invalidate_back_if_non_graphics
+                        && transfer.back_texture.ownership().get() != QueueOwnership::Graphics)
+                {
+                    self.invalidate_matching_back(transfer.key, &transfer.back_texture);
+                }
+                if retain_tombstone {
+                    transfer.stage = VulkanTransferStage::CancelledInFlight;
+                    self.transfers.insert(transfer_id, transfer);
+                }
+                match error {
+                    StageFailure::Truncated => AsyncShmStep::Failed(AsyncShmError::Truncated),
+                    StageFailure::DeviceOrUpload => {
+                        AsyncShmStep::Failed(device_or_upload_error(device))
+                    }
+                }
             }
         }
     }
@@ -846,17 +920,12 @@ impl VulkanAsyncShmState {
         if invalidate {
             self.invalidate_matching_back(key, &back_tex);
         }
-        match stage {
-            VulkanTransferStage::Staging { cpu_ready: false, .. }
-            | VulkanTransferStage::CancelledInFlight => {
-                if let Some(transfer) = self.transfers.get_mut(&transfer_id) {
-                    transfer.stage = VulkanTransferStage::CancelledInFlight;
-                }
+        if let Some(next_stage) = stage.on_cancel() {
+            if let Some(transfer) = self.transfers.get_mut(&transfer_id) {
+                transfer.stage = next_stage;
             }
-            VulkanTransferStage::Staging { cpu_ready: true, .. }
-            | VulkanTransferStage::Transferring => {
-                self.transfers.remove(&transfer_id);
-            }
+        } else {
+            self.transfers.remove(&transfer_id);
         }
     }
 
@@ -914,12 +983,16 @@ mod tests {
     use ash::vk;
 
     use crate::{
+        cpu_worker::{CpuJobOutcome, ShmCopyError},
         kms::DrmFourcc,
         region::{DamageRegion, RectI},
-        render::AsyncShmDamage,
+        render::{AsyncShmDamage, AsyncShmEvent},
     };
 
-    use super::{build_staging_copy_regions, VulkanDoubleBufferedShm};
+    use super::{
+        build_staging_copy_regions, StageFailure, StageTransition, VulkanDoubleBufferedShm,
+        VulkanTransferStage,
+    };
 
     #[test]
     fn double_buffer_flip_accumulates_damage_onto_demoted_back() {
@@ -1025,5 +1098,147 @@ mod tests {
         assert_eq!(regions[1].buffer_image_height, 10);
         assert_eq!(regions[1].image_offset, vk::Offset3D { x: 12, y: 7, z: 0 });
         assert_eq!(regions[1].image_extent, vk::Extent3D { width: 5, height: 3, depth: 1 });
+    }
+
+    #[test]
+    fn staging_parallel_completion_works_in_both_orders() {
+        // Order A: graphics release SyncFile completes first, then CpuJob completes.
+        let stage = VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: false };
+        let after_sync = match stage.on_event(AsyncShmEvent::SyncFileReady { ok: true }) {
+            StageTransition::Wait(next) => next,
+            other => panic!("expected Wait after first sync_file, got {other:?}"),
+        };
+        assert_eq!(after_sync, VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false });
+        assert_eq!(
+            after_sync.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed)),
+            StageTransition::SubmitTransfer
+        );
+
+        // Order B: CpuJob completes first, then graphics release SyncFile completes.
+        let after_cpu = match stage.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed)) {
+            StageTransition::Wait(next) => next,
+            other => panic!("expected Wait after first cpu_job, got {other:?}"),
+        };
+        assert_eq!(after_cpu, VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: true });
+        assert_eq!(
+            after_cpu.on_event(AsyncShmEvent::SyncFileReady { ok: true }),
+            StageTransition::SubmitTransfer
+        );
+
+        // Single-wait fast path (`gfx_ready: true` initially) proceeds straight to SubmitTransfer.
+        assert_eq!(
+            VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false }
+                .on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed)),
+            StageTransition::SubmitTransfer
+        );
+
+        // Stage 2 Transferring completion & failure.
+        assert_eq!(
+            VulkanTransferStage::Transferring.on_event(AsyncShmEvent::SyncFileReady { ok: true }),
+            StageTransition::CompleteTransfer
+        );
+        assert_eq!(
+            VulkanTransferStage::Transferring.on_event(AsyncShmEvent::SyncFileReady { ok: false }),
+            StageTransition::Fail {
+                error: StageFailure::DeviceOrUpload,
+                invalidate_back_if_non_graphics: false,
+                invalidate_back: true,
+                retain_tombstone: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cancel_while_cpu_copying_retains_tombstone_until_cpu_done() {
+        // Cancelling while CpuWorker is running converts Staging(cpu_ready: false) to tombstone.
+        for initial in [
+            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: false },
+            VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false },
+        ] {
+            let tombstone = initial
+                .on_cancel()
+                .expect("active CpuJob must retain tombstone");
+            assert_eq!(tombstone, VulkanTransferStage::CancelledInFlight);
+
+            // SyncFile arriving while CpuWorker is still running keeps the tombstone alive.
+            assert_eq!(
+                tombstone.on_event(AsyncShmEvent::SyncFileReady { ok: true }),
+                StageTransition::Wait(VulkanTransferStage::CancelledInFlight)
+            );
+            assert_eq!(
+                tombstone.on_event(AsyncShmEvent::SyncFileReady { ok: false }),
+                StageTransition::Wait(VulkanTransferStage::CancelledInFlight)
+            );
+
+            // Only CpuJobDone releases the tombstone so staging is never unmapped mid-copy.
+            assert_eq!(
+                tombstone.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Completed)),
+                StageTransition::Fail {
+                    error: StageFailure::DeviceOrUpload,
+                    invalidate_back_if_non_graphics: false,
+                    invalidate_back: false,
+                    retain_tombstone: false,
+                }
+            );
+        }
+
+        // SyncFile failure while CpuWorker is still running also retains a tombstone until CpuJobDone.
+        assert_eq!(
+            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: false }
+                .on_event(AsyncShmEvent::SyncFileReady { ok: false }),
+            StageTransition::Fail {
+                error: StageFailure::DeviceOrUpload,
+                invalidate_back_if_non_graphics: false,
+                invalidate_back: true,
+                retain_tombstone: true,
+            }
+        );
+
+        // Cancelling when CpuWorker is NOT active removes immediately (no tombstone).
+        assert_eq!(
+            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: true }.on_cancel(),
+            None
+        );
+        assert_eq!(VulkanTransferStage::Transferring.on_cancel(), None);
+    }
+
+    #[test]
+    fn truncated_cpu_outcome_maps_to_truncated_error() {
+        for stage in [
+            VulkanTransferStage::Staging { gfx_ready: false, cpu_ready: false },
+            VulkanTransferStage::Staging { gfx_ready: true, cpu_ready: false },
+        ] {
+            assert_eq!(
+                stage.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Failed(
+                    ShmCopyError::Truncated
+                ))),
+                StageTransition::Fail {
+                    error: StageFailure::Truncated,
+                    invalidate_back_if_non_graphics: true,
+                    invalidate_back: false,
+                    retain_tombstone: false,
+                }
+            );
+            assert_eq!(
+                stage.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Failed(ShmCopyError::Io(
+                    libc::EIO
+                )))),
+                StageTransition::Fail {
+                    error: StageFailure::DeviceOrUpload,
+                    invalidate_back_if_non_graphics: true,
+                    invalidate_back: false,
+                    retain_tombstone: false,
+                }
+            );
+            assert_eq!(
+                stage.on_event(AsyncShmEvent::CpuJobDone(CpuJobOutcome::Cancelled)),
+                StageTransition::Fail {
+                    error: StageFailure::DeviceOrUpload,
+                    invalidate_back_if_non_graphics: true,
+                    invalidate_back: false,
+                    retain_tombstone: false,
+                }
+            );
+        }
     }
 }

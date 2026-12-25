@@ -1914,4 +1914,398 @@ mod tests {
         drop(target);
         drop(renderer);
     }
+
+    fn wait_cpu_job_outcome(
+        worker: &crate::cpu_worker::CpuWorker,
+        job_id: crate::cpu_worker::CpuJobId,
+    ) -> crate::cpu_worker::CpuJobOutcome {
+        let fd = worker.eventfd_raw();
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        loop {
+            for completion in worker.drain_completions() {
+                if completion.id == job_id {
+                    return completion.outcome;
+                }
+            }
+            let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll(eventfd) failed: {err}");
+            }
+            assert_eq!(rc, 1, "timed out waiting for CpuWorker completion");
+            let mut buf = [0u8; 8];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("read(eventfd) failed: {err}");
+                }
+                break;
+            }
+        }
+    }
+
+    fn drive_async_shm_upload(
+        renderer: &mut VulkanRenderer,
+        worker: &crate::cpu_worker::CpuWorker,
+        transfer_id: crate::render::AsyncShmTransferId,
+        request: crate::render::AsyncShmUploadRequest,
+    ) {
+        let mut pending_sync_file: Option<OwnedFd> = None;
+        let mut pending_cpu_job: Option<crate::cpu_worker::CpuJobId> = None;
+        let mut step = renderer.begin_async_shm_upload(transfer_id, request);
+        loop {
+            match step {
+                crate::render::AsyncShmStep::Ready => {
+                    assert!(pending_sync_file.is_none());
+                    assert!(pending_cpu_job.is_none());
+                    return;
+                }
+                crate::render::AsyncShmStep::Pending(pending) => {
+                    if let Some(fd) = pending.sync_file {
+                        assert!(pending_sync_file.is_none());
+                        pending_sync_file = Some(fd);
+                    }
+                    if let Some(job) = pending.cpu_job {
+                        assert!(pending_cpu_job.is_none());
+                        let handle = worker.submit(job);
+                        pending_cpu_job = Some(handle.id());
+                    }
+                    assert!(pending_sync_file.is_some() || pending_cpu_job.is_some());
+                }
+                crate::render::AsyncShmStep::Waiting => {
+                    assert!(pending_sync_file.is_some() || pending_cpu_job.is_some());
+                }
+                crate::render::AsyncShmStep::Failed(err) => {
+                    panic!("async SHM upload {transfer_id:?} failed: {err:?}");
+                }
+            }
+
+            if let Some(fd) = pending_sync_file.take() {
+                crate::sync::wait_sync_file_cpu(fd.as_fd()).expect("wait async SHM sync_file");
+                step = renderer.advance_async_shm_upload(
+                    transfer_id,
+                    crate::render::AsyncShmEvent::SyncFileReady { ok: true },
+                );
+            } else if let Some(job_id) = pending_cpu_job.take() {
+                let outcome = wait_cpu_job_outcome(worker, job_id);
+                step = renderer.advance_async_shm_upload(
+                    transfer_id,
+                    crate::render::AsyncShmEvent::CpuJobDone(outcome),
+                );
+            } else {
+                unreachable!("verified at least one pending wait token");
+            }
+        }
+    }
+
+    fn make_async_shm_request(
+        key: ShmTextureKey,
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        damage: crate::render::AsyncShmDamage,
+    ) -> crate::render::AsyncShmUploadRequest {
+        let mem = crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(pixels);
+        let backing = mem.read_backing(0, pixels.len());
+        crate::render::AsyncShmUploadRequest {
+            key,
+            tag: 1,
+            desc: crate::buffer_content::ShmReadDesc {
+                backing,
+                width,
+                height,
+                stride: width * 4,
+                bpp: 4,
+            },
+            fourcc: DrmFourcc::Argb8888,
+            damage,
+        }
+    }
+
+    #[test]
+    fn vulkan_async_shm_roundtrip_if_gpu_available() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan async SHM roundtrip: no matching DRM node");
+            return;
+        };
+        assert!(renderer.supports_async_shm());
+
+        let worker = crate::cpu_worker::CpuWorker::new(1).expect("cpu worker");
+        let key = ShmTextureKey::next();
+        assert_eq!(renderer.cached_shm_revision(key), None);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]); // BGRA blue
+        }
+        let full_rect = RectI::new(0, 0, 4, 4).unwrap();
+        let mut target = renderer.create_offscreen_target(4, 4).expect("4x4 target");
+
+        let make_quad = |texture: Rc<dyn crate::render::Texture>| FrameElement::Texture {
+            phase: FramePhase::Content,
+            element: TextureElement {
+                source: TextureSource::Texture,
+                texture,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                tex_transform: Mat3::identity(),
+                damage: DamageRegion::from_rect(full_rect),
+                blend: false,
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                color: None,
+                alpha_mode: 0,
+                yuv: None,
+                mask: TextureMask::None,
+                explicit_sync: false,
+            },
+        };
+
+        // 1. Full upload -> commit_async_shm_front -> cached_shm_revision + None hit -> render.
+        drive_async_shm_upload(
+            &mut renderer,
+            &worker,
+            crate::render::AsyncShmTransferId(1),
+            make_async_shm_request(key, &pixels, 4, 4, crate::render::AsyncShmDamage::Full),
+        );
+        renderer.commit_async_shm_front(key, 1, &[], true);
+        assert_eq!(renderer.cached_shm_revision(key), Some(1));
+
+        let tex1 = renderer
+            .import_shm_cached(
+                key,
+                1,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached async SHM hit rev 1");
+        assert!(renderer.pending_shm_uploads.is_empty());
+
+        let recipe1 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex1))] };
+        let damage = DamageRegion::from_rect(full_rect);
+        let completion1 = renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe1,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render async SHM rev 1");
+        let fence1 = completion1.in_fence_fd.expect("explicit fence rev 1");
+        renderer.wait_fence(fence1).expect("wait fence rev 1");
+        drop(recipe1);
+        drop(tex1);
+
+        let mut read = vec![0u8; 4 * 4 * 4];
+        renderer
+            .readback(&*target, full_rect, 16, &mut read)
+            .expect("readback rev 1");
+        assert!(read.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+
+        // 2. Partial upload rev 2 (allocates second slot) -> commit -> render.
+        let off_1_1 = (4 + 1) * 4;
+        pixels[off_1_1..off_1_1 + 4].copy_from_slice(&[0, 255, 0, 255]); // green
+        let off_2_2 = (2 * 4 + 2) * 4;
+        pixels[off_2_2..off_2_2 + 4].copy_from_slice(&[0, 0, 255, 255]); // red
+        let d2 = RectI::new(1, 1, 2, 2).unwrap();
+        drive_async_shm_upload(
+            &mut renderer,
+            &worker,
+            crate::render::AsyncShmTransferId(2),
+            make_async_shm_request(
+                key,
+                &pixels,
+                4,
+                4,
+                crate::render::AsyncShmDamage::Partial(vec![d2]),
+            ),
+        );
+        renderer.commit_async_shm_front(key, 2, &[d2], false);
+        assert_eq!(renderer.cached_shm_revision(key), Some(2));
+
+        let tex2 = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached async SHM hit rev 2");
+        let recipe2 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex2))] };
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe2,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render async SHM rev 2");
+        drop(recipe2);
+        drop(tex2);
+        renderer
+            .readback(&*target, full_rect, 16, &mut read)
+            .expect("readback rev 2");
+        assert_eq!(&read[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&read[off_1_1..off_1_1 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&read[off_2_2..off_2_2 + 4], &[0, 0, 255, 255]);
+
+        // 3. Partial upload rev 3 into slot 1, committed WITHOUT rendering so slot 1 remains in
+        //    `QueueOwnership::ReleasedToGraphics` on GPUs with a distinct transfer queue.
+        let off_0_3 = (3 * 4) * 4;
+        pixels[off_0_3..off_0_3 + 4].copy_from_slice(&[255, 255, 0, 255]); // cyan
+        let d3 = RectI::new(0, 3, 1, 1).unwrap();
+        drive_async_shm_upload(
+            &mut renderer,
+            &worker,
+            crate::render::AsyncShmTransferId(3),
+            make_async_shm_request(
+                key,
+                &pixels,
+                4,
+                4,
+                crate::render::AsyncShmDamage::Partial(vec![d3]),
+            ),
+        );
+        renderer.commit_async_shm_front(key, 3, &[d3], false);
+        assert_eq!(renderer.cached_shm_revision(key), Some(3));
+
+        // 4. Partial upload rev 4 into slot 2 -> commit demotes unrendered slot 1 back to `back`.
+        let off_3_0 = 3 * 4;
+        pixels[off_3_0..off_3_0 + 4].copy_from_slice(&[0, 255, 255, 255]); // yellow
+        let d4 = RectI::new(3, 0, 1, 1).unwrap();
+        drive_async_shm_upload(
+            &mut renderer,
+            &worker,
+            crate::render::AsyncShmTransferId(4),
+            make_async_shm_request(
+                key,
+                &pixels,
+                4,
+                4,
+                crate::render::AsyncShmDamage::Partial(vec![d4]),
+            ),
+        );
+        renderer.commit_async_shm_front(key, 4, &[d4], false);
+        assert_eq!(renderer.cached_shm_revision(key), Some(4));
+
+        if renderer.device.distinct_transfer_queue_family.is_some() {
+            let back_ownership = renderer
+                .async_shm
+                .surfaces
+                .peek(&key)
+                .and_then(|s| s.slots.back.texture.as_ref())
+                .expect("demoted back slot texture")
+                .ownership()
+                .get();
+            assert_eq!(back_ownership, super::texture::QueueOwnership::ReleasedToGraphics);
+        }
+
+        // 5. Partial upload rev 5 targeting `back` while it is `ReleasedToGraphics`.
+        let off_3_3 = (3 * 4 + 3) * 4;
+        pixels[off_3_3..off_3_3 + 4].copy_from_slice(&[255, 0, 255, 255]); // magenta
+        let d5 = RectI::new(3, 3, 1, 1).unwrap();
+        drive_async_shm_upload(
+            &mut renderer,
+            &worker,
+            crate::render::AsyncShmTransferId(5),
+            make_async_shm_request(
+                key,
+                &pixels,
+                4,
+                4,
+                crate::render::AsyncShmDamage::Partial(vec![d5]),
+            ),
+        );
+        renderer.commit_async_shm_front(key, 5, &[d5], false);
+        assert_eq!(renderer.cached_shm_revision(key), Some(5));
+
+        let tex5 = renderer
+            .import_shm_cached(
+                key,
+                5,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("cached async SHM hit rev 5");
+        assert!(renderer.pending_shm_uploads.is_empty());
+
+        let recipe5 = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex5))] };
+        let completion5 = renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe5,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render async SHM rev 5");
+        let fence5 = completion5.in_fence_fd.expect("explicit fence rev 5");
+        renderer.wait_fence(fence5).expect("wait fence rev 5");
+        drop(recipe5);
+        drop(tex5);
+
+        renderer
+            .readback(&*target, full_rect, 16, &mut read)
+            .expect("readback rev 5");
+        assert_eq!(&read[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&read[off_1_1..off_1_1 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&read[off_2_2..off_2_2 + 4], &[0, 0, 255, 255]);
+        assert_eq!(&read[off_0_3..off_0_3 + 4], &[255, 255, 0, 255]);
+        assert_eq!(&read[off_3_0..off_3_0 + 4], &[0, 255, 255, 255]);
+        assert_eq!(&read[off_3_3..off_3_3 + 4], &[255, 0, 255, 255]);
+
+        renderer.invalidate_shm(key);
+        assert_eq!(renderer.cached_shm_revision(key), None);
+        assert!(renderer.async_shm.surfaces.peek(&key).is_none());
+    }
 }
