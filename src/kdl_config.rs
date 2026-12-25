@@ -529,19 +529,10 @@ fn apply_doc_permissive(
                     errors.push(format!("{err:#}"));
                 }
             }
-            "window-rule" => {
-                let children = match require_block(node, "window-rule") {
-                    Ok(children) => children,
-                    Err(err) => {
-                        errors.push(format!("{err:#}"));
-                        continue;
-                    }
-                };
-                match parse_window_rule(children) {
-                    Ok(rule) => config.window_rules.push(rule),
-                    Err(err) => errors.push(format!("{err:#}")),
-                }
-            }
+            "window-rule" => match parse_window_rule(node) {
+                Ok(rule) => config.window_rules.push(rule),
+                Err(err) => errors.push(format!("{err:#}")),
+            },
             other => errors.push(format!("unknown top-level config section `{other}`")),
         }
     }
@@ -731,8 +722,7 @@ fn apply_doc(
                 let _ = require_block(node, "shell")?;
             }
             "window-rule" => {
-                let children = require_block(node, "window-rule")?;
-                config.window_rules.push(parse_window_rule(children)?);
+                config.window_rules.push(parse_window_rule(node)?);
             }
             other => bail!("unknown top-level config section `{other}`"),
         }
@@ -1867,52 +1857,71 @@ fn parse_idle_timeout(node: &KdlNode) -> anyhow::Result<IdleTimeoutFile> {
     Ok(IdleTimeoutFile { timeout, on_timeout, on_resume, ignore_inhibitors })
 }
 
-fn parse_window_rule(children: &KdlDocument) -> anyhow::Result<WindowRuleFile> {
-    let mut rule = WindowRuleFile::default();
+fn parse_window_rule_match_props(
+    node: &KdlNode,
+    ctx: &str,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let mut seen_props = BTreeSet::new();
+    let mut app_id = None;
+    let mut title = None;
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        mark_seen(&mut seen_props, key, ctx)?;
+        let slot = match key {
+            "app-id" => &mut app_id,
+            "title" => &mut title,
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        };
+        let val = entry
+            .value()
+            .as_string()
+            .ok_or_else(|| anyhow::anyhow!("expected string for property `{key}` in `{ctx}`"))?;
+        if val.is_empty() {
+            bail!("`{ctx}.{key}` must not be empty");
+        }
+        *slot = Some(val.to_string());
+    }
+
+    Ok((app_id, title))
+}
+
+fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
+    reject_args(node, "window-rule")?;
+    let children = require_children(node, "window-rule")?;
+    let (inline_app_id, inline_title) = parse_window_rule_match_props(node, "window-rule")?;
+    let has_inline_match = inline_app_id.is_some() || inline_title.is_some();
+
+    let mut rule = WindowRuleFile {
+        app_id: inline_app_id,
+        title: inline_title,
+        ..Default::default()
+    };
     let mut seen = BTreeSet::new();
-    let mut has_match = false;
+    let mut has_match = has_inline_match;
 
     for child in children.nodes() {
         let name = child.name().value();
         let ctx = format!("window-rule.{name}");
         match name {
             "match" => {
+                if has_inline_match {
+                    bail!(
+                        "cannot mix inline `window-rule` match properties with a child `match` node"
+                    );
+                }
                 mark_seen(&mut seen, name, "window-rule")?;
                 reject_args(child, &ctx)?;
                 reject_children(child, &ctx)?;
-                let mut seen_props = BTreeSet::new();
-                for entry in child.entries() {
-                    let Some(prop) = entry.name() else {
-                        continue;
-                    };
-                    let key = prop.value();
-                    mark_seen(&mut seen_props, key, &ctx)?;
-                    let prop_ctx = format!("{ctx}.{key}");
-                    match key {
-                        "app-id" => {
-                            let val = entry.value().as_string().ok_or_else(|| {
-                                anyhow::anyhow!("expected string for property `{key}` in `{ctx}`")
-                            })?;
-                            if val.is_empty() {
-                                bail!("`{prop_ctx}` must not be empty");
-                            }
-                            rule.app_id = Some(val.to_string());
-                        }
-                        "title" => {
-                            let val = entry.value().as_string().ok_or_else(|| {
-                                anyhow::anyhow!("expected string for property `{key}` in `{ctx}`")
-                            })?;
-                            if val.is_empty() {
-                                bail!("`{prop_ctx}` must not be empty");
-                            }
-                            rule.title = Some(val.to_string());
-                        }
-                        other => bail!("unknown property `{other}` in `{ctx}`"),
-                    }
-                }
-                if rule.app_id.is_none() && rule.title.is_none() {
+                let (app_id, title) = parse_window_rule_match_props(child, &ctx)?;
+                if app_id.is_none() && title.is_none() {
                     bail!("`{ctx}` requires at least one of `app-id` or `title`");
                 }
+                rule.app_id = app_id;
+                rule.title = title;
                 has_match = true;
             }
             "floating" => {
@@ -3772,5 +3781,135 @@ mod tests {
         for bad_kdl in invalid_cases {
             assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
         }
+    }
+
+    #[test]
+    fn parses_inline_window_rule_and_rejects_mixed_match() {
+        let valid_kdl = r#"
+            window-rule app-id="tema-settings" {
+                floating #true
+                center #true
+                size 900 640
+            }
+            window-rule app-id="firefox" title="*Picture-in-Picture*" {
+                floating #true
+            }
+            window-rule title="*Picture-in-Picture*" {
+                floating #true
+            }
+            window-rule {
+                match app-id="org.example.*"
+                workspace 3
+            }
+        "#;
+
+        let parsed = parse_config_file(valid_kdl).expect("inline window-rules should parse");
+        assert_eq!(
+            parsed.window_rules,
+            vec![
+                WindowRuleFile {
+                    app_id: Some("tema-settings".to_string()),
+                    title: None,
+                    floating: Some(true),
+                    center: Some(true),
+                    size: Some((900, 640)),
+                    workspace: None,
+                },
+                WindowRuleFile {
+                    app_id: Some("firefox".to_string()),
+                    title: Some("*Picture-in-Picture*".to_string()),
+                    floating: Some(true),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+                WindowRuleFile {
+                    app_id: None,
+                    title: Some("*Picture-in-Picture*".to_string()),
+                    floating: Some(true),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+                WindowRuleFile {
+                    app_id: Some("org.example.*".to_string()),
+                    title: None,
+                    floating: None,
+                    center: None,
+                    size: None,
+                    workspace: Some(3),
+                },
+            ]
+        );
+
+        let invalid_cases = [
+            // mixing inline app-id and child match
+            r#"window-rule app-id="tema-settings" { match title="*Foo*"; floating #true; }"#,
+            // mixing inline title and child match
+            r#"window-rule title="*Foo*" { match app-id="tema-settings"; floating #true; }"#,
+            // unknown inline property
+            r#"window-rule foo="bar" { floating #true; }"#,
+            // empty inline app-id
+            r#"window-rule app-id="" { floating #true; }"#,
+            // empty inline title
+            r#"window-rule title="" { floating #true; }"#,
+            // duplicate inline property
+            r#"window-rule app-id="a" app-id="b" { floating #true; }"#,
+            // non-string inline property
+            r#"window-rule app-id=123 { floating #true; }"#,
+            // positional argument on window-rule
+            r#"window-rule "tema-settings" { floating #true; }"#,
+            // missing child block
+            r#"window-rule app-id="foo""#,
+        ];
+
+        for bad_kdl in invalid_cases {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
+
+        let permissive_kdl = r#"
+            window-rule app-id="tema-settings" {
+                floating #true
+            }
+            window-rule app-id="bad" {
+                match title="*Nope*"
+                floating #true
+            }
+            window-rule title="*Picture-in-Picture*" {
+                floating #true
+            }
+        "#;
+        let (permissive_parsed, _, errors) =
+            parse_config_file_with_base_permissive(Path::new("config.kdl"), permissive_kdl)
+                .expect("permissive parse should recover");
+        assert_eq!(
+            permissive_parsed.window_rules,
+            vec![
+                WindowRuleFile {
+                    app_id: Some("tema-settings".to_string()),
+                    title: None,
+                    floating: Some(true),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+                WindowRuleFile {
+                    app_id: None,
+                    title: Some("*Picture-in-Picture*".to_string()),
+                    floating: Some(true),
+                    center: None,
+                    size: None,
+                    workspace: None,
+                },
+            ]
+        );
+        assert_eq!(errors.len(), 1, "expected 1 error, got: {errors:?}");
+        assert!(
+            errors[0].contains(
+                "cannot mix inline `window-rule` match properties with a child `match` node"
+            ),
+            "got: {:?}",
+            errors
+        );
     }
 }
