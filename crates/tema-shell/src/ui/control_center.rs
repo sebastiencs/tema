@@ -94,6 +94,21 @@ pub enum ControlCenterAction {
     Power(PowerAction),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ControlCenterLayoutCacheKey {
+    theme: ThemeConfig,
+    audio: AudioState,
+    dbus: DbusSnapshot,
+    tema: TemaState,
+    expanded: Option<ControlCenterDrawer>,
+    screenshot_delay_secs: u8,
+    slider_override: Option<(ControlCenterSlider, u8)>,
+    phys_w_bits: u32,
+    phys_h_bits: u32,
+    scale_bits: u32,
+    atlas_generation: u64,
+}
+
 /// Control Center overlay view laid out with `taffy` and painted via [`GlesRenderer`].
 pub struct ControlCenterView {
     opened: bool,
@@ -105,6 +120,11 @@ pub struct ControlCenterView {
     volume_track_rect: Option<RectF>,
     brightness_track_rect: Option<RectF>,
     slider_override: Option<SliderOverride>,
+    cache_key: Option<ControlCenterLayoutCacheKey>,
+    base_layout: LayoutOutput,
+    base_hit_actions: HashMap<HitId, ControlCenterAction>,
+    #[cfg(test)]
+    layout_recompute_count: usize,
 }
 
 impl Default for ControlCenterView {
@@ -126,6 +146,11 @@ impl ControlCenterView {
             volume_track_rect: None,
             brightness_track_rect: None,
             slider_override: None,
+            cache_key: None,
+            base_layout: LayoutOutput::default(),
+            base_hit_actions: HashMap::new(),
+            #[cfg(test)]
+            layout_recompute_count: 0,
         }
     }
 
@@ -253,129 +278,152 @@ impl ControlCenterView {
         scale: f32,
         text: &mut TextEngine,
     ) {
-        self.hit_actions.clear();
-        self.volume_track_rect = None;
-        self.brightness_track_rect = None;
-
-        let theme = &config.theme;
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad = 10.0 * s;
-        let gap = 7.0 * s;
-        let border_w = (1.0 * s).max(1.0);
-        let mut next_hit_id = FIRST_BUTTON_HIT_ID;
 
-        let header = build_header(
-            theme,
-            dbus,
-            self.expanded,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        );
-        let mut sections = vec![header];
-        if self.expanded == Some(ControlCenterDrawer::Screenshot) {
-            sections.push(build_screenshot_drawer(
+        let key = ControlCenterLayoutCacheKey {
+            theme: config.theme.clone(),
+            audio: audio.clone(),
+            dbus: dbus.clone(),
+            tema: tema.clone(),
+            expanded: self.expanded,
+            screenshot_delay_secs: self.screenshot_delay_secs,
+            slider_override: self.slider_override.map(|o| (o.slider, o.pct)),
+            phys_w_bits: w.to_bits(),
+            phys_h_bits: h.to_bits(),
+            scale_bits: s.to_bits(),
+            atlas_generation: text.atlas().generation(),
+        };
+
+        if self.cache_key.as_ref() != Some(&key) {
+            self.base_hit_actions.clear();
+
+            let theme = &config.theme;
+            let pad = 10.0 * s;
+            let gap = 7.0 * s;
+            let border_w = (1.0 * s).max(1.0);
+            let mut next_hit_id = FIRST_BUTTON_HIT_ID;
+
+            let header = build_header(
                 theme,
-                self.screenshot_delay_secs,
+                dbus,
+                self.expanded,
                 &mut next_hit_id,
-                &mut self.hit_actions,
+                &mut self.base_hit_actions,
+                s,
+                border_w,
+            );
+            let mut sections = vec![header];
+            if self.expanded == Some(ControlCenterDrawer::Screenshot) {
+                sections.push(build_screenshot_drawer(
+                    theme,
+                    self.screenshot_delay_secs,
+                    &mut next_hit_id,
+                    &mut self.base_hit_actions,
+                    s,
+                    border_w,
+                ));
+            }
+            let tiles_grid = build_bento_tiles_grid(
+                theme,
+                tema,
+                dbus,
+                self.expanded,
+                &mut next_hit_id,
+                &mut self.base_hit_actions,
+                s,
+                border_w,
+            );
+            sections.push(tiles_grid);
+
+            match self.expanded {
+                Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
+                    sections.push(build_wifi_drawer(
+                        theme,
+                        &dbus.wifi,
+                        &mut next_hit_id,
+                        &mut self.base_hit_actions,
+                        s,
+                        border_w,
+                    ));
+                }
+                Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
+                    sections.push(build_bluetooth_drawer(
+                        theme,
+                        &dbus.bluetooth,
+                        &mut next_hit_id,
+                        &mut self.base_hit_actions,
+                        s,
+                        border_w,
+                    ));
+                }
+                _ => {}
+            }
+
+            sections.push(build_sliders_card(
+                theme,
+                audio,
+                dbus,
+                self.expanded == Some(ControlCenterDrawer::Audio),
+                self.slider_override.map(|o| (o.slider, o.pct)),
+                &mut next_hit_id,
+                &mut self.base_hit_actions,
                 s,
                 border_w,
             ));
-        }
-        let tiles_grid = build_bento_tiles_grid(
-            theme,
-            tema,
-            dbus,
-            self.expanded,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        );
-        sections.push(tiles_grid);
 
-        match self.expanded {
-            Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
-                sections.push(build_wifi_drawer(
-                    theme,
-                    &dbus.wifi,
-                    &mut next_hit_id,
-                    &mut self.hit_actions,
-                    s,
-                    border_w,
-                ));
-            }
-            Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
-                sections.push(build_bluetooth_drawer(
-                    theme,
-                    &dbus.bluetooth,
-                    &mut next_hit_id,
-                    &mut self.hit_actions,
-                    s,
-                    border_w,
-                ));
-            }
-            _ => {}
-        }
-
-        sections.push(build_sliders_card(
-            theme,
-            audio,
-            dbus,
-            self.expanded == Some(ControlCenterDrawer::Audio),
-            self.slider_override.map(|o| (o.slider, o.pct)),
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        ));
-
-        sections.push(build_notifications_section(
-            theme,
-            &dbus.notifications.history,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        ));
-
-        sections.push(build_power_footer(
-            theme,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        ));
-
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(pad),
-                border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                14.0 * s,
+            sections.push(build_notifications_section(
+                theme,
+                &dbus.notifications.history,
+                &mut next_hit_id,
+                &mut self.base_hit_actions,
+                s,
                 border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(sections),
-        };
+            ));
 
-        self.last_layout = compute_layout(&root, w, h, text);
+            sections.push(build_power_footer(
+                theme,
+                &mut next_hit_id,
+                &mut self.base_hit_actions,
+                s,
+                border_w,
+            ));
+
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(pad),
+                    border: uniform_padding(border_w),
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    14.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(sections),
+            };
+
+            self.base_layout = compute_layout(&root, w, h, text);
+            self.cache_key = Some(key);
+            #[cfg(test)]
+            {
+                self.layout_recompute_count += 1;
+            }
+        }
+
+        self.last_layout = self.base_layout.clone();
+        self.hit_actions = self.base_hit_actions.clone();
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
             let dir = match config.bar.position {
@@ -394,6 +442,8 @@ impl ControlCenterView {
             );
         }
 
+        self.volume_track_rect = None;
+        self.brightness_track_rect = None;
         for hr in &self.last_layout.hit_rects {
             if hr.id == HIT_VOLUME_SLIDER {
                 self.volume_track_rect = Some(hr.rect);
@@ -3326,5 +3376,36 @@ mod tests {
         let mut ref_view_45 = ControlCenterView::new();
         ref_view_45.layout(&config, &audio, &ref_dbus_45, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_45));
+    }
+
+    #[test]
+    fn control_center_reuses_cached_base_layout_across_open_animation_frames() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true, false);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 1);
+        assert!(view.volume_track_rect().is_some());
+
+        for offset_ms in [45_u64, 90, 180] {
+            assert!(view.step_animations(t0 + Duration::from_millis(offset_ms)));
+            view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+            assert_eq!(view.layout_recompute_count, 1);
+            assert!(view.volume_track_rect().is_some());
+        }
+
+        view.toggle_drawer(ControlCenterDrawer::Wifi);
+        let expanded_h = view.preferred_height(&audio, &dbus) as f32;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
+        assert!(view.volume_track_rect().is_some());
     }
 }
