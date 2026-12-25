@@ -407,6 +407,13 @@ fn apply_shell_action(
             Ok(parsed) => {
                 *config = parsed;
                 *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
+                if config_path == config::default_config_path() {
+                    let ctl_path = tema_shell::ctl::default_ctl_socket_path();
+                    let _ = tema_shell::ctl::send_ctl_request(
+                        &ctl_path,
+                        &tema_shell::ctl::CtlRequest::Reload,
+                    );
+                }
             }
             Err(err) => {
                 log::warn!("failed to parse updated config {}: {err}", config_path.display());

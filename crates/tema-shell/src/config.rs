@@ -399,11 +399,21 @@ pub fn load_from_path(path: &Path) -> Result<ShellConfig, ConfigError> {
 
 pub struct ConfigWatcher {
     inotify: Inotify,
-    _watch: Option<WatchDescriptor>,
+    path: PathBuf,
+    parent: PathBuf,
     file_name: Option<OsString>,
+    parent_watch: Option<WatchDescriptor>,
+    ancestor_watch: Option<(WatchDescriptor, PathBuf)>,
+    target_watch: Option<(WatchDescriptor, PathBuf, OsString)>,
 }
 
 impl ConfigWatcher {
+    const DIR_MASK: WatchMask = WatchMask::CLOSE_WRITE
+        .union(WatchMask::MOVED_TO)
+        .union(WatchMask::CREATE)
+        .union(WatchMask::DELETE);
+    const ANCESTOR_MASK: WatchMask = WatchMask::CREATE.union(WatchMask::MOVED_TO);
+
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let inotify = Inotify::init()?;
         let parent = match path.parent() {
@@ -411,16 +421,105 @@ impl ConfigWatcher {
             _ => PathBuf::from("."),
         };
         let file_name = path.file_name().map(OsStr::to_os_string);
-        let mask =
-            WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE;
 
-        let watch = match inotify.watches().add(&parent, mask) {
-            Ok(wd) => Some(wd),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
+        let mut watcher = Self {
+            inotify,
+            path,
+            parent,
+            file_name,
+            parent_watch: None,
+            ancestor_watch: None,
+            target_watch: None,
         };
+        watcher.sync_watches()?;
+        Ok(watcher)
+    }
 
-        Ok(Self { inotify, _watch: watch, file_name })
+    fn sync_watches(&mut self) -> std::io::Result<bool> {
+        let mut parent_newly_watched = false;
+
+        if self.parent_watch.is_none() {
+            match self.inotify.watches().add(&self.parent, Self::DIR_MASK) {
+                Ok(wd) => {
+                    self.parent_watch = Some(wd);
+                    parent_newly_watched = true;
+                    if let Some((anc_wd, _)) = self.ancestor_watch.take() {
+                        let _ = self.inotify.watches().remove(anc_wd);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.install_ancestor_watch()?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        self.sync_symlink_target_watch();
+        Ok(parent_newly_watched)
+    }
+
+    fn install_ancestor_watch(&mut self) -> std::io::Result<()> {
+        let nearest = self.parent.ancestors().skip(1).find(|anc| {
+            !anc.as_os_str().is_empty() && std::fs::metadata(anc).is_ok_and(|m| m.is_dir())
+        });
+        let Some(anc) = nearest else {
+            return Ok(());
+        };
+        if self.ancestor_watch.as_ref().is_some_and(|(_, p)| p == anc) {
+            return Ok(());
+        }
+        if let Some((old_wd, _)) = self.ancestor_watch.take() {
+            let _ = self.inotify.watches().remove(old_wd);
+        }
+        match self.inotify.watches().add(anc, Self::ANCESTOR_MASK) {
+            Ok(wd) => {
+                self.ancestor_watch = Some((wd, anc.to_path_buf()));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn sync_symlink_target_watch(&mut self) {
+        let desired = std::fs::symlink_metadata(&self.path)
+            .ok()
+            .filter(|m| m.file_type().is_symlink())
+            .and_then(|_| std::fs::canonicalize(&self.path).ok())
+            .and_then(|resolved| {
+                let target_parent = resolved.parent()?.to_path_buf();
+                let target_name = resolved.file_name()?.to_os_string();
+                let canonical_parent =
+                    std::fs::canonicalize(&self.parent).unwrap_or_else(|_| self.parent.clone());
+                if target_parent == canonical_parent {
+                    None
+                } else {
+                    Some((target_parent, target_name))
+                }
+            });
+
+        match desired {
+            Some((target_parent, target_name)) => {
+                if self
+                    .target_watch
+                    .as_ref()
+                    .is_some_and(|(_, p, n)| p == &target_parent && n == &target_name)
+                {
+                    return;
+                }
+                if let Some((old_wd, _, _)) = self.target_watch.take() {
+                    let _ = self.inotify.watches().remove(old_wd);
+                }
+                if let Ok(wd) = self.inotify.watches().add(&target_parent, Self::DIR_MASK) {
+                    self.target_watch = Some((wd, target_parent, target_name));
+                }
+            }
+            None => {
+                if let Some((old_wd, _, _)) = self.target_watch.take() {
+                    let _ = self.inotify.watches().remove(old_wd);
+                }
+            }
+        }
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -430,14 +529,33 @@ impl ConfigWatcher {
     pub fn drain_changed(&mut self) -> bool {
         let mut buf = [0u8; 4096];
         let mut changed = false;
+        let mut resync_needed = false;
 
         loop {
             match self.inotify.read_events(&mut buf) {
                 Ok(events) => {
                     for event in events {
-                        if let (Some(target), Some(name)) = (self.file_name.as_deref(), event.name)
+                        if self
+                            .ancestor_watch
+                            .as_ref()
+                            .is_some_and(|(wd, _)| *wd == event.wd)
                         {
-                            if name == target {
+                            resync_needed = true;
+                            continue;
+                        }
+                        if self.parent_watch.as_ref().is_some_and(|wd| *wd == event.wd) {
+                            if let (Some(target), Some(name)) =
+                                (self.file_name.as_deref(), event.name)
+                            {
+                                if name == target {
+                                    changed = true;
+                                    resync_needed = true;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some((wd, _, target_name)) = self.target_watch.as_ref() {
+                            if *wd == event.wd && event.name == Some(target_name.as_os_str()) {
                                 changed = true;
                             }
                         }
@@ -446,6 +564,14 @@ impl ConfigWatcher {
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => break,
+            }
+        }
+
+        if resync_needed || self.parent_watch.is_none() {
+            if let Ok(newly_watched) = self.sync_watches() {
+                if newly_watched && self.path.exists() {
+                    changed = true;
+                }
             }
         }
 
@@ -1646,5 +1772,56 @@ mod tests {
             parse_kdl(r#"switcher unknown-prop=#true"#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "switcher.unknown_prop"
         ));
+    }
+
+    #[test]
+    fn config_watcher_watches_missing_parent_dir_and_symlink_target() {
+        let base = std::env::temp_dir().join(format!(
+            "tema-shell-watcher-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create base temp dir");
+
+        // 1. Missing parent directory created after ConfigWatcher::new.
+        let nested_dir = base.join("tema-shell");
+        let cfg_path = nested_dir.join("config.kdl");
+        let mut watcher = ConfigWatcher::new(cfg_path.clone()).expect("init watcher");
+        assert!(!watcher.drain_changed());
+
+        std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+        std::fs::write(&cfg_path, "bar position=\"top\"\n").expect("write initial config");
+        assert!(watcher.drain_changed(), "watcher should detect config created in new parent dir");
+
+        // Subsequent edits in the newly watched parent dir must also be detected.
+        let tmp_path = nested_dir.join(".config.kdl.tmp");
+        std::fs::write(&tmp_path, "bar position=\"bottom\"\n").expect("write tmp");
+        std::fs::rename(&tmp_path, &cfg_path).expect("atomic rename");
+        assert!(watcher.drain_changed(), "watcher should detect atomic rename after upgrade");
+
+        // 2. Symlink pointing into another directory.
+        let target_dir = base.join("dotfiles");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        let target_file = target_dir.join("shell.kdl");
+        std::fs::write(&target_file, "theme preset=\"clear_navy\"\n").expect("write target");
+        let link_dir = base.join("link-dir");
+        std::fs::create_dir_all(&link_dir).expect("create link dir");
+        let link_path = link_dir.join("config.kdl");
+        std::os::unix::fs::symlink(&target_file, &link_path).expect("create symlink");
+
+        let mut sym_watcher = ConfigWatcher::new(link_path).expect("init symlink watcher");
+        assert!(!sym_watcher.drain_changed());
+        let target_tmp = target_dir.join(".shell.kdl.tmp");
+        std::fs::write(&target_tmp, "theme preset=\"tokyo_night\"\n").expect("write target tmp");
+        std::fs::rename(&target_tmp, &target_file).expect("rename target");
+        assert!(
+            sym_watcher.drain_changed(),
+            "watcher should detect atomic rename on symlink target"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
