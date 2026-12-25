@@ -229,6 +229,7 @@ mod toplevel_icon;
 mod transform;
 mod udev;
 mod utils;
+mod virtual_output;
 mod visual_animation;
 mod wayland_objects;
 mod window;

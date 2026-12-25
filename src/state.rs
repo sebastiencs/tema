@@ -162,29 +162,37 @@ impl BackendOutputRef {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputBackend {
     Drm { drm_id: DrmId, crtc_id: u32 },
+    Virtual { id: u64 },
 }
 
 impl OutputBackend {
     pub fn drm_id(self) -> Option<DrmId> {
         match self {
             Self::Drm { drm_id, .. } => Some(drm_id),
+            Self::Virtual { .. } => None,
         }
     }
 
     pub fn drm_crtc_id(self) -> Option<u32> {
         match self {
             Self::Drm { crtc_id, .. } => Some(crtc_id),
+            Self::Virtual { .. } => None,
         }
     }
 
     pub fn drm_ref(self) -> Option<(DrmId, u32)> {
         match self {
             Self::Drm { drm_id, crtc_id } => Some((drm_id, crtc_id)),
+            Self::Virtual { .. } => None,
         }
     }
 
     pub fn backend_ref(self) -> Option<BackendOutputRef> {
         self.drm_id().map(BackendOutputRef::new)
+    }
+
+    pub fn is_virtual(self) -> bool {
+        matches!(self, Self::Virtual { .. })
     }
 }
 
@@ -476,6 +484,56 @@ impl Output {
         };
         output.refresh_from_backend(drm);
         output
+    }
+
+    pub fn new_virtual(
+        id: u64,
+        name: String,
+        mode: OutputMode,
+        scale: Option<f64>,
+        position: Option<(i32, i32)>,
+        color_manager: &ColorManager,
+    ) -> Self {
+        let snapped_scale = scale
+            .and_then(FractionalScale::try_from_f64)
+            .map(|wanted| snap_scale(mode.width, mode.height, wanted).unwrap_or(wanted));
+        let (x, y) = position.unwrap_or((0, 0));
+        let description = format!("Virtual output {name}");
+        Self {
+            backend: OutputBackend::Virtual { id },
+            global_name: None,
+            gamma_lut_size: 0,
+            ctm_supported: false,
+            external_ctm: None,
+            vrr_capable: false,
+            vrr_policy_enabled: false,
+            vrr_enabled: false,
+            tearing_active: false,
+            vrr_range: None,
+            gamma_control_object_id: None,
+            x,
+            y,
+            physical_width: 0,
+            physical_height: 0,
+            scale: snapped_scale.unwrap_or(FractionalScale::ONE),
+            transform: 0,
+            make: "tema".to_string(),
+            model: "virtual".to_string(),
+            name,
+            description,
+            enabled: true,
+            powered: true,
+            current_mode: mode.clone(),
+            preferred_mode: Some(mode.clone()),
+            color_description: color_manager.srgb_gamma22(),
+            management: OutputManagementState {
+                modes: vec![mode],
+                serial_number: String::new(),
+                scale_override: snapped_scale,
+                disabled: false,
+                adaptive_sync: None,
+            },
+        }
     }
 
     pub fn backend_ref(&self) -> Option<BackendOutputRef> {
@@ -1390,6 +1448,7 @@ pub struct State {
     pub(crate) window_switcher: Option<crate::window_switcher::WindowSwitcherSession>,
     pub eis_barriers: crate::eis::barriers::EisBarrierState,
     pub anr: crate::anr::AnrState,
+    pub(crate) next_virtual_output_id: u64,
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = crate::config::DEFAULT_WORKSPACES_PER_OUTPUT;
@@ -1605,6 +1664,7 @@ impl State {
             window_switcher: None,
             eis_barriers: Default::default(),
             anr: Default::default(),
+            next_virtual_output_id: 1,
         }
     }
 

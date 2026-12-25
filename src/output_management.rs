@@ -91,6 +91,32 @@ pub(crate) struct HeadTarget {
 
 fn resolve_mode(output: &Output, request: &ModeRequest) -> Result<OutputMode, ConfigFailure> {
     let modes = &output.management.modes;
+    if output.backend.is_virtual() {
+        return match request {
+            ModeRequest::Advertised(mode) => modes
+                .contains(mode)
+                .then(|| mode.clone())
+                .ok_or(ConfigFailure::UnknownMode),
+            ModeRequest::Custom { width, height, refresh_millihz } => {
+                if !(1..=16_384).contains(width)
+                    || !(1..=16_384).contains(height)
+                    || *refresh_millihz < 0
+                {
+                    return Err(ConfigFailure::UnknownMode);
+                }
+                let resolved_refresh = if *refresh_millihz == 0 {
+                    output.current_mode.refresh_millihz.max(60_000)
+                } else {
+                    *refresh_millihz
+                };
+                Ok(OutputMode {
+                    width: *width,
+                    height: *height,
+                    refresh_millihz: resolved_refresh,
+                })
+            }
+        };
+    }
     match request {
         ModeRequest::Advertised(mode) => modes
             .contains(mode)
@@ -443,6 +469,13 @@ fn discard_modes(state: &mut State, prepared: Vec<(OutputId, crate::drm::Prepare
     }
 }
 
+fn is_virtual_output(state: &State, output_id: OutputId) -> bool {
+    state
+        .outputs
+        .try_get(output_id)
+        .is_some_and(|output| output.backend.is_virtual())
+}
+
 /// `apply` or `test` one configuration: all heads or none.
 pub(crate) fn apply_configuration(
     state: &mut State,
@@ -490,6 +523,9 @@ pub(crate) fn apply_configuration(
     // (2) TEST_ONLY every mode change and every re-enable without a mode change.
     let mut prepared: Vec<(OutputId, crate::drm::PreparedOutputMode)> = Vec::new();
     for (output_id, mode) in &mode_changes {
+        if is_virtual_output(state, *output_id) {
+            continue;
+        }
         match crate::drm::prepare_output_mode(state, *output_id, mode) {
             Ok(ready) => prepared.push((*output_id, ready)),
             Err(error) => {
@@ -500,6 +536,9 @@ pub(crate) fn apply_configuration(
     }
     let mut tested: Vec<(OutputId, u64)> = Vec::new();
     for output_id in enabling.iter().filter(|output_id| !changes_mode(output_id)) {
+        if is_virtual_output(state, *output_id) {
+            continue;
+        }
         match crate::drm::test_output_reactivation(state, *output_id) {
             Ok(blob) => tested.push((*output_id, blob)),
             Err(error) => {
@@ -520,6 +559,15 @@ pub(crate) fn apply_configuration(
     // (3) Real disables.
     let mut turned_off: Vec<OutputId> = Vec::new();
     for output_id in &disabling {
+        if is_virtual_output(state, *output_id) {
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(*output_id),
+                crate::scheduler::OutputSchedulerAction::Disarm,
+            );
+            state.drain_pending_buffer_releases(dispatcher);
+            turned_off.push(*output_id);
+            continue;
+        }
         let result = crate::drm::deactivate_output(state, dispatcher, *output_id);
         // Even a failed disable quiesced and disarmed the output.
         turned_off.push(*output_id);
@@ -535,13 +583,30 @@ pub(crate) fn apply_configuration(
 
     // (4) Arm the re-enables without a mode change; then stage modes.
     let mut armed: Vec<OutputId> = Vec::new();
+    for output_id in enabling
+        .iter()
+        .filter(|output_id| !changes_mode(output_id) && is_virtual_output(state, **output_id))
+    {
+        if state.output_powered(*output_id) {
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(*output_id),
+                crate::scheduler::OutputSchedulerAction::Restored,
+            );
+            armed.push(*output_id);
+        }
+    }
     let mut pending = tested.into_iter();
     while let Some((output_id, blob)) = pending.next() {
         if let Err(error) = crate::drm::reactivate_output(state, dispatcher, output_id, blob) {
             let rest: Vec<(OutputId, u64)> = pending.collect();
             discard_all(state, &rest);
             for back in &armed {
-                if let Err(error) = crate::drm::deactivate_output(state, dispatcher, *back) {
+                if is_virtual_output(state, *back) {
+                    dispatcher.dispatch_to(
+                        crate::scheduler::output_scheduler_id(*back),
+                        crate::scheduler::OutputSchedulerAction::Disarm,
+                    );
+                } else if let Err(error) = crate::drm::deactivate_output(state, dispatcher, *back) {
                     log::warn!("output {back:?}: undo re-enable: {error}");
                 }
             }
@@ -558,11 +623,20 @@ pub(crate) fn apply_configuration(
         crate::capture::output_removed(state, dispatcher, output_id);
     }
     for output_id in enabling.iter().filter(|output_id| changes_mode(output_id)) {
+        if is_virtual_output(state, *output_id) {
+            if state.output_powered(*output_id) {
+                dispatcher.dispatch_to(
+                    crate::scheduler::output_scheduler_id(*output_id),
+                    crate::scheduler::OutputSchedulerAction::Restored,
+                );
+            }
+            continue;
+        }
         let result = crate::drm::test_output_reactivation(state, *output_id)
             .and_then(|blob| crate::drm::reactivate_output(state, dispatcher, *output_id, blob));
         if let Err(error) = result {
             log::warn!("output {output_id:?}: re-enable with a new mode: {error}");
-            dispatcher.dispatch_to(*output_id, crate::drm::DrmAction::SyncPower);
+            crate::drm::dispatch_output_sync_power(state, *output_id, dispatcher);
         }
     }
 
@@ -573,8 +647,18 @@ pub(crate) fn apply_configuration(
     for output_id in &disabling {
         disable_in_layout(state, dispatcher, *output_id);
     }
-    for (output_id, _) in &mode_changes {
-        state.refresh_output_from_backend(*output_id);
+    for (output_id, mode) in &mode_changes {
+        if is_virtual_output(state, *output_id) {
+            if let Some(output) = state.outputs.try_get_mut(*output_id) {
+                output.current_mode = mode.clone();
+                if !output.management.modes.contains(mode) {
+                    output.management.modes.push(mode.clone());
+                }
+            }
+            crate::capture::output_removed(state, dispatcher, *output_id);
+        } else {
+            state.refresh_output_from_backend(*output_id);
+        }
     }
     let mut changed = commit_layout(state, &targets);
     changed.extend(enabling.iter().copied());

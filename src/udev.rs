@@ -592,18 +592,7 @@ impl Udev {
     /// Windows and workspaces moved to the outputs that remain: relayout, clamp the
     /// pointers, republish the heads and paint.
     fn publish_outputs_unplugged(&self, state: &mut State, dispatcher: &mut Dispatcher) {
-        crate::output_management::publish_layout_after_disable(state, dispatcher);
-        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
-        sync_color_control_globals(state, dispatcher);
-        let remaining: Vec<OutputId> = state
-            .outputs
-            .iter()
-            .filter(|(_, output)| output.enabled)
-            .map(|(output_id, _)| output_id)
-            .collect();
-        for output_id in remaining {
-            crate::drm::request_output(state, output_id, dispatcher);
-        }
+        publish_outputs_unplugged(state, dispatcher);
     }
 
     /// Create an output for every connected connector of the backend that has none,
@@ -1204,52 +1193,91 @@ impl Udev {
         state: &mut State,
         dispatcher: &mut Dispatcher,
     ) {
-        dispatcher.stop_model(crate::scheduler::output_scheduler_id(output_id));
-        dispatcher.stop_model(output_id);
-        if let Some(control) = state.gamma_control_owner(output_id) {
-            dispatcher.dispatch(ClientManagerAction::InvalidateGammaControl { control });
-        }
-        dispatcher.dispatch(ClientManagerAction::OutputRemoved { output_id });
-        let global_name = state
-            .outputs
-            .try_get(output_id)
-            .and_then(|output| output.global_name);
-        if let Some(global_name) = global_name {
-            let _ = state.remove_global(global_name);
-            dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved {
-                name: global_name.as_u32(),
-            });
-        }
-        let _ = state.remove_output(output_id, dispatcher);
+        remove_output_node(output_id, state, dispatcher);
     }
 
     fn place_output_automatically(&self, output_id: OutputId, state: &mut State) {
-        let next_x = state
-            .outputs
-            .iter()
-            .filter(|(other_output_id, _)| *other_output_id != output_id)
-            .filter(|(_, output)| output.enabled)
-            .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
-            .max()
-            .unwrap_or(0);
-        let Some(output) = state.outputs.try_get_mut(output_id) else {
-            return;
-        };
-        let (dx, dy) = (next_x - output.x, -output.y);
-        output.x = next_x;
-        output.y = 0;
-        // Workspaces that returned to this output were placed against its old origin.
-        if dx == 0 && dy == 0 {
-            return;
+        place_output_automatically(output_id, state);
+    }
+}
+
+/// Windows and workspaces moved to the outputs that remain: relayout, clamp the
+/// pointers, republish the heads and paint.
+pub(crate) fn publish_outputs_unplugged(state: &mut State, dispatcher: &mut Dispatcher) {
+    crate::output_management::publish_layout_after_disable(state, dispatcher);
+    dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
+    sync_color_control_globals(state, dispatcher);
+    let remaining: Vec<OutputId> = state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.enabled)
+        .map(|(output_id, _)| output_id)
+        .collect();
+    for output_id in remaining {
+        crate::drm::request_output(state, output_id, dispatcher);
+    }
+}
+
+pub(crate) fn remove_output_node(
+    output_id: OutputId,
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+) {
+    dispatcher.stop_model(crate::scheduler::output_scheduler_id(output_id));
+    match state
+        .outputs
+        .try_get(output_id)
+        .map(|output| output.backend)
+    {
+        Some(crate::state::OutputBackend::Virtual { .. }) => {
+            dispatcher.stop_model(crate::virtual_output::virtual_output_model_id(output_id));
         }
-        let workspaces = state
-            .workspace_group_for_output(output_id)
-            .and_then(|group_id| state.workspace_groups.try_get(group_id))
-            .map(|group| group.workspaces.clone())
-            .unwrap_or_default();
-        for workspace_id in workspaces {
-            state.translate_workspace_floating_windows(workspace_id, dx, dy);
+        Some(crate::state::OutputBackend::Drm { .. }) | None => {
+            dispatcher.stop_model(output_id);
         }
+    }
+    if let Some(control) = state.gamma_control_owner(output_id) {
+        dispatcher.dispatch(ClientManagerAction::InvalidateGammaControl { control });
+    }
+    dispatcher.dispatch(ClientManagerAction::OutputRemoved { output_id });
+    let global_name = state
+        .outputs
+        .try_get(output_id)
+        .and_then(|output| output.global_name);
+    if let Some(global_name) = global_name {
+        let _ = state.remove_global(global_name);
+        dispatcher
+            .dispatch(ClientManagerAction::RegistryGlobalRemoved { name: global_name.as_u32() });
+    }
+    let _ = state.remove_output(output_id, dispatcher);
+}
+
+pub(crate) fn place_output_automatically(output_id: OutputId, state: &mut State) {
+    let next_x = state
+        .outputs
+        .iter()
+        .filter(|(other_output_id, _)| *other_output_id != output_id)
+        .filter(|(_, output)| output.enabled)
+        .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
+        .max()
+        .unwrap_or(0);
+    let Some(output) = state.outputs.try_get_mut(output_id) else {
+        return;
+    };
+    let (dx, dy) = (next_x - output.x, -output.y);
+    output.x = next_x;
+    output.y = 0;
+    // Workspaces that returned to this output were placed against its old origin.
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let workspaces = state
+        .workspace_group_for_output(output_id)
+        .and_then(|group_id| state.workspace_groups.try_get(group_id))
+        .map(|group| group.workspaces.clone())
+        .unwrap_or_default();
+    for workspace_id in workspaces {
+        state.translate_workspace_floating_windows(workspace_id, dx, dy);
     }
 }
 
