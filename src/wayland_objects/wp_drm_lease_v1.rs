@@ -1,11 +1,14 @@
 //! `wp_drm_lease_v1` object tracking an active or rejected KMS lease.
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    clients::{Client, ClientAction, ClientDispatcher, EventWriter, RawRequest, Resolved},
     object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_drm_lease_v1, WaylandId, WpDrmLeaseV1Id},
+    runner::Dispatcher,
     state::{DrmId, State},
-    wayland_objects::wl_display::WlDisplay,
+    wayland_objects::{
+        wl_display::WlDisplay, wp_drm_lease_device_v1::broadcast_lease_connector_diff,
+    },
 };
 
 #[derive(Debug)]
@@ -51,7 +54,11 @@ impl WpDrmLeaseV1 {
         }
     }
 
-    fn revoke_and_untrack(this: Resolved<WpDrmLeaseV1Id>, state: &mut State) {
+    fn revoke_and_untrack(
+        this: Resolved<WpDrmLeaseV1Id>,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
         state.drm_leases.retain(|&lease| lease != this);
         let Some((drm_id, lease_id)) = this.try_ref_mut(state).map(|lease| {
             lease.finished = true;
@@ -61,9 +68,51 @@ impl WpDrmLeaseV1 {
         };
         if let Some(lease_id) = lease_id {
             if let Some(drm) = state.drm.try_get_mut(drm_id) {
-                let _re_available = drm.revoke_drm_lease(lease_id);
+                let re_available = drm.revoke_drm_lease(lease_id);
+                broadcast_lease_connector_diff(state, drm_id, re_available, Vec::new(), dispatcher);
             }
         }
+    }
+}
+
+/// Dispatches `ClientAction::DrmLeaseFinished` for every tracked `WpDrmLeaseV1`
+/// on `drm_id` whose `lease_id` is in `lease_ids`.
+pub(crate) fn finish_leases_by_ids(
+    state: &State,
+    drm_id: DrmId,
+    lease_ids: &[u64],
+    dispatcher: &mut Dispatcher,
+) {
+    if lease_ids.is_empty() {
+        return;
+    }
+    for &lease in &state.drm_leases {
+        let Some(lease_obj) = lease.try_ref(state) else {
+            continue;
+        };
+        if lease_obj.drm_id() != drm_id {
+            continue;
+        }
+        let Some(lease_id) = lease_obj.lease_id() else {
+            continue;
+        };
+        if lease_ids.contains(&lease_id) {
+            dispatcher.dispatch_to(lease.client_id(), ClientAction::DrmLeaseFinished { lease });
+        }
+    }
+}
+
+/// Dispatches `ClientAction::DrmLeaseFinished` for all tracked `WpDrmLeaseV1`
+/// objects on `drm_id` (used when the backend is already absent from `state.drm`).
+pub(crate) fn finish_all_leases_for_drm(state: &State, drm_id: DrmId, dispatcher: &mut Dispatcher) {
+    for &lease in &state.drm_leases {
+        let Some(lease_obj) = lease.try_ref(state) else {
+            continue;
+        };
+        if lease_obj.drm_id() != drm_id {
+            continue;
+        }
+        dispatcher.dispatch_to(lease.client_id(), ClientAction::DrmLeaseFinished { lease });
     }
 }
 
@@ -83,7 +132,7 @@ impl WaylandObject for WpDrmLeaseV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                Self::revoke_and_untrack(this, state);
+                Self::revoke_and_untrack(this, state, dispatcher);
                 client.delete_id(
                     &WlDisplay::default(),
                     state,
@@ -99,9 +148,9 @@ impl WaylandObject for WpDrmLeaseV1 {
         this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
-        _dispatcher: &mut ClientDispatcher,
+        dispatcher: &mut ClientDispatcher,
     ) {
-        Self::revoke_and_untrack(this, state);
+        Self::revoke_and_untrack(this, state, dispatcher);
     }
 }
 
@@ -331,5 +380,139 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn client_action_drm_lease_device_sync_coalesces_done_and_skips_noop() {
+        use crate::{clients::ClientAction, runner::Model};
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let drm_id = DrmId::from(1usize);
+        let device = WpDrmLeaseDeviceV1::insert_for_tests(&mut client, &mut state, drm_id, 10);
+
+        let conn_old = ConnectorId::new(41).unwrap();
+        let conn_new = ConnectorId::new(42).unwrap();
+        let make_conn = |connector_id: ConnectorId| LeaseableConnector {
+            connector_id,
+            name: format!("DP-{}", connector_id.raw()),
+            description: "VR HMD".to_string(),
+            possible_crtcs: BTreeSet::new(),
+        };
+
+        // Seed conn_old on the bound device.
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            assert!(WpDrmLeaseDeviceV1::announce_connectors(
+                device,
+                &mut client,
+                &mut state,
+                &[make_conn(conn_old)],
+                &mut client_dispatcher,
+            ));
+        }
+
+        // Sync removing conn_old and adding conn_new -> Done emitted exactly once.
+        client
+            .process(
+                &mut state,
+                ClientAction::DrmLeaseDeviceSync {
+                    device,
+                    added: vec![make_conn(conn_new)],
+                    removed: vec![conn_old],
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let device_done_count = events(&dispatcher)
+            .iter()
+            .filter(|(obj, op, _)| *obj == 10 && *op == 2)
+            .count();
+        assert_eq!(device_done_count, 1);
+
+        // No-op sync removing an already-withdrawn connector emits no extra Done.
+        client
+            .process(
+                &mut state,
+                ClientAction::DrmLeaseDeviceSync {
+                    device,
+                    added: Vec::new(),
+                    removed: vec![conn_old],
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let device_done_count_after = events(&dispatcher)
+            .iter()
+            .filter(|(obj, op, _)| *obj == 10 && *op == 2)
+            .count();
+        assert_eq!(device_done_count_after, 1);
+    }
+
+    #[test]
+    fn client_action_drm_lease_finished_emits_finished_and_untracks() {
+        use crate::{clients::ClientAction, runner::Model};
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let lease_id = WpDrmLeaseV1Id::from(31);
+        let (lease, _) =
+            client.insert_object(&mut state, WpDrmLeaseV1::new(lease_id, DrmId::from(1usize)));
+        lease.ref_mut(&mut state).set_lease_id(9);
+        state.drm_leases.push(lease);
+
+        client
+            .process(&mut state, ClientAction::DrmLeaseFinished { lease }, &mut dispatcher)
+            .unwrap();
+
+        assert!(state.drm_leases.is_empty());
+        assert_eq!(
+            events(&dispatcher)
+                .iter()
+                .filter(|(obj, op, _)| *obj == 31 && *op == 1)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn broadcast_lease_connector_diff_targets_only_live_unreleased_devices_for_drm() {
+        use crate::clients::{ClientAction, ClientId};
+
+        let mut state = state_for_tests();
+        let (mut client1, mut dispatcher) = test_client_and_dispatcher(1);
+        let (mut client2, _) = test_client_and_dispatcher(2);
+        let drm1 = DrmId::from(1usize);
+        let drm2 = DrmId::from(2usize);
+
+        let dev1_live = WpDrmLeaseDeviceV1::insert_for_tests(&mut client1, &mut state, drm1, 10);
+        let dev1_released =
+            WpDrmLeaseDeviceV1::insert_for_tests(&mut client1, &mut state, drm1, 11);
+        dev1_released
+            .ref_mut(&mut state)
+            .set_released_for_tests(true);
+        let _dev2 = WpDrmLeaseDeviceV1::insert_for_tests(&mut client2, &mut state, drm2, 12);
+
+        broadcast_lease_connector_diff(
+            &state,
+            drm1,
+            Vec::new(),
+            vec![ConnectorId::new(41).unwrap()],
+            &mut dispatcher,
+        );
+
+        let c1_actions =
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(1));
+        assert_eq!(c1_actions.len(), 1);
+        assert!(matches!(
+            &c1_actions[0],
+            ClientAction::DrmLeaseDeviceSync { device, removed, .. }
+                if *device == dev1_live && removed == &[ConnectorId::new(41).unwrap()]
+        ));
+        let c2_actions =
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(2));
+        assert!(c2_actions.is_empty());
     }
 }

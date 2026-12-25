@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    clients::{Client, ClientAction, ClientDispatcher, EventWriter, RawRequest, Resolved},
     drm::lease::LeaseableConnector,
     globals::Global,
     kms::ConnectorId,
@@ -12,6 +12,7 @@ use crate::{
         wp_drm_lease_connector_v1, wp_drm_lease_device_v1, Constants, NewId, WaylandId,
         WpDrmLeaseConnectorV1Id, WpDrmLeaseDeviceV1Id,
     },
+    runner::Dispatcher,
     state::{DrmId, State},
     wayland_objects::{
         wl_display::WlDisplay, wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1,
@@ -97,6 +98,27 @@ pub struct WpDrmLeaseDeviceV1 {
 }
 
 impl WpDrmLeaseDeviceV1 {
+    #[cfg(test)]
+    pub(crate) fn insert_for_tests(
+        client: &mut Client,
+        state: &mut State,
+        drm_id: DrmId,
+        wire_id: u32,
+    ) -> Resolved<WpDrmLeaseDeviceV1Id> {
+        let id = WpDrmLeaseDeviceV1Id::from(wire_id);
+        let (device_id, _) = client.insert_object(
+            state,
+            Self { id, drm_id, released: false, connectors: BTreeMap::new() },
+        );
+        state.drm_lease_devices.push(device_id);
+        device_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_released_for_tests(&mut self, released: bool) {
+        self.released = released;
+    }
+
     pub(crate) fn drm_id(&self) -> DrmId {
         self.drm_id
     }
@@ -201,6 +223,67 @@ impl WpDrmLeaseDeviceV1 {
             }
         }
         withdrew
+    }
+}
+
+/// Dispatches `ClientAction::DrmLeaseDeviceSync` to every live, unreleased
+/// `WpDrmLeaseDeviceV1` bound to `drm_id`.
+pub(crate) fn broadcast_lease_connector_diff(
+    state: &State,
+    drm_id: DrmId,
+    added: Vec<LeaseableConnector>,
+    removed: Vec<ConnectorId>,
+    dispatcher: &mut Dispatcher,
+) {
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    for &device in &state.drm_lease_devices {
+        let Some(dev) = device.try_ref(state) else {
+            continue;
+        };
+        if dev.drm_id() != drm_id || dev.released {
+            continue;
+        }
+        dispatcher.dispatch_to(
+            device.client_id(),
+            ClientAction::DrmLeaseDeviceSync {
+                device,
+                added: added.clone(),
+                removed: removed.clone(),
+            },
+        );
+    }
+}
+
+/// Dispatches `ClientAction::DrmLeaseDeviceSync` withdrawing all remaining
+/// connectors on every live, unreleased `WpDrmLeaseDeviceV1` bound to `drm_id`.
+pub(crate) fn withdraw_all_lease_connectors_for_drm(
+    state: &State,
+    drm_id: DrmId,
+    extra_connectors: &[ConnectorId],
+    dispatcher: &mut Dispatcher,
+) {
+    for &device in &state.drm_lease_devices {
+        let Some(dev) = device.try_ref(state) else {
+            continue;
+        };
+        if dev.drm_id() != drm_id || dev.released {
+            continue;
+        }
+        let mut removed: Vec<ConnectorId> = dev.connectors.keys().copied().collect();
+        for &cid in extra_connectors {
+            if !removed.contains(&cid) {
+                removed.push(cid);
+            }
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        dispatcher.dispatch_to(
+            device.client_id(),
+            ClientAction::DrmLeaseDeviceSync { device, added: Vec::new(), removed },
+        );
     }
 }
 

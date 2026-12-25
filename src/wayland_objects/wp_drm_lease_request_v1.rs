@@ -11,7 +11,10 @@ use crate::{
         WpDrmLeaseRequestV1Id,
     },
     state::{DrmId, State},
-    wayland_objects::{wl_display::WlDisplay, wp_drm_lease_v1::WpDrmLeaseV1},
+    wayland_objects::{
+        wl_display::WlDisplay, wp_drm_lease_device_v1::broadcast_lease_connector_diff,
+        wp_drm_lease_v1::WpDrmLeaseV1,
+    },
 };
 
 #[derive(Debug)]
@@ -121,11 +124,18 @@ impl WaylandObject for WpDrmLeaseRequestV1 {
                     return Ok(());
                 };
                 match drm.create_drm_lease(&connectors) {
-                    Ok((lease_id, fd, _leased_connectors)) => {
+                    Ok((lease_id, fd, leased_connectors)) => {
                         let lease_obj = lease.ref_mut(state);
                         lease_obj.set_lease_id(lease_id);
                         lease_obj.send_event(
                             wp_drm_lease_v1::Event::LeaseFd { leased_fd: Rc::new(fd) },
+                            dispatcher,
+                        );
+                        broadcast_lease_connector_diff(
+                            state,
+                            drm_id,
+                            Vec::new(),
+                            leased_connectors,
                             dispatcher,
                         );
                     }
