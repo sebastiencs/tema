@@ -44,6 +44,14 @@ pub const MAX_TRANSIENT_SEATS_PER_CLIENT: usize = 8;
 /// announced to every client, plus an xkb state and a cursor.
 pub const MAX_TRANSIENT_SEATS: usize = 32;
 
+/// Owner of a transient seat: either a Wayland `ext_transient_seat_v1` client
+/// or an EIS session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum TransientSeatOwner {
+    Wayland(ClientId),
+    Eis(u64),
+}
+
 /// `true` for names reserved for transient seats.
 pub(crate) fn is_reserved_seat_name(name: &str) -> bool {
     name.starts_with(TRANSIENT_SEAT_PREFIX)
@@ -105,10 +113,10 @@ pub struct Seats {
     /// survive a device re-open (VT switch, resume, replug) and config reloads
     /// that leave `[[seat]]` unchanged; a change of `[[seat]]` clears them.
     pub(crate) device_overrides: BTreeMap<(String, String), String>,
-    /// Owner of every transient seat created through ext-transient-seat.
+    /// Owner of every transient seat created through ext-transient-seat or EIS.
     /// Entries of seats that are no longer live are ignored and removed by
-    /// `remove_transient_seat`.
-    transient_owners: BTreeMap<SeatId, crate::clients::ClientId>,
+    /// `remove_transient_seat` / `remove_eis_transient_seat`.
+    transient_owners: BTreeMap<SeatId, TransientSeatOwner>,
     /// Number of the next transient seat name. Starts at 1, never reused.
     next_transient: u32,
 }
@@ -485,14 +493,14 @@ pub(crate) fn validate_seat_name(name: &str) -> bool {
 }
 
 impl Seats {
-    fn live_transient_owners(&self) -> impl Iterator<Item = crate::clients::ClientId> + '_ {
+    fn live_transient_owners(&self) -> impl Iterator<Item = TransientSeatOwner> + '_ {
         self.transient_owners
             .iter()
             .filter(|(seat, _)| self.contains(**seat))
             .map(|(_, owner)| *owner)
     }
 
-    /// Live transient seats over every client.
+    /// Live transient seats over every client and EIS session.
     pub(crate) fn transient_count(&self) -> usize {
         self.live_transient_owners().count()
     }
@@ -500,13 +508,16 @@ impl Seats {
     /// Live transient seats `client` holds.
     pub(crate) fn transient_count_for(&self, client: crate::clients::ClientId) -> usize {
         self.live_transient_owners()
-            .filter(|owner| *owner == client)
+            .filter(|owner| *owner == TransientSeatOwner::Wayland(client))
             .count()
     }
 
     /// Client that created transient seat `seat`.
     pub(crate) fn transient_owner(&self, seat: SeatId) -> Option<crate::clients::ClientId> {
-        self.transient_owners.get(&seat).copied()
+        match self.transient_owners.get(&seat).copied() {
+            Some(TransientSeatOwner::Wayland(client)) => Some(client),
+            _ => None,
+        }
     }
 
     fn next_transient_name(&mut self) -> String {
@@ -686,6 +697,37 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
     true
 }
 
+fn create_transient_seat_for(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    owner: TransientSeatOwner,
+) -> Result<SeatId, TransientSeatDenied> {
+    if state.seats.transient_count() >= MAX_TRANSIENT_SEATS {
+        return Err(TransientSeatDenied::GlobalLimit);
+    }
+    let name = state.seats.next_transient_name();
+    let seat = create_seat(state, dispatcher, &name, SeatOrigin::Transient)
+        .map_err(TransientSeatDenied::Create)?;
+    state.seats.transient_owners.insert(seat, owner);
+    Ok(seat)
+}
+
+fn remove_transient_seat_matching(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+    matches_owner: impl FnOnce(&TransientSeatOwner) -> bool,
+) -> bool {
+    let Some(owner) = state.seats.transient_owners.get(&seat) else {
+        return false;
+    };
+    if !matches_owner(owner) {
+        return false;
+    }
+    state.seats.transient_owners.remove(&seat);
+    remove_seat(state, dispatcher, seat)
+}
+
 /// ext-transient-seat `create`: a new seat `transient-<n>` owned by `client`.
 /// It has no device; virtual pointers and keyboards bound to its `wl_seat`
 /// drive it.
@@ -697,14 +739,7 @@ pub(crate) fn create_transient_seat(
     if state.seats.transient_count_for(client) >= MAX_TRANSIENT_SEATS_PER_CLIENT {
         return Err(TransientSeatDenied::ClientLimit);
     }
-    if state.seats.transient_count() >= MAX_TRANSIENT_SEATS {
-        return Err(TransientSeatDenied::GlobalLimit);
-    }
-    let name = state.seats.next_transient_name();
-    let seat = create_seat(state, dispatcher, &name, SeatOrigin::Transient)
-        .map_err(TransientSeatDenied::Create)?;
-    state.seats.transient_owners.insert(seat, client);
-    Ok(seat)
+    create_transient_seat_for(state, dispatcher, TransientSeatOwner::Wayland(client))
 }
 
 /// ext-transient-seat `destroy` or client disconnect. Removes `seat` only when
@@ -715,10 +750,30 @@ pub(crate) fn remove_transient_seat(
     dispatcher: &mut Dispatcher,
     seat: SeatId,
 ) -> bool {
-    if state.seats.transient_owners.remove(&seat).is_none() {
-        return false;
-    }
-    remove_seat(state, dispatcher, seat)
+    remove_transient_seat_matching(state, dispatcher, seat, |owner| {
+        matches!(owner, TransientSeatOwner::Wayland(_))
+    })
+}
+
+/// Create a `SeatOrigin::Transient` seat owned by an EIS session, sharing the
+/// `MAX_TRANSIENT_SEATS` cap with Wayland transient seats.
+pub(crate) fn create_eis_transient_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    eis_session_id: u64,
+) -> Result<SeatId, TransientSeatDenied> {
+    create_transient_seat_for(state, dispatcher, TransientSeatOwner::Eis(eis_session_id))
+}
+
+/// Remove a transient seat only when it was created by `create_eis_transient_seat`.
+pub(crate) fn remove_eis_transient_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+) -> bool {
+    remove_transient_seat_matching(state, dispatcher, seat, |owner| {
+        matches!(owner, TransientSeatOwner::Eis(_))
+    })
 }
 
 /// Seat name a device should be on: an IPC override, else its `[[seat]]`
@@ -1541,6 +1596,46 @@ mod tests {
         assert!(!remove_transient_seat(&mut state, &mut d, desk));
         assert!(state.seats.contains(desk));
         assert!(!remove_transient_seat(&mut state, &mut d, SeatId::SEAT0));
+    }
+
+    #[test]
+    fn eis_transient_seat_lifecycle_and_shared_cap() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let eis_seat = create_eis_transient_seat(&mut state, &mut d, 42).unwrap();
+        assert_eq!(state.seats[eis_seat].origin(), SeatOrigin::Transient);
+        assert!(state.seats[eis_seat].global().is_some());
+        assert_eq!(state.seats.transient_owner(eis_seat), None);
+        assert_eq!(state.seats.transient_count(), 1);
+        assert_eq!(state.seats.transient_count_for(ClientId::from_raw(1)), 0);
+
+        // Wayland removal refuses an EIS-owned seat, and EIS removal refuses a Wayland seat.
+        let wayland_seat =
+            create_transient_seat(&mut state, &mut d, ClientId::from_raw(1)).unwrap();
+        assert!(!remove_transient_seat(&mut state, &mut d, eis_seat));
+        assert!(state.seats.contains(eis_seat));
+        assert!(!remove_eis_transient_seat(&mut state, &mut d, wayland_seat));
+        assert!(state.seats.contains(wayland_seat));
+
+        // Both share MAX_TRANSIENT_SEATS.
+        let mut session_id = 100u64;
+        while state.seats.transient_count() < MAX_TRANSIENT_SEATS {
+            create_eis_transient_seat(&mut state, &mut d, session_id).unwrap();
+            session_id += 1;
+        }
+        assert_eq!(
+            create_eis_transient_seat(&mut state, &mut d, session_id),
+            Err(TransientSeatDenied::GlobalLimit)
+        );
+        assert_eq!(
+            create_transient_seat(&mut state, &mut d, ClientId::from_raw(99)),
+            Err(TransientSeatDenied::GlobalLimit)
+        );
+
+        assert!(remove_eis_transient_seat(&mut state, &mut d, eis_seat));
+        assert!(!state.seats.contains(eis_seat));
+        assert!(!remove_eis_transient_seat(&mut state, &mut d, eis_seat));
+        assert!(create_eis_transient_seat(&mut state, &mut d, session_id).is_ok());
     }
 
     #[test]

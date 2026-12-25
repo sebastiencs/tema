@@ -869,6 +869,9 @@ impl Runner {
                     self.stop_loaded_singleton::<crate::content_type_timer::ContentTypeTimer>(
                         &mut dispatcher,
                     );
+                    self.stop_loaded_singleton::<crate::eis::control::EisControlServer>(
+                        &mut dispatcher,
+                    );
                     self.maybe_remove_models(&mut dispatcher);
                     continue;
                 }
