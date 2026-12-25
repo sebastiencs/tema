@@ -182,6 +182,7 @@ mod dbus_wire;
 mod dmabuf;
 mod dmabuf_feedback;
 mod drm;
+mod eis;
 mod gbm;
 mod globals;
 mod idle_inhibit;
