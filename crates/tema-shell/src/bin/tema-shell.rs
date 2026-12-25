@@ -5202,6 +5202,7 @@ fn toggle_control_center(
     tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
+    screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
     if control_center.as_ref().is_some_and(|cc| !cc.closing) {
@@ -5243,6 +5244,7 @@ fn toggle_control_center(
 
     if let Some(cc) = control_center.as_mut() {
         cc.closing = false;
+        cc.view.set_screenshot_delay(screenshot_delay_secs);
         cc.view.set_open(true, config.animations.style, now);
         sync_control_center_height(cc, audio, dbus_snap, client);
         if let Some((w, h)) = cc.configured {
@@ -5281,6 +5283,7 @@ fn toggle_control_center(
     let margin_gap = NOTIF_MARGIN_GAP;
 
     let mut view = ControlCenterView::new();
+    view.set_screenshot_delay(screenshot_delay_secs);
     view.set_open(true, config.animations.style, now);
     let initial_h = view.preferred_height(audio, dbus_snap);
 
@@ -6296,6 +6299,7 @@ fn execute_launcher_activation(
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
+    screenshot_delay_secs: u8,
 ) -> Result<(), String> {
     if let LauncherItemKind::ShellRun { command } = &item.kind {
         if command.trim().is_empty() {
@@ -6451,6 +6455,7 @@ fn execute_launcher_activation(
                     tema_ipc.state(),
                     bars,
                     target_output,
+                    screenshot_delay_secs,
                     Instant::now(),
                 )?;
             }
@@ -6563,6 +6568,7 @@ fn handle_launcher_key_dispatch(
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
+    screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
     let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) else {
@@ -6653,6 +6659,7 @@ fn handle_launcher_key_dispatch(
             next_clock_tick,
             next_sample_at,
             bars_dirty,
+            screenshot_delay_secs,
         ),
     }
 }
@@ -6735,6 +6742,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
     };
     let mut frecency = FrecencyStore::load(frecency::default_frecency_path());
+    let screenshot_state_path = screenshot::default_screenshot_state_path();
+    let mut screenshot_delay_secs = screenshot::load_screenshot_delay(&screenshot_state_path);
     let mut launcher_icons = LauncherIconCache::new();
     let mut launcher_popup: Option<LauncherSurface> = None;
     let mut key_repeat = KeyRepeatState::default();
@@ -7093,6 +7102,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut next_clock_tick,
                     &mut next_sample_at,
                     &mut bars_dirty,
+                    screenshot_delay_secs,
                     now,
                 )?;
             }
@@ -10133,6 +10143,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut next_clock_tick,
                                                 &mut next_sample_at,
                                                 &mut bars_dirty,
+                                                screenshot_delay_secs,
                                             )?;
                                         }
                                         if selection_changed {
@@ -10504,23 +10515,34 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 }
                                             }
                                             ControlCenterAction::SetScreenshotDelay(secs) => {
+                                                let secs =
+                                                    screenshot::normalize_screenshot_delay(secs);
+                                                if secs != screenshot_delay_secs {
+                                                    screenshot_delay_secs = secs;
+                                                    screenshot::save_screenshot_delay(
+                                                        &screenshot_state_path,
+                                                        secs,
+                                                    );
+                                                }
                                                 if let Some(cc) = control_center.as_mut() {
-                                                    cc.view.set_screenshot_delay(secs);
-                                                    if let Some((w, h)) = cc.configured {
-                                                        let audio_state = audio.state();
-                                                        present_control_center(
-                                                            &mut client,
-                                                            gpu.as_mut(),
-                                                            cc,
-                                                            &config,
-                                                            &audio_state,
-                                                            &dbus_snap,
-                                                            tema_ipc.state(),
-                                                            None,
-                                                            w,
-                                                            h,
-                                                            cc.view.has_active_animations(),
-                                                        )?;
+                                                    if cc.view.screenshot_delay() != secs {
+                                                        cc.view.set_screenshot_delay(secs);
+                                                        if let Some((w, h)) = cc.configured {
+                                                            let audio_state = audio.state();
+                                                            present_control_center(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                cc,
+                                                                &config,
+                                                                &audio_state,
+                                                                &dbus_snap,
+                                                                tema_ipc.state(),
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                cc.view.has_active_animations(),
+                                                            )?;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -10943,6 +10965,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
+                                                    screenshot_delay_secs,
                                                     Instant::now(),
                                                 )?;
                                             }
@@ -11146,6 +11169,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut next_clock_tick,
                             &mut next_sample_at,
                             &mut bars_dirty,
+                            screenshot_delay_secs,
                             key_now,
                         )?;
                         continue;
@@ -12658,6 +12682,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         tema_ipc.state(),
                         &bars,
                         target_output,
+                        screenshot_delay_secs,
                         Instant::now(),
                     )?;
                 }

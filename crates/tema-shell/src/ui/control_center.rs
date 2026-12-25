@@ -17,7 +17,7 @@ use crate::{
     network::WifiState,
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
-    screenshot::ScreenshotMode,
+    screenshot::{ScreenshotMode, SCREENSHOT_DELAY_OPTIONS},
     system::PowerAction,
     ui::{
         anim::MotionFloat,
@@ -798,7 +798,7 @@ fn build_screenshot_drawer(
 ) -> UiNode {
     let mut delay_pills = Vec::with_capacity(5);
     delay_pills.push(text_node("Delay", theme, 9.5 * s, false, theme.muted));
-    for secs in [0_u8, 3, 5, 10] {
+    for secs in SCREENSHOT_DELAY_OPTIONS {
         let active = delay_secs == secs;
         let hit_id =
             alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::SetScreenshotDelay(secs));
@@ -3075,7 +3075,7 @@ mod tests {
         view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, expanded_h as f32);
 
-        for secs in [0_u8, 3, 5, 10] {
+        for secs in SCREENSHOT_DELAY_OPTIONS {
             let act = ControlCenterAction::SetScreenshotDelay(secs);
             let (cx, cy) = hit_center_for(&view, &act);
             assert_eq!(view.hit_test(cx, cy), Some(act));

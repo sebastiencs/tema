@@ -77,6 +77,173 @@ pub fn crop_rgba(
 
 static LATEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Supported screenshot delay presets (in seconds) shown in the Control Center drawer.
+pub const SCREENSHOT_DELAY_OPTIONS: [u8; 4] = [0, 3, 5, 10];
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedScreenshotState {
+    delay_secs: u8,
+}
+
+/// Resolve the persisted screenshot state path (`$XDG_STATE_HOME/tema-shell/screenshot-state.json`).
+pub fn default_screenshot_state_path() -> PathBuf {
+    default_screenshot_state_path_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn default_screenshot_state_path_from(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(state_home) = xdg_state_home.filter(|v| Path::new(v).is_absolute()) {
+        return PathBuf::from(state_home)
+            .join("tema-shell")
+            .join("screenshot-state.json");
+    }
+    if let Some(home_dir) = home.filter(|v| Path::new(v).is_absolute()) {
+        return PathBuf::from(home_dir)
+            .join(".local")
+            .join("state")
+            .join("tema-shell")
+            .join("screenshot-state.json");
+    }
+    default_screenshot_dir().join("screenshot-state.json")
+}
+
+/// Normalize `secs` to a supported [`SCREENSHOT_DELAY_OPTIONS`] preset (falling back to `0`).
+pub fn normalize_screenshot_delay(secs: u8) -> u8 {
+    if SCREENSHOT_DELAY_OPTIONS.contains(&secs) {
+        secs
+    } else {
+        0
+    }
+}
+
+/// Load the last-used screenshot delay in seconds, falling back to `0` if missing, corrupt, or unsupported.
+pub fn load_screenshot_delay(path: &Path) -> u8 {
+    if let Some(parent) = path.parent() {
+        if parent == default_screenshot_dir() {
+            let Ok(dir_meta) = std::fs::symlink_metadata(parent) else {
+                return 0;
+            };
+            // SAFETY: `geteuid` has no preconditions and always succeeds on Unix.
+            let euid = unsafe { libc::geteuid() };
+            if !dir_meta.file_type().is_dir()
+                || dir_meta.uid() != euid
+                || (dir_meta.mode() & 0o077) != 0
+            {
+                log::warn!(
+                    "refusing to read screenshot state from insecure dir {}",
+                    parent.display()
+                );
+                return 0;
+            }
+        }
+    }
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            log::debug!(
+                "screenshot state {} unavailable ({err}); defaulting to 0s",
+                path.display()
+            );
+            return 0;
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        log::debug!("ignoring non-regular or oversized screenshot state {}", path.display());
+        return 0;
+    }
+
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            log::debug!("screenshot state {} unreadable ({err}); defaulting to 0s", path.display());
+            return 0;
+        }
+    };
+    match serde_json::from_str::<PersistedScreenshotState>(&content) {
+        Ok(state) if SCREENSHOT_DELAY_OPTIONS.contains(&state.delay_secs) => state.delay_secs,
+        Ok(state) => {
+            log::debug!(
+                "ignoring unsupported persisted screenshot delay {}s in {}",
+                state.delay_secs,
+                path.display()
+            );
+            0
+        }
+        Err(err) => {
+            log::debug!("ignoring corrupt screenshot state {}: {err}", path.display());
+            0
+        }
+    }
+}
+
+/// Atomically persist the selected screenshot delay (in seconds) to `path`.
+pub fn save_screenshot_delay(path: &Path, secs: u8) {
+    let delay_secs = normalize_screenshot_delay(secs);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if parent == default_screenshot_dir() {
+                if let Err(err) = ensure_private_screenshot_dir(parent) {
+                    log::warn!("{err}");
+                    return;
+                }
+            } else if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(parent) {
+                if err.kind() != ErrorKind::AlreadyExists {
+                    log::warn!("failed to create screenshot state dir {}: {err}", parent.display());
+                    return;
+                }
+            }
+        }
+    }
+
+    let json = match serde_json::to_vec_pretty(&PersistedScreenshotState { delay_secs }) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!("failed to serialize screenshot state: {err}");
+            return;
+        }
+    };
+
+    let seq = LATEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".screenshot-state.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+    {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(&json) {
+                let _ = std::fs::remove_file(&tmp_path);
+                log::warn!(
+                    "failed to write screenshot state temp file {}: {err}",
+                    tmp_path.display()
+                );
+                return;
+            }
+        }
+        Err(err) => {
+            log::warn!("failed to create screenshot state temp file {}: {err}", tmp_path.display());
+            return;
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        log::warn!("failed to rename screenshot state temp file to {}: {err}", path.display());
+    }
+}
+
 /// Resolve the default screenshot directory (`/tmp/tema-screens`).
 pub fn default_screenshot_dir() -> PathBuf {
     PathBuf::from("/tmp/tema-screens")
@@ -541,6 +708,82 @@ mod tests {
             let name = entry.unwrap().file_name();
             assert!(
                 !name.to_string_lossy().starts_with(".latest.png.tmp."),
+                "unexpected temp file left behind: {name:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn screenshot_delay_state_persists_validates_and_resolves_xdg_paths() {
+        assert_eq!(
+            default_screenshot_state_path_from(
+                Some(OsStr::new("/xdg/state")),
+                Some(OsStr::new("/home/u"))
+            ),
+            PathBuf::from("/xdg/state/tema-shell/screenshot-state.json")
+        );
+        assert_eq!(
+            default_screenshot_state_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u/.local/state/tema-shell/screenshot-state.json")
+        );
+        assert_eq!(
+            default_screenshot_state_path_from(
+                Some(OsStr::new("relative/state")),
+                Some(OsStr::new("/home/u"))
+            ),
+            PathBuf::from("/home/u/.local/state/tema-shell/screenshot-state.json")
+        );
+        assert_eq!(
+            default_screenshot_state_path_from(None, Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u/.local/state/tema-shell/screenshot-state.json")
+        );
+        assert_eq!(
+            default_screenshot_state_path_from(Some(OsStr::new("")), None),
+            PathBuf::from("/tmp/tema-screens/screenshot-state.json")
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir()
+            .join(format!("tema-shell-delay-state-test-{}-{nanos}", std::process::id()));
+        let state_path = root.join("nested").join("screenshot-state.json");
+
+        // Missing file falls back to 0.
+        assert_eq!(load_screenshot_delay(&state_path), 0);
+
+        // Saving and loading each supported preset round-trips cleanly with 0600 permissions.
+        for secs in SCREENSHOT_DELAY_OPTIONS {
+            save_screenshot_delay(&state_path, secs);
+            assert_eq!(std::fs::symlink_metadata(&state_path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(load_screenshot_delay(&state_path), secs);
+        }
+
+        // Symlinked state file is ignored and falls back to 0.
+        let link_path = root.join("nested").join("link-state.json");
+        symlink(&state_path, &link_path).unwrap();
+        assert_eq!(load_screenshot_delay(&link_path), 0);
+
+        // Unsupported delay on disk falls back to 0.
+        std::fs::write(&state_path, r#"{"delay_secs": 7}"#).unwrap();
+        assert_eq!(load_screenshot_delay(&state_path), 0);
+
+        // Corrupt JSON falls back to 0.
+        std::fs::write(&state_path, "not json").unwrap();
+        assert_eq!(load_screenshot_delay(&state_path), 0);
+
+        // Saving an unsupported value normalizes to 0.
+        save_screenshot_delay(&state_path, 42);
+        assert_eq!(load_screenshot_delay(&state_path), 0);
+
+        // No leftover temp files remain.
+        for entry in std::fs::read_dir(state_path.parent().unwrap()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".screenshot-state."),
                 "unexpected temp file left behind: {name:?}"
             );
         }
