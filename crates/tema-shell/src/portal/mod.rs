@@ -1,6 +1,8 @@
 pub mod eis_client;
 pub mod inhibit;
+pub mod input_capture;
 pub mod pipewire_stream;
+pub mod remote_desktop;
 pub mod request;
 pub mod screencast;
 pub mod screenshot;
