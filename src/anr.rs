@@ -8,7 +8,7 @@ use std::{
 use crate::{
     anr_timer::AnrTimerAction,
     clients::{ClientAction, ClientId, ClientManagerAction, ProcessInfo, Resolved},
-    protocol_generated::XdgWmBaseId,
+    protocol_generated::{WlSurfaceId, XdgWmBaseId},
     runner::Dispatcher,
     state::State,
     window::WindowId,
@@ -50,6 +50,25 @@ impl AnrState {
 
     fn earliest_deadline(&self) -> Option<Instant> {
         self.pending.values().map(|ping| ping.deadline).min()
+    }
+}
+
+pub(crate) const ANR_BUSY_CURSOR_ICONS: &[&str] = &["wait", "watch", "clock"];
+
+pub(crate) fn is_window_unresponsive(state: &State, window: WindowId) -> bool {
+    state.anr.unresponsive.contains_key(&window)
+}
+
+pub(crate) fn is_surface_unresponsive(state: &State, surface: Resolved<WlSurfaceId>) -> bool {
+    let root = state.root_surface_for_surface(surface).unwrap_or(surface);
+    state
+        .window_for_root(root)
+        .is_some_and(|window| is_window_unresponsive(state, window))
+}
+
+fn sync_anr_pointer_cursors(state: &mut State, dispatcher: &mut Dispatcher) {
+    for seat in state.seats.ids() {
+        crate::seat::sync_anr_pointer_cursor(state, dispatcher, seat);
     }
 }
 
@@ -143,6 +162,7 @@ fn finish_pong(
     }
     if unresponsive_changed {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
     }
 }
 
@@ -235,6 +255,7 @@ pub(crate) fn on_timer_fired(state: &mut State, now: Instant, dispatcher: &mut D
 
     if moved_any {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
     }
     sync_timer(state, dispatcher);
 }
@@ -262,6 +283,7 @@ pub(crate) fn wait_window(
     }
     if unresponsive_removed {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
     }
 }
 
@@ -305,9 +327,12 @@ pub(crate) fn kill_window(
         dispatcher.dispatch(ClientManagerAction::Close { id: client_id });
     }
     let pending_changed = state.anr.pending.contains_key(&window);
-    remove_window(state, window);
+    let unresponsive_removed = remove_window(state, window);
     if pending_changed {
         sync_timer(state, dispatcher);
+    }
+    if unresponsive_removed {
+        sync_anr_pointer_cursors(state, dispatcher);
     }
     crate::ipc::mark_dirty(state, dispatcher);
     true

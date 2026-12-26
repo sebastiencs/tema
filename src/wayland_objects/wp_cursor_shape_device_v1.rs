@@ -87,6 +87,12 @@ impl WaylandObject for WpCursorShapeDeviceV1 {
                     );
                     return Ok(());
                 };
+                if state.seats[seat]
+                    .pointer_focus
+                    .is_some_and(|f| crate::anr::is_surface_unresponsive(state, f.target.surface))
+                {
+                    return Ok(());
+                }
                 if state.seats[seat].set_named_cursor(client.client_id(), icon_names) {
                     dispatcher.dispatch_to(
                         client.client_id(),
