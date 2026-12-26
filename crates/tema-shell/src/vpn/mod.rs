@@ -1,5 +1,6 @@
 pub mod mullvad;
 pub mod tailscale;
+pub mod warp;
 
 pub const TAILSCALE_SOCKET_PATH: &str = "/run/tailscale/tailscaled.sock";
 
@@ -148,10 +149,58 @@ pub struct MullvadState {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WarpConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+}
+
+impl WarpConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Error => "Error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WarpMode {
+    #[default]
+    Warp,
+    Doh,
+    WarpWithDoh,
+}
+
+impl WarpMode {
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Warp => "warp",
+            Self::Doh => "doh",
+            Self::WarpWithDoh => "warp+doh",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WarpState {
+    pub installed: bool,
+    pub state: WarpConnectionState,
+    pub mode: WarpMode,
+    pub status_detail: Option<String>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VpnServicesState {
     pub tailscale: TailscaleState,
     pub mullvad: MullvadState,
+    pub warp: WarpState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -170,4 +219,7 @@ pub enum VpnCommand {
     MullvadSetCountry(String),
     MullvadSetLockdown(bool),
     MullvadSetQuantum(MullvadQuantumMode),
+    WarpConnect,
+    WarpDisconnect,
+    WarpSetMode(WarpMode),
 }

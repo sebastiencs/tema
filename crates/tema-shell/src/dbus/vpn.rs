@@ -10,7 +10,7 @@ use {
     crate::vpn::{
         mullvad,
         tailscale::{self, TailscaleError},
-        TailscaleState, VpnCommand, TAILSCALE_SOCKET_PATH,
+        warp, TailscaleState, VpnCommand, TAILSCALE_SOCKET_PATH,
     },
 };
 
@@ -49,6 +49,7 @@ pub(super) fn execute_vpn_command(
         VpnCommand::RefreshAll => {
             refresh_tailscale(socket_path, snapshot, wakeup_write_fd);
             refresh_mullvad(snapshot, wakeup_write_fd);
+            refresh_warp(snapshot, wakeup_write_fd);
         }
         VpnCommand::TailscaleSetRunning(running) => {
             let res = tailscale::set_want_running(socket_path, running);
@@ -101,6 +102,18 @@ pub(super) fn execute_vpn_command(
         VpnCommand::MullvadSetQuantum(mode) => {
             let res = mullvad::set_quantum(mode);
             handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::WarpConnect => {
+            let res = warp::connect();
+            handle_warp_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::WarpDisconnect => {
+            let res = warp::disconnect();
+            handle_warp_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::WarpSetMode(mode) => {
+            let res = warp::set_mode(mode);
+            handle_warp_mutation(snapshot, wakeup_write_fd, res);
         }
     }
 }
@@ -221,6 +234,36 @@ fn handle_mullvad_mutation(
                 let prev = snap.vpn.mullvad.clone();
                 snap.vpn.mullvad.last_error = Some(err);
                 snap.vpn.mullvad != prev
+            });
+        }
+    }
+}
+
+fn refresh_warp(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+    let next = warp::fetch_state();
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.vpn.warp != next {
+            snap.vpn.warp = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn handle_warp_mutation(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    result: Result<(), String>,
+) {
+    match result {
+        Ok(()) => refresh_warp(snapshot, wakeup_write_fd),
+        Err(err) => {
+            log::debug!("warp command failed: {err}");
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let prev = snap.vpn.warp.clone();
+                snap.vpn.warp.last_error = Some(err);
+                snap.vpn.warp != prev
             });
         }
     }
@@ -440,6 +483,30 @@ mod tests {
         let snap = snapshot.lock().unwrap();
         assert!(snap.vpn.mullvad.installed);
         assert_eq!(snap.vpn.mullvad.last_error.as_deref(), Some("mullvad daemon unreachable"));
+        assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn warp_mutation_error_sets_last_error_and_wakes_ui() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.warp.installed = true;
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        handle_warp_mutation(
+            &snapshot,
+            Some(&write_fd),
+            Err("warp-cli mode failed: daemon unavailable".to_string()),
+        );
+
+        let snap = snapshot.lock().unwrap();
+        assert!(snap.vpn.warp.installed);
+        assert_eq!(
+            snap.vpn.warp.last_error.as_deref(),
+            Some("warp-cli mode failed: daemon unavailable")
+        );
         assert!(drain_fd(&read_fd) > 0);
     }
 }
