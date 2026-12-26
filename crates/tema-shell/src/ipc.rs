@@ -451,7 +451,9 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
                 false
             }
         }
-        Event::Bell { .. } => false,
+        Event::Bell { .. }
+        | Event::GlobalShortcutActivated { .. }
+        | Event::GlobalShortcutDeactivated { .. } => false,
     }
 }
 

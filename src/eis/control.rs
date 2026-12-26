@@ -66,6 +66,9 @@ pub enum EisControlReply {
     SessionCreated {
         session_id: u64,
     },
+    BarriersSet {
+        failed_barriers: Vec<u32>,
+    },
     Ok,
     Error {
         message: String,
@@ -407,7 +410,7 @@ impl EisControlConn {
                     EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
                 } else {
                     match crate::eis::barriers::set_barriers(state, session_id, &barriers) {
-                        Ok(()) => EisControlReply::Ok,
+                        Ok(failed_barriers) => EisControlReply::BarriersSet { failed_barriers },
                         Err(message) => EisControlReply::Error { message },
                     }
                 };
@@ -425,32 +428,46 @@ impl EisControlConn {
                 self.enqueue_reply(&reply, Vec::new(), dispatcher);
             }
             EisControlRequest::DisableCapture { session_id } => {
-                let reply = if !self.sessions.contains_key(&session_id) {
-                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                if !self.sessions.contains_key(&session_id) {
+                    let reply = EisControlReply::Error {
+                        message: format!("unknown EIS session {session_id}"),
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                } else if let Err(message) =
+                    crate::eis::barriers::disable_capture(state, session_id, dispatcher)
+                {
+                    let reply = EisControlReply::Error { message };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else {
-                    match crate::eis::barriers::disable_capture(state, session_id, dispatcher) {
-                        Ok(()) => EisControlReply::Ok,
-                        Err(message) => EisControlReply::Error { message },
-                    }
-                };
-                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                    // Dispatch via the model queue so any CaptureDeactivated queued by
+                    // disable_capture/release_capture is sent before Ok.
+                    dispatcher
+                        .dispatch_to(self.id, EisControlConnAction::SendReply(EisControlReply::Ok));
+                }
             }
             EisControlRequest::ReleaseCapture { session_id, cursor_pos } => {
-                let reply = if !self.sessions.contains_key(&session_id) {
-                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                if !self.sessions.contains_key(&session_id) {
+                    let reply = EisControlReply::Error {
+                        message: format!("unknown EIS session {session_id}"),
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else if !crate::eis::barriers::is_receiver_session(state, session_id) {
-                    EisControlReply::Error {
+                    let reply = EisControlReply::Error {
                         message: format!("EIS session {session_id} is not a receiver"),
-                    }
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else if cursor_pos.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
-                    EisControlReply::Error { message: "non-finite cursor_pos".to_string() }
+                    let reply =
+                        EisControlReply::Error { message: "non-finite cursor_pos".to_string() };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else {
                     crate::eis::barriers::release_capture(
                         state, session_id, cursor_pos, dispatcher,
                     );
-                    EisControlReply::Ok
-                };
-                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                    // Dispatch via the model queue so CaptureDeactivated is sent before Ok.
+                    dispatcher
+                        .dispatch_to(self.id, EisControlConnAction::SendReply(EisControlReply::Ok));
+                }
             }
         }
     }
@@ -758,6 +775,10 @@ mod tests {
             &EisControlReply::SessionCreated { session_id: 9 },
             r#"{"reply":"session_created","session_id":9}"#,
         );
+        assert_json_round_trip(
+            &EisControlReply::BarriersSet { failed_barriers: vec![2, 5] },
+            r#"{"reply":"barriers_set","failed_barriers":[2,5]}"#,
+        );
         assert_json_round_trip(&EisControlReply::Ok, r#"{"reply":"ok"}"#);
         assert_json_round_trip(
             &EisControlReply::Error { message: "boom".into() },
@@ -1055,6 +1076,7 @@ mod tests {
             1000,
         );
         assert!(crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let _ = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
 
         let release = encode_line(&EisControlRequest::ReleaseCapture {
             session_id,
@@ -1072,6 +1094,117 @@ mod tests {
         .unwrap();
         assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
         assert_eq!(state.seats[SeatId::SEAT0].pointer_position(), (150.0, 250.0));
+        let actions = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            EisControlConnAction::SendReply(EisControlReply::CaptureDeactivated {
+                session_id: sid,
+                ..
+            }) if *sid == session_id
+        ));
+        assert!(matches!(&actions[1], EisControlConnAction::SendReply(EisControlReply::Ok)));
+
+        // Re-trigger capture and verify DisableCapture also queues CaptureDeactivated before Ok.
+        state.seats[SeatId::SEAT0].pointer_pos = (5.0, 400.0);
+        crate::seat::handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            -10.0,
+            0.0,
+            -10.0,
+            0.0,
+            2,
+            2000,
+        );
+        assert!(crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let _ = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+
+        let disable = encode_line(&EisControlRequest::DisableCapture { session_id });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: disable.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let actions = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            EisControlConnAction::SendReply(EisControlReply::CaptureDeactivated {
+                session_id: sid,
+                ..
+            }) if *sid == session_id
+        ));
+        assert!(matches!(&actions[1], EisControlConnAction::SendReply(EisControlReply::Ok)));
+    }
+
+    #[test]
+    fn control_set_barriers_returns_barriers_set_with_failed_ids() {
+        let mut state = state_for_tests();
+        state.insert_output(crate::test_support::test_output_drm0_wh(1920, 1080));
+        let mut dispatcher = Dispatcher::default();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let fd: OwnedFd = a.into();
+        let raw_fd = fd.as_raw_fd();
+        let mut conn = EisControlConn::new(EisControlConnId::from(10), fd);
+
+        let create = encode_line(&EisControlRequest::CreateSession {
+            mode: EisSessionMode::Receiver,
+            pointer: true,
+            keyboard: true,
+            transient_seat: false,
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: create.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        conn.process(
+            &mut state,
+            EisControlConnAction::Sent(Ok(SendmsgCompleted { fd: raw_fd })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        let session_id = *conn.sessions.keys().next().unwrap();
+
+        let set_barriers = encode_line(&EisControlRequest::SetBarriers {
+            session_id,
+            barriers: vec![
+                BarrierSpec { id: 1, x1: 0, y1: 0, x2: 0, y2: 1080 },
+                BarrierSpec { id: 2, x1: 500, y1: 0, x2: 500, y2: 1080 },
+                BarrierSpec { id: 3, x1: 0, y1: 0, x2: 100, y2: 100 },
+            ],
+        });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: set_barriers.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
+            action,
+            IoUringAction::Sendmsg { fd, fds, buffer, .. }
+                if *fd == raw_fd
+                    && fds.is_empty()
+                    && serde_json::from_slice::<EisControlReply>(buffer).ok()
+                        == Some(EisControlReply::BarriersSet { failed_barriers: vec![2, 3] })
+        )));
     }
 
     #[derive(Debug)]
@@ -1335,11 +1468,18 @@ mod tests {
             );
 
             // 2. SetBarriers + EnableCapture + DisableCapture + CloseSession round-trip.
-            for req in [
-                EisControlRequest::SetBarriers {
+            send_control_request(
+                &mut ctrl,
+                &EisControlRequest::SetBarriers {
                     session_id: session_1,
                     barriers: vec![BarrierSpec { id: 1, x1: 0, y1: 0, x2: 0, y2: 1080 }],
                 },
+            );
+            let (reply, fds) = recv_control_reply(&ctrl, &mut pending_bytes, &mut pending_fds);
+            assert_eq!(reply, EisControlReply::BarriersSet { failed_barriers: Vec::new() });
+            assert!(fds.is_empty());
+
+            for req in [
                 EisControlRequest::EnableCapture { session_id: session_1 },
                 EisControlRequest::DisableCapture { session_id: session_1 },
                 EisControlRequest::CloseSession { session_id: session_1 },

@@ -202,6 +202,19 @@ impl ShmCaptureBuffer {
         Ok(Self { _fd: fd, ptr, len, buffer_id, width, height, format })
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` and `self.len` remain mapped for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn stride(&self) -> u32 {
+        self.width * 4
+    }
+
+    pub fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
+        self._fd.try_clone()
+    }
+
     pub fn read_rgba(&self) -> Vec<u8> {
         let src = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
         let mut rgba = Vec::with_capacity(self.len);

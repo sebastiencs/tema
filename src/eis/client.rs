@@ -463,6 +463,13 @@ impl EisClient {
                             .outputs
                             .try_get(entry.output_id)
                             .map_or(1.0, |output| output.scale.as_f64() as f32);
+                        if device.device().version() >= 2 {
+                            if let Some(output) = state.outputs.try_get(entry.output_id) {
+                                if !output.name.is_empty() {
+                                    device.device().region_mapping_id(&output.name);
+                                }
+                            }
+                        }
                         device
                             .device()
                             .region(offset_x, offset_y, width, height, scale);
@@ -1546,8 +1553,10 @@ mod tests {
         assert_eq!(abs_dev.regions().len(), 2);
         assert_eq!(abs_dev.regions()[0].x, 0);
         assert_eq!(abs_dev.regions()[0].width, 1000);
+        assert_eq!(abs_dev.regions()[0].mapping_id.as_deref(), Some("output-1"));
         assert_eq!(abs_dev.regions()[1].x, 1000);
         assert_eq!(abs_dev.regions()[1].width, 1200);
+        assert_eq!(abs_dev.regions()[1].mapping_id.as_deref(), Some("output-2"));
 
         let kbd_dev = peer
             .devices

@@ -117,7 +117,7 @@ pub(crate) fn set_barriers(
     state: &mut State,
     session_id: u64,
     barriers: &[BarrierSpec],
-) -> Result<(), String> {
+) -> Result<Vec<u32>, String> {
     let is_receiver = state
         .eis_barriers
         .sessions
@@ -131,16 +131,19 @@ pub(crate) fn set_barriers(
 
     let layout = state.output_layout();
     let mut validated = Vec::with_capacity(barriers.len());
+    let mut failed_barriers = Vec::new();
     for &spec in barriers {
-        let edge = classify_outer_edge(&layout, spec)
-            .ok_or_else(|| format!("barrier {} is not on an outer output edge", spec.id))?;
-        validated.push(ValidatedBarrier { spec, edge });
+        if let Some(edge) = classify_outer_edge(&layout, spec) {
+            validated.push(ValidatedBarrier { spec, edge });
+        } else {
+            failed_barriers.push(spec.id);
+        }
     }
 
     if let Some(session) = state.eis_barriers.sessions.get_mut(&session_id) {
         session.barriers = validated;
     }
-    Ok(())
+    Ok(failed_barriers)
 }
 
 pub(crate) fn enable_capture(state: &mut State, session_id: u64) -> Result<(), String> {
@@ -658,17 +661,17 @@ mod tests {
         let (control_conn, eis_client) = setup_receiver_session(&mut state);
         install_dummy_cursor(&mut state, SeatId::SEAT0);
 
-        // Interior shared edge between output 1 and output 2 must be rejected.
-        let interior_err = set_barriers(
+        // Interior shared edge between output 1 and output 2 must be reported as failed.
+        let interior_failed = set_barriers(
             &mut state,
             SESSION_ID,
             &[BarrierSpec { id: 99, x1: 1920, y1: 0, x2: 1920, y2: 1080 }],
         )
-        .unwrap_err();
-        assert!(interior_err.contains("outer output edge"));
+        .unwrap();
+        assert_eq!(interior_failed, vec![99]);
 
         // Register outer left and right edges and enable capture.
-        set_barriers(
+        let failed = set_barriers(
             &mut state,
             SESSION_ID,
             &[
@@ -677,6 +680,7 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(failed.is_empty());
         enable_capture(&mut state, SESSION_ID).unwrap();
 
         // Motion within the interior and across the shared boundary x=1920 must NOT trigger capture.
@@ -981,5 +985,67 @@ mod tests {
             eis_client,
             |action| matches!(action, EisClientAction::ForwardKey { key: 1, .. })
         ));
+    }
+
+    #[test]
+    fn set_barriers_installs_valid_and_reports_failed_barriers() {
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm1_crtc(1, 0, 0, 1920, 1080));
+        state.insert_output(test_output_drm1_crtc(2, 1920, 0, 1920, 1080));
+        let mut dispatcher = Dispatcher::default();
+
+        // Unknown session and sender session still return Err.
+        assert!(set_barriers(&mut state, 999, &[]).is_err());
+        register_session(
+            &mut state,
+            77,
+            EisControlConnId::from(11),
+            EisClientId::from(77),
+            SeatId::SEAT0,
+            EisSessionMode::Sender,
+        );
+        assert!(set_barriers(&mut state, 77, &[]).is_err());
+
+        setup_receiver_session(&mut state);
+        let failed = set_barriers(
+            &mut state,
+            SESSION_ID,
+            &[
+                BarrierSpec { id: 1, x1: 0, y1: 0, x2: 0, y2: 1080 },
+                BarrierSpec { id: 10, x1: 1920, y1: 0, x2: 1920, y2: 1080 },
+                BarrierSpec { id: 2, x1: 3840, y1: 0, x2: 3840, y2: 1080 },
+                BarrierSpec { id: 11, x1: 0, y1: 0, x2: 100, y2: 100 },
+                BarrierSpec { id: 12, x1: 5000, y1: 0, x2: 5000, y2: 1080 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(failed, vec![10, 11, 12]);
+
+        let installed_ids: Vec<u32> = state.eis_barriers.sessions[&SESSION_ID]
+            .barriers
+            .iter()
+            .map(|b| b.spec.id)
+            .collect();
+        assert_eq!(installed_ids, vec![1, 2]);
+
+        enable_capture(&mut state, SESSION_ID).unwrap();
+        // Interior boundary x=1920 was not installed and does not trigger capture.
+        assert!(check_barrier_crossing(
+            &mut state,
+            SeatId::SEAT0,
+            (1910.0, 500.0),
+            (1930.0, 500.0),
+            &mut dispatcher,
+        )
+        .is_none());
+        // Valid outer barrier id=1 triggers capture.
+        assert!(check_barrier_crossing(
+            &mut state,
+            SeatId::SEAT0,
+            (5.0, 500.0),
+            (-5.0, 500.0),
+            &mut dispatcher,
+        )
+        .is_some());
     }
 }

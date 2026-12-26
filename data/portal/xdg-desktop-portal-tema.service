@@ -1,0 +1,12 @@
+[Unit]
+Description=Portal service (Tema implementation)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.tema
+ExecStart=/usr/libexec/xdg-desktop-portal-tema
+Restart=on-failure
+Slice=session.slice

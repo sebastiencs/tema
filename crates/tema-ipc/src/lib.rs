@@ -103,6 +103,19 @@ pub enum Request {
         output: String,
         enabled: bool,
     },
+    RegisterGlobalShortcuts {
+        session_id: String,
+        shortcuts: Vec<GlobalShortcutSpec>,
+    },
+    UnregisterGlobalShortcuts {
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalShortcutSpec {
+    pub id: String,
+    pub trigger: String,
 }
 
 fn default_icon_size() -> u32 {
@@ -134,6 +147,7 @@ pub enum Topic {
     WindowSwitcher,
     Anr,
     SessionLock,
+    GlobalShortcuts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +192,8 @@ pub enum Event {
     WindowSwitcher(WindowSwitcherState),
     Anr { windows: Vec<AnrWindow> },
     SessionLock { locked: bool },
+    GlobalShortcutActivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
+    GlobalShortcutDeactivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,6 +1272,42 @@ mod tests {
         assert_json(
             &Event::SessionLock { locked: false },
             r#"{"event":"session_lock","locked":false}"#,
+        );
+    }
+
+    #[test]
+    fn global_shortcuts_ipc_round_trips() {
+        assert_json(&Topic::GlobalShortcuts, r#""global_shortcuts""#);
+        let spec = GlobalShortcutSpec { id: "mute".to_string(), trigger: "CTRL+ALT+m".to_string() };
+        assert_json(&spec, r#"{"id":"mute","trigger":"CTRL+ALT+m"}"#);
+        assert_json(
+            &Request::RegisterGlobalShortcuts {
+                session_id: "/org/freedesktop/portal/desktop/session/app/1".to_string(),
+                shortcuts: vec![spec],
+            },
+            r#"{"request":"register_global_shortcuts","session_id":"/org/freedesktop/portal/desktop/session/app/1","shortcuts":[{"id":"mute","trigger":"CTRL+ALT+m"}]}"#,
+        );
+        assert_json(
+            &Request::UnregisterGlobalShortcuts {
+                session_id: "/org/freedesktop/portal/desktop/session/app/1".to_string(),
+            },
+            r#"{"request":"unregister_global_shortcuts","session_id":"/org/freedesktop/portal/desktop/session/app/1"}"#,
+        );
+        assert_json(
+            &Event::GlobalShortcutActivated {
+                session_id: "/org/freedesktop/portal/desktop/session/app/1".to_string(),
+                shortcut_id: "mute".to_string(),
+                timestamp_ms: 123_456,
+            },
+            r#"{"event":"global_shortcut_activated","session_id":"/org/freedesktop/portal/desktop/session/app/1","shortcut_id":"mute","timestamp_ms":123456}"#,
+        );
+        assert_json(
+            &Event::GlobalShortcutDeactivated {
+                session_id: "/org/freedesktop/portal/desktop/session/app/1".to_string(),
+                shortcut_id: "mute".to_string(),
+                timestamp_ms: 123_789,
+            },
+            r#"{"event":"global_shortcut_deactivated","session_id":"/org/freedesktop/portal/desktop/session/app/1","shortcut_id":"mute","timestamp_ms":123789}"#,
         );
     }
 }

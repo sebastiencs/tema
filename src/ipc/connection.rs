@@ -336,6 +336,20 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::RegisterGlobalShortcuts { session_id, shortcuts }) =
+            serde_json::from_str::<Request>(line)
+        {
+            state
+                .global_shortcuts
+                .register_session(session_id, shortcuts);
+            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
+        }
+        if let Ok(Request::UnregisterGlobalShortcuts { session_id }) =
+            serde_json::from_str::<Request>(line)
+        {
+            state.global_shortcuts.unregister_session(&session_id);
+            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -494,6 +508,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::SetOutputEnabled { .. }) => {
             Reply::Error("set_output_enabled needs a connection".to_string())
         }
+        Ok(Request::RegisterGlobalShortcuts { .. }) => {
+            Reply::Error("register_global_shortcuts needs a connection".to_string())
+        }
+        Ok(Request::UnregisterGlobalShortcuts { .. }) => {
+            Reply::Error("unregister_global_shortcuts needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -547,7 +567,9 @@ fn request_error(line: &str) -> String {
         | "create_virtual_output"
         | "remove_virtual_output"
         | "set_output_mirror"
-        | "set_output_enabled" => "malformed request".to_string(),
+        | "set_output_enabled"
+        | "register_global_shortcuts"
+        | "unregister_global_shortcuts" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1507,5 +1529,55 @@ mod tests {
                 action,
                 crate::clients::ClientManagerAction::OutputHeadsChanged
             )));
+    }
+
+    #[test]
+    fn global_shortcuts_register_and_unregister_over_connection() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let mut connection = open_connection();
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"register_global_shortcuts\",\"session_id\":\"s1\",\"shortcuts\":[{\"id\":\"mute\",\"trigger\":\"F9\"}]}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert_eq!(
+            state
+                .global_shortcuts
+                .match_press(67, 0, xkbcommon::xkb::keysyms::KEY_F9),
+            Some(("s1".to_string(), "mute".to_string()))
+        );
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"unregister_global_shortcuts\",\"session_id\":\"s1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert_eq!(state.global_shortcuts.match_release(67), None);
+        assert_eq!(
+            state
+                .global_shortcuts
+                .match_press(67, 0, xkbcommon::xkb::keysyms::KEY_F9),
+            None
+        );
+
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"register_global_shortcuts","session_id":"s1","shortcuts":[]}"#,
+            )),
+            "{\"error\":\"register_global_shortcuts needs a connection\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"register_global_shortcuts"}"#)),
+            "{\"error\":\"malformed request\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"unregister_global_shortcuts"}"#)),
+            "{\"error\":\"malformed request\"}\n"
+        );
     }
 }

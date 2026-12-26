@@ -1516,6 +1516,7 @@ pub struct State {
     pub(crate) idle_policy: crate::idle_policy::IdlePolicyState,
     pub(crate) window_switcher: Option<crate::window_switcher::WindowSwitcherSession>,
     pub eis_barriers: crate::eis::barriers::EisBarrierState,
+    pub(crate) global_shortcuts: crate::global_shortcuts::GlobalShortcutRegistry,
     pub anr: crate::anr::AnrState,
     pub(crate) next_virtual_output_id: u64,
 }
@@ -1754,6 +1755,7 @@ impl State {
             idle_policy: crate::idle_policy::IdlePolicyState::default(),
             window_switcher: None,
             eis_barriers: Default::default(),
+            global_shortcuts: Default::default(),
             anr: Default::default(),
             next_virtual_output_id: 1,
         }

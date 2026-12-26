@@ -88,6 +88,7 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::SessionLock => {
             Some(proto::Event::SessionLock { locked: snapshot.session_locked })
         }
+        proto::Topic::GlobalShortcuts => None,
     }
 }
 
@@ -469,6 +470,7 @@ mod tests {
             topic(&snapshot, proto::Topic::SessionLock),
             Some(proto::Event::SessionLock { locked: false })
         );
+        assert_eq!(topic(&snapshot, proto::Topic::GlobalShortcuts), None);
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());
     }
 

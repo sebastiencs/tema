@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.tema
+Exec=/usr/libexec/xdg-desktop-portal-tema
+SystemdService=xdg-desktop-portal-tema.service
