@@ -18,6 +18,7 @@ pub mod pinentry_modal;
 pub mod polkit_modal;
 pub mod portal_consent_modal;
 pub mod preview;
+pub mod screencast_picker_modal;
 pub mod screenshot_feedback;
 pub mod screenshot_overlay;
 pub mod settings;
@@ -73,6 +74,12 @@ pub use {
         PORTAL_CONSENT_LOGICAL_H, PORTAL_CONSENT_LOGICAL_W,
     },
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
+    screencast_picker_modal::{
+        monitor_item_id, window_item_id, ScreenCastPickerAction, ScreenCastPickerConfig,
+        ScreenCastPickerItem, ScreenCastPickerModalView, ScreenCastPickerTab,
+        SCREENCAST_PICKER_LOGICAL_H, SCREENCAST_PICKER_LOGICAL_W,
+        SCREENCAST_PICKER_MAX_VISIBLE_CARDS,
+    },
     screenshot_feedback::{
         FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackView, COUNTDOWN_HIDE_LEAD,
         COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
