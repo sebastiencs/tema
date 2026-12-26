@@ -18741,6 +18741,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     dbus.send_notification(NotificationCommand::SetDnd(enabled));
                     pending.reply(CtlReply::Dnd { enabled });
                 }
+                CtlRequest::SendTestNotification => {
+                    log::info!("ctl send-test-notification requested");
+                    dbus.send_notification(NotificationCommand::SendTest);
+                }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
                     apply_reload_config(

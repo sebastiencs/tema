@@ -44,6 +44,7 @@ pub enum CtlRequest {
     SetDnd {
         enabled: bool,
     },
+    SendTestNotification,
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -644,5 +645,15 @@ mod tests {
         let decoded: CtlRequest = serde_json::from_str(r#"{"command":"toggle-audio"}"#)
             .expect("deserialize toggle-audio");
         assert_eq!(decoded, CtlRequest::ToggleAudio);
+    }
+
+    #[test]
+    fn send_test_notification_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::SendTestNotification)
+            .expect("serialize send-test-notification");
+        assert_eq!(json, r#"{"command":"send-test-notification"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize send-test-notification");
+        assert_eq!(decoded, CtlRequest::SendTestNotification);
     }
 }

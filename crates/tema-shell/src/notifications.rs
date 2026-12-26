@@ -246,6 +246,28 @@ impl NotificationState {
         id
     }
 
+    /// Insert a synthetic test preview notification directly into `active`, bypassing
+    /// DND, `enabled = false`, and `silence_in_fullscreen`, and skipping `history`.
+    pub fn push_test(&mut self, now: Instant) -> u32 {
+        let id = self.next_id.max(1);
+        self.next_id = id.wrapping_add(1).max(1);
+        let (expires_at, timeout_duration) = compute_expiry(Urgency::Normal, -1, &self.policy, now);
+        self.active.push(Notification {
+            id,
+            app_name: "Tema Settings".into(),
+            summary: "Test Notification".into(),
+            body: "This is a preview of your notification settings.".into(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: Vec::new(),
+            icon_rgba: None,
+            created_at: now,
+            expires_at,
+            timeout_duration,
+        });
+        id
+    }
+
     /// Remove an active notification by `id`, returning `true` if one was present.
     pub fn dismiss(&mut self, id: u32) -> bool {
         let before = self.active.len();
@@ -287,6 +309,7 @@ pub enum NotificationCommand {
     ClearHistory,
     SetPolicy(NotificationPolicy),
     SetFullscreen(bool),
+    SendTest,
 }
 
 fn policy_allows_popup(
@@ -1145,5 +1168,36 @@ mod tests {
         assert_eq!(state.active[5].timeout_duration, None);
         assert_eq!(state.active[6].expires_at, None);
         assert_eq!(state.active[6].timeout_duration, None);
+    }
+
+    #[test]
+    fn push_test_bypasses_dnd_disabled_fullscreen_and_skips_history() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        state.set_dnd(true);
+        state.set_fullscreen(true);
+        state.set_policy(NotificationPolicy {
+            enabled: false,
+            silence_in_fullscreen: true,
+            timeout_normal_ms: 7_500,
+            ..NotificationPolicy::default()
+        });
+
+        let id = state.push_test(t0);
+        assert!(id >= 1);
+        assert!(state.history.is_empty());
+        assert_eq!(state.active.len(), 1);
+        let notif = &state.active[0];
+        assert_eq!(notif.id, id);
+        assert_eq!(notif.app_name, "Tema Settings");
+        assert_eq!(notif.summary, "Test Notification");
+        assert_eq!(notif.body, "This is a preview of your notification settings.");
+        assert_eq!(notif.urgency, Urgency::Normal);
+        assert!(!notif.resident);
+        assert!(notif.actions.is_empty());
+        assert!(notif.icon_rgba.is_none());
+        assert_eq!(notif.created_at, t0);
+        assert_eq!(notif.expires_at, Some(t0 + Duration::from_millis(7_500)));
+        assert_eq!(notif.timeout_duration, Some(Duration::from_millis(7_500)));
     }
 }

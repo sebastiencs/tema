@@ -267,5 +267,11 @@ pub(super) async fn handle_notification_command(
                 emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
             }
         }
+        NotificationCommand::SendTest => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                snap.notifications.push_test(Instant::now());
+                true
+            });
+        }
     }
 }
