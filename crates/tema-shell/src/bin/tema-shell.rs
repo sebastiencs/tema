@@ -65,7 +65,7 @@ use tema_shell::{
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitPrompt, PolkitRequest, PolkitState},
-    power::{PowerEffect, PowerPolicyEngine},
+    power::{BatteryAlertKind, PowerEffect, PowerPolicyEngine},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
         GlesTexture, RectF, TextEngine,
@@ -5307,7 +5307,29 @@ fn spawn_lock_screen() {
     }
 }
 
-fn execute_power_effects(effects: Vec<PowerEffect>, tema_ipc: &TemaIpcClient, dbus: &DbusRuntime) {
+struct PowerAlertContext<'a> {
+    session_locked: bool,
+    battery_alert_toast_id: &'a mut Option<u32>,
+    internal_toast_actions: &'a mut InternalActionRegistry<ShellNotificationAction>,
+}
+
+fn power_action_verb(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Lock => "lock",
+        PowerAction::Suspend => "suspend",
+        PowerAction::Hibernate => "hibernate",
+        PowerAction::HybridSleep => "hybrid sleep",
+        PowerAction::Reboot => "reboot",
+        PowerAction::PowerOff => "power off",
+    }
+}
+
+fn execute_power_effects(
+    effects: Vec<PowerEffect>,
+    tema_ipc: &TemaIpcClient,
+    dbus: &DbusRuntime,
+    mut alert_ctx: Option<PowerAlertContext<'_>>,
+) {
     for effect in effects {
         match effect {
             PowerEffect::SetLidInhibit(en) => {
@@ -5328,6 +5350,105 @@ fn execute_power_effects(effects: Vec<PowerEffect>, tema_ipc: &TemaIpcClient, db
             }
             PowerEffect::RunPowerAction(action) => {
                 dbus.send_system(SystemCommand::Power(action));
+            }
+            PowerEffect::RunPowerActionWithFlags { action, skip_inhibitors } => {
+                if action == PowerAction::Lock {
+                    spawn_lock_screen();
+                } else {
+                    dbus.send_system(SystemCommand::PowerWithFlags { action, skip_inhibitors });
+                }
+            }
+            PowerEffect::ShowBatteryAlert(alert) => {
+                if let Some(ctx) = alert_ctx.as_mut() {
+                    let replaces_id = ctx.battery_alert_toast_id.unwrap_or(0);
+                    let (summary, body, urgency, resident, actions, expire_timeout_ms, has_cancel) =
+                        match alert {
+                            BatteryAlertKind::Low { percent } => (
+                                "Low Battery".to_string(),
+                                format!("{percent}% remaining"),
+                                Urgency::Normal,
+                                false,
+                                Vec::new(),
+                                8000,
+                                false,
+                            ),
+                            BatteryAlertKind::Critical { percent } => (
+                                "Critical Battery".to_string(),
+                                format!("{percent}% remaining — plug in charger"),
+                                Urgency::Critical,
+                                false,
+                                Vec::new(),
+                                0,
+                                false,
+                            ),
+                            BatteryAlertKind::CriticalCountdown {
+                                percent,
+                                seconds_remaining,
+                                action,
+                            } => {
+                                let verb = power_action_verb(action);
+                                (
+                                    format!("Critical Battery ({percent}%)"),
+                                    format!("System will {verb} in {seconds_remaining}s"),
+                                    Urgency::Critical,
+                                    true,
+                                    vec![NotificationAction {
+                                        key: "cancel".to_string(),
+                                        label: "Cancel".to_string(),
+                                    }],
+                                    0,
+                                    true,
+                                )
+                            }
+                            BatteryAlertKind::CriticalBlocked { action } => {
+                                let verb = power_action_verb(action);
+                                (
+                                    "Automatic Power Action Blocked".to_string(),
+                                    format!(
+                                        "Could not {verb} automatically (inhibited or denied). Plug in charger."
+                                    ),
+                                    Urgency::Critical,
+                                    false,
+                                    Vec::new(),
+                                    0,
+                                    false,
+                                )
+                            }
+                        };
+                    let spec = InternalNotificationSpec {
+                        replaces_id,
+                        app_name: "tema-shell".to_string(),
+                        summary,
+                        body,
+                        urgency,
+                        resident,
+                        actions,
+                        expire_timeout_ms,
+                        suppress_when_locked: false,
+                    };
+                    if let Some(id) = dbus.push_internal_notification(spec, ctx.session_locked) {
+                        *ctx.battery_alert_toast_id = Some(id);
+                        if has_cancel {
+                            ctx.internal_toast_actions.register(
+                                id,
+                                vec![(
+                                    "cancel".to_string(),
+                                    ShellNotificationAction::CancelCriticalBattery,
+                                )],
+                            );
+                        } else {
+                            ctx.internal_toast_actions.remove(id);
+                        }
+                    }
+                }
+            }
+            PowerEffect::DismissBatteryAlert => {
+                if let Some(ctx) = alert_ctx.as_mut() {
+                    if let Some(id) = ctx.battery_alert_toast_id.take() {
+                        ctx.internal_toast_actions.remove(id);
+                        dbus.dismiss_internal_notification(id);
+                    }
+                }
             }
         }
     }
@@ -10837,6 +10958,7 @@ fn apply_reload_config(
             power_policy.set_config(config.power, dbus_snap.upower_root),
             tema_ipc,
             dbus,
+            None,
         );
         let now = Instant::now();
         *next_clock_tick =
@@ -11493,6 +11615,7 @@ enum ShellNotificationAction {
     OpenSettingsPage { page: String },
     AudioSwitchSink { sink_name: String },
     MtpOpenUri { uri: String },
+    CancelCriticalBattery,
 }
 
 fn is_bluetooth_gamepad(dev: &BluetoothDevice) -> bool {
@@ -12833,7 +12956,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut current_offer_id: Option<u32> = None;
     let mut pending_hint_offer: Option<(u32, Vec<String>)> = None;
     let mut prev_session_locked = tema_ipc.state().session_locked;
+    let mut battery_alert_toast_id: Option<u32> = None;
+    let mut last_power_error_seq: u64 = 0;
     let mut power_policy = PowerPolicyEngine::new(config.power);
+    power_policy.set_capabilities(dbus_snap.power_capabilities);
     execute_power_effects(
         power_policy.on_upower_update(
             dbus_snap.upower_root,
@@ -12843,6 +12969,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         ),
         &tema_ipc,
         &dbus,
+        Some(PowerAlertContext {
+            session_locked: tema_ipc.state().session_locked,
+            battery_alert_toast_id: &mut battery_alert_toast_id,
+            internal_toast_actions: &mut internal_toast_actions,
+        }),
     );
 
     sync_media_art_texture(
@@ -13089,7 +13220,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let now = Instant::now();
-        execute_power_effects(power_policy.tick(now), &tema_ipc, &dbus);
+        execute_power_effects(
+            power_policy.tick(now),
+            &tema_ipc,
+            &dbus,
+            Some(PowerAlertContext {
+                session_locked: tema_ipc.state().session_locked,
+                battery_alert_toast_id: &mut battery_alert_toast_id,
+                internal_toast_actions: &mut internal_toast_actions,
+            }),
+        );
         let pinentry_server_ready = pinentry_server_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
@@ -13348,12 +13488,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 ),
                 &tema_ipc,
                 &dbus,
+                Some(PowerAlertContext {
+                    session_locked,
+                    battery_alert_toast_id: &mut battery_alert_toast_id,
+                    internal_toast_actions: &mut internal_toast_actions,
+                }),
             );
             if session_locked != prev_session_locked {
                 execute_power_effects(
                     power_policy.on_session_lock_changed(session_locked),
                     &tema_ipc,
                     &dbus,
+                    Some(PowerAlertContext {
+                        session_locked,
+                        battery_alert_toast_id: &mut battery_alert_toast_id,
+                        internal_toast_actions: &mut internal_toast_actions,
+                    }),
                 );
             }
             prev_session_locked = session_locked;
@@ -19788,6 +19938,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     {
                                         match action {
                                             ToastAction::Dismiss(id) => {
+                                                if battery_alert_toast_id == Some(id) {
+                                                    battery_alert_toast_id = None;
+                                                }
                                                 if dbus_snap.notifications.is_internal(id) {
                                                     internal_toast_actions.remove(id);
                                                     dbus.dismiss_internal_notification(id);
@@ -19990,6 +20143,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                         let _ = err_tx.send(err);
                                                                         wake.wake();
                                                                     },
+                                                                );
+                                                            }
+                                                            ShellNotificationAction::CancelCriticalBattery => {
+                                                                let session_locked =
+                                                                    tema_ipc.state().session_locked;
+                                                                execute_power_effects(
+                                                                    power_policy
+                                                                        .cancel_critical_countdown(
+                                                                        ),
+                                                                    &tema_ipc,
+                                                                    &dbus,
+                                                                    Some(PowerAlertContext {
+                                                                        session_locked,
+                                                                        battery_alert_toast_id:
+                                                                            &mut battery_alert_toast_id,
+                                                                        internal_toast_actions:
+                                                                            &mut internal_toast_actions,
+                                                                    }),
                                                                 );
                                                             }
                                                         }
@@ -22714,16 +22885,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if dbus.drain_wakeup() {
             dbus_snap = dbus.snapshot();
             let wakeup_now = Instant::now();
-            execute_power_effects(
-                power_policy.on_upower_update(
-                    dbus_snap.upower_root,
-                    &tema_ipc.state().outputs,
-                    tema_ipc.state().session_locked,
-                    wakeup_now,
-                ),
-                &tema_ipc,
-                &dbus,
-            );
             if dbus_snap.notifications.sound_seq != last_sound_seq {
                 last_sound_seq = dbus_snap.notifications.sound_seq;
                 if config.notifications.sound_enabled
@@ -22750,6 +22911,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 .map(|n| n.id)
                 .collect();
             internal_toast_actions.retain_active(&active_ids);
+            let session_locked = tema_ipc.state().session_locked;
+            power_policy.set_capabilities(dbus_snap.power_capabilities);
+            let mut power_effects = power_policy.on_upower_update(
+                dbus_snap.upower_root,
+                &tema_ipc.state().outputs,
+                session_locked,
+                wakeup_now,
+            );
+            power_effects.extend(power_policy.on_battery_update(
+                &dbus_snap.battery,
+                session_locked,
+                wakeup_now,
+            ));
+            if let Some((seq, action, _)) = &dbus_snap.last_power_error {
+                if *seq != last_power_error_seq {
+                    last_power_error_seq = *seq;
+                    power_effects.extend(power_policy.on_power_action_error(*action));
+                }
+            }
+            let power_mutated_toast = power_effects.iter().any(|e| {
+                matches!(e, PowerEffect::ShowBatteryAlert(_) | PowerEffect::DismissBatteryAlert)
+            });
+            execute_power_effects(
+                power_effects,
+                &tema_ipc,
+                &dbus,
+                Some(PowerAlertContext {
+                    session_locked,
+                    battery_alert_toast_id: &mut battery_alert_toast_id,
+                    internal_toast_actions: &mut internal_toast_actions,
+                }),
+            );
+            if power_mutated_toast {
+                dbus_snap = dbus.snapshot();
+            }
             let luks_feedback = {
                 let luks_modal_target =
                     luks_modal
