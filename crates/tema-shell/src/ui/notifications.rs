@@ -688,6 +688,7 @@ mod tests {
                 NotificationAction { key: "mute".to_string(), label: "Mute".to_string() },
             ],
             icon_rgba: Some((2, 2, vec![255; 16])),
+            internal: false,
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
         };
@@ -701,6 +702,7 @@ mod tests {
             resident: true,
             actions: vec![],
             icon_rgba: None,
+            internal: false,
             created_at: t0,
             expires_at: None,
         };
@@ -859,6 +861,7 @@ mod tests {
             resident: false,
             actions: vec![],
             icon_rgba: Some((2, 2, vec![255; 16])),
+            internal: false,
             created_at: t0,
             expires_at: None,
         };

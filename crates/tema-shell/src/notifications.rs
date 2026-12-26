@@ -56,8 +56,23 @@ pub struct Notification {
     pub resident: bool,
     pub actions: Vec<NotificationAction>,
     pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub internal: bool,
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
+}
+
+/// Specification for posting or replacing a local shell notification toast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternalNotificationSpec {
+    pub replaces_id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub resident: bool,
+    pub actions: Vec<NotificationAction>,
+    pub expire_timeout_ms: i32,
+    pub suppress_when_locked: bool,
 }
 
 /// Combined active toast stack, newest-first history, and Do-Not-Disturb state.
@@ -81,6 +96,37 @@ impl Default for NotificationState {
 }
 
 impl NotificationState {
+    fn allocate_id(&mut self) -> u32 {
+        loop {
+            let candidate = self.next_id.max(1);
+            self.next_id = candidate.wrapping_add(1).max(1);
+            if !self.active.iter().any(|n| n.id == candidate)
+                && !self.history.iter().any(|n| n.id == candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn insert_active(&mut self, notif: Notification, replace: bool) {
+        if replace {
+            if let Some(slot) = self.active.iter_mut().find(|n| n.id == notif.id) {
+                *slot = notif;
+                return;
+            }
+        }
+        self.active.push(notif);
+    }
+
+    fn record_history(&mut self, mut notif: Notification, replace: bool) {
+        notif.icon_rgba = None;
+        if replace {
+            self.history.retain(|n| n.id != notif.id);
+        }
+        self.history.insert(0, notif);
+        self.history.truncate(MAX_HISTORY);
+    }
+
     /// Insert or replace a notification, returning its non-zero assigned ID.
     #[allow(clippy::too_many_arguments)]
     pub fn push_or_replace(
@@ -96,15 +142,15 @@ impl NotificationState {
         expire_timeout_ms: i32,
         now: Instant,
     ) -> u32 {
-        let id = if replaces_id > 0 {
-            if self.next_id <= replaces_id {
-                self.next_id = replaces_id.wrapping_add(1).max(1);
+        let effective_replaces_id =
+            if replaces_id > 0 && !self.is_internal(replaces_id) { replaces_id } else { 0 };
+        let id = if effective_replaces_id > 0 {
+            if self.next_id <= effective_replaces_id {
+                self.next_id = effective_replaces_id.wrapping_add(1).max(1);
             }
-            replaces_id
+            effective_replaces_id
         } else {
-            let assigned = self.next_id.max(1);
-            self.next_id = assigned.wrapping_add(1).max(1);
-            assigned
+            self.allocate_id()
         };
 
         let expires_at = compute_expires_at(urgency, expire_timeout_ms, now);
@@ -117,31 +163,71 @@ impl NotificationState {
             resident,
             actions,
             icon_rgba,
+            internal: false,
             created_at: now,
             expires_at,
         };
 
         if !self.dnd {
-            if replaces_id > 0 {
-                if let Some(slot) = self.active.iter_mut().find(|n| n.id == id) {
-                    *slot = notif.clone();
-                } else {
-                    self.active.push(notif.clone());
-                }
-            } else {
-                self.active.push(notif.clone());
-            }
+            self.insert_active(notif.clone(), effective_replaces_id > 0);
         }
 
-        let mut hist_entry = notif;
-        hist_entry.icon_rgba = None;
-        if replaces_id > 0 {
-            self.history.retain(|n| n.id != id);
-        }
-        self.history.insert(0, hist_entry);
-        self.history.truncate(MAX_HISTORY);
+        self.record_history(notif, effective_replaces_id > 0);
 
         id
+    }
+
+    /// Post or replace an internal shell notification toast, returning its assigned ID unless suppressed.
+    pub fn push_internal(
+        &mut self,
+        spec: InternalNotificationSpec,
+        session_locked: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        if (spec.suppress_when_locked && session_locked) || self.dnd {
+            return None;
+        }
+
+        let replacing_active = spec.replaces_id > 0
+            && self
+                .active
+                .iter()
+                .any(|n| n.id == spec.replaces_id && n.internal);
+        let id = if replacing_active { spec.replaces_id } else { self.allocate_id() };
+
+        let expires_at = compute_expires_at(spec.urgency, spec.expire_timeout_ms, now);
+        let notif = Notification {
+            id,
+            app_name: spec.app_name,
+            summary: spec.summary,
+            body: spec.body,
+            urgency: spec.urgency,
+            resident: spec.resident,
+            actions: spec.actions,
+            icon_rgba: None,
+            internal: true,
+            created_at: now,
+            expires_at,
+        };
+
+        self.insert_active(notif.clone(), replacing_active);
+        self.record_history(notif, replacing_active);
+
+        Some(id)
+    }
+
+    /// Return `true` if `id` belongs to an internal shell notification in `active` or `history`.
+    pub fn is_internal(&self, id: u32) -> bool {
+        self.active.iter().any(|n| n.id == id && n.internal)
+            || self.history.iter().any(|n| n.id == id && n.internal)
+    }
+
+    /// Dismiss only if the notification is NOT internal (for external D-Bus `CloseNotification`).
+    pub fn dismiss_external(&mut self, id: u32) -> bool {
+        if self.active.iter().any(|n| n.id == id && n.internal) {
+            return false;
+        }
+        self.dismiss(id)
     }
 
     /// Remove an active notification by `id`, returning `true` if one was present.
@@ -645,5 +731,144 @@ mod tests {
         assert_eq!(icon, Some((1, 1, vec![5, 5, 5, 255])));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn internal_spec(
+        replaces_id: u32,
+        summary: &str,
+        suppress_when_locked: bool,
+    ) -> InternalNotificationSpec {
+        InternalNotificationSpec {
+            replaces_id,
+            app_name: "tema-shell".to_string(),
+            summary: summary.to_string(),
+            body: "Device event".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![NotificationAction {
+                key: "open".to_string(),
+                label: "Open".to_string(),
+            }],
+            expire_timeout_ms: -1,
+            suppress_when_locked,
+        }
+    }
+
+    #[test]
+    fn push_internal_respects_lock_and_dnd() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        // Suppressed when locked and suppress_when_locked == true.
+        assert_eq!(state.push_internal(internal_spec(0, "Suppressed", true), true, t0), None);
+        assert!(state.active.is_empty());
+        assert!(state.history.is_empty());
+
+        // Allowed when locked if suppress_when_locked == false.
+        let id = state
+            .push_internal(internal_spec(0, "Allowed Locked", false), true, t0)
+            .expect("should post when suppress_when_locked is false");
+        assert!(state.is_internal(id));
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.history.len(), 1);
+
+        // Suppressed when DND is enabled (even when unlocked and suppress_when_locked == false).
+        state.dnd = true;
+        assert_eq!(state.push_internal(internal_spec(0, "DND Blocked", false), false, t0), None);
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.history.len(), 1);
+    }
+
+    #[test]
+    fn push_internal_replaces_existing_internal_toast() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let mut state = NotificationState::default();
+
+        let id = state
+            .push_internal(internal_spec(0, "Initial", true), false, t0)
+            .expect("initial internal push");
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.history.len(), 1);
+
+        let replaced = state
+            .push_internal(internal_spec(id, "Updated", true), false, t1)
+            .expect("replace internal push");
+        assert_eq!(replaced, id);
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].summary, "Updated");
+        assert!(state.active[0].internal);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].summary, "Updated");
+    }
+
+    #[test]
+    fn external_dbus_cannot_overwrite_or_close_internal_toast() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        let internal_id = state
+            .push_internal(internal_spec(0, "Internal Toast", true), false, t0)
+            .expect("internal push");
+        assert!(state.is_internal(internal_id));
+
+        // External CloseNotification cannot dismiss internal toast.
+        assert!(!state.dismiss_external(internal_id));
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].id, internal_id);
+
+        // External Notify(replaces_id = internal_id) allocates a new ID and leaves internal untouched.
+        let ext_id = state.push_or_replace(
+            internal_id,
+            "evil-app".to_string(),
+            "Spoofed".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_ne!(ext_id, internal_id);
+        assert!(!state.is_internal(ext_id));
+        assert_eq!(state.active.len(), 2);
+        assert_eq!(state.active[0].id, internal_id);
+        assert_eq!(state.active[0].summary, "Internal Toast");
+        assert!(state.active[0].internal);
+        assert_eq!(state.active[1].id, ext_id);
+        assert!(!state.active[1].internal);
+
+        // External toast can still be dismissed externally; internal toast remains.
+        assert!(state.dismiss_external(ext_id));
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].id, internal_id);
+
+        // Dismissing internal toast leaves it in history; external replace still cannot hijack its ID.
+        assert!(state.dismiss(internal_id));
+        assert!(state.active.is_empty());
+        assert!(state.is_internal(internal_id));
+        let ext_id2 = state.push_or_replace(
+            internal_id,
+            "evil-app".to_string(),
+            "Spoofed After Dismiss".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_ne!(ext_id2, internal_id);
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .find(|n| n.id == internal_id)
+                .unwrap()
+                .summary,
+            "Internal Toast"
+        );
     }
 }

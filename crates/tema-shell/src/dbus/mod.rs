@@ -22,7 +22,7 @@ use crate::{
     bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
     network::{NetworkCommand, WifiState},
-    notifications::{NotificationCommand, NotificationState},
+    notifications::{InternalNotificationSpec, NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
@@ -103,6 +103,7 @@ impl DbusMode {
 pub struct DbusRuntime {
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_read_fd: Option<OwnedFd>,
+    wakeup_write_fd: Option<std::sync::Weak<OwnedFd>>,
     wakeup_closed: AtomicBool,
     cmd_tx: async_channel::Sender<RuntimeCommand>,
     pending_pairing_replies: bluetooth::PendingPairingReplies,
@@ -130,6 +131,7 @@ impl DbusRuntime {
                 (None, None)
             }
         };
+        let wakeup_write_weak = wakeup_write_fd.as_ref().map(Arc::downgrade);
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let pending_pairing_replies = bluetooth::PendingPairingReplies::new();
         let replies_bg = pending_pairing_replies.clone();
@@ -156,6 +158,7 @@ impl DbusRuntime {
         Self {
             snapshot,
             wakeup_read_fd,
+            wakeup_write_fd: wakeup_write_weak,
             wakeup_closed,
             cmd_tx,
             pending_pairing_replies,
@@ -222,6 +225,52 @@ impl DbusRuntime {
     /// Queue a notification action, dismissal, DND, or history command.
     pub fn send_notification(&self, cmd: NotificationCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(cmd));
+    }
+
+    /// Synchronously post or replace an internal shell notification toast, waking the UI loop.
+    pub fn push_internal_notification(
+        &self,
+        spec: InternalNotificationSpec,
+        session_locked: bool,
+    ) -> Option<u32> {
+        let fd = self
+            .wakeup_write_fd
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let id = {
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.notifications
+                .push_internal(spec, session_locked, Instant::now())
+        };
+        if id.is_some() {
+            notify_wakeup(fd.as_deref());
+        }
+        id
+    }
+
+    /// Synchronously dismiss an internal shell notification toast by `id`, waking the UI loop.
+    pub fn dismiss_internal_notification(&self, id: u32) -> bool {
+        let removed = {
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !snap.notifications.is_internal(id) {
+                return false;
+            }
+            snap.notifications.dismiss(id)
+        };
+        if removed {
+            let fd = self
+                .wakeup_write_fd
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            notify_wakeup(fd.as_deref());
+        }
+        removed
     }
 
     /// Queue a Polkit authentication command for the active Polkit request.
@@ -1187,6 +1236,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1205,6 +1255,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1225,6 +1276,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1311,6 +1363,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: None,
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(true),
             cmd_tx,
             pending_pairing_replies: replies.clone(),
@@ -1360,5 +1413,77 @@ mod tests {
         replies.cancel_all(&snapshot, None);
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
         assert!(matches!(rx3.try_recv(), Ok(bluetooth::PairingReply::Rejected)));
+    }
+
+    #[test]
+    fn internal_notifications_push_dismiss_and_wakeup() {
+        use crate::notifications::Urgency;
+
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::clone(&snapshot),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx: async_channel::unbounded().0,
+            pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            thread: None,
+        };
+
+        let make_spec =
+            |replaces_id, summary: &str, suppress_when_locked| InternalNotificationSpec {
+                replaces_id,
+                app_name: "tema-shell".to_string(),
+                summary: summary.to_string(),
+                body: String::new(),
+                urgency: Urgency::Normal,
+                resident: false,
+                actions: vec![],
+                expire_timeout_ms: -1,
+                suppress_when_locked,
+            };
+
+        // Suppressed toast does not wake UI.
+        assert_eq!(
+            runtime_stub.push_internal_notification(make_spec(0, "Locked", true), true),
+            None
+        );
+        assert!(!runtime_stub.drain_wakeup());
+
+        // Posting internal toast returns ID and signals wakeup pipe.
+        let id = runtime_stub
+            .push_internal_notification(make_spec(0, "Mounted", true), false)
+            .expect("internal toast should post");
+        assert!(runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.snapshot().notifications.active.len(), 1);
+
+        // External notification cannot be dismissed via dismiss_internal_notification.
+        let ext_id = snapshot.lock().unwrap().notifications.push_or_replace(
+            0,
+            "ext".to_string(),
+            "External".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            Instant::now(),
+        );
+        assert!(!runtime_stub.dismiss_internal_notification(ext_id));
+        assert!(!runtime_stub.drain_wakeup());
+
+        // Dismissing internal toast removes it and wakes UI.
+        assert!(runtime_stub.dismiss_internal_notification(id));
+        assert!(runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.snapshot().notifications.active.len(), 1);
+        assert_eq!(runtime_stub.snapshot().notifications.active[0].id, ext_id);
+
+        // Dropping the Arc write end causes EOF on read end despite Weak in DbusRuntime.
+        drop(write_arc);
+        assert!(!runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.wakeup_fd(), None);
     }
 }

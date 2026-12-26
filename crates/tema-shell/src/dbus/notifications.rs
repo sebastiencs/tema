@@ -83,7 +83,7 @@ impl NotificationsServer {
     ) {
         let mut removed = false;
         update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            removed = snap.notifications.dismiss(id);
+            removed = snap.notifications.dismiss_external(id);
             removed
         });
         if removed {
@@ -183,18 +183,22 @@ pub(super) async fn handle_notification_command(
     match cmd {
         NotificationCommand::Dismiss { id, reason } => {
             let mut removed = false;
+            let mut was_internal = false;
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                was_internal = snap.notifications.is_internal(id);
                 removed = snap.notifications.dismiss(id);
                 removed
             });
-            if removed {
+            if removed && !was_internal {
                 emit_notification_closed(session_conn, id, reason).await;
             }
         }
         NotificationCommand::InvokeAction { id, action_key } => {
             let mut matched = false;
             let mut should_dismiss = false;
+            let mut was_internal = false;
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                was_internal = snap.notifications.is_internal(id);
                 if let Some(notif) = snap.notifications.active.iter().find(|n| n.id == id) {
                     matched = true;
                     should_dismiss = !notif.resident;
@@ -205,10 +209,10 @@ pub(super) async fn handle_notification_command(
                     false
                 }
             });
-            if matched {
+            if matched && !was_internal {
                 emit_action_invoked(session_conn, id, &action_key).await;
             }
-            if should_dismiss {
+            if should_dismiss && !was_internal {
                 emit_notification_closed(session_conn, id, CLOSE_REASON_DISMISSED).await;
             }
         }
