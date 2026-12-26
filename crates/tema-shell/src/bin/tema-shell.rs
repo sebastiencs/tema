@@ -51,20 +51,21 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size_for_cards,
-        AnrModalAction, AnrModalView, BarAction, BarView, BentoMonitorView, ConfigErrorBannerView,
-        ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
-        LauncherIconCache, LauncherUiAction, LauncherView, MediaPopupAction, MediaPopupView,
-        MonitorAction, NotificationStackView, PasswordEvent, PasswordInput, PinentryKeyOutcome,
-        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
-        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
-        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        badge_placement_for_anr, fade_rgba, launcher_logical_size, layout::HitId,
+        switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView, BarAction,
+        BarView, BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
+        ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
+        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
+        PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
+        PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
+        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
+        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
+        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
-        WindowSwitcherView, WorkspacePreviewView, ANR_LOGICAL_H, ANR_LOGICAL_W, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
-        COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
-        POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
+        ANR_LOGICAL_H, ANR_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W,
+        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -898,6 +899,23 @@ struct ScreenshotCountdownSurface {
     swapchain_generation: u64,
     view: ScreenshotCountdownView,
     last_displayed_secs: u64,
+    frame_pending: bool,
+    dirty: bool,
+}
+
+struct AnrBadgeSurface {
+    ids: LayerSurfaceIds,
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    margins: (i32, i32),
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: AnrBadgeView,
+    started_at: Instant,
     frame_pending: bool,
     dirty: bool,
 }
@@ -1849,6 +1867,203 @@ fn sync_screenshot_countdown(
                     pending.run_at,
                 )?;
             }
+        }
+    }
+
+    Ok(())
+}
+
+fn cleanup_anr_badge(anr_badge: &mut Option<AnrBadgeSurface>, client: &mut WaylandClient) {
+    if let Some(mut badge) = anr_badge.take() {
+        badge.targets.clear();
+        badge.swapchain.clear(client);
+        client.destroy_layer_surface(&badge.ids);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_anr_badge(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    badge: &mut AnrBadgeSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(gpu) = gpu else {
+        badge.dirty = false;
+        return Ok(());
+    };
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let (scale, phys_w, phys_h) =
+        compute_surface_size(&badge.ids, badge.scale_120, logical_w, logical_h);
+
+    let Some(slot_idx) = acquire_gpu_slot(
+        client,
+        gpu.gbm(),
+        &gpu.renderer,
+        badge.ids.surface_id,
+        &mut badge.swapchain,
+        &mut badge.swapchain_generation,
+        &mut badge.targets,
+        phys_w,
+        phys_h,
+    )?
+    else {
+        badge.dirty = true;
+        return Ok(());
+    };
+
+    badge.dirty = false;
+    let elapsed_secs = now
+        .saturating_duration_since(badge.started_at)
+        .as_secs_f32();
+    badge
+        .view
+        .layout(config, phys_w as f32, phys_h as f32, scale, elapsed_secs, &mut gpu.text);
+
+    let target = badge.targets[slot_idx]
+        .as_ref()
+        .expect("render target initialized");
+
+    gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+    badge
+        .view
+        .last_layout()
+        .paint(&mut gpu.renderer, &mut gpu.text);
+    gpu.renderer.end_frame();
+
+    if !badge.frame_pending {
+        client.request_frame(badge.ids.surface_id);
+        badge.frame_pending = true;
+    }
+
+    let wl_buffer_id = badge.swapchain.slot(slot_idx).wl_buffer_id;
+    client.present_buffer(&badge.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_anr_badge(
+    anr_badge: &mut Option<AnrBadgeSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&GpuState>,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    output_name: Option<String>,
+    left: i32,
+    top: i32,
+    now: Instant,
+) -> Result<(), String> {
+    cleanup_anr_badge(anr_badge, client);
+    if gpu.is_none() {
+        return Ok(());
+    }
+
+    let resolved_output_id = output_name.as_deref().and_then(|name| {
+        bars.iter()
+            .find(|b| b.output_name.as_deref() == Some(name))
+            .map(|b| b.output_id)
+            .or_else(|| {
+                client
+                    .outputs()
+                    .iter()
+                    .find(|o| o.name.as_deref() == Some(name))
+                    .map(|o| o.wl_output_id)
+            })
+    });
+
+    let ids = client
+        .create_layer_surface(
+            resolved_output_id,
+            zwlr_layer_shell_v1::LAYER_TOP,
+            "tema-shell-anr-badge",
+            ANR_BADGE_LOGICAL_W,
+            ANR_BADGE_LOGICAL_H,
+            Anchor::TOP | Anchor::LEFT,
+            -1,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface anr badge: {e}"))?;
+
+    client.set_layer_margins(ids.layer_surface_id, top, 0, 0, left);
+    client.set_input_region(ids.surface_id, &[]);
+
+    let initial_scale_120 =
+        resolved_output_scale_120(resolved_output_id, output_name.as_deref(), bars, tema, client);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *anr_badge = Some(AnrBadgeSurface {
+        ids,
+        output_id: resolved_output_id,
+        output_name,
+        margins: (left, top),
+        scale_120: initial_scale_120,
+        configured: None,
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view: AnrBadgeView::new(),
+        started_at: now,
+        frame_pending: false,
+        dirty: false,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_anr_badge(
+    anr_badge: &mut Option<AnrBadgeSurface>,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    now: Instant,
+) -> Result<(), String> {
+    let placement = badge_placement_for_anr(&tema.anr_windows, &tema.windows, &tema.workspaces);
+
+    if let Some(badge) = anr_badge.as_mut() {
+        match &placement {
+            None => {
+                cleanup_anr_badge(anr_badge, client);
+                let _ = client.flush();
+                return Ok(());
+            }
+            Some((out_name, left, top)) => {
+                if badge.output_name != *out_name {
+                    cleanup_anr_badge(anr_badge, client);
+                    let _ = client.flush();
+                } else {
+                    if badge.margins != (*left, *top) {
+                        client.set_layer_margins(badge.ids.layer_surface_id, *top, 0, 0, *left);
+                        badge.margins = (*left, *top);
+                        if let Some((w, h)) = badge.configured {
+                            present_anr_badge(
+                                client,
+                                gpu.as_deref_mut(),
+                                badge,
+                                config,
+                                None,
+                                w,
+                                h,
+                                now,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    if anr_badge.is_none() {
+        if let (Some(gpu_ref), Some((out_name, left, top))) = (gpu.as_deref(), placement) {
+            open_anr_badge(anr_badge, client, Some(gpu_ref), bars, tema, out_name, left, top, now)?;
         }
     }
 
@@ -8618,6 +8833,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut polkit_modal: Option<PolkitModalSurface> = None;
     let mut cancelled_polkit_cookie: Option<String> = None;
     let mut anr_modal: Option<AnrModalSurface> = None;
+    let mut anr_badge: Option<AnrBadgeSurface> = None;
     let mut dismissed_anr_window_id: Option<u64> = None;
     let mut pending_screenshot: Option<PendingScreenshot> = None;
     let mut active_screenshot_capture: Option<ActiveScreenshotCapture> = None;
@@ -9023,6 +9239,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &dbus,
             )?;
+            sync_anr_badge(
+                &mut anr_badge,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &bars,
+                tema_ipc.state(),
+                now,
+            )?;
             if let Some(preview) = preview_popup.as_mut() {
                 let cards = collect_preview_cards(
                     tema_ipc.state(),
@@ -9281,6 +9506,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                         )?;
                     }
+                    if anr_badge.is_none() {
+                        sync_anr_badge(
+                            &mut anr_badge,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &bars,
+                            tema_ipc.state(),
+                            Instant::now(),
+                        )?;
+                    }
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
@@ -9316,6 +9552,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|c| c.output_id == Some(wl_output_id))
                     {
                         cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+                    }
+                    if anr_badge
+                        .as_ref()
+                        .is_some_and(|b| b.output_id == Some(wl_output_id))
+                    {
+                        cleanup_anr_badge(&mut anr_badge, &mut client);
                     }
                     if screenshot_feedback
                         .as_ref()
@@ -9865,6 +10107,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 cfg_now,
                             )?;
                         }
+                    } else if let Some(badge) = anr_badge
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { ANR_BADGE_LOGICAL_W } else { width };
+                        let h = if height == 0 { ANR_BADGE_LOGICAL_H } else { height };
+                        badge.configured = Some((w, h));
+                        present_anr_badge(
+                            &mut client,
+                            gpu.as_mut(),
+                            badge,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            Instant::now(),
+                        )?;
                     } else if let Some(fb) = screenshot_feedback
                         .as_mut()
                         .filter(|f| f.ids.surface_id == surface_id)
@@ -10108,6 +10367,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|c| c.ids.surface_id == surface_id)
                     {
                         cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+                        continue;
+                    }
+                    if anr_badge
+                        .as_ref()
+                        .is_some_and(|b| b.ids.surface_id == surface_id)
+                    {
+                        cleanup_anr_badge(&mut anr_badge, &mut client);
                         continue;
                     }
                     if screenshot_feedback
@@ -10448,6 +10714,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(badge) = anr_badge
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        badge.scale_120 = scale_120;
+                        badge.dirty = true;
+                        if !badge.frame_pending {
+                            if let Some((w, h)) = badge.configured {
+                                present_anr_badge(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    badge,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    Instant::now(),
+                                )?;
+                            }
+                        }
                     } else if let Some(fb) = screenshot_feedback
                         .as_mut()
                         .filter(|f| f.ids.surface_id == surface_id)
@@ -10514,6 +10800,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_screenshot_overlay = false;
                     let mut released_window_inspector = false;
                     let mut released_screenshot_countdown = false;
+                    let mut released_anr_badge = false;
                     let mut released_screenshot_feedback = false;
                     let mut released_config_error_banner = false;
                     if gpu.is_some() {
@@ -10640,6 +10927,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if cd.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_screenshot_countdown = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(badge) = anr_badge.as_mut() {
+                                if badge.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_anr_badge = true;
                                 }
                             }
                         }
@@ -11283,6 +11578,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             rel_now,
                                         )?;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if released_anr_badge {
+                        if let Some(badge) = anr_badge.as_mut() {
+                            if badge.dirty && !badge.frame_pending {
+                                if let Some((w, h)) = badge.configured {
+                                    present_anr_badge(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        badge,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        Instant::now(),
+                                    )?;
                                 }
                             }
                         }
@@ -15085,6 +15398,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(badge) = anr_badge
+                        .as_mut()
+                        .filter(|b| b.ids.surface_id == surface_id)
+                    {
+                        badge.frame_pending = false;
+                        if let Some((w, h)) = badge.configured {
+                            present_anr_badge(
+                                &mut client,
+                                gpu.as_mut(),
+                                badge,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                Instant::now(),
+                            )?;
+                        }
                     } else if let Some(fb) = screenshot_feedback
                         .as_mut()
                         .filter(|f| f.ids.surface_id == surface_id)
@@ -15981,6 +16311,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &dbus,
             )?;
+            sync_anr_badge(
+                &mut anr_badge,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &bars,
+                tema_ipc.state(),
+                now,
+            )?;
             sync_open_tray_menu(
                 open_menu,
                 &polkit_modal,
@@ -16708,6 +17047,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &dbus,
             )?;
+            sync_anr_badge(
+                &mut anr_badge,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &bars,
+                tema_ipc.state(),
+                now,
+            )?;
         }
         if let Some(switcher) = switcher_popup.as_mut() {
             if switcher.dirty {
@@ -16823,6 +17171,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     cleanup_window_inspector(&mut window_inspector, &mut client);
     cleanup_screenshot_countdown(&mut screenshot_countdown, &mut client);
+    cleanup_anr_badge(&mut anr_badge, &mut client);
     cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
     cleanup_config_error_banner(&mut config_error_banner, &mut client);
     launcher_icons.clear();
@@ -16845,6 +17194,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(screenshot_overlay);
     drop(window_inspector);
     drop(screenshot_countdown);
+    drop(anr_badge);
     drop(screenshot_feedback);
     drop(config_error_banner);
     drop(tray_menu_popup);
