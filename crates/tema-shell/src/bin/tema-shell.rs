@@ -65,6 +65,7 @@ use tema_shell::{
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitPrompt, PolkitRequest, PolkitState},
+    power::{PowerEffect, PowerPolicyEngine},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
         GlesTexture, RectF, TextEngine,
@@ -5302,6 +5303,32 @@ fn spawn_lock_screen() {
         }
         Err(err) => {
             log::error!("failed to spawn {}: {err}", lock_bin.display());
+        }
+    }
+}
+
+fn execute_power_effects(effects: Vec<PowerEffect>, tema_ipc: &TemaIpcClient, dbus: &DbusRuntime) {
+    for effect in effects {
+        match effect {
+            PowerEffect::SetLidInhibit(en) => {
+                dbus.send_system(SystemCommand::SetLidInhibit(en));
+            }
+            PowerEffect::SetOutputEnabled { output, enabled } => {
+                if let Err(e) = tema_ipc.set_output_enabled(&output, enabled) {
+                    log::debug!("power SetOutputEnabled({output}, {enabled}) failed: {e}");
+                }
+            }
+            PowerEffect::SetOutputPower { output, on } => {
+                if let Err(e) = tema_ipc.set_output_power(output.as_deref(), on) {
+                    log::warn!("power SetOutputPower({output:?}, {on}) failed: {e}");
+                }
+            }
+            PowerEffect::SpawnLockScreen => {
+                spawn_lock_screen();
+            }
+            PowerEffect::RunPowerAction(action) => {
+                dbus.send_system(SystemCommand::Power(action));
+            }
         }
     }
 }
@@ -10760,6 +10787,8 @@ fn apply_reload_config(
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
+    tema_ipc: &TemaIpcClient,
+    power_policy: &mut PowerPolicyEngine,
 ) -> Result<(), String> {
     if reload_config(
         config_path,
@@ -10804,6 +10833,11 @@ fn apply_reload_config(
         tema,
     )? {
         device_rule_engine.clear();
+        execute_power_effects(
+            power_policy.set_config(config.power, dbus_snap.upower_root),
+            tema_ipc,
+            dbus,
+        );
         let now = Instant::now();
         *next_clock_tick =
             now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(config)));
@@ -10939,6 +10973,7 @@ fn execute_launcher_activation(
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
+    power_policy: &mut PowerPolicyEngine,
     screenshot_delay_secs: u8,
 ) -> Result<(), String> {
     if let LauncherItemKind::ShellRun { command } = &item.kind {
@@ -11188,6 +11223,8 @@ fn execute_launcher_activation(
                     next_sample_at,
                     bars_dirty,
                     device_rule_engine,
+                    tema_ipc,
+                    power_policy,
                 )?;
             }
         },
@@ -11252,6 +11289,7 @@ fn handle_launcher_key_dispatch(
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
+    power_policy: &mut PowerPolicyEngine,
     screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
@@ -11362,6 +11400,7 @@ fn handle_launcher_key_dispatch(
             next_sample_at,
             bars_dirty,
             device_rule_engine,
+            power_policy,
             screenshot_delay_secs,
         ),
     }
@@ -12794,6 +12833,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut current_offer_id: Option<u32> = None;
     let mut pending_hint_offer: Option<(u32, Vec<String>)> = None;
     let mut prev_session_locked = tema_ipc.state().session_locked;
+    let mut power_policy = PowerPolicyEngine::new(config.power);
+    execute_power_effects(
+        power_policy.on_upower_update(
+            dbus_snap.upower_root,
+            &tema_ipc.state().outputs,
+            tema_ipc.state().session_locked,
+            Instant::now(),
+        ),
+        &tema_ipc,
+        &dbus,
+    );
 
     sync_media_art_texture(
         dbus_snap.media.art_url.as_deref(),
@@ -13024,6 +13074,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(deadline) = osd.next_deadline() {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
+        if let Some(deadline) = power_policy.next_deadline() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         if !pending_startup_events.is_empty() {
             timeout_ms = 0;
         }
@@ -13036,6 +13089,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        execute_power_effects(power_policy.tick(now), &tema_ipc, &dbus);
         let pinentry_server_ready = pinentry_server_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
@@ -13285,6 +13339,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 pending_hint_offer = None;
             }
+            execute_power_effects(
+                power_policy.on_outputs_changed(
+                    dbus_snap.upower_root,
+                    &tema_ipc.state().outputs,
+                    session_locked,
+                    now,
+                ),
+                &tema_ipc,
+                &dbus,
+            );
+            if session_locked != prev_session_locked {
+                execute_power_effects(
+                    power_policy.on_session_lock_changed(session_locked),
+                    &tema_ipc,
+                    &dbus,
+                );
+            }
             prev_session_locked = session_locked;
             sync_window_switcher(
                 &mut switcher_popup,
@@ -13511,6 +13582,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut next_sample_at,
                     &mut bars_dirty,
                     &mut device_rule_engine,
+                    &mut power_policy,
                     screenshot_delay_secs,
                     now,
                 )?;
@@ -18817,6 +18889,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut next_sample_at,
                                                 &mut bars_dirty,
                                                 &mut device_rule_engine,
+                                                &mut power_policy,
                                                 screenshot_delay_secs,
                                             )?;
                                         }
@@ -20787,6 +20860,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut next_sample_at,
                             &mut bars_dirty,
                             &mut device_rule_engine,
+                            &mut power_policy,
                             screenshot_delay_secs,
                             key_now,
                         )?;
@@ -22640,6 +22714,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if dbus.drain_wakeup() {
             dbus_snap = dbus.snapshot();
             let wakeup_now = Instant::now();
+            execute_power_effects(
+                power_policy.on_upower_update(
+                    dbus_snap.upower_root,
+                    &tema_ipc.state().outputs,
+                    tema_ipc.state().session_locked,
+                    wakeup_now,
+                ),
+                &tema_ipc,
+                &dbus,
+            );
             if dbus_snap.notifications.sound_seq != last_sound_seq {
                 last_sound_seq = dbus_snap.notifications.sound_seq;
                 if config.notifications.sound_enabled
@@ -23101,6 +23185,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut next_sample_at,
                 &mut bars_dirty,
                 &mut device_rule_engine,
+                &tema_ipc,
+                &mut power_policy,
             )?;
             sync_osd_on_config_reload(
                 &mut osd,
@@ -23222,6 +23308,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut next_sample_at,
                         &mut bars_dirty,
                         &mut device_rule_engine,
+                        &tema_ipc,
+                        &mut power_policy,
                     )?;
                     sync_osd_on_config_reload(
                         &mut osd,
