@@ -89,8 +89,8 @@ use tema_shell::{
         PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
         PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
         PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        ScreenshotFeedbackAction, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
@@ -1102,6 +1102,7 @@ struct PendingScreenshot {
     target_toplevel_id: Option<String>,
     crop: Option<PendingZoneCrop>,
     feedback_source_rect: Option<(RectF, f32)>,
+    edit: bool,
 }
 
 struct ActiveScreenshotCapture {
@@ -1113,6 +1114,7 @@ struct ActiveScreenshotCapture {
     shm_buf: Option<ShmCaptureBuffer>,
     crop: Option<PendingZoneCrop>,
     feedback_source_rect: Option<(RectF, f32)>,
+    edit: bool,
 }
 
 struct ScreenshotOverlaySurface {
@@ -1127,6 +1129,7 @@ struct ScreenshotOverlaySurface {
     shm_buffers: Vec<ShmBuffer>,
     view: ScreenshotOverlayView,
     pick_delay_secs: u8,
+    pick_edit: bool,
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
@@ -1203,6 +1206,7 @@ struct ScreenshotFeedbackSurface {
     applied_input_rect: Option<(i32, i32, i32, i32)>,
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
     frame_pending: bool,
     dirty: bool,
 }
@@ -1723,6 +1727,7 @@ fn open_screenshot_overlay(
     output_id: Option<u32>,
     view: ScreenshotOverlayView,
     pick_delay_secs: u8,
+    pick_edit: bool,
 ) -> Result<(), String> {
     cleanup_screenshot_overlay(screenshot_overlay, client);
 
@@ -1755,6 +1760,7 @@ fn open_screenshot_overlay(
         shm_buffers: Vec::new(),
         view,
         pick_delay_secs,
+        pick_edit,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
@@ -2497,6 +2503,7 @@ fn open_screenshot_feedback(
         applied_input_rect: None,
         pointer_enter_serial: None,
         last_cursor_shape: None,
+        pointer_pos: None,
         frame_pending: false,
         dirty: false,
     });
@@ -2628,6 +2635,7 @@ fn capture_window_output_fallback(
     output_id: Option<u32>,
     active_screenshot_capture: &mut Option<ActiveScreenshotCapture>,
     client: &mut WaylandClient,
+    edit: bool,
 ) {
     if client.can_capture_outputs() {
         if let Some(out_id) = output_id {
@@ -2642,6 +2650,7 @@ fn capture_window_output_fallback(
                         shm_buf: None,
                         crop: None,
                         feedback_source_rect: None,
+                        edit,
                     });
                 }
                 Err(err) => log::warn!("fallback output capture failed: {err}"),
@@ -2697,6 +2706,7 @@ fn start_screenshot_capture(
                         shm_buf: None,
                         crop: None,
                         feedback_source_rect: pending.feedback_source_rect,
+                        edit: pending.edit,
                     });
                 }
                 Err(err) => log::warn!("failed to create output capture session: {err}"),
@@ -2733,6 +2743,7 @@ fn start_screenshot_capture(
                             shm_buf: None,
                             crop: Some(crop),
                             feedback_source_rect: pending.feedback_source_rect,
+                            edit: pending.edit,
                         });
                     }
                     Err(err) => log::warn!("failed to create output capture session: {err}"),
@@ -2745,6 +2756,7 @@ fn start_screenshot_capture(
                 Some(out_id),
                 ScreenshotOverlayView::new(),
                 pending.delay_secs,
+                pending.edit,
             ) {
                 log::warn!("failed to open zone screenshot overlay: {err}");
             }
@@ -2764,6 +2776,7 @@ fn start_screenshot_capture(
                                     shm_buf: None,
                                     crop: None,
                                     feedback_source_rect: pending.feedback_source_rect,
+                                    edit: pending.edit,
                                 });
                                 return None;
                             }
@@ -2779,7 +2792,12 @@ fn start_screenshot_capture(
                         "selected window `{target_id}` is no longer available, falling back to output capture"
                     );
                 }
-                capture_window_output_fallback(output_id, active_screenshot_capture, client);
+                capture_window_output_fallback(
+                    output_id,
+                    active_screenshot_capture,
+                    client,
+                    pending.edit,
+                );
                 return None;
             }
 
@@ -2806,6 +2824,7 @@ fn start_screenshot_capture(
                     output_id,
                     ScreenshotOverlayView::new_window_pick(targets),
                     pending.delay_secs,
+                    pending.edit,
                 ) {
                     Ok(()) => {
                         if let Some(ov) = screenshot_overlay.as_mut() {
@@ -2838,6 +2857,7 @@ fn start_screenshot_capture(
                         target_toplevel_id: Some(toplevel_id),
                         crop: None,
                         feedback_source_rect: None,
+                        edit: pending.edit,
                     });
                 } else {
                     return Some(PendingScreenshot {
@@ -2848,6 +2868,7 @@ fn start_screenshot_capture(
                         target_toplevel_id: None,
                         crop: None,
                         feedback_source_rect: None,
+                        edit: pending.edit,
                     });
                 }
             }
@@ -2871,6 +2892,7 @@ fn start_screenshot_capture(
                                 shm_buf: None,
                                 crop: None,
                                 feedback_source_rect: None,
+                                edit: pending.edit,
                             });
                             return None;
                         }
@@ -2882,7 +2904,12 @@ fn start_screenshot_capture(
                     }
                 }
             }
-            capture_window_output_fallback(output_id, active_screenshot_capture, client);
+            capture_window_output_fallback(
+                output_id,
+                active_screenshot_capture,
+                client,
+                pending.edit,
+            );
         }
     }
     None
@@ -5302,6 +5329,31 @@ fn spawn_lock_screen() {
         }
         Err(err) => {
             log::error!("failed to spawn {}: {err}", lock_bin.display());
+        }
+    }
+}
+
+fn spawn_annotate(path: &Path) {
+    let annotate_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tema-annotate")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("tema-annotate"));
+    let mut cmd = Command::new(&annotate_bin);
+    cmd.arg(path);
+    match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::error!("failed to spawn {}: {err}", annotate_bin.display());
         }
     }
 }
@@ -11063,6 +11115,7 @@ fn execute_launcher_activation(
                     target_toplevel_id: None,
                     crop: None,
                     feedback_source_rect: None,
+                    edit: false,
                 });
                 sync_screenshot_countdown(
                     screenshot_countdown,
@@ -16865,6 +16918,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         let enter_now = Instant::now();
                         fb.pointer_enter_serial = Some(serial);
+                        fb.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&fb.ids, fb.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
                         let interactive = fb.view.is_card_interactive(enter_now);
                         let shape = if interactive {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
@@ -16873,7 +16930,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         fb.last_cursor_shape = Some(shape);
-                        if fb.view.set_hovered(interactive) {
+                        let hovered_changed = fb.view.set_hovered(interactive);
+                        let btn_changed = fb.view.set_pointer_pos(phys_x, phys_y);
+                        if hovered_changed || btn_changed {
                             fb.dirty = true;
                             if fb.view.is_finished(enter_now) {
                                 cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
@@ -17184,6 +17243,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         fb.pointer_enter_serial = None;
                         fb.last_cursor_shape = None;
+                        fb.pointer_pos = None;
                         if fb.view.set_hovered(false) {
                             fb.dirty = true;
                             if fb.view.is_finished(leave_now) {
@@ -17853,6 +17913,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|f| f.ids.surface_id == surface_id)
                     {
                         let motion_now = Instant::now();
+                        fb.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&fb.ids, fb.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
                         let interactive = fb.view.is_card_interactive(motion_now);
                         if let Some(serial) = fb.pointer_enter_serial {
                             let shape = if interactive {
@@ -17865,7 +17929,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 fb.last_cursor_shape = Some(shape);
                             }
                         }
-                        if fb.view.set_hovered(interactive) {
+                        let hovered_changed = fb.view.set_hovered(interactive);
+                        let btn_changed = fb.view.set_pointer_pos(phys_x, phys_y);
+                        if hovered_changed || btn_changed {
                             fb.dirty = true;
                             if fb.view.is_finished(motion_now) {
                                 cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
@@ -18067,6 +18133,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 target.foreign_toplevel_id.clone(),
                                                 ov.output_id,
                                                 ov.pick_delay_secs,
+                                                ov.pick_edit,
                                                 target.rect,
                                                 effective_scale(&ov.ids, ov.scale_120),
                                             )
@@ -18076,6 +18143,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         target_toplevel_id,
                                         output_id,
                                         delay_secs,
+                                        pick_edit,
                                         target_rect,
                                         ov_scale,
                                     )) = picked
@@ -18096,6 +18164,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 target_toplevel_id: Some(toplevel_id),
                                                 crop: None,
                                                 feedback_source_rect: Some((target_rect, ov_scale)),
+                                                edit: pick_edit,
                                             });
                                         } else {
                                             log::warn!(
@@ -18109,6 +18178,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 target_toplevel_id: None,
                                                 crop: None,
                                                 feedback_source_rect: None,
+                                                edit: pick_edit,
                                             });
                                         }
                                         sync_screenshot_countdown(
@@ -18155,6 +18225,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if let Some(mut ov) = screenshot_overlay.take() {
                                     let output_id = ov.output_id;
                                     let delay_secs = ov.pick_delay_secs;
+                                    let pick_edit = ov.pick_edit;
                                     let ov_scale = effective_scale(&ov.ids, ov.scale_120);
                                     let surf_phys = ov.configured.map(|(lw, lh)| {
                                         let (_, surf_phys_w, surf_phys_h) =
@@ -18187,6 +18258,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 },
                                                 ov_scale,
                                             )),
+                                            edit: pick_edit,
                                         });
                                         sync_screenshot_countdown(
                                             &mut screenshot_countdown,
@@ -18230,7 +18302,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let btn_now = Instant::now();
                         if pressed && fb.view.is_card_interactive(btn_now) {
                             if button == wl_pointer::BTN_LEFT {
-                                screenshot::open_screenshot_file(&fb.saved_path);
+                                let action = match fb.pointer_pos {
+                                    Some((x, y)) => {
+                                        let scale = effective_scale(&fb.ids, fb.scale_120);
+                                        fb.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    }
+                                    None => ScreenshotFeedbackAction::OpenFile,
+                                };
+                                match action {
+                                    ScreenshotFeedbackAction::Edit => {
+                                        spawn_annotate(&fb.saved_path);
+                                    }
+                                    ScreenshotFeedbackAction::OpenFile => {
+                                        screenshot::open_screenshot_file(&fb.saved_path);
+                                    }
+                                }
                                 fb.view.dismiss(btn_now);
                                 fb.dirty = true;
                                 if !fb.frame_pending {
@@ -19318,6 +19404,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     target_toplevel_id: None,
                                                     crop: None,
                                                     feedback_source_rect: None,
+                                                    edit: false,
                                                 });
                                                 sync_screenshot_countdown(
                                                     &mut screenshot_countdown,
@@ -21959,6 +22046,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     saved_path.display()
                                                 );
                                             }
+                                            if cap.edit {
+                                                spawn_annotate(&saved_path);
+                                            }
                                             if let Some(gpu_state) = gpu.as_mut() {
                                                 let thumbnail_texture =
                                                     match screenshot::resize_rgba_thumbnail(
@@ -23666,7 +23756,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         Instant::now(),
                     )?;
                 }
-                CtlRequest::Screenshot { mode, delay_secs } => {
+                CtlRequest::Screenshot { mode, delay_secs, edit } => {
                     if polkit_modal.is_some()
                         || pinentry_modal.is_some()
                         || anr_modal.is_some()
@@ -23789,6 +23879,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         target_toplevel_id: None,
                         crop: None,
                         feedback_source_rect: None,
+                        edit,
                     });
                     sync_screenshot_countdown(
                         &mut screenshot_countdown,
@@ -25005,6 +25096,7 @@ mod tests {
             target_toplevel_id,
             crop,
             feedback_source_rect: None,
+            edit: false,
         };
         let zone_crop = Some(PendingZoneCrop {
             rect: (10, 20, 300, 200),

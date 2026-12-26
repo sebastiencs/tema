@@ -71,6 +71,8 @@ pub enum CtlRequest {
         mode: ScreenshotMode,
         #[serde(default)]
         delay_secs: u8,
+        #[serde(default)]
+        edit: bool,
     },
     Osd {
         kind: OsdTriggerKind,
@@ -175,6 +177,7 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let mut idx = 1;
     let mut mode: Option<ScreenshotMode> = None;
     let mut delay_secs: Option<u8> = None;
+    let mut edit = false;
 
     while idx < args.len() {
         let token = args[idx].as_str();
@@ -209,9 +212,16 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
                 delay_secs = Some(parsed);
                 idx += 2;
             }
+            "--edit" => {
+                if edit {
+                    return Err("duplicate --edit flag".to_string());
+                }
+                edit = true;
+                idx += 1;
+            }
             _ => {
                 return Err(format!(
-                    "unexpected screenshot argument '{token}' (expected [full|zone|window] [--delay <0..=60>])"
+                    "unexpected screenshot argument '{token}' (expected [full|zone|window] [--delay <0..=60>] [--edit])"
                 ));
             }
         }
@@ -220,6 +230,7 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     Ok(CtlRequest::Screenshot {
         mode: mode.unwrap_or(ScreenshotMode::Full),
         delay_secs: delay_secs.unwrap_or(0),
+        edit,
     })
 }
 
@@ -599,35 +610,39 @@ mod tests {
 
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "full"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "zone"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "window"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 0 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 0, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "0"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "3"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 3 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 3, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "zone", "--delay", "5"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 5 })
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 5, edit: false })
         );
         assert_eq!(
             parse_ctl_cli_args(&to_args(&["screenshot", "window", "--delay", "60"])),
-            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 60 })
+            Ok(CtlRequest::Screenshot {
+                mode: ScreenshotMode::Window,
+                delay_secs: 60,
+                edit: false,
+            })
         );
         assert_eq!(parse_ctl_cli_args(&to_args(&["reload"])), Ok(CtlRequest::Reload));
 
@@ -643,10 +658,39 @@ mod tests {
             parse_ctl_cli_args(&to_args(&["screenshot", "--delay", "1", "--delay", "2"])).is_err()
         );
 
-        // Serde deserialization defaults delay_secs to 0 when omitted.
+        // Serde deserialization defaults delay_secs to 0 and edit to false when omitted.
         let req: CtlRequest = serde_json::from_str(r#"{"command":"screenshot","mode":"zone"}"#)
             .expect("deserialize screenshot without delay_secs");
-        assert_eq!(req, CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0 });
+        assert_eq!(
+            req,
+            CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0, edit: false }
+        );
+    }
+
+    #[test]
+    fn screenshot_ctl_parses_edit_flag() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "--edit"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Full, delay_secs: 0, edit: true })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "zone", "--edit"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 0, edit: true })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["screenshot", "--edit", "window", "--delay", "3"])),
+            Ok(CtlRequest::Screenshot { mode: ScreenshotMode::Window, delay_secs: 3, edit: true })
+        );
+        assert!(parse_ctl_cli_args(&to_args(&["screenshot", "--edit", "--edit"])).is_err());
+
+        let req = CtlRequest::Screenshot { mode: ScreenshotMode::Zone, delay_secs: 2, edit: true };
+        let json = serde_json::to_string(&req).expect("serialize screenshot with edit");
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize screenshot with edit");
+        assert_eq!(decoded, req);
     }
 
     #[test]
