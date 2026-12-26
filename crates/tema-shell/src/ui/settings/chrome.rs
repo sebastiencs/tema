@@ -541,6 +541,17 @@ pub(super) fn build_sidebar_nav_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0463}",
+                "Startup Applications",
+                SettingsPage::StartupApps,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
                 "\u{f0954}",
                 "Date & Time",
                 SettingsPage::DateTime,

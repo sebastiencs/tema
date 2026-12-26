@@ -8,6 +8,7 @@ use taffy::{
 use crate::{
     about::SystemAboutInfo,
     audio::AudioState,
+    autostart::AutostartEntry,
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
         AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode,
@@ -15,6 +16,7 @@ use crate::{
         Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
+    launcher::desktop::DesktopEntry,
     network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
     settings::{
@@ -35,6 +37,7 @@ use crate::{
 };
 
 mod about;
+mod autostart;
 mod bluetooth;
 mod chrome;
 mod datetime;
@@ -121,6 +124,7 @@ pub enum SettingsPage {
     Devices,
     Notifications,
     DefaultApps,
+    StartupApps,
     DateTime,
     UsersAbout,
 }
@@ -146,6 +150,7 @@ impl SettingsPage {
             "devices" => Some(Self::Devices),
             "notifications" | "notifications_apps" => Some(Self::Notifications),
             "default_apps" | "apps" => Some(Self::DefaultApps),
+            "startup" | "autostart" | "startup_apps" => Some(Self::StartupApps),
             "datetime" | "date_time" => Some(Self::DateTime),
             "about" | "users_about" => Some(Self::UsersAbout),
             _ => None,
@@ -170,6 +175,7 @@ impl SettingsPage {
             Self::Devices => "Devices",
             Self::Notifications => "Notifications",
             Self::DefaultApps => "Default Applications",
+            Self::StartupApps => "Startup Applications",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
         }
@@ -207,6 +213,12 @@ pub enum SettingsModal {
     ImportVpn {
         input: TextInput,
         kind: VpnImportKind,
+        error: Option<String>,
+    },
+    AddAutostart {
+        name: TextInput,
+        command: TextInput,
+        active_field: u8,
         error: Option<String>,
     },
     AddPrinter {
@@ -265,6 +277,8 @@ pub struct DesktopUiData {
     pub dnd: Option<bool>,
     pub default_apps: DefaultAppsState,
     pub notification_apps: Vec<String>,
+    pub autostart_entries: Vec<AutostartEntry>,
+    pub installed_apps: Vec<DesktopEntry>,
 }
 
 /// Interactive horizontal slider in [`SettingsView`].
@@ -372,11 +386,21 @@ pub enum SettingsAction {
     SetKeyboardOptions(String),
     SetKeyboardRepeatRate(i32),
     SetKeyboardRepeatDelay(i32),
-    OpenShortcutCapture { old_combo: String, action_label: String },
-    RebindShortcut { old_combo: String, new_combo: String },
+    OpenShortcutCapture {
+        old_combo: String,
+        action_label: String,
+    },
+    RebindShortcut {
+        old_combo: String,
+        new_combo: String,
+    },
     ToggleWifi(bool),
     ScanWifi,
-    ConnectWifi { ssid: String, secured: bool, saved: bool },
+    ConnectWifi {
+        ssid: String,
+        secured: bool,
+        saved: bool,
+    },
     DisconnectWifi,
     ForgetWifi(String),
     ConnectVpn(String),
@@ -384,7 +408,10 @@ pub enum SettingsAction {
     OpenImportVpnModal,
     SetImportVpnKind(VpnImportKind),
     SubmitImportVpn,
-    SetVpnAutoconnect { uuid: String, autoconnect: bool },
+    SetVpnAutoconnect {
+        uuid: String,
+        autoconnect: bool,
+    },
     RequestRemoveVpn(String),
     CancelRemoveVpn,
     ConfirmRemoveVpn(String),
@@ -415,16 +442,28 @@ pub enum SettingsAction {
     ConnectBluetooth(String),
     DisconnectBluetooth(String),
     PairBluetooth(String),
-    SetBluetoothTrusted { path: String, trusted: bool },
+    SetBluetoothTrusted {
+        path: String,
+        trusted: bool,
+    },
     RemoveBluetooth(String),
-    ConfirmBluetoothPairing { request_id: u64, pin: Option<String> },
+    ConfirmBluetoothPairing {
+        request_id: u64,
+        pin: Option<String>,
+    },
     CancelBluetoothPairing(u64),
     SetDefaultAudioSink(String),
     SetDefaultAudioSource(String),
     SetOutputVolume(u8),
     SetInputVolume(u8),
-    SetAudioNodeVolume { node_id: u32, volume_pct: u8 },
-    SetAudioNodeMute { node_id: u32, muted: bool },
+    SetAudioNodeVolume {
+        node_id: u32,
+        volume_pct: u8,
+    },
+    SetAudioNodeMute {
+        node_id: u32,
+        muted: bool,
+    },
     SetBrightnessPct(u8),
     SetPowerProfile(String),
     SetIdleScreenBlank(Option<u64>),
@@ -457,18 +496,43 @@ pub enum SettingsAction {
     RemoveNotificationAppRule(String),
     OpenAddNotificationAppModal,
     SubmitAddNotificationApp,
-    SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
+    SetDefaultApp {
+        category: DefaultAppCategory,
+        desktop_id: String,
+    },
+    ToggleAutostartEntry {
+        filename: String,
+        enabled: bool,
+    },
+    RemoveAutostartEntry(String),
+    AddAutostartFromApp {
+        name: String,
+        exec: String,
+        comment: Option<String>,
+        icon: Option<String>,
+        terminal: bool,
+    },
+    OpenAddAutostartModal,
+    FocusAddAutostartField(u8),
+    SubmitAddAutostart,
     SetNtp(bool),
     SetTimezone(String),
     SetBarClockFormat(String),
     RefreshPrinters,
     OpenAddPrinterModal,
     DiscoverPrinters,
-    SelectDiscoveredPrinter { uri: String, info: String, location: String },
+    SelectDiscoveredPrinter {
+        uri: String,
+        info: String,
+        location: String,
+    },
     FocusAddPrinterField(AddPrinterField),
     SubmitAddPrinter,
     SetDefaultPrinter(String),
-    SetPrinterEnabled { name: String, enabled: bool },
+    SetPrinterEnabled {
+        name: String,
+        enabled: bool,
+    },
     PrintTestPage(String),
     RequestRemovePrinter(String),
     CancelRemovePrinter,
@@ -479,7 +543,10 @@ pub enum SettingsAction {
     RestartPrintJob(i32),
     DismissPrinterFeedback,
     OpenPrinterOptions(String),
-    SelectPrinterOption { key: String, value: String },
+    SelectPrinterOption {
+        key: String,
+        value: String,
+    },
     SubmitPrinterOptions,
     OpenPrinterDetails(String),
     FocusPrinterDetailsField(PrinterDetailsField),
@@ -515,6 +582,7 @@ pub enum DropdownId {
     NotificationLowTimeout,
     NotificationNormalTimeout,
     LauncherTerminal,
+    AddAutostartApp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -825,6 +893,38 @@ impl SettingsView {
         }
     }
 
+    /// Open the inline modal to add a custom startup command.
+    pub fn open_add_autostart_modal(&mut self) {
+        self.close_dropdown();
+        self.modal = Some(SettingsModal::AddAutostart {
+            name: TextInput::new(128),
+            command: TextInput::new(512),
+            active_field: 0,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Focus a text field inside the Add Startup Command modal (`0` = name, `1` = command).
+    pub fn focus_add_autostart_field(&mut self, field: u8) {
+        if let Some(SettingsModal::AddAutostart { active_field, .. }) = &mut self.modal {
+            *active_field = field.min(1);
+            self.layout_valid = false;
+        }
+    }
+
+    /// Return `(name, command)` when the Add Startup Command modal is open.
+    pub fn add_autostart_fields(&self) -> Option<(&str, &str)> {
+        match &self.modal {
+            Some(SettingsModal::AddAutostart { name, command, .. }) => {
+                Some((name.text(), command.text()))
+            }
+            _ => None,
+        }
+    }
+
     /// Open the Add Printer modal with discovery, manual URI inputs, and PPD driver picker.
     pub fn open_add_printer_modal(&mut self) {
         self.close_dropdown();
@@ -1129,6 +1229,7 @@ impl SettingsView {
             | Some(SettingsModal::AddNotificationApp { error: slot, .. })
             | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. })
             | Some(SettingsModal::ImportVpn { error: slot, .. })
+            | Some(SettingsModal::AddAutostart { error: slot, .. })
             | Some(SettingsModal::AddPrinter { error: slot, .. })
             | Some(SettingsModal::PrinterOptions { error: slot, .. })
             | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
@@ -1357,6 +1458,29 @@ impl SettingsView {
                     if let Some(detected) = VpnImportKind::from_path(input.text()) {
                         *kind = detected;
                     }
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::AddAutostart { name, command, active_field, error } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitAddAutostart);
+                }
+                let is_shift_tab = keysym == xkbcommon::xkb::keysyms::KEY_ISO_Left_Tab
+                    || (keysym == xkbcommon::xkb::keysyms::KEY_Tab && modifiers.shift);
+                let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
+                if is_shift_tab || is_tab {
+                    *active_field = if *active_field == 0 { 1 } else { 0 };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                let target = if *active_field == 0 { name } else { command };
+                if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
                 }
                 SettingsKeyOutcome::Redraw
             }
@@ -2503,6 +2627,22 @@ impl SettingsView {
                         &config.theme,
                         input,
                         *kind,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
+                SettingsModal::AddAutostart { name, command, active_field, error } => (
+                    autostart::build_add_autostart_modal(
+                        &config.theme,
+                        name,
+                        command,
+                        *active_field,
                         error.as_deref(),
                         self.hovered.as_ref(),
                         w,
@@ -3941,6 +4081,10 @@ mod tests {
             "missing Default Applications nav pill: {labels:?}"
         );
         assert!(
+            labels.iter().any(|t| t == "Startup Applications"),
+            "missing Startup Applications nav pill: {labels:?}"
+        );
+        assert!(
             labels.iter().any(|t| t == "Date & Time"),
             "missing Date & Time nav pill: {labels:?}"
         );
@@ -3964,6 +4108,7 @@ mod tests {
             SettingsPage::Devices,
             SettingsPage::Notifications,
             SettingsPage::DefaultApps,
+            SettingsPage::StartupApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
@@ -5189,6 +5334,7 @@ mod tests {
             dnd: None,
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5210,6 +5356,7 @@ mod tests {
             dnd: Some(false),
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5342,6 +5489,7 @@ mod tests {
             dnd: None,
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5389,6 +5537,7 @@ mod tests {
             dnd: Some(false),
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5466,6 +5615,7 @@ mod tests {
                 "firefox".into(), // case-insensitive duplicate of configured "Firefox"
                 "Signal".into(),
             ],
+            ..Default::default()
         };
 
         view.layout(
@@ -5644,6 +5794,7 @@ mod tests {
             dnd: None,
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5673,6 +5824,7 @@ mod tests {
             dnd: Some(false),
             default_apps: DefaultAppsState::default(),
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         config.notifications.sound_preset = NotificationSoundPreset::Custom;
         config.notifications.app_rules[0].sound = Some(false);
@@ -5805,6 +5957,7 @@ mod tests {
                 categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
             },
             notification_apps: Vec::new(),
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -5850,6 +6003,7 @@ mod tests {
                 ],
             },
             notification_apps: Vec::new(),
+            ..Default::default()
         };
 
         view.layout(
