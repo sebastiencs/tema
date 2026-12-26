@@ -22,6 +22,9 @@ use {
     tema_shell::{
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
+            global_shortcuts::{
+                self, GlobalShortcutSignalEvent, GlobalShortcutsPortal, GlobalShortcutsStore,
+            },
             inhibit::{self, build_state_changed_map, InhibitMonitorStore, InhibitPortal},
             input_capture::{
                 self, build_activated_options, build_deactivated_options, InputCaptureEvent,
@@ -290,6 +293,7 @@ enum DaemonEvent {
     SessionClosed(zbus::OwnedObjectPath),
     SessionLockChanged(bool),
     InputCaptureEvent(InputCaptureEvent),
+    GlobalShortcutEvent(GlobalShortcutSignalEvent),
     OutputsChanged(Vec<tema_ipc::Output>),
 }
 
@@ -300,12 +304,14 @@ struct PortalServices {
     screencast: Option<ScreenCastPortal>,
     remote_desktop: RemoteDesktopPortal,
     input_capture: InputCapturePortal,
+    global_shortcuts: GlobalShortcutsPortal,
 }
 
 struct DaemonChannels {
     config_rx: async_channel::Receiver<ShellConfig>,
     lock_rx: async_channel::Receiver<bool>,
     ic_event_rx: async_channel::Receiver<InputCaptureEvent>,
+    gs_event_rx: async_channel::Receiver<GlobalShortcutSignalEvent>,
     outputs_rx: async_channel::Receiver<Vec<tema_ipc::Output>>,
     shutdown_rx: async_channel::Receiver<()>,
 }
@@ -365,6 +371,11 @@ async fn run_dbus_daemon(
         .await
         .map_err(|e| format!("failed to export InputCapture at {PORTAL_OBJECT_PATH}: {e}"))?;
 
+    conn.object_server()
+        .at(PORTAL_OBJECT_PATH, portals.global_shortcuts)
+        .await
+        .map_err(|e| format!("failed to export GlobalShortcuts at {PORTAL_OBJECT_PATH}: {e}"))?;
+
     let iface_ref = conn
         .object_server()
         .interface::<_, SettingsPortal>(PORTAL_OBJECT_PATH)
@@ -382,6 +393,12 @@ async fn run_dbus_daemon(
         .interface::<_, InputCapturePortal>(PORTAL_OBJECT_PATH)
         .await
         .map_err(|e| format!("failed to look up exported InputCapture interface: {e}"))?;
+
+    let gs_iface_ref = conn
+        .object_server()
+        .interface::<_, GlobalShortcutsPortal>(PORTAL_OBJECT_PATH)
+        .await
+        .map_err(|e| format!("failed to look up exported GlobalShortcuts interface: {e}"))?;
 
     let dbus_proxy = DBusProxy::new(&conn)
         .await
@@ -456,12 +473,20 @@ async fn run_dbus_daemon(
                                         Err(_) => future::pending().await,
                                     }
                                 },
-                                async {
-                                    match channels.outputs_rx.recv().await {
-                                        Ok(outputs) => DaemonEvent::OutputsChanged(outputs),
-                                        Err(_) => future::pending().await,
-                                    }
-                                },
+                                future::or(
+                                    async {
+                                        match channels.gs_event_rx.recv().await {
+                                            Ok(ev) => DaemonEvent::GlobalShortcutEvent(ev),
+                                            Err(_) => future::pending().await,
+                                        }
+                                    },
+                                    async {
+                                        match channels.outputs_rx.recv().await {
+                                            Ok(outputs) => DaemonEvent::OutputsChanged(outputs),
+                                            Err(_) => future::pending().await,
+                                        }
+                                    },
+                                ),
                             ),
                         ),
                     ),
@@ -576,6 +601,42 @@ async fn run_dbus_daemon(
                         .await;
                 }
             },
+            DaemonEvent::GlobalShortcutEvent(ev) => match ev {
+                GlobalShortcutSignalEvent::Activated { session_handle, shortcut_id, timestamp } => {
+                    if let Err(err) = GlobalShortcutsPortal::activated(
+                        gs_iface_ref.signal_emitter(),
+                        session_handle.as_ref(),
+                        &shortcut_id,
+                        timestamp,
+                        HashMap::new(),
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "failed to emit GlobalShortcuts.Activated for {session_handle}: {err}"
+                        );
+                    }
+                }
+                GlobalShortcutSignalEvent::Deactivated {
+                    session_handle,
+                    shortcut_id,
+                    timestamp,
+                } => {
+                    if let Err(err) = GlobalShortcutsPortal::deactivated(
+                        gs_iface_ref.signal_emitter(),
+                        session_handle.as_ref(),
+                        &shortcut_id,
+                        timestamp,
+                        HashMap::new(),
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "failed to emit GlobalShortcuts.Deactivated for {session_handle}: {err}"
+                        );
+                    }
+                }
+            },
             DaemonEvent::OutputsChanged(outputs) => {
                 for session in ic_store.update_zones(&outputs) {
                     emit_zones_changed(ic_iface_ref.signal_emitter(), session.as_ref()).await;
@@ -680,7 +741,10 @@ fn run() -> Result<(), String> {
     let ic_store = InputCaptureStore::new();
     let (ic_event_tx, ic_event_rx) = async_channel::unbounded();
     let input_capture_portal =
-        InputCapturePortal::new(registry.clone(), ic_store, consent_target, ic_event_tx);
+        InputCapturePortal::new(registry.clone(), ic_store, consent_target.clone(), ic_event_tx);
+    let gs_store = GlobalShortcutsStore::load_default();
+    let global_shortcuts_portal =
+        GlobalShortcutsPortal::new(registry.clone(), gs_store.clone(), consent_target);
 
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
     install_signal_handlers(sig_write_fd.as_fd())?;
@@ -697,6 +761,12 @@ fn run() -> Result<(), String> {
     let (outputs_tx, outputs_rx) = async_channel::unbounded();
     let outputs_watcher_handle =
         input_capture::spawn_outputs_watcher(outputs_tx, Arc::clone(&lock_stop_flag));
+    let (gs_event_tx, gs_event_rx) = async_channel::unbounded();
+    let gs_watcher_handle = global_shortcuts::spawn_global_shortcuts_watcher(
+        gs_store,
+        gs_event_tx,
+        Arc::clone(&lock_stop_flag),
+    );
 
     let result = zbus::block_on(run_dbus_daemon(
         &opts,
@@ -707,10 +777,18 @@ fn run() -> Result<(), String> {
             screencast: screencast_portal,
             remote_desktop: remote_desktop_portal,
             input_capture: input_capture_portal,
+            global_shortcuts: global_shortcuts_portal,
         },
         wayland_handle.as_ref(),
         registry,
-        DaemonChannels { config_rx, lock_rx, ic_event_rx, outputs_rx, shutdown_rx },
+        DaemonChannels {
+            config_rx,
+            lock_rx,
+            ic_event_rx,
+            gs_event_rx,
+            outputs_rx,
+            shutdown_rx,
+        },
     ));
 
     lock_stop_flag.store(true, Ordering::Release);
@@ -719,6 +797,7 @@ fn run() -> Result<(), String> {
     let _ = watcher_handle.join();
     let _ = lock_watcher_handle.join();
     let _ = outputs_watcher_handle.join();
+    let _ = gs_watcher_handle.join();
     if let Some(handle) = wayland_handle.as_mut() {
         handle.shutdown();
     }
