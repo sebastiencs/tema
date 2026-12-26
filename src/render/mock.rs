@@ -105,6 +105,7 @@ impl Default for MockRenderer {
                 sample_formats: Vec::new(),
                 render_formats: Vec::new(),
                 explicit_sync: false,
+                max_render_target_size: 16384,
             },
             live_targets: Rc::new(Cell::new(0)),
             output_imports: Cell::new(0),
@@ -218,6 +219,10 @@ impl MockRenderer {
 
     pub(crate) fn committed_async_shm_fronts(&self) -> &[(ShmTextureKey, u64, Vec<RectI>, bool)] {
         &self.committed_async_shm_fronts
+    }
+
+    pub fn set_max_render_target_size(&mut self, max: u32) {
+        self.capabilities.max_render_target_size = max;
     }
 }
 
@@ -703,5 +708,13 @@ mod tests {
                 (AsyncShmTransferId(0), "cancel_all".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn mock_renderer_reports_max_render_target_size() {
+        let mut renderer = MockRenderer::default();
+        assert_eq!(renderer.capabilities().max_render_target_size, 16384);
+        renderer.set_max_render_target_size(8192);
+        assert_eq!(renderer.capabilities().max_render_target_size, 8192);
     }
 }

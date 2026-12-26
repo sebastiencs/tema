@@ -22004,6 +22004,7 @@ mod tests {
                 powered: true,
                 modes: Vec::new(),
                 mirror_of: None,
+                supersample: None,
             }],
             workspaces: vec![Workspace {
                 id: "ws-1".to_string(),
@@ -23133,6 +23134,7 @@ mod tests {
             powered: true,
             modes: Vec::new(),
             mirror_of: None,
+            supersample: None,
         };
 
         let physical_edp = make_output("eDP-1", "BOE", "Panel", true);

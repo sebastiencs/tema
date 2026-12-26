@@ -3435,6 +3435,7 @@ mod tests {
                         },
                     ],
                     mirror_of: None,
+                    supersample: None,
                 },
                 tema_ipc::Output {
                     name: "HDMI-A-1".to_string(),
@@ -3457,6 +3458,7 @@ mod tests {
                         preferred: true,
                     }],
                     mirror_of: None,
+                    supersample: None,
                 },
             ],
             ..Default::default()
@@ -6804,6 +6806,7 @@ mod tests {
                     mode(800, 600, 60_000),
                 ],
                 mirror_of: None,
+                supersample: None,
             }],
             ..Default::default()
         };
