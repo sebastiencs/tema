@@ -44,6 +44,7 @@ mod notifications;
 pub mod permissions;
 mod polkit;
 mod printers;
+pub mod sharing;
 mod storage;
 mod system;
 mod tray;
@@ -63,6 +64,9 @@ pub use {
     },
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
+    },
+    sharing::{
+        SharingCategory, SharingCommand, SharingServiceEntry, SharingState, SharingUnitScope,
     },
 };
 
@@ -108,6 +112,7 @@ pub struct DbusSnapshot {
     pub permissions: PermissionsState,
     pub firmware: FirmwareState,
     pub firewall: FirewallState,
+    pub sharing: SharingState,
 }
 
 enum RuntimeCommand {
@@ -126,6 +131,7 @@ enum RuntimeCommand {
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
     Firewall(FirewallCommand),
+    Sharing(SharingCommand),
     Shutdown,
 }
 
@@ -199,6 +205,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy `firewalld` backend (`SettingsClient` only).
     pub fn supports_firewall(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy systemd screen & file sharing backend (`SettingsClient` only).
+    pub fn supports_sharing(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -446,6 +457,11 @@ impl DbusRuntime {
     /// Queue a lazy `firewalld` command (handled in `SettingsClient` mode).
     pub fn send_firewall(&self, cmd: FirewallCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Firewall(cmd));
+    }
+
+    /// Queue a lazy systemd screen or file sharing command (handled in `SettingsClient` mode).
+    pub fn send_sharing(&self, cmd: SharingCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Sharing(cmd));
     }
 }
 
@@ -901,6 +917,15 @@ async fn run_dbus_loop(
                         firewall_cmd,
                     );
                 }
+                RuntimeCommand::Sharing(sharing_cmd) => {
+                    dispatch_sharing_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        sharing_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -1234,6 +1259,15 @@ async fn run_dbus_loop(
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     firewall_cmd,
+                );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Sharing(sharing_cmd))) => {
+                dispatch_sharing_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    sharing_cmd,
                 );
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
@@ -1706,6 +1740,25 @@ fn dispatch_firewall_command(
         log::debug!("ignoring firewall command in daemon mode");
     } else {
         firewall::spawn_firewall_command(
+            system_conn.cloned(),
+            Arc::clone(snapshot),
+            wakeup_write_fd.cloned(),
+            cmd,
+        );
+    }
+}
+
+fn dispatch_sharing_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: SharingCommand,
+) {
+    if !mode.supports_sharing() {
+        log::debug!("ignoring sharing command in daemon mode");
+    } else {
+        sharing::spawn_sharing_command(
             system_conn.cloned(),
             Arc::clone(snapshot),
             wakeup_write_fd.cloned(),
@@ -2308,6 +2361,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_firewall());
         assert!(!DbusMode::Daemon.supports_firewall());
         assert_eq!(DbusSnapshot::default().firewall, FirewallState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_sharing_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_sharing());
+        assert!(!DbusMode::Daemon.supports_sharing());
+        assert_eq!(DbusSnapshot::default().sharing, SharingState::default());
     }
 
     #[test]

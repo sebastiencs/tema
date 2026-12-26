@@ -29,7 +29,7 @@ use tema_shell::{
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{
         validate_firewall_port, DbusRuntime, DbusSnapshot, FingerprintCommand, FirewallCommand,
-        FirmwareCommand, LocaleCommand, LocaleState, PermissionCommand,
+        FirmwareCommand, LocaleCommand, LocaleState, PermissionCommand, SharingCommand,
     },
     ipc::TemaIpcClient,
     launcher::desktop,
@@ -840,6 +840,8 @@ fn apply_shell_action(
         | SettingsAction::SubmitAddFirewallPort
         | SettingsAction::RemoveFirewallPort { .. }
         | SettingsAction::RefreshFirewall
+        | SettingsAction::RefreshSharing
+        | SettingsAction::ToggleSharingService { .. }
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1378,6 +1380,8 @@ fn apply_compositor_action(
         | SettingsAction::SubmitAddFirewallPort
         | SettingsAction::RemoveFirewallPort { .. }
         | SettingsAction::RefreshFirewall
+        | SettingsAction::RefreshSharing
+        | SettingsAction::ToggleSharingService { .. }
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2386,6 +2390,20 @@ fn firmware_action_to_command(action: &SettingsAction) -> Option<FirmwareCommand
     }
 }
 
+fn sharing_command_for_action(action: &SettingsAction) -> Option<SharingCommand> {
+    match action {
+        SettingsAction::RefreshSharing => Some(SharingCommand::Refresh),
+        SettingsAction::ToggleSharingService { scope, unit_name, active } => {
+            Some(SharingCommand::SetServiceActive {
+                scope: *scope,
+                unit_name: unit_name.clone(),
+                active: *active,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn handle_firewall_action(
     action: SettingsAction,
     dbus: &DbusRuntime,
@@ -2442,7 +2460,6 @@ fn handle_firewall_action(
         }
     }
 }
-
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -2714,6 +2731,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_firmware(FirmwareCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::Privacy) {
         dbus.send_permission(PermissionCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::Sharing) {
+        dbus.send_sharing(SharingCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -3186,6 +3205,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         {
                                             dbus.send_firmware(FirmwareCommand::Refresh);
                                         }
+                                    } else if page == SettingsPage::Sharing {
+                                        dbus.send_sharing(SharingCommand::Refresh);
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.notification_apps =
@@ -3381,6 +3402,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::InstallFirmwareDevice(_)) => {
                                     if let Some(cmd) = firmware_action_to_command(&act) {
                                         dbus.send_firmware(cmd);
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
+                                }
+                                act @ (SettingsAction::RefreshSharing
+                                | SettingsAction::ToggleSharingService { .. }) => {
+                                    if let Some(cmd) = sharing_command_for_action(&act) {
+                                        dbus.send_sharing(cmd);
                                         window.dirty = true;
                                         window.layout_dirty = true;
                                     }
@@ -3752,6 +3781,7 @@ mod tests {
 
     use tema_shell::{
         config::ThemePreset,
+        dbus::SharingUnitScope,
         settings::kdl_edit::{AccelProfile, ScrollMethod, VrrMode},
     };
 
@@ -5028,5 +5058,51 @@ mod tests {
         );
         assert_eq!(firewall_command_for_action(&SettingsAction::SubmitAddFirewallPort), None);
         assert_eq!(firewall_command_for_action(&SettingsAction::CancelModal), None);
+    }
+
+    #[test]
+    fn cli_parses_sharing_page_flag() {
+        for flag in ["sharing", "screen-sharing", "file-sharing", "Sharing"] {
+            let parsed =
+                parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
+            assert_eq!(parsed.initial_page, Some(SettingsPage::Sharing));
+        }
+    }
+
+    #[test]
+    fn sharing_action_maps_to_expected_command() {
+        use tema_shell::dbus::SharingUnitScope;
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::RefreshSharing),
+            Some(SharingCommand::Refresh)
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::ToggleSharingService {
+                scope: SharingUnitScope::User,
+                unit_name: "wayvnc.service".into(),
+                active: true,
+            }),
+            Some(SharingCommand::SetServiceActive {
+                scope: SharingUnitScope::User,
+                unit_name: "wayvnc.service".into(),
+                active: true,
+            })
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::ToggleSharingService {
+                scope: SharingUnitScope::System,
+                unit_name: "smb.service".into(),
+                active: false,
+            }),
+            Some(SharingCommand::SetServiceActive {
+                scope: SharingUnitScope::System,
+                unit_name: "smb.service".into(),
+                active: false,
+            })
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::SelectPage(SettingsPage::Sharing)),
+            None
+        );
     }
 }

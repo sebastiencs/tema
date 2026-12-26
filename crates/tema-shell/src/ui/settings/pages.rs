@@ -758,6 +758,15 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Sharing => super::sharing::build_sharing_page(
+            theme,
+            &dbus.sharing,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::UsersAbout => {
             let mut sections = super::about::build_about_page(
                 theme,
