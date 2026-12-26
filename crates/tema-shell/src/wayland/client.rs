@@ -21,8 +21,8 @@ use {
             wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
             wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
             xdg_surface, xdg_toplevel, xdg_wm_base, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-            zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor,
-            SeatCapabilities,
+            zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1, zwp_linux_buffer_params_v1,
+            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -299,6 +299,8 @@ enum ObjectKind {
     LayerShell,
     SessionLockManager,
     SessionLock,
+    IdleInhibitManager,
+    IdleInhibitor,
     LinuxDmabuf,
     LinuxDmabufFeedback,
     LinuxBufferParams,
@@ -338,6 +340,7 @@ pub struct WaylandClient {
     xdg_wm_base_id: Option<u32>,
     pending_xdg_sizes: HashMap<u32, (u32, u32)>,
     session_lock_manager_id: Option<u32>,
+    idle_inhibit_manager_id: Option<u32>,
     dmabuf_id: Option<u32>,
     dmabuf_feedback_id: Option<u32>,
     dmabuf_format_table: Vec<(u32, u64)>,
@@ -386,6 +389,7 @@ impl WaylandClient {
             xdg_wm_base_id: None,
             pending_xdg_sizes: HashMap::new(),
             session_lock_manager_id: None,
+            idle_inhibit_manager_id: None,
             dmabuf_id: None,
             dmabuf_feedback_id: None,
             dmabuf_format_table: Vec::new(),
@@ -487,6 +491,27 @@ impl WaylandClient {
         self.socket
             .send(ext_session_lock_manager_v1::lock(mgr_id, lock_id));
         Ok(lock_id)
+    }
+
+    pub fn can_inhibit_idle(&self) -> bool {
+        self.idle_inhibit_manager_id.is_some()
+    }
+
+    pub fn create_idle_inhibitor(&mut self, surface_id: u32) -> Result<u32, WireError> {
+        let mgr_id = self.idle_inhibit_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing zwp_idle_inhibit_manager_v1".into())
+        })?;
+        let inhibitor_id = self.socket.alloc_id();
+        self.objects.insert(inhibitor_id, ObjectKind::IdleInhibitor);
+        self.socket
+            .send(zwp_idle_inhibit_manager_v1::create_inhibitor(mgr_id, inhibitor_id, surface_id));
+        Ok(inhibitor_id)
+    }
+
+    pub fn destroy_idle_inhibitor(&mut self, inhibitor_id: u32) {
+        self.socket
+            .send(zwp_idle_inhibitor_v1::destroy(inhibitor_id));
+        self.objects.remove(&inhibitor_id);
     }
 
     pub fn create_lock_surface(
@@ -1963,6 +1988,8 @@ impl WaylandClient {
                 | ObjectKind::Viewport
                 | ObjectKind::LayerShell
                 | ObjectKind::SessionLockManager
+                | ObjectKind::IdleInhibitManager
+                | ObjectKind::IdleInhibitor
                 | ObjectKind::ForeignToplevelCaptureSourceManager
                 | ObjectKind::OutputCaptureSourceManager
                 | ObjectKind::ImageCaptureSource
@@ -2072,6 +2099,14 @@ impl WaylandClient {
                 self.socket
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.session_lock_manager_id = Some(id);
+            }
+            zwp_idle_inhibit_manager_v1::INTERFACE if self.idle_inhibit_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::IdleInhibitManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.idle_inhibit_manager_id = Some(id);
             }
             zwp_linux_dmabuf_v1::INTERFACE if self.dmabuf_id.is_none() && version >= 4 => {
                 let id = self.socket.alloc_id();
@@ -3983,5 +4018,93 @@ mod tests {
                 (cursor_session_id, ext_image_copy_capture_cursor_session_v1::req::DESTROY),
             ]
         );
+    }
+
+    #[test]
+    fn client_binds_idle_inhibit_manager_and_creates_destroys_inhibitor() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 3, zwp_idle_inhibit_manager_v1::INTERFACE, 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut mgr_id = None;
+            let mut sync2_id = None;
+            while mgr_id.is_none() || sync2_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == zwp_idle_inhibit_manager_v1::INTERFACE {
+                            assert_eq!(ver, 1);
+                            mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+
+            send_evt(&mut server, evt_callback_done(sync2_id.unwrap()));
+            (server, mgr_id.unwrap())
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        client.flush().unwrap();
+        let (mut server, mgr_id) = server_thread.join().unwrap();
+
+        assert!(client.can_inhibit_idle());
+        assert_eq!(client.objects.get(&mgr_id), Some(&ObjectKind::IdleInhibitManager));
+
+        let surface_id = 42;
+        let inhibitor_id = client.create_idle_inhibitor(surface_id).unwrap();
+        assert_eq!(client.objects.get(&inhibitor_id), Some(&ObjectKind::IdleInhibitor));
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == mgr_id
+                && m.opcode == zwp_idle_inhibit_manager_v1::req::CREATE_INHIBITOR
+                && {
+                    let mut r = MsgReader::new(&m.payload);
+                    r.u32().unwrap() == inhibitor_id && r.u32().unwrap() == surface_id
+                }
+        }));
+
+        client.destroy_idle_inhibitor(inhibitor_id);
+        assert!(!client.objects.contains_key(&inhibitor_id));
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == inhibitor_id
+                && m.opcode == zwp_idle_inhibitor_v1::req::DESTROY
+                && m.payload.is_empty()
+        }));
     }
 }

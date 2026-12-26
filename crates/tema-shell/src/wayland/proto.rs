@@ -1869,6 +1869,41 @@ pub mod xdg_toplevel {
     }
 }
 
+pub mod zwp_idle_inhibit_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwp_idle_inhibit_manager_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const CREATE_INHIBITOR: u16 = 1;
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+
+    pub fn create_inhibitor(manager_id: u32, inhibitor_id: u32, surface_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(inhibitor_id).u32(surface_id);
+        b.finish(manager_id, req::CREATE_INHIBITOR)
+    }
+}
+
+pub mod zwp_idle_inhibitor_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zwp_idle_inhibitor_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub fn destroy(inhibitor_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(inhibitor_id, req::DESTROY)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2695,5 +2730,35 @@ mod tests {
             &[1, 2, 3, 4],
         )
         .is_err());
+    }
+
+    #[test]
+    fn proto_encodes_idle_inhibit_manager_and_inhibitor() {
+        assert_eq!(zwp_idle_inhibit_manager_v1::INTERFACE, "zwp_idle_inhibit_manager_v1");
+        assert_eq!(zwp_idle_inhibitor_v1::INTERFACE, "zwp_idle_inhibitor_v1");
+
+        let mgr_destroy = zwp_idle_inhibit_manager_v1::destroy(30);
+        assert_eq!(u32::from_ne_bytes(mgr_destroy.bytes[0..4].try_into().unwrap()), 30);
+        let word1 = u32::from_ne_bytes(mgr_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_idle_inhibit_manager_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        assert_eq!(mgr_destroy.bytes.len(), 8);
+
+        let create_msg = zwp_idle_inhibit_manager_v1::create_inhibitor(30, 31, 15);
+        assert_eq!(u32::from_ne_bytes(create_msg.bytes[0..4].try_into().unwrap()), 30);
+        let word1 = u32::from_ne_bytes(create_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_idle_inhibit_manager_v1::req::CREATE_INHIBITOR);
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&create_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 31);
+        assert_eq!(r.u32().unwrap(), 15);
+        assert_eq!(r.remaining(), 0);
+
+        let inh_destroy = zwp_idle_inhibitor_v1::destroy(31);
+        assert_eq!(u32::from_ne_bytes(inh_destroy.bytes[0..4].try_into().unwrap()), 31);
+        let word1 = u32::from_ne_bytes(inh_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zwp_idle_inhibitor_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        assert_eq!(inh_destroy.bytes.len(), 8);
     }
 }
