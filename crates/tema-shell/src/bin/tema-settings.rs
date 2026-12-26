@@ -27,7 +27,7 @@ use tema_shell::{
         TextRenderingMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
-    dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState},
+    dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState, SharingCommand},
     ipc::TemaIpcClient,
     launcher::desktop,
     network::NetworkCommand,
@@ -812,6 +812,8 @@ fn apply_shell_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::RefreshSharing
+        | SettingsAction::ToggleSharingService { .. }
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1330,6 +1332,8 @@ fn apply_compositor_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::RefreshSharing
+        | SettingsAction::ToggleSharingService { .. }
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2279,6 +2283,20 @@ fn locale_command_for_action(
     }
 }
 
+fn sharing_command_for_action(action: &SettingsAction) -> Option<SharingCommand> {
+    match action {
+        SettingsAction::RefreshSharing => Some(SharingCommand::Refresh),
+        SettingsAction::ToggleSharingService { scope, unit_name, active } => {
+            Some(SharingCommand::SetServiceActive {
+                scope: *scope,
+                unit_name: unit_name.clone(),
+                active: *active,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -2544,6 +2562,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_vpn(VpnCommand::RefreshAll);
     } else if opts.initial_page == Some(SettingsPage::Locale) {
         dbus.send_locale(LocaleCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::Sharing) {
+        dbus.send_sharing(SharingCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -2987,6 +3007,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::Locale {
                                         dbus.send_locale(LocaleCommand::Refresh);
+                                    } else if page == SettingsPage::Sharing {
+                                        dbus.send_sharing(SharingCommand::Refresh);
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.notification_apps =
@@ -3139,6 +3161,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     handle_launch_ime_config(&tool, &mut window);
                                     window.dirty = true;
                                     window.layout_dirty = true;
+                                }
+                                act @ (SettingsAction::RefreshSharing
+                                | SettingsAction::ToggleSharingService { .. }) => {
+                                    if let Some(cmd) = sharing_command_for_action(&act) {
+                                        dbus.send_sharing(cmd);
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                 }
                                 SettingsAction::SetDnd(enabled) => {
                                     match send_ctl_request(
@@ -3507,6 +3537,7 @@ mod tests {
 
     use tema_shell::{
         config::ThemePreset,
+        dbus::SharingUnitScope,
         settings::kdl_edit::{AccelProfile, ScrollMethod, VrrMode},
     };
 
@@ -4614,6 +4645,51 @@ mod tests {
                 &SettingsAction::LaunchImeConfig("fcitx5-configtool".into()),
                 &current
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_parses_sharing_page_flag() {
+        for flag in ["sharing", "screen-sharing", "file-sharing", "Sharing"] {
+            let parsed =
+                parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
+            assert_eq!(parsed.initial_page, Some(SettingsPage::Sharing));
+        }
+    }
+
+    #[test]
+    fn sharing_action_maps_to_expected_command() {
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::RefreshSharing),
+            Some(SharingCommand::Refresh)
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::ToggleSharingService {
+                scope: SharingUnitScope::User,
+                unit_name: "wayvnc.service".into(),
+                active: true,
+            }),
+            Some(SharingCommand::SetServiceActive {
+                scope: SharingUnitScope::User,
+                unit_name: "wayvnc.service".into(),
+                active: true,
+            })
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::ToggleSharingService {
+                scope: SharingUnitScope::System,
+                unit_name: "smb.service".into(),
+                active: false,
+            }),
+            Some(SharingCommand::SetServiceActive {
+                scope: SharingUnitScope::System,
+                unit_name: "smb.service".into(),
+                active: false,
+            })
+        );
+        assert_eq!(
+            sharing_command_for_action(&SettingsAction::SelectPage(SettingsPage::Sharing)),
             None
         );
     }
