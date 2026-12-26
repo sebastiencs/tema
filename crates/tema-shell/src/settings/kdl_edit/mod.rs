@@ -925,6 +925,7 @@ shell {
         assert_eq!(
             cfg_created_standalone.bar.right,
             vec![
+                BarModule::Drives,
                 BarModule::Stats {
                     interval_ms: 1000,
                     show_cpu: true,
@@ -959,6 +960,7 @@ shell {
         assert_eq!(
             cfg_unified.bar.right,
             vec![
+                BarModule::Drives,
                 BarModule::Stats {
                     interval_ms: 1000,
                     show_cpu: true,
