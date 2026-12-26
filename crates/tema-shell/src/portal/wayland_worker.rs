@@ -37,10 +37,17 @@ use {
         config::{Rgba, ShellConfig},
         render::{
             DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
-            SwapchainError, TextEngine,
+            GlesTexture, SwapchainError, TextEngine,
         },
         screenshot::{self, CropRect},
-        ui::{ColorPickerOverlayView, ScreenshotOverlayView},
+        ui::{
+            monitor_item_id, window_item_id, ColorPickerOverlayView, HitId, PopupBackdrop,
+            PortalConsentAction, PortalConsentModalView, PortalConsentRequest,
+            ScreenCastPickerAction, ScreenCastPickerConfig, ScreenCastPickerItem,
+            ScreenCastPickerModalView, ScreenCastPickerTab, ScreenshotOverlayView,
+            PORTAL_CONSENT_LOGICAL_H, PORTAL_CONSENT_LOGICAL_W, SCREENCAST_PICKER_LOGICAL_H,
+            SCREENCAST_PICKER_LOGICAL_W,
+        },
         wayland::{
             client::{
                 CaptureConstraints, CursorSessionEvent, ForeignToplevelInfo, LayerSurfaceIds,
@@ -57,11 +64,30 @@ use {
 
 const SCREENCAST_SLOT_COUNT: usize = 3;
 
-/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit`.
+pub enum ConsentWork {
+    Prompt {
+        handle: zbus::OwnedObjectPath,
+        request: PortalConsentRequest,
+        reply_tx: async_channel::Sender<ConsentReply>,
+    },
+    Cancel {
+        handle: zbus::OwnedObjectPath,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentReply {
+    Allowed { remember: bool },
+    Denied,
+    Error,
+}
+
+/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit` / `Consent`.
 pub struct PortalWaylandHandle {
     pub work_tx: async_channel::Sender<ScreenshotWork>,
     pub screencast_tx: async_channel::Sender<ScreenCastWork>,
     pub inhibit_tx: async_channel::Sender<InhibitWork>,
+    pub consent_tx: async_channel::Sender<ConsentWork>,
     pub session_closed_rx: async_channel::Receiver<zbus::OwnedObjectPath>,
     pub wakeup_fd: Arc<OwnedFd>,
     config_tx: async_channel::Sender<ShellConfig>,
@@ -79,6 +105,7 @@ impl PortalWaylandHandle {
         let (work_tx, work_rx) = async_channel::unbounded();
         let (screencast_tx, screencast_rx) = async_channel::unbounded();
         let (inhibit_tx, inhibit_rx) = async_channel::unbounded();
+        let (consent_tx, consent_rx) = async_channel::unbounded();
         let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
         let (config_tx, config_rx) = async_channel::unbounded();
         let (shutdown_tx, shutdown_rx) = async_channel::bounded(1);
@@ -106,6 +133,7 @@ impl PortalWaylandHandle {
                     work_rx,
                     screencast_rx,
                     inhibit_rx,
+                    consent_rx,
                     session_closed_tx,
                     config_rx,
                     shutdown_rx,
@@ -118,6 +146,7 @@ impl PortalWaylandHandle {
                 work_tx,
                 screencast_tx,
                 inhibit_tx,
+                consent_tx,
                 session_closed_rx,
                 wakeup_fd,
                 config_tx,
@@ -519,6 +548,7 @@ fn save_rgba_and_reply(rgba: &[u8], width: u32, height: u32) -> ScreenshotReply 
 fn start_request(
     client: &mut WaylandClient,
     active: &mut Option<ActiveRequest>,
+    active_modal: &Option<ActiveModal>,
     handle: zbus::OwnedObjectPath,
     kind: ScreenshotKind,
     reply_tx: async_channel::Sender<ScreenshotReply>,
@@ -527,6 +557,11 @@ fn start_request(
         let _ = reply_tx.try_send(ScreenshotReply::Error(
             "another screenshot operation is already in progress".to_string(),
         ));
+        return;
+    }
+    if active_modal.is_some() {
+        let _ = reply_tx
+            .try_send(ScreenshotReply::Error("another portal dialog is already open".to_string()));
         return;
     }
 
@@ -806,13 +841,13 @@ impl ResolvedTarget {
     }
 }
 
-fn resolve_screencast_targets(
+fn resolve_restore_targets(
     outputs: &[OutputInfo],
     toplevels: &[ForeignToplevelInfo],
     can_capture_outputs: bool,
     can_capture_toplevels: bool,
     options: &ScreenCastSelectOptions,
-) -> Result<Vec<ResolvedTarget>, String> {
+) -> Vec<ResolvedTarget> {
     let allow_monitor = (options.source_types & SOURCE_TYPE_MONITOR) != 0 && can_capture_outputs;
     let allow_window = (options.source_types & SOURCE_TYPE_WINDOW) != 0 && can_capture_toplevels;
 
@@ -864,26 +899,113 @@ fn resolve_screencast_targets(
         }
     }
 
-    if targets.is_empty() {
-        if allow_monitor {
-            if let Some(first) = outputs.first() {
-                targets.push(ResolvedTarget::Monitor(first.clone()));
-            }
-        }
-        if targets.is_empty() && allow_window {
-            if let Some(first) = toplevels.first() {
-                targets.push(ResolvedTarget::Window(first.clone()));
-            }
-        }
-    }
-
-    if targets.is_empty() {
-        return Err("no matching ScreenCast capture sources available".to_string());
-    }
     if !options.multiple {
         targets.truncate(1);
     }
-    Ok(targets)
+    targets
+}
+
+fn build_picker_items(
+    outputs: &[OutputInfo],
+    toplevels: &[ForeignToplevelInfo],
+    can_capture_outputs: bool,
+    can_capture_toplevels: bool,
+    source_types: u32,
+) -> Vec<ScreenCastPickerItem> {
+    let allow_monitor = (source_types & SOURCE_TYPE_MONITOR) != 0 && can_capture_outputs;
+    let allow_window = (source_types & SOURCE_TYPE_WINDOW) != 0 && can_capture_toplevels;
+
+    let mut items = Vec::new();
+    if allow_monitor {
+        for out in outputs {
+            let title = out
+                .name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("Monitor {}", out.wl_output_id));
+            let w = out.width.max(0) as u32;
+            let h = out.height.max(0) as u32;
+            let subtitle = if w > 0 && h > 0 { format!("{w}x{h}") } else { "Display".to_string() };
+            items.push(ScreenCastPickerItem {
+                id: monitor_item_id(out.wl_output_id),
+                tab: ScreenCastPickerTab::Monitors,
+                title,
+                subtitle,
+                source_width: w,
+                source_height: h,
+            });
+        }
+    }
+    if allow_window {
+        for win in toplevels {
+            let title = if !win.title.is_empty() {
+                win.title.clone()
+            } else if !win.app_id.is_empty() {
+                win.app_id.clone()
+            } else {
+                format!("Window {}", win.handle_id)
+            };
+            let subtitle = if !win.app_id.is_empty() && win.app_id != title {
+                win.app_id.clone()
+            } else {
+                "Window".to_string()
+            };
+            items.push(ScreenCastPickerItem {
+                id: window_item_id(win.handle_id),
+                tab: ScreenCastPickerTab::Windows,
+                title,
+                subtitle,
+                source_width: 0,
+                source_height: 0,
+            });
+        }
+    }
+    items
+}
+
+fn resolve_picker_targets(
+    selected_ids: &[String],
+    outputs: &[OutputInfo],
+    toplevels: &[ForeignToplevelInfo],
+    allow_monitors: bool,
+    allow_windows: bool,
+    multiple: bool,
+) -> Vec<ResolvedTarget> {
+    let mut targets = Vec::new();
+    let mut seen_outputs = Vec::new();
+    let mut seen_windows = Vec::new();
+
+    for id in selected_ids {
+        if allow_monitors {
+            if let Some(wl_id_str) = id.strip_prefix("monitor:") {
+                if let Ok(wl_output_id) = wl_id_str.parse::<u32>() {
+                    if !seen_outputs.contains(&wl_output_id) {
+                        if let Some(out) = outputs.iter().find(|o| o.wl_output_id == wl_output_id) {
+                            seen_outputs.push(wl_output_id);
+                            targets.push(ResolvedTarget::Monitor(out.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if allow_windows {
+            if let Some(handle_str) = id.strip_prefix("window:") {
+                if let Ok(handle_id) = handle_str.parse::<u32>() {
+                    if !seen_windows.contains(&handle_id) {
+                        if let Some(win) = toplevels.iter().find(|w| w.handle_id == handle_id) {
+                            seen_windows.push(handle_id);
+                            targets.push(ResolvedTarget::Window(win.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if !multiple && !targets.is_empty() {
+            break;
+        }
+    }
+
+    targets
 }
 
 fn build_stream_video_spec(
@@ -1036,48 +1158,27 @@ impl ScreenCastManager {
         id
     }
 
-    fn handle_work(&mut self, client: &mut WaylandClient, work: ScreenCastWork) {
-        match work {
-            ScreenCastWork::StartSession {
-                handle,
-                session_handle,
-                app_id: _,
-                options,
-                reply_tx,
-            } => self.handle_start_session(client, handle, session_handle, options, reply_tx),
-            ScreenCastWork::CancelRequest { handle } => self.handle_cancel_request(client, &handle),
-            ScreenCastWork::StopSession { session_handle } => {
-                self.handle_stop_session(client, &session_handle);
-            }
-        }
-    }
-
-    fn handle_start_session(
+    #[allow(clippy::too_many_arguments)]
+    fn start_resolved_targets(
         &mut self,
         client: &mut WaylandClient,
         handle: zbus::OwnedObjectPath,
         session_handle: zbus::OwnedObjectPath,
         options: ScreenCastSelectOptions,
+        targets: Vec<ResolvedTarget>,
+        effective_persist_mode: u32,
         reply_tx: async_channel::Sender<ScreenCastStartReply>,
     ) {
-        let toplevels = client.toplevels();
-        let targets = match resolve_screencast_targets(
-            client.outputs(),
-            &toplevels,
-            client.can_capture_outputs(),
-            client.can_capture_toplevels(),
-            &options,
-        ) {
-            Ok(targets) => targets,
-            Err(err) => {
-                let _ = reply_tx.try_send(ScreenCastStartReply::Error(err));
-                return;
-            }
-        };
+        if targets.is_empty() {
+            let _ = reply_tx.try_send(ScreenCastStartReply::Error(
+                "no matching ScreenCast capture sources available".to_string(),
+            ));
+            return;
+        }
 
         let paint_cursors = options.cursor_mode == CURSOR_MODE_EMBEDDED;
         let want_cursor_meta = options.cursor_mode == CURSOR_MODE_METADATA && client.has_pointer();
-        let effective_persist_mode = options.persist_mode.min(2);
+        let effective_persist_mode = effective_persist_mode.min(2);
         let restore_descriptor = if effective_persist_mode > 0 {
             Some(RestoreSourceDescriptor {
                 sources: targets
@@ -2054,12 +2155,1253 @@ impl IdleInhibitManager {
     }
 }
 
+struct ThumbSlot {
+    _bo: GbmBo,
+    wl_buffer_id: u32,
+    texture: GlesTexture,
+    needs_full_damage: bool,
+}
+
+struct ThumbStream {
+    source_id: u32,
+    capture_session_id: u32,
+    width: u32,
+    height: u32,
+    in_flight_frame: Option<(u32, usize)>,
+    slots: [Option<ThumbSlot>; 2],
+    latest_slot: Option<usize>,
+}
+
+fn select_thumb_dmabuf_format(constraints: &CaptureConstraints) -> Option<(u32, &[u64])> {
+    if constraints.width == 0 || constraints.height == 0 {
+        return None;
+    }
+    for fourcc in [proto::DRM_FORMAT_ARGB8888, proto::DRM_FORMAT_XRGB8888] {
+        if let Some(mods) = constraints.dmabuf_modifiers_for(fourcc) {
+            if !mods.is_empty() {
+                return Some((fourcc, mods));
+            }
+        }
+    }
+    None
+}
+
+fn retire_thumb_slots(
+    client: &mut WaylandClient,
+    slots: &mut [Option<ThumbSlot>; 2],
+    latest_slot: &mut Option<usize>,
+) {
+    *latest_slot = None;
+    for slot in slots.iter_mut() {
+        if let Some(s) = slot.take() {
+            client.destroy_buffer(s.wl_buffer_id);
+            drop(s);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PickerThumbnailCapture {
+    streams: HashMap<String, ThumbStream>,
+    capture_session_to_item: HashMap<u32, String>,
+    frame_to_item: HashMap<u32, String>,
+}
+
+impl PickerThumbnailCapture {
+    fn owns_session(&self, session_id: u32) -> bool {
+        self.capture_session_to_item.contains_key(&session_id)
+    }
+
+    fn owns_frame(&self, frame_id: u32) -> bool {
+        self.frame_to_item.contains_key(&frame_id)
+            || self
+                .streams
+                .values()
+                .any(|s| s.in_flight_frame.is_some_and(|(f, _)| f == frame_id))
+    }
+
+    fn active_textures(&self) -> HashMap<String, &GlesTexture> {
+        let mut map = HashMap::new();
+        for (item_id, stream) in &self.streams {
+            if let Some(slot_idx) = stream.latest_slot {
+                if let Some(slot) = stream.slots[slot_idx].as_ref() {
+                    map.insert(item_id.clone(), &slot.texture);
+                }
+            }
+        }
+        map
+    }
+
+    fn sync_visible(&mut self, client: &mut WaylandClient, visible_ids: &[String]) {
+        let stale: Vec<String> = self
+            .streams
+            .keys()
+            .filter(|id| !visible_ids.iter().any(|v| v == *id))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.destroy_stream(client, &id);
+        }
+
+        for id in visible_ids {
+            if self.streams.contains_key(id) {
+                continue;
+            }
+            let session_res = if let Some(wl_id) = id
+                .strip_prefix("monitor:")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                client
+                    .outputs()
+                    .iter()
+                    .any(|o| o.wl_output_id == wl_id)
+                    .then(|| client.create_output_capture_session(wl_id, false))
+            } else if let Some(handle_id) = id
+                .strip_prefix("window:")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                client
+                    .toplevels()
+                    .iter()
+                    .any(|w| w.handle_id == handle_id)
+                    .then(|| client.create_toplevel_capture_session(handle_id, false))
+            } else {
+                None
+            };
+
+            let Some(res) = session_res else {
+                continue;
+            };
+            match res {
+                Ok((source_id, capture_session_id)) => {
+                    self.capture_session_to_item
+                        .insert(capture_session_id, id.clone());
+                    self.streams.insert(
+                        id.clone(),
+                        ThumbStream {
+                            source_id,
+                            capture_session_id,
+                            width: 0,
+                            height: 0,
+                            in_flight_frame: None,
+                            slots: [None, None],
+                            latest_slot: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    log::debug!("picker thumbnail capture session failed for {id}: {err}");
+                }
+            }
+        }
+    }
+
+    fn handle_capture_constraints(
+        &mut self,
+        client: &mut WaylandClient,
+        gpu: &PortalGpuState,
+        gbm_cache: &mut Option<Rc<GbmAllocator>>,
+        session_id: u32,
+        constraints: CaptureConstraints,
+    ) {
+        let Some(item_id) = self.capture_session_to_item.get(&session_id).cloned() else {
+            return;
+        };
+        let Some(stream) = self.streams.get_mut(&item_id) else {
+            return;
+        };
+        if let Some((old_frame_id, _)) = stream.in_flight_frame.take() {
+            self.frame_to_item.remove(&old_frame_id);
+            client.destroy_capture_frame(old_frame_id);
+        }
+        retire_thumb_slots(client, &mut stream.slots, &mut stream.latest_slot);
+
+        let Some((fourcc, modifiers)) = select_thumb_dmabuf_format(&constraints) else {
+            return;
+        };
+        let Ok(gbm) = ensure_gbm_allocator(gbm_cache, client, constraints.dmabuf_device) else {
+            return;
+        };
+
+        let mut allocated: [Option<ThumbSlot>; 2] = [None, None];
+        for slot in &mut allocated {
+            let mut created_wl_buffer_id = None;
+            let res: Result<ThumbSlot, String> = (|| {
+                let bo = gbm
+                    .allocate_format(constraints.width, constraints.height, fourcc, modifiers)
+                    .map_err(|e| format!("GBM allocate_format failed: {e}"))?;
+                let planes = bo
+                    .export_planes()
+                    .map_err(|e| format!("GBM export_planes failed: {e}"))?;
+                let wl_buffer_id = client
+                    .import_dmabuf_buffer(
+                        bo.width(),
+                        bo.height(),
+                        bo.fourcc(),
+                        bo.modifier(),
+                        &planes,
+                    )
+                    .map_err(|e| format!("import_dmabuf_buffer failed: {e}"))?;
+                created_wl_buffer_id = Some(wl_buffer_id);
+                let texture = gpu
+                    .renderer
+                    .import_dmabuf_texture(&bo)
+                    .map_err(|e| format!("import_dmabuf_texture failed: {e}"))?;
+                Ok(ThumbSlot { _bo: bo, wl_buffer_id, texture, needs_full_damage: true })
+            })();
+
+            match res {
+                Ok(thumb_slot) => *slot = Some(thumb_slot),
+                Err(err) => {
+                    log::debug!("picker thumbnail DMABUF slot setup failed for {item_id}: {err}");
+                    if let Some(buf_id) = created_wl_buffer_id {
+                        client.destroy_buffer(buf_id);
+                    }
+                    let mut dummy = None;
+                    retire_thumb_slots(client, &mut allocated, &mut dummy);
+                    return;
+                }
+            }
+        }
+
+        stream.width = constraints.width;
+        stream.height = constraints.height;
+        stream.slots = allocated;
+
+        if let Some(slot0) = stream.slots[0].as_ref() {
+            let frame_id = client.start_capture_frame(
+                stream.capture_session_id,
+                slot0.wl_buffer_id,
+                stream.width,
+                stream.height,
+                slot0.needs_full_damage,
+            );
+            stream.in_flight_frame = Some((frame_id, 0));
+            self.frame_to_item.insert(frame_id, item_id);
+        }
+    }
+
+    fn handle_capture_frame_ready(&mut self, client: &mut WaylandClient, frame_id: u32) -> bool {
+        let Some(item_id) = self.frame_to_item.remove(&frame_id) else {
+            return false;
+        };
+        client.destroy_capture_frame(frame_id);
+
+        let Some(stream) = self.streams.get_mut(&item_id) else {
+            return false;
+        };
+        let Some((in_flight_id, slot_idx)) = stream.in_flight_frame.take() else {
+            return false;
+        };
+        if in_flight_id != frame_id {
+            return false;
+        }
+
+        if let Some(slot) = stream.slots[slot_idx].as_mut() {
+            slot.needs_full_damage = false;
+            stream.latest_slot = Some(slot_idx);
+        }
+
+        let next_idx = (slot_idx + 1) % 2;
+        let schedule_idx = if stream.slots[next_idx].is_some() {
+            Some(next_idx)
+        } else if stream.slots[slot_idx].is_some() {
+            Some(slot_idx)
+        } else {
+            None
+        };
+
+        if let Some(idx) = schedule_idx {
+            if let Some(next_slot) = stream.slots[idx].as_ref() {
+                let next_frame_id = client.start_capture_frame(
+                    stream.capture_session_id,
+                    next_slot.wl_buffer_id,
+                    stream.width,
+                    stream.height,
+                    next_slot.needs_full_damage,
+                );
+                stream.in_flight_frame = Some((next_frame_id, idx));
+                self.frame_to_item.insert(next_frame_id, item_id);
+            }
+        }
+
+        true
+    }
+
+    fn handle_capture_frame_failed(
+        &mut self,
+        client: &mut WaylandClient,
+        frame_id: u32,
+        reason: u32,
+    ) -> bool {
+        let Some(item_id) = self.frame_to_item.remove(&frame_id) else {
+            return false;
+        };
+        client.destroy_capture_frame(frame_id);
+
+        if reason == ext_image_copy_capture_frame_v1::FAILURE_STOPPED {
+            self.destroy_stream(client, &item_id);
+            return true;
+        }
+
+        let Some(stream) = self.streams.get_mut(&item_id) else {
+            return false;
+        };
+        let Some((in_flight_id, slot_idx)) = stream.in_flight_frame.take() else {
+            return false;
+        };
+        if in_flight_id != frame_id {
+            return false;
+        }
+
+        if reason == ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS {
+            retire_thumb_slots(client, &mut stream.slots, &mut stream.latest_slot);
+            return true;
+        }
+
+        let next_idx = (slot_idx + 1) % 2;
+        let retry_idx = if stream.slots[next_idx].is_some() {
+            Some(next_idx)
+        } else if stream.slots[slot_idx].is_some() {
+            Some(slot_idx)
+        } else {
+            None
+        };
+        if let Some(idx) = retry_idx {
+            if let Some(slot) = stream.slots[idx].as_mut() {
+                slot.needs_full_damage = true;
+                let retry_frame_id = client.start_capture_frame(
+                    stream.capture_session_id,
+                    slot.wl_buffer_id,
+                    stream.width,
+                    stream.height,
+                    true,
+                );
+                stream.in_flight_frame = Some((retry_frame_id, idx));
+                self.frame_to_item.insert(retry_frame_id, item_id);
+            }
+        }
+        false
+    }
+
+    fn handle_capture_session_stopped(
+        &mut self,
+        client: &mut WaylandClient,
+        session_id: u32,
+    ) -> bool {
+        let Some(item_id) = self.capture_session_to_item.get(&session_id).cloned() else {
+            return false;
+        };
+        self.destroy_stream(client, &item_id);
+        true
+    }
+
+    fn destroy_stream(&mut self, client: &mut WaylandClient, item_id: &str) {
+        let Some(mut stream) = self.streams.remove(item_id) else {
+            return;
+        };
+        self.capture_session_to_item
+            .remove(&stream.capture_session_id);
+        if let Some((frame_id, _)) = stream.in_flight_frame.take() {
+            self.frame_to_item.remove(&frame_id);
+            client.destroy_capture_frame(frame_id);
+        }
+        retire_thumb_slots(client, &mut stream.slots, &mut stream.latest_slot);
+        client.destroy_capture_session(stream.source_id, stream.capture_session_id);
+    }
+
+    fn destroy_all(&mut self, client: &mut WaylandClient) {
+        let ids: Vec<String> = self.streams.keys().cloned().collect();
+        for id in ids {
+            self.destroy_stream(client, &id);
+        }
+    }
+}
+
+struct ModalSurface {
+    backdrop: PopupBackdrop,
+    ids: LayerSurfaceIds,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    configured: Option<(u32, u32)>,
+    pending_serial: Option<u32>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    hovered_hit: Option<HitId>,
+    frame_pending: bool,
+    dirty: bool,
+}
+
+impl ModalSurface {
+    fn open(
+        client: &mut WaylandClient,
+        namespace: &str,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> Result<Self, String> {
+        let primary_out = client.outputs().first().cloned();
+        let output_id = primary_out.as_ref().map(|o| o.wl_output_id);
+        let scale_120 = primary_out
+            .as_ref()
+            .map_or(120, |o| (o.scale.max(1) as u32) * 120);
+
+        let mut backdrop = PopupBackdrop::new();
+        backdrop
+            .open_dimmed(client, output_id)
+            .map_err(|e| format!("open portal backdrop failed: {e}"))?;
+
+        let ids = match client.create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            namespace,
+            logical_w,
+            logical_h,
+            Anchor::empty(),
+            0,
+            zwlr_layer_surface_v1::KB_EXCLUSIVE,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                backdrop.close(client);
+                return Err(format!("create_layer_surface({namespace}) failed: {err}"));
+            }
+        };
+
+        let swapchain = DmabufSwapchain::new();
+        let swapchain_generation = swapchain.generation();
+        Ok(Self {
+            backdrop,
+            ids,
+            logical_size: (logical_w, logical_h),
+            scale_120,
+            configured: None,
+            pending_serial: None,
+            targets: Vec::new(),
+            swapchain,
+            swapchain_generation,
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
+            pointer_pos: None,
+            hovered_hit: None,
+            frame_pending: false,
+            dirty: false,
+        })
+    }
+
+    fn cleanup(&mut self, client: &mut WaylandClient) {
+        self.targets.clear();
+        self.swapchain.clear(client);
+        client.destroy_layer_surface(&self.ids);
+        self.backdrop.close(client);
+    }
+
+    fn present(
+        &mut self,
+        client: &mut WaylandClient,
+        gpu: &mut PortalGpuState,
+        logical_w: u32,
+        logical_h: u32,
+        request_frame: bool,
+        render: impl FnOnce(&mut GlesRenderer, &mut TextEngine, f32, f32, f32),
+    ) -> Result<(), String> {
+        let logical_w = logical_w.max(1);
+        let logical_h = logical_h.max(1);
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&self.ids, self.scale_120, logical_w, logical_h);
+
+        let modifiers = client
+            .dmabuf_feedback()
+            .map(|fb| fb.modifiers_for(proto::DRM_FORMAT_ARGB8888))
+            .unwrap_or_default();
+
+        let slot_idx = match self
+            .swapchain
+            .acquire(&gpu.gbm, client, phys_w, phys_h, &modifiers)
+        {
+            Ok(idx) => idx,
+            Err(SwapchainError::Exhausted) => {
+                self.dirty = true;
+                return Ok(());
+            }
+            Err(err) => return Err(format!("modal swapchain acquire failed: {err}")),
+        };
+
+        let current_gen = self.swapchain.generation();
+        if current_gen != self.swapchain_generation {
+            self.targets.clear();
+            self.swapchain_generation = current_gen;
+        }
+        if self.targets.len() <= slot_idx {
+            self.targets.resize_with(slot_idx + 1, || None);
+        }
+        if self.targets[slot_idx].is_none() {
+            let target = gpu
+                .renderer
+                .egl()
+                .import_render_target(&self.swapchain.slot(slot_idx).bo)
+                .map_err(|e| format!("EGL import modal render target failed: {e}"))?;
+            self.targets[slot_idx] = Some(target);
+        }
+
+        self.dirty = false;
+        let target = self.targets[slot_idx]
+            .as_ref()
+            .expect("modal render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        render(&mut gpu.renderer, &mut gpu.text, phys_w as f32, phys_h as f32, scale);
+        gpu.renderer.end_frame();
+
+        if request_frame && !self.frame_pending {
+            client.request_frame(self.ids.surface_id);
+            self.frame_pending = true;
+        }
+
+        let wl_buffer_id = self.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &self.ids,
+            self.pending_serial.take(),
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+        Ok(())
+    }
+
+    fn update_cursor_shape(&mut self, client: &mut WaylandClient, hovered: bool) {
+        let Some(serial) = self.pointer_enter_serial else {
+            return;
+        };
+        let shape = if hovered {
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        } else {
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        };
+        if self.last_cursor_shape != Some(shape) {
+            client.set_cursor_shape(serial, shape);
+            self.last_cursor_shape = Some(shape);
+        }
+    }
+}
+
+struct ActiveScreenCastPicker {
+    handle: zbus::OwnedObjectPath,
+    session_handle: zbus::OwnedObjectPath,
+    options: ScreenCastSelectOptions,
+    picker_cfg: ScreenCastPickerConfig,
+    items: Vec<ScreenCastPickerItem>,
+    view: ScreenCastPickerModalView,
+    thumbs: PickerThumbnailCapture,
+    surface: ModalSurface,
+    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+}
+
+struct ActiveConsentModal {
+    handle: zbus::OwnedObjectPath,
+    request: PortalConsentRequest,
+    view: PortalConsentModalView,
+    surface: ModalSurface,
+    reply_tx: async_channel::Sender<ConsentReply>,
+}
+
+enum ActiveModal {
+    ScreenCastPicker(Box<ActiveScreenCastPicker>),
+    Consent(Box<ActiveConsentModal>),
+}
+
+enum QueuedModal {
+    ScreenCastPicker {
+        handle: zbus::OwnedObjectPath,
+        session_handle: zbus::OwnedObjectPath,
+        app_id: String,
+        options: ScreenCastSelectOptions,
+        reply_tx: async_channel::Sender<ScreenCastStartReply>,
+    },
+    Consent {
+        handle: zbus::OwnedObjectPath,
+        request: PortalConsentRequest,
+        reply_tx: async_channel::Sender<ConsentReply>,
+    },
+}
+
+impl ActiveModal {
+    fn surface(&self) -> &ModalSurface {
+        match self {
+            Self::ScreenCastPicker(m) => &m.surface,
+            Self::Consent(m) => &m.surface,
+        }
+    }
+
+    fn surface_mut(&mut self) -> &mut ModalSurface {
+        match self {
+            Self::ScreenCastPicker(m) => &mut m.surface,
+            Self::Consent(m) => &mut m.surface,
+        }
+    }
+
+    fn open_progress(&self) -> f32 {
+        match self {
+            Self::ScreenCastPicker(m) => m.view.open_progress(),
+            Self::Consent(m) => m.view.open_progress(),
+        }
+    }
+
+    fn tick(&mut self, now: Instant) -> bool {
+        match self {
+            Self::ScreenCastPicker(m) => m.view.tick(now),
+            Self::Consent(m) => m.view.tick(now),
+        }
+    }
+
+    fn trigger_nudge(&mut self, now: Instant) {
+        match self {
+            Self::ScreenCastPicker(m) => m.view.trigger_nudge(now),
+            Self::Consent(m) => m.view.trigger_nudge(now),
+        }
+    }
+
+    fn matches_surface(&self, surface_id: u32) -> bool {
+        let s = self.surface();
+        s.ids.surface_id == surface_id || s.backdrop.surface_id() == Some(surface_id)
+    }
+}
+
+fn present_active_modal(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    active_modal: &mut Option<ActiveModal>,
+    config: &ShellConfig,
+) {
+    let Some(gpu_state) = gpu.as_mut() else {
+        return;
+    };
+    let res = match active_modal.as_mut() {
+        Some(ActiveModal::ScreenCastPicker(picker)) => {
+            let Some((w, h)) = picker.surface.configured else {
+                picker.surface.dirty = true;
+                return;
+            };
+            let request_frame = picker.view.is_animating();
+            let hovered = picker.surface.hovered_hit;
+            let picker_cfg = &picker.picker_cfg;
+            let items = &picker.items;
+            let view = &mut picker.view;
+            let thumbnails = picker.thumbs.active_textures();
+            picker.surface.present(
+                client,
+                gpu_state,
+                w,
+                h,
+                request_frame,
+                |renderer, text, pw, ph, scale| {
+                    view.build_and_render(
+                        renderer,
+                        text,
+                        config,
+                        picker_cfg,
+                        items,
+                        &thumbnails,
+                        hovered,
+                        pw,
+                        ph,
+                        scale,
+                    );
+                },
+            )
+        }
+        Some(ActiveModal::Consent(consent)) => {
+            let Some((w, h)) = consent.surface.configured else {
+                consent.surface.dirty = true;
+                return;
+            };
+            let request_frame = consent.view.is_animating();
+            let hovered = consent.surface.hovered_hit;
+            let request = &consent.request;
+            let view = &mut consent.view;
+            consent.surface.present(
+                client,
+                gpu_state,
+                w,
+                h,
+                request_frame,
+                |renderer, text, pw, ph, scale| {
+                    view.build_and_render(renderer, text, config, request, hovered, pw, ph, scale);
+                },
+            )
+        }
+        None => return,
+    };
+
+    if let Err(err) = res {
+        log::warn!("portal modal present failed: {err}");
+        fail_active_modal(client, active_modal, err);
+    }
+}
+
+fn schedule_modal_repaint(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    active_modal: &mut Option<ActiveModal>,
+    config: &ShellConfig,
+) {
+    let should_present = if let Some(modal) = active_modal.as_mut() {
+        let s = modal.surface_mut();
+        s.dirty = true;
+        s.configured.is_some() && !s.frame_pending
+    } else {
+        false
+    };
+    if should_present {
+        present_active_modal(client, gpu, active_modal, config);
+    }
+}
+
+fn teardown_active_modal(client: &mut WaylandClient, modal: ActiveModal) {
+    match modal {
+        ActiveModal::ScreenCastPicker(mut picker) => {
+            picker.thumbs.destroy_all(client);
+            picker.surface.cleanup(client);
+        }
+        ActiveModal::Consent(mut consent) => {
+            consent.surface.cleanup(client);
+        }
+    }
+}
+
+fn cancel_active_modal(client: &mut WaylandClient, active_modal: &mut Option<ActiveModal>) {
+    let Some(modal) = active_modal.take() else {
+        return;
+    };
+    match modal {
+        ActiveModal::ScreenCastPicker(mut picker) => {
+            picker.thumbs.destroy_all(client);
+            picker.surface.cleanup(client);
+            let _ = picker.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+        }
+        ActiveModal::Consent(mut consent) => {
+            consent.surface.cleanup(client);
+            let _ = consent.reply_tx.try_send(ConsentReply::Denied);
+        }
+    }
+}
+
+fn fail_active_modal(
+    client: &mut WaylandClient,
+    active_modal: &mut Option<ActiveModal>,
+    err: String,
+) {
+    let Some(modal) = active_modal.take() else {
+        return;
+    };
+    match modal {
+        ActiveModal::ScreenCastPicker(mut picker) => {
+            picker.thumbs.destroy_all(client);
+            picker.surface.cleanup(client);
+            let _ = picker.reply_tx.try_send(ScreenCastStartReply::Error(err));
+        }
+        ActiveModal::Consent(mut consent) => {
+            consent.surface.cleanup(client);
+            let _ = consent.reply_tx.try_send(ConsentReply::Error);
+        }
+    }
+}
+
+fn cancel_all_modals(
+    client: &mut WaylandClient,
+    active_modal: &mut Option<ActiveModal>,
+    modal_queue: &mut VecDeque<QueuedModal>,
+) {
+    cancel_active_modal(client, active_modal);
+    while let Some(queued) = modal_queue.pop_front() {
+        match queued {
+            QueuedModal::ScreenCastPicker { reply_tx, .. } => {
+                let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+            }
+            QueuedModal::Consent { reply_tx, .. } => {
+                let _ = reply_tx.try_send(ConsentReply::Denied);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_screencast_picker(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    config: &ShellConfig,
+    handle: zbus::OwnedObjectPath,
+    session_handle: zbus::OwnedObjectPath,
+    app_id: String,
+    options: ScreenCastSelectOptions,
+    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+) -> Option<ActiveModal> {
+    let toplevels = client.toplevels();
+    let allow_monitors =
+        (options.source_types & SOURCE_TYPE_MONITOR) != 0 && client.can_capture_outputs();
+    let allow_windows =
+        (options.source_types & SOURCE_TYPE_WINDOW) != 0 && client.can_capture_toplevels();
+    let items = build_picker_items(
+        client.outputs(),
+        &toplevels,
+        client.can_capture_outputs(),
+        client.can_capture_toplevels(),
+        options.source_types,
+    );
+    if items.is_empty() {
+        let _ = reply_tx
+            .try_send(ScreenCastStartReply::Error("no capturable sources available".to_string()));
+        return None;
+    }
+
+    if gpu.is_none() {
+        if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
+            let _ = reply_tx.try_send(ScreenCastStartReply::Error(format!(
+                "failed to initialize portal GPU renderer: {err}"
+            )));
+            return None;
+        }
+    }
+
+    let surface = match ModalSurface::open(
+        client,
+        "tema-portal-screencast-picker",
+        SCREENCAST_PICKER_LOGICAL_W,
+        SCREENCAST_PICKER_LOGICAL_H,
+    ) {
+        Ok(surface) => surface,
+        Err(err) => {
+            let _ = reply_tx.try_send(ScreenCastStartReply::Error(err));
+            return None;
+        }
+    };
+
+    let picker_cfg = ScreenCastPickerConfig {
+        app_id,
+        allow_monitors,
+        allow_windows,
+        multiple: options.multiple,
+        allow_persist: options.persist_mode > 0,
+    };
+    let mut view = ScreenCastPickerModalView::new(&picker_cfg, &items);
+    if !items.iter().any(|i| i.tab == view.active_tab()) {
+        let fallback_tab = match view.active_tab() {
+            ScreenCastPickerTab::Monitors => ScreenCastPickerTab::Windows,
+            ScreenCastPickerTab::Windows => ScreenCastPickerTab::Monitors,
+        };
+        if let Some(first) = items.iter().find(|i| i.tab == fallback_tab) {
+            view.set_tab(fallback_tab);
+            view.toggle_item(&first.id, picker_cfg.multiple);
+        }
+    }
+    view.start_open(config.animations.style, Instant::now());
+
+    let visible_ids = view.visible_item_ids(&items);
+    let mut thumbs = PickerThumbnailCapture::default();
+    thumbs.sync_visible(client, &visible_ids);
+
+    Some(ActiveModal::ScreenCastPicker(Box::new(ActiveScreenCastPicker {
+        handle,
+        session_handle,
+        options,
+        picker_cfg,
+        items,
+        view,
+        thumbs,
+        surface,
+        reply_tx,
+    })))
+}
+
+fn open_consent_modal(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    config: &ShellConfig,
+    handle: zbus::OwnedObjectPath,
+    request: PortalConsentRequest,
+    reply_tx: async_channel::Sender<ConsentReply>,
+) -> Option<ActiveModal> {
+    if gpu.is_none() {
+        if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
+            log::warn!("failed to initialize portal GPU renderer for consent modal: {err}");
+            let _ = reply_tx.try_send(ConsentReply::Error);
+            return None;
+        }
+    }
+
+    let surface = match ModalSurface::open(
+        client,
+        "tema-portal-consent",
+        PORTAL_CONSENT_LOGICAL_W,
+        PORTAL_CONSENT_LOGICAL_H,
+    ) {
+        Ok(surface) => surface,
+        Err(err) => {
+            log::warn!("failed to open consent modal surface: {err}");
+            let _ = reply_tx.try_send(ConsentReply::Error);
+            return None;
+        }
+    };
+
+    let mut view = PortalConsentModalView::new();
+    view.start_open(config.animations.style, Instant::now());
+
+    Some(ActiveModal::Consent(Box::new(ActiveConsentModal {
+        handle,
+        request,
+        view,
+        surface,
+        reply_tx,
+    })))
+}
+
+fn pump_modal_queue(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    active: &Option<ActiveRequest>,
+    active_modal: &mut Option<ActiveModal>,
+    modal_queue: &mut VecDeque<QueuedModal>,
+    config: &ShellConfig,
+) {
+    while active.is_none() && active_modal.is_none() {
+        let Some(next) = modal_queue.pop_front() else {
+            break;
+        };
+        *active_modal = match next {
+            QueuedModal::ScreenCastPicker { handle, session_handle, app_id, options, reply_tx } => {
+                open_screencast_picker(
+                    client,
+                    gpu,
+                    gbm_cache,
+                    config,
+                    handle,
+                    session_handle,
+                    app_id,
+                    options,
+                    reply_tx,
+                )
+            }
+            QueuedModal::Consent { handle, request, reply_tx } => {
+                open_consent_modal(client, gpu, gbm_cache, config, handle, request, reply_tx)
+            }
+        };
+    }
+}
+
+fn apply_screencast_picker_action(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    active_modal: &mut Option<ActiveModal>,
+    screencast: &mut ScreenCastManager,
+    config: &ShellConfig,
+    action: ScreenCastPickerAction,
+) {
+    match action {
+        ScreenCastPickerAction::SelectTab(tab) => {
+            if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                if picker.view.active_tab() != tab {
+                    picker.thumbs.destroy_all(client);
+                    picker.view.set_tab(tab);
+                    picker.surface.hovered_hit = None;
+                    let visible_ids = picker.view.visible_item_ids(&picker.items);
+                    picker.thumbs.sync_visible(client, &visible_ids);
+                    schedule_modal_repaint(client, gpu, active_modal, config);
+                }
+            }
+        }
+        ScreenCastPickerAction::ToggleItem(id) => {
+            if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                picker.view.toggle_item(&id, picker.picker_cfg.multiple);
+                schedule_modal_repaint(client, gpu, active_modal, config);
+            }
+        }
+        ScreenCastPickerAction::ToggleRemember => {
+            if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                picker.view.toggle_remember();
+                schedule_modal_repaint(client, gpu, active_modal, config);
+            }
+        }
+        ScreenCastPickerAction::Confirm => {
+            let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.take() else {
+                return;
+            };
+            let selected_ids = picker.view.selected_ids().to_vec();
+            let remember = picker.view.remember();
+            let allow_monitors = picker.picker_cfg.allow_monitors;
+            let allow_windows = picker.picker_cfg.allow_windows;
+            let multiple = picker.picker_cfg.multiple;
+            let handle = picker.handle.clone();
+            let session_handle = picker.session_handle.clone();
+            let options = picker.options.clone();
+            let reply_tx = picker.reply_tx.clone();
+            teardown_active_modal(client, ActiveModal::ScreenCastPicker(picker));
+
+            let toplevels = client.toplevels();
+            let targets = resolve_picker_targets(
+                &selected_ids,
+                client.outputs(),
+                &toplevels,
+                allow_monitors,
+                allow_windows,
+                multiple,
+            );
+            let effective_persist_mode = if remember { options.persist_mode.min(2) } else { 0 };
+            screencast.start_resolved_targets(
+                client,
+                handle,
+                session_handle,
+                options,
+                targets,
+                effective_persist_mode,
+                reply_tx,
+            );
+        }
+        ScreenCastPickerAction::Cancel => {
+            cancel_active_modal(client, active_modal);
+        }
+    }
+}
+
+fn apply_consent_action(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    active_modal: &mut Option<ActiveModal>,
+    config: &ShellConfig,
+    action: PortalConsentAction,
+) {
+    match action {
+        PortalConsentAction::ToggleRemember => {
+            if let Some(ActiveModal::Consent(consent)) = active_modal.as_mut() {
+                consent.view.toggle_remember();
+                schedule_modal_repaint(client, gpu, active_modal, config);
+            }
+        }
+        PortalConsentAction::Allow => {
+            let Some(ActiveModal::Consent(mut consent)) = active_modal.take() else {
+                return;
+            };
+            let remember = consent.view.remember();
+            consent.surface.cleanup(client);
+            let _ = consent
+                .reply_tx
+                .try_send(ConsentReply::Allowed { remember });
+        }
+        PortalConsentAction::Deny => {
+            cancel_active_modal(client, active_modal);
+        }
+    }
+}
+
+fn refresh_screencast_picker_sources(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    active_modal: &mut Option<ActiveModal>,
+    config: &ShellConfig,
+) {
+    let changed = if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+        let toplevels = client.toplevels();
+        let new_items = build_picker_items(
+            client.outputs(),
+            &toplevels,
+            client.can_capture_outputs(),
+            client.can_capture_toplevels(),
+            picker.options.source_types,
+        );
+        if new_items == picker.items {
+            false
+        } else {
+            let valid_ids: Vec<String> = new_items.iter().map(|i| i.id.clone()).collect();
+            picker.items = new_items;
+            picker.view.prune_missing_items(&valid_ids);
+            let visible_ids = picker.view.visible_item_ids(&picker.items);
+            picker.thumbs.sync_visible(client, &visible_ids);
+            true
+        }
+    } else {
+        false
+    };
+
+    if changed {
+        schedule_modal_repaint(client, gpu, active_modal, config);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_screencast_work(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    active: &Option<ActiveRequest>,
+    active_modal: &mut Option<ActiveModal>,
+    modal_queue: &mut VecDeque<QueuedModal>,
+    screencast: &mut ScreenCastManager,
+    config: &ShellConfig,
+    work: ScreenCastWork,
+) {
+    match work {
+        ScreenCastWork::StartSession { handle, session_handle, app_id, options, reply_tx } => {
+            let toplevels = client.toplevels();
+            let restore_targets = resolve_restore_targets(
+                client.outputs(),
+                &toplevels,
+                client.can_capture_outputs(),
+                client.can_capture_toplevels(),
+                &options,
+            );
+            if !restore_targets.is_empty() {
+                screencast.start_resolved_targets(
+                    client,
+                    handle,
+                    session_handle,
+                    options.clone(),
+                    restore_targets,
+                    options.persist_mode.min(2),
+                    reply_tx,
+                );
+                return;
+            }
+
+            let items = build_picker_items(
+                client.outputs(),
+                &toplevels,
+                client.can_capture_outputs(),
+                client.can_capture_toplevels(),
+                options.source_types,
+            );
+            if items.is_empty() {
+                let _ = reply_tx.try_send(ScreenCastStartReply::Error(
+                    "no capturable sources available".to_string(),
+                ));
+                return;
+            }
+
+            modal_queue.push_back(QueuedModal::ScreenCastPicker {
+                handle,
+                session_handle,
+                app_id,
+                options,
+                reply_tx,
+            });
+            pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+        }
+        ScreenCastWork::CancelRequest { handle } => {
+            let matches_active = matches!(
+                active_modal.as_ref(),
+                Some(ActiveModal::ScreenCastPicker(p)) if p.handle == handle
+            );
+            if matches_active {
+                cancel_active_modal(client, active_modal);
+            } else {
+                let mut idx = 0;
+                while idx < modal_queue.len() {
+                    let matches = matches!(
+                        &modal_queue[idx],
+                        QueuedModal::ScreenCastPicker { handle: h, .. } if *h == handle
+                    );
+                    if matches {
+                        if let Some(QueuedModal::ScreenCastPicker { reply_tx, .. }) =
+                            modal_queue.remove(idx)
+                        {
+                            let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            screencast.handle_cancel_request(client, &handle);
+            pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+        }
+        ScreenCastWork::StopSession { session_handle } => {
+            let matches_active = matches!(
+                active_modal.as_ref(),
+                Some(ActiveModal::ScreenCastPicker(p)) if p.session_handle == session_handle
+            );
+            if matches_active {
+                cancel_active_modal(client, active_modal);
+            }
+            let mut idx = 0;
+            while idx < modal_queue.len() {
+                let matches = matches!(
+                    &modal_queue[idx],
+                    QueuedModal::ScreenCastPicker { session_handle: sh, .. } if *sh == session_handle
+                );
+                if matches {
+                    if let Some(QueuedModal::ScreenCastPicker { reply_tx, .. }) =
+                        modal_queue.remove(idx)
+                    {
+                        let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            screencast.handle_stop_session(client, &session_handle);
+            pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_consent_work(
+    client: &mut WaylandClient,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    active: &Option<ActiveRequest>,
+    active_modal: &mut Option<ActiveModal>,
+    modal_queue: &mut VecDeque<QueuedModal>,
+    config: &ShellConfig,
+    work: ConsentWork,
+) {
+    match work {
+        ConsentWork::Prompt { handle, request, reply_tx } => {
+            modal_queue.push_back(QueuedModal::Consent { handle, request, reply_tx });
+            pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+        }
+        ConsentWork::Cancel { handle } => {
+            let matches_active = matches!(
+                active_modal.as_ref(),
+                Some(ActiveModal::Consent(c)) if c.handle == handle
+            );
+            if matches_active {
+                cancel_active_modal(client, active_modal);
+            } else {
+                let mut idx = 0;
+                while idx < modal_queue.len() {
+                    let matches = matches!(
+                        &modal_queue[idx],
+                        QueuedModal::Consent { handle: h, .. } if *h == handle
+                    );
+                    if matches {
+                        if let Some(QueuedModal::Consent { reply_tx, .. }) = modal_queue.remove(idx)
+                        {
+                            let _ = reply_tx.try_send(ConsentReply::Denied);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_shell_event(
     client: &mut WaylandClient,
     gpu: &mut Option<PortalGpuState>,
     gbm_cache: &mut Option<Rc<GbmAllocator>>,
     active: &mut Option<ActiveRequest>,
+    active_modal: &mut Option<ActiveModal>,
     screencast: &mut ScreenCastManager,
     idle_inhibit: &mut IdleInhibitManager,
     config: &ShellConfig,
@@ -2071,6 +3413,20 @@ fn handle_shell_event(
                 matches!(req.phase, RequestPhase::WaitingConstraints { session_id: s, .. } if s == session_id)
             });
             if !matches {
+                if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                    if picker.thumbs.owns_session(session_id) {
+                        if let Some(gpu_state) = gpu.as_ref() {
+                            picker.thumbs.handle_capture_constraints(
+                                client,
+                                gpu_state,
+                                gbm_cache,
+                                session_id,
+                                constraints,
+                            );
+                        }
+                        return;
+                    }
+                }
                 screencast.handle_capture_constraints(client, session_id, constraints);
                 return;
             }
@@ -2126,6 +3482,18 @@ fn handle_shell_event(
                 matches!(req.phase, RequestPhase::WaitingFrame { frame_id: f, .. } if f == frame_id)
             }) {
                 handle_capture_frame_ready(client, gpu, gbm_cache, active, frame_id);
+            } else if active_modal
+                .as_ref()
+                .is_some_and(|m| matches!(m, ActiveModal::ScreenCastPicker(p) if p.thumbs.owns_frame(frame_id)))
+            {
+                let updated = if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                    picker.thumbs.handle_capture_frame_ready(client, frame_id)
+                } else {
+                    false
+                };
+                if updated {
+                    schedule_modal_repaint(client, gpu, active_modal, config);
+                }
             } else {
                 screencast.handle_capture_frame_ready(client, frame_id);
             }
@@ -2140,6 +3508,18 @@ fn handle_shell_event(
                     client,
                     ScreenshotReply::Error(format!("capture frame failed (reason {reason})")),
                 );
+            } else if active_modal
+                .as_ref()
+                .is_some_and(|m| matches!(m, ActiveModal::ScreenCastPicker(p) if p.thumbs.owns_frame(frame_id)))
+            {
+                let updated = if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                    picker.thumbs.handle_capture_frame_failed(client, frame_id, reason)
+                } else {
+                    false
+                };
+                if updated {
+                    schedule_modal_repaint(client, gpu, active_modal, config);
+                }
             } else {
                 screencast.handle_capture_frame_failed(client, frame_id, reason);
             }
@@ -2158,12 +3538,25 @@ fn handle_shell_event(
                         "capture session stopped before frame ready".to_string(),
                     ),
                 );
+            } else if active_modal
+                .as_ref()
+                .is_some_and(|m| matches!(m, ActiveModal::ScreenCastPicker(p) if p.thumbs.owns_session(session_id)))
+            {
+                let stopped = if let Some(ActiveModal::ScreenCastPicker(picker)) = active_modal.as_mut() {
+                    picker.thumbs.handle_capture_session_stopped(client, session_id)
+                } else {
+                    false
+                };
+                if stopped {
+                    schedule_modal_repaint(client, gpu, active_modal, config);
+                }
             } else {
                 screencast.handle_capture_session_stopped(client, session_id);
             }
         }
         ShellEvent::OutputReady(_) => {
             idle_inhibit.handle_output_ready(client);
+            refresh_screencast_picker_sources(client, gpu, active_modal, config);
         }
         ShellEvent::OutputRemoved { wl_output_id } => {
             if active
@@ -2178,10 +3571,49 @@ fn handle_shell_event(
             }
             screencast.handle_output_removed(client, wl_output_id);
             idle_inhibit.handle_output_removed(client, wl_output_id);
+            refresh_screencast_picker_sources(client, gpu, active_modal, config);
+        }
+        ShellEvent::ToplevelUpdated(_) | ShellEvent::ToplevelClosed { .. } => {
+            refresh_screencast_picker_sources(client, gpu, active_modal, config);
         }
         ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
             if idle_inhibit.handle_layer_configured(client, surface_id, serial) {
                 return;
+            }
+            if let Some(modal) = active_modal.as_mut() {
+                match modal.surface_mut().backdrop.handle_configure(
+                    client,
+                    surface_id,
+                    serial,
+                    width,
+                    height,
+                ) {
+                    Ok(true) => {
+                        let progress = modal.open_progress();
+                        let _ = modal.surface_mut().backdrop.set_opacity(client, progress);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        fail_active_modal(
+                            client,
+                            active_modal,
+                            format!("portal backdrop configure failed: {err}"),
+                        );
+                        return;
+                    }
+                }
+                if modal.surface().ids.surface_id == surface_id {
+                    let progress = modal.open_progress();
+                    let s = modal.surface_mut();
+                    let w = if width == 0 { s.logical_size.0 } else { width };
+                    let h = if height == 0 { s.logical_size.1 } else { height };
+                    s.configured = Some((w, h));
+                    s.pending_serial = Some(serial);
+                    let _ = s.backdrop.set_opacity(client, progress);
+                    present_active_modal(client, gpu, active_modal, config);
+                    return;
+                }
             }
             let res = {
                 let Some(req) = active.as_mut() else {
@@ -2210,6 +3642,13 @@ fn handle_shell_event(
             if idle_inhibit.handle_layer_closed(client, surface_id) {
                 return;
             }
+            if active_modal
+                .as_ref()
+                .is_some_and(|m| m.matches_surface(surface_id))
+            {
+                cancel_active_modal(client, active_modal);
+                return;
+            }
             let matches = active.as_ref().is_some_and(|req| {
                 matches!(&req.phase, RequestPhase::ShowingOverlay { overlay, .. } if overlay.ids.surface_id == surface_id)
             });
@@ -2218,6 +3657,16 @@ fn handle_shell_event(
             }
         }
         ShellEvent::FractionalScale { surface_id, scale_120 } => {
+            if active_modal
+                .as_ref()
+                .is_some_and(|m| m.surface().ids.surface_id == surface_id)
+            {
+                if let Some(modal) = active_modal.as_mut() {
+                    modal.surface_mut().scale_120 = scale_120;
+                }
+                schedule_modal_repaint(client, gpu, active_modal, config);
+                return;
+            }
             let res = {
                 let Some(req) = active.as_mut() else {
                     return;
@@ -2252,6 +3701,15 @@ fn handle_shell_event(
             }
         }
         ShellEvent::BufferReleased { buffer_id } => {
+            if let Some(modal) = active_modal.as_mut() {
+                let s = modal.surface_mut();
+                if s.swapchain.mark_released(buffer_id) {
+                    if s.dirty && !s.frame_pending {
+                        present_active_modal(client, gpu, active_modal, config);
+                    }
+                    return;
+                }
+            }
             let res = {
                 let Some(req) = active.as_mut() else {
                     return;
@@ -2275,6 +3733,24 @@ fn handle_shell_event(
             }
         }
         ShellEvent::FrameDone { surface_id } => {
+            if active_modal
+                .as_ref()
+                .is_some_and(|m| m.surface().ids.surface_id == surface_id)
+            {
+                let should_present = if let Some(modal) = active_modal.as_mut() {
+                    modal.surface_mut().frame_pending = false;
+                    let motion_active = modal.tick(Instant::now());
+                    let progress = modal.open_progress();
+                    let _ = modal.surface_mut().backdrop.set_opacity(client, progress);
+                    motion_active || modal.surface().dirty
+                } else {
+                    false
+                };
+                if should_present {
+                    present_active_modal(client, gpu, active_modal, config);
+                }
+                return;
+            }
             let res = {
                 let Some(req) = active.as_mut() else {
                     return;
@@ -2299,6 +3775,37 @@ fn handle_shell_event(
             }
         }
         ShellEvent::PointerEnter { surface_id, serial, x, y } => {
+            if let Some(modal) = active_modal.as_mut() {
+                if modal.surface().backdrop.surface_id() == Some(surface_id) {
+                    client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    return;
+                }
+                if modal.surface().ids.surface_id == surface_id {
+                    let hovered_changed = {
+                        let s = modal.surface_mut();
+                        s.pointer_enter_serial = Some(serial);
+                        s.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&s.ids, s.scale_120);
+                        let px = (x as f32) * scale;
+                        let py = (y as f32) * scale;
+                        let new_hovered = match modal {
+                            ActiveModal::ScreenCastPicker(p) => {
+                                p.view.hit_test(px, py).map(|(id, _)| id)
+                            }
+                            ActiveModal::Consent(c) => c.view.hit_test(px, py).map(|(id, _)| id),
+                        };
+                        let s = modal.surface_mut();
+                        let changed = new_hovered != s.hovered_hit;
+                        s.hovered_hit = new_hovered;
+                        s.update_cursor_shape(client, new_hovered.is_some());
+                        changed
+                    };
+                    if hovered_changed {
+                        schedule_modal_repaint(client, gpu, active_modal, config);
+                    }
+                    return;
+                }
+            }
             let matches = active.as_ref().is_some_and(|req| {
                 matches!(&req.phase, RequestPhase::ShowingOverlay { overlay, .. } if overlay.ids.surface_id == surface_id)
             });
@@ -2316,6 +3823,32 @@ fn handle_shell_event(
             update_color_picker_motion(client, gpu, active, config, x, y);
         }
         ShellEvent::PointerMotion { surface_id, x, y } => {
+            if let Some(modal) = active_modal.as_mut() {
+                if modal.surface().ids.surface_id == surface_id {
+                    let hovered_changed = {
+                        let s = modal.surface_mut();
+                        s.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&s.ids, s.scale_120);
+                        let px = (x as f32) * scale;
+                        let py = (y as f32) * scale;
+                        let new_hovered = match modal {
+                            ActiveModal::ScreenCastPicker(p) => {
+                                p.view.hit_test(px, py).map(|(id, _)| id)
+                            }
+                            ActiveModal::Consent(c) => c.view.hit_test(px, py).map(|(id, _)| id),
+                        };
+                        let s = modal.surface_mut();
+                        let changed = new_hovered != s.hovered_hit;
+                        s.hovered_hit = new_hovered;
+                        s.update_cursor_shape(client, new_hovered.is_some());
+                        changed
+                    };
+                    if hovered_changed {
+                        schedule_modal_repaint(client, gpu, active_modal, config);
+                    }
+                    return;
+                }
+            }
             let matches = active.as_ref().is_some_and(|req| {
                 matches!(&req.phase, RequestPhase::ShowingOverlay { overlay, .. } if overlay.ids.surface_id == surface_id)
             });
@@ -2336,6 +3869,18 @@ fn handle_shell_event(
             update_color_picker_motion(client, gpu, active, config, x, y);
         }
         ShellEvent::PointerLeave { surface_id } => {
+            if let Some(modal) = active_modal.as_mut() {
+                if modal.surface().ids.surface_id == surface_id {
+                    let s = modal.surface_mut();
+                    s.pointer_enter_serial = None;
+                    s.last_cursor_shape = None;
+                    s.pointer_pos = None;
+                    if s.hovered_hit.take().is_some() {
+                        schedule_modal_repaint(client, gpu, active_modal, config);
+                    }
+                    return;
+                }
+            }
             if let Some(req) = active.as_mut() {
                 if let RequestPhase::ShowingOverlay { overlay, .. } = &mut req.phase {
                     if overlay.ids.surface_id == surface_id {
@@ -2347,6 +3892,52 @@ fn handle_shell_event(
             }
         }
         ShellEvent::PointerButton { surface_id, button, pressed } => {
+            if let Some(modal) = active_modal.as_mut() {
+                if modal.surface().backdrop.surface_id() == Some(surface_id) {
+                    if pressed && button == wl_pointer::BTN_LEFT {
+                        modal.trigger_nudge(Instant::now());
+                        schedule_modal_repaint(client, gpu, active_modal, config);
+                    }
+                    return;
+                }
+                if modal.surface().ids.surface_id == surface_id {
+                    if pressed && button == wl_pointer::BTN_LEFT {
+                        let s = modal.surface();
+                        let Some((x, y)) = s.pointer_pos else {
+                            return;
+                        };
+                        let scale = effective_scale(&s.ids, s.scale_120);
+                        let px = (x as f32) * scale;
+                        let py = (y as f32) * scale;
+                        match modal {
+                            ActiveModal::ScreenCastPicker(p) => {
+                                if let Some((_, action)) = p.view.hit_test(px, py) {
+                                    apply_screencast_picker_action(
+                                        client,
+                                        gpu,
+                                        active_modal,
+                                        screencast,
+                                        config,
+                                        action,
+                                    );
+                                }
+                            }
+                            ActiveModal::Consent(c) => {
+                                if let Some((_, action)) = c.view.hit_test(px, py) {
+                                    apply_consent_action(
+                                        client,
+                                        gpu,
+                                        active_modal,
+                                        config,
+                                        action,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             let matches = active.as_ref().is_some_and(|req| {
                 matches!(&req.phase, RequestPhase::ShowingOverlay { overlay, .. } if overlay.ids.surface_id == surface_id)
             });
@@ -2485,6 +4076,32 @@ fn handle_shell_event(
             }
         }
         ShellEvent::Key { keysym, pressed: true, .. } => {
+            if let Some(modal) = active_modal.as_mut() {
+                match modal {
+                    ActiveModal::ScreenCastPicker(p) => {
+                        if let Some(action) = p.view.handle_key(keysym, &p.picker_cfg, &p.items) {
+                            apply_screencast_picker_action(
+                                client,
+                                gpu,
+                                active_modal,
+                                screencast,
+                                config,
+                                action,
+                            );
+                        } else {
+                            schedule_modal_repaint(client, gpu, active_modal, config);
+                        }
+                    }
+                    ActiveModal::Consent(c) => {
+                        if let Some(action) = c.view.handle_key(keysym, c.request.allow_persist) {
+                            apply_consent_action(client, gpu, active_modal, config, action);
+                        } else {
+                            schedule_modal_repaint(client, gpu, active_modal, config);
+                        }
+                    }
+                }
+                return;
+            }
             if !active
                 .as_ref()
                 .is_some_and(|req| matches!(req.phase, RequestPhase::ShowingOverlay { .. }))
@@ -2540,6 +4157,7 @@ fn run_worker_loop(
     work_rx: async_channel::Receiver<ScreenshotWork>,
     screencast_rx: async_channel::Receiver<ScreenCastWork>,
     inhibit_rx: async_channel::Receiver<InhibitWork>,
+    consent_rx: async_channel::Receiver<ConsentWork>,
     session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
     config_rx: async_channel::Receiver<ShellConfig>,
     shutdown_rx: async_channel::Receiver<()>,
@@ -2547,6 +4165,8 @@ fn run_worker_loop(
     let mut gbm_cache: Option<Rc<GbmAllocator>> = None;
     let mut gpu: Option<PortalGpuState> = None;
     let mut active: Option<ActiveRequest> = None;
+    let mut active_modal: Option<ActiveModal> = None;
+    let mut modal_queue: VecDeque<QueuedModal> = VecDeque::new();
     let (pw_event_tx, pw_event_rx) = async_channel::unbounded();
     let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, session_closed_tx);
     let mut idle_inhibit = IdleInhibitManager::default();
@@ -2559,6 +4179,7 @@ fn run_worker_loop(
                 client,
                 ScreenshotReply::Error(format!("Wayland flush failed: {err}")),
             );
+            cancel_all_modals(client, &mut active_modal, &mut modal_queue);
             break;
         }
 
@@ -2585,6 +4206,7 @@ fn run_worker_loop(
                         client,
                         ScreenshotReply::Error(format!("Wayland poll failed: {err}")),
                     );
+                    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
                     break;
                 }
             }
@@ -2605,12 +4227,22 @@ fn run_worker_loop(
                             &mut gpu,
                             &mut gbm_cache,
                             &mut active,
+                            &mut active_modal,
                             &mut screencast,
                             &mut idle_inhibit,
                             &config,
                             event,
                         );
                     }
+                    pump_modal_queue(
+                        client,
+                        &mut gpu,
+                        &mut gbm_cache,
+                        &active,
+                        &mut active_modal,
+                        &mut modal_queue,
+                        &config,
+                    );
                 }
                 Err(err) => {
                     log::warn!("portal Wayland dispatch failed: {err}");
@@ -2619,6 +4251,7 @@ fn run_worker_loop(
                         client,
                         ScreenshotReply::Error(format!("Wayland connection closed: {err}")),
                     );
+                    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
                     break;
                 }
             }
@@ -2629,6 +4262,7 @@ fn run_worker_loop(
 
             if shutdown_rx.try_recv().is_ok() {
                 finish_request(&mut active, client, ScreenshotReply::Cancelled);
+                cancel_all_modals(client, &mut active_modal, &mut modal_queue);
                 screencast.shutdown_all(client);
                 idle_inhibit.shutdown(client);
                 let _ = client.flush();
@@ -2659,12 +4293,13 @@ fn run_worker_loop(
                         }
                     }
                 }
+                schedule_modal_repaint(client, &mut gpu, &mut active_modal, &config);
             }
 
             while let Ok(work) = work_rx.try_recv() {
                 match work {
                     ScreenshotWork::Start { handle, kind, reply_tx } => {
-                        start_request(client, &mut active, handle, kind, reply_tx);
+                        start_request(client, &mut active, &active_modal, handle, kind, reply_tx);
                     }
                     ScreenshotWork::Cancel { handle } => {
                         if active.as_ref().is_some_and(|req| req.handle == handle) {
@@ -2673,9 +4308,41 @@ fn run_worker_loop(
                     }
                 }
             }
+            pump_modal_queue(
+                client,
+                &mut gpu,
+                &mut gbm_cache,
+                &active,
+                &mut active_modal,
+                &mut modal_queue,
+                &config,
+            );
 
             while let Ok(work) = screencast_rx.try_recv() {
-                screencast.handle_work(client, work);
+                handle_screencast_work(
+                    client,
+                    &mut gpu,
+                    &mut gbm_cache,
+                    &active,
+                    &mut active_modal,
+                    &mut modal_queue,
+                    &mut screencast,
+                    &config,
+                    work,
+                );
+            }
+
+            while let Ok(work) = consent_rx.try_recv() {
+                handle_consent_work(
+                    client,
+                    &mut gpu,
+                    &mut gbm_cache,
+                    &active,
+                    &mut active_modal,
+                    &mut modal_queue,
+                    &config,
+                    work,
+                );
             }
 
             while let Ok(work) = inhibit_rx.try_recv() {
@@ -2689,6 +4356,7 @@ fn run_worker_loop(
     }
 
     finish_request(&mut active, client, ScreenshotReply::Cancelled);
+    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
     screencast.shutdown_all(client);
     idle_inhibit.shutdown(client);
     let _ = client.flush();
@@ -2748,7 +4416,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_screencast_targets_prefers_restore_data_and_falls_back_by_source_type() {
+    fn resolve_restore_targets_matches_live_sources_and_returns_empty_when_unmatched() {
         let outputs = vec![
             OutputInfo {
                 global_name: 1,
@@ -2782,19 +4450,28 @@ mod tests {
             },
         ];
 
-        // Default fallback picks first monitor when MONITOR is allowed.
+        // Absent restore_data returns empty Vec so interactive picker is opened.
         let opts_default = ScreenCastSelectOptions::default();
-        assert_eq!(
-            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_default).unwrap(),
-            vec![ResolvedTarget::Monitor(outputs[0].clone())]
-        );
+        assert!(resolve_restore_targets(&outputs, &toplevels, true, true, &opts_default).is_empty());
 
-        // Window-only selects first toplevel when no restore_data matches.
-        let opts_win =
-            ScreenCastSelectOptions { source_types: SOURCE_TYPE_WINDOW, ..Default::default() };
-        assert_eq!(
-            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_win).unwrap(),
-            vec![ResolvedTarget::Window(toplevels[0].clone())]
+        // Unmatched restore_data returns empty Vec so interactive picker is opened.
+        let opts_unmatched = ScreenCastSelectOptions {
+            source_types: SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW,
+            restore_data: Some(RestoreSourceDescriptor {
+                sources: vec![
+                    ScreenCastSourceTarget::Monitor { output_name: "eDP-9".to_string() },
+                    ScreenCastSourceTarget::Window {
+                        identifier: "missing".to_string(),
+                        app_id: "org.example.Ghost".to_string(),
+                        title: "Ghost".to_string(),
+                    },
+                ],
+                cursor_mode: 1,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            resolve_restore_targets(&outputs, &toplevels, true, true, &opts_unmatched).is_empty()
         );
 
         // Restore by monitor name selects matching second output.
@@ -2808,8 +4485,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_restore_mon)
-                .unwrap(),
+            resolve_restore_targets(&outputs, &toplevels, true, true, &opts_restore_mon),
             vec![ResolvedTarget::Monitor(outputs[1].clone())]
         );
 
@@ -2831,26 +4507,117 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_restore_win)
-                .unwrap(),
+            resolve_restore_targets(&outputs, &toplevels, true, true, &opts_restore_win),
             vec![ResolvedTarget::Window(toplevels[1].clone())]
         );
 
         // multiple == true returns both restored targets deduplicated.
         let opts_multi = ScreenCastSelectOptions { multiple: true, ..opts_restore_win };
         assert_eq!(
-            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_multi).unwrap(),
+            resolve_restore_targets(&outputs, &toplevels, true, true, &opts_multi),
             vec![
                 ResolvedTarget::Window(toplevels[1].clone()),
                 ResolvedTarget::Monitor(outputs[0].clone()),
             ]
         );
 
-        // Missing capture capability or no sources returns Err.
-        assert!(
-            resolve_screencast_targets(&outputs, &toplevels, false, false, &opts_default).is_err()
+        // Missing capture capability yields empty Vec even with restore_data.
+        assert!(resolve_restore_targets(&outputs, &toplevels, false, false, &opts_multi).is_empty());
+    }
+
+    #[test]
+    fn build_picker_items_filters_by_source_types_and_maps_back_to_targets() {
+        let outputs = vec![
+            OutputInfo {
+                global_name: 1,
+                wl_output_id: 10,
+                name: Some("DP-1".to_string()),
+                width: 2560,
+                height: 1440,
+                scale: 1,
+            },
+            OutputInfo {
+                global_name: 2,
+                wl_output_id: 11,
+                name: None,
+                width: 1920,
+                height: 1080,
+                scale: 2,
+            },
+        ];
+        let toplevels = vec![
+            ForeignToplevelInfo {
+                handle_id: 20,
+                identifier: "win-a".to_string(),
+                title: "Editor".to_string(),
+                app_id: "org.example.Editor".to_string(),
+            },
+            ForeignToplevelInfo {
+                handle_id: 21,
+                identifier: "win-b".to_string(),
+                title: String::new(),
+                app_id: "org.example.Term".to_string(),
+            },
+        ];
+
+        let mon_only = build_picker_items(&outputs, &toplevels, true, true, SOURCE_TYPE_MONITOR);
+        assert_eq!(mon_only.len(), 2);
+        assert!(mon_only
+            .iter()
+            .all(|i| i.tab == ScreenCastPickerTab::Monitors));
+        assert_eq!(mon_only[0].id, monitor_item_id(10));
+        assert_eq!(mon_only[0].title, "DP-1");
+        assert_eq!(mon_only[0].subtitle, "2560x1440");
+        assert_eq!(mon_only[1].id, monitor_item_id(11));
+        assert_eq!(mon_only[1].title, "Monitor 11");
+
+        let win_only = build_picker_items(&outputs, &toplevels, true, true, SOURCE_TYPE_WINDOW);
+        assert_eq!(win_only.len(), 2);
+        assert!(win_only
+            .iter()
+            .all(|i| i.tab == ScreenCastPickerTab::Windows));
+        assert_eq!(win_only[0].id, window_item_id(20));
+        assert_eq!(win_only[0].title, "Editor");
+        assert_eq!(win_only[0].subtitle, "org.example.Editor");
+        assert_eq!(win_only[1].id, window_item_id(21));
+        assert_eq!(win_only[1].title, "org.example.Term");
+
+        let both = build_picker_items(
+            &outputs,
+            &toplevels,
+            true,
+            true,
+            SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW,
         );
-        assert!(resolve_screencast_targets(&[], &[], true, true, &opts_default).is_err());
+        assert_eq!(both.len(), 4);
+
+        // Capability gating suppresses disallowed categories.
+        let no_win_cap = build_picker_items(
+            &outputs,
+            &toplevels,
+            true,
+            false,
+            SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW,
+        );
+        assert_eq!(no_win_cap.len(), 2);
+        assert!(no_win_cap
+            .iter()
+            .all(|i| i.tab == ScreenCastPickerTab::Monitors));
+
+        // Round-trip resolution maps IDs back to ResolvedTarget, deduplicates, and respects `multiple`.
+        let selected =
+            vec![window_item_id(21), monitor_item_id(10), window_item_id(21), "bogus:99".into()];
+        assert_eq!(
+            resolve_picker_targets(&selected, &outputs, &toplevels, true, true, true),
+            vec![
+                ResolvedTarget::Window(toplevels[1].clone()),
+                ResolvedTarget::Monitor(outputs[0].clone()),
+            ]
+        );
+        assert_eq!(
+            resolve_picker_targets(&selected, &outputs, &toplevels, true, true, false),
+            vec![ResolvedTarget::Window(toplevels[1].clone())]
+        );
     }
 
     #[test]
