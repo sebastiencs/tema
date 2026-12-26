@@ -31,6 +31,7 @@ pub mod portal;
 pub mod power;
 pub mod printers;
 pub mod process_ctl;
+pub mod recorder;
 pub mod render;
 pub mod screenshot;
 pub mod settings;
