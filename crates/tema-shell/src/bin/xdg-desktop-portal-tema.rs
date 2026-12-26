@@ -22,6 +22,7 @@ use {
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
             request::PortalRegistry,
+            screencast::{ScreenCastPortal, ScreenCastSessionStore},
             screenshot::ScreenshotPortal,
             settings::{AppearanceSettings, SettingsPortal, APPEARANCE_NAMESPACE},
             wayland_worker::PortalWaylandHandle,
@@ -278,12 +279,18 @@ enum DaemonEvent {
     ConfigReloaded(Box<ShellConfig>),
     BusDisconnected,
     NameOwnerChanged(NameOwnerChanged),
+    SessionClosed(zbus::OwnedObjectPath),
+}
+
+struct PortalServices {
+    settings: SettingsPortal,
+    screenshot: Option<ScreenshotPortal>,
+    screencast: Option<ScreenCastPortal>,
 }
 
 async fn run_dbus_daemon(
     opts: &CliOptions,
-    settings_portal: SettingsPortal,
-    screenshot_portal: Option<ScreenshotPortal>,
+    portals: PortalServices,
     wayland_handle: Option<&PortalWaylandHandle>,
     registry: PortalRegistry,
     config_rx: async_channel::Receiver<ShellConfig>,
@@ -294,15 +301,22 @@ async fn run_dbus_daemon(
         .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
 
     conn.object_server()
-        .at(PORTAL_OBJECT_PATH, settings_portal)
+        .at(PORTAL_OBJECT_PATH, portals.settings)
         .await
         .map_err(|e| format!("failed to export Settings at {PORTAL_OBJECT_PATH}: {e}"))?;
 
-    if let Some(screenshot_portal) = screenshot_portal {
+    if let Some(screenshot_portal) = portals.screenshot {
         conn.object_server()
             .at(PORTAL_OBJECT_PATH, screenshot_portal)
             .await
             .map_err(|e| format!("failed to export Screenshot at {PORTAL_OBJECT_PATH}: {e}"))?;
+    }
+
+    if let Some(screencast_portal) = portals.screencast {
+        conn.object_server()
+            .at(PORTAL_OBJECT_PATH, screencast_portal)
+            .await
+            .map_err(|e| format!("failed to export ScreenCast at {PORTAL_OBJECT_PATH}: {e}"))?;
     }
 
     let iface_ref = conn
@@ -353,12 +367,23 @@ async fn run_dbus_daemon(
                         Err(_) => DaemonEvent::ConfigClosed,
                     }
                 },
-                async {
-                    match name_owner_stream.next().await {
-                        Some(sig) => DaemonEvent::NameOwnerChanged(sig),
-                        None => DaemonEvent::BusDisconnected,
-                    }
-                },
+                future::or(
+                    async {
+                        match name_owner_stream.next().await {
+                            Some(sig) => DaemonEvent::NameOwnerChanged(sig),
+                            None => DaemonEvent::BusDisconnected,
+                        }
+                    },
+                    async {
+                        match wayland_handle {
+                            Some(handle) => match handle.session_closed_rx.recv().await {
+                                Ok(path) => DaemonEvent::SessionClosed(path),
+                                Err(_) => future::pending().await,
+                            },
+                            None => future::pending().await,
+                        }
+                    },
+                ),
             ),
         )
         .await;
@@ -399,6 +424,10 @@ async fn run_dbus_daemon(
                     registry.close_all(&conn).await;
                     break;
                 }
+            }
+            DaemonEvent::SessionClosed(path) => {
+                log::info!("closing ScreenCast session from backend: {path}");
+                registry.close_session_from_backend(&conn, &path).await;
             }
             DaemonEvent::ConfigReloaded(next_config) => {
                 if let Some(handle) = wayland_handle {
@@ -455,15 +484,24 @@ fn run() -> Result<(), String> {
         Ok(handle) => Some(handle),
         Err(err) => {
             log::warn!(
-                "Wayland unavailable ({err}); serving Settings portal without Screenshot/PickColor"
+                "Wayland unavailable ({err}); serving Settings portal without Screenshot/PickColor/ScreenCast"
             );
             None
         }
     };
+    let screencast_store = ScreenCastSessionStore::new();
     let screenshot_portal = wayland_handle.as_ref().map(|handle| {
         ScreenshotPortal::new(
             registry.clone(),
             handle.work_tx.clone(),
+            Arc::clone(&handle.wakeup_fd),
+        )
+    });
+    let screencast_portal = wayland_handle.as_ref().map(|handle| {
+        ScreenCastPortal::new(
+            registry.clone(),
+            screencast_store,
+            handle.screencast_tx.clone(),
             Arc::clone(&handle.wakeup_fd),
         )
     });
@@ -478,8 +516,11 @@ fn run() -> Result<(), String> {
 
     let result = zbus::block_on(run_dbus_daemon(
         &opts,
-        settings_portal,
-        screenshot_portal,
+        PortalServices {
+            settings: settings_portal,
+            screenshot: screenshot_portal,
+            screencast: screencast_portal,
+        },
         wayland_handle.as_ref(),
         registry,
         config_rx,

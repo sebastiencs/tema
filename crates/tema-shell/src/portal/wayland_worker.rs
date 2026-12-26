@@ -1,8 +1,10 @@
 use std::{
+    collections::{HashMap, VecDeque},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     rc::Rc,
     sync::{mpsc, Arc},
     thread,
+    time::Instant,
 };
 
 use {
@@ -14,32 +16,51 @@ use {
 };
 
 use {
-    super::screenshot::{
-        path_to_file_uri, sample_shm_pixel_srgb, save_portal_screenshot_png, shm_buffer_to_rgba,
-        ScreenshotKind, ScreenshotReply, ScreenshotWork,
+    super::{
+        pipewire_stream::{
+            drm_format_to_shm_format, drm_format_to_spa_video_format, CursorMetaState,
+            NegotiatedBufferKind, PipeWireStreamHandle, PwPlaneDescriptor, PwSlotDescriptor,
+            PwStreamCommand, PwStreamEvent, StreamVideoSpec,
+        },
+        screencast::{
+            RestoreSourceDescriptor, ScreenCastSelectOptions, ScreenCastSourceTarget,
+            ScreenCastStartReply, ScreenCastWork, StartedStreamInfo, CURSOR_MODE_EMBEDDED,
+            CURSOR_MODE_METADATA, SOURCE_TYPE_MONITOR, SOURCE_TYPE_WINDOW,
+        },
+        screenshot::{
+            path_to_file_uri, sample_shm_pixel_srgb, save_portal_screenshot_png,
+            shm_buffer_to_rgba, ScreenshotKind, ScreenshotReply, ScreenshotWork,
+        },
     },
     crate::{
         config::{Rgba, ShellConfig},
         render::{
-            DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer,
+            DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
             SwapchainError, TextEngine,
         },
         screenshot::{self, CropRect},
         ui::{ColorPickerOverlayView, ScreenshotOverlayView},
         wayland::{
-            client::{CaptureConstraints, LayerSurfaceIds, OutputInfo, ShellEvent, WaylandClient},
+            client::{
+                CaptureConstraints, CursorSessionEvent, ForeignToplevelInfo, LayerSurfaceIds,
+                OutputInfo, ShellEvent, WaylandClient,
+            },
             proto::{
-                self, wl_pointer, wl_shm, wp_cursor_shape_device_v1, zwlr_layer_shell_v1,
-                zwlr_layer_surface_v1, Anchor,
+                self, ext_image_copy_capture_frame_v1, wl_pointer, wl_shm,
+                wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor,
             },
             shm::ShmCaptureBuffer,
         },
     },
 };
 
-/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor`.
+const SCREENCAST_SLOT_COUNT: usize = 3;
+
+/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast`.
 pub struct PortalWaylandHandle {
     pub work_tx: async_channel::Sender<ScreenshotWork>,
+    pub screencast_tx: async_channel::Sender<ScreenCastWork>,
+    pub session_closed_rx: async_channel::Receiver<zbus::OwnedObjectPath>,
     pub wakeup_fd: Arc<OwnedFd>,
     config_tx: async_channel::Sender<ShellConfig>,
     shutdown_tx: async_channel::Sender<()>,
@@ -52,7 +73,10 @@ impl PortalWaylandHandle {
     pub fn spawn(initial_config: ShellConfig) -> Result<Self, String> {
         let (wakeup_read_fd, wakeup_write_fd) = create_wakeup_pipe()?;
         let wakeup_fd = Arc::new(wakeup_write_fd);
+        let worker_wakeup_fd = Arc::clone(&wakeup_fd);
         let (work_tx, work_rx) = async_channel::unbounded();
+        let (screencast_tx, screencast_rx) = async_channel::unbounded();
+        let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
         let (config_tx, config_rx) = async_channel::unbounded();
         let (shutdown_tx, shutdown_rx) = async_channel::bounded(1);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -75,7 +99,10 @@ impl PortalWaylandHandle {
                     &mut client,
                     initial_config,
                     wakeup_read_fd,
+                    worker_wakeup_fd,
                     work_rx,
+                    screencast_rx,
+                    session_closed_tx,
                     config_rx,
                     shutdown_rx,
                 );
@@ -85,6 +112,8 @@ impl PortalWaylandHandle {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 work_tx,
+                screencast_tx,
+                session_closed_rx,
                 wakeup_fd,
                 config_tx,
                 shutdown_tx,
@@ -123,6 +152,39 @@ impl Drop for PortalWaylandHandle {
     }
 }
 
+fn ensure_gbm_allocator(
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    client: &WaylandClient,
+    preferred_dev: Option<libc::dev_t>,
+) -> Result<Rc<GbmAllocator>, String> {
+    if let Some(alloc) = gbm_cache.as_ref() {
+        return Ok(Rc::clone(alloc));
+    }
+    let fb_dev = client.dmabuf_feedback().and_then(|fb| fb.render_device());
+    let dev = preferred_dev.or(fb_dev).ok_or_else(|| {
+        if client.dmabuf_feedback().is_none() {
+            "compositor did not advertise zwp_linux_dmabuf_v1 feedback".to_string()
+        } else {
+            "DMA-BUF feedback did not include a render device".to_string()
+        }
+    })?;
+
+    let alloc = match GbmAllocator::open_device(dev) {
+        Ok(alloc) => alloc,
+        Err(err) => {
+            if let Some(fallback_dev) = fb_dev.filter(|&d| d != dev) {
+                GbmAllocator::open_device(fallback_dev)
+                    .map_err(|fb_err| format!("GBM open_device failed: {fb_err}"))?
+            } else {
+                return Err(format!("GBM open_device failed: {err}"));
+            }
+        }
+    };
+    let rc = Rc::new(alloc);
+    *gbm_cache = Some(Rc::clone(&rc));
+    Ok(rc)
+}
+
 struct PortalGpuState {
     text: TextEngine,
     renderer: GlesRenderer,
@@ -130,17 +192,11 @@ struct PortalGpuState {
 }
 
 impl PortalGpuState {
-    fn init(client: &WaylandClient) -> Result<Self, String> {
-        let feedback = client.dmabuf_feedback().ok_or_else(|| {
-            "compositor did not advertise zwp_linux_dmabuf_v1 feedback".to_string()
-        })?;
-        let dev = feedback
-            .render_device()
-            .ok_or_else(|| "DMA-BUF feedback did not include a render device".to_string())?;
-
-        let gbm = Rc::new(
-            GbmAllocator::open_device(dev).map_err(|e| format!("GBM open_device failed: {e}"))?,
-        );
+    fn init(
+        client: &WaylandClient,
+        gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    ) -> Result<Self, String> {
+        let gbm = ensure_gbm_allocator(gbm_cache, client, None)?;
         let egl = EglContext::new(Rc::clone(&gbm)).map_err(|e| format!("EGL init failed: {e}"))?;
         let renderer =
             GlesRenderer::new(egl).map_err(|e| format!("GLES3 renderer init failed: {e}"))?;
@@ -498,6 +554,7 @@ fn start_request(
 fn handle_capture_frame_ready(
     client: &mut WaylandClient,
     gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
     active: &mut Option<ActiveRequest>,
     frame_id: u32,
 ) {
@@ -540,7 +597,7 @@ fn handle_capture_frame_ready(
         }
         ScreenshotKind::Interactive | ScreenshotKind::PickColor => {
             if gpu.is_none() {
-                match PortalGpuState::init(client) {
+                match PortalGpuState::init(client, gbm_cache) {
                     Ok(state) => *gpu = Some(state),
                     Err(err) => {
                         client.destroy_buffer(shm_buf.buffer_id);
@@ -691,10 +748,1123 @@ fn update_color_picker_motion(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedTarget {
+    Monitor(OutputInfo),
+    Window(ForeignToplevelInfo),
+}
+
+impl ResolvedTarget {
+    fn source_type(&self) -> u32 {
+        match self {
+            Self::Monitor(_) => SOURCE_TYPE_MONITOR,
+            Self::Window(_) => SOURCE_TYPE_WINDOW,
+        }
+    }
+
+    fn mapping_id(&self) -> String {
+        match self {
+            Self::Monitor(out) => out.name.clone().unwrap_or_default(),
+            Self::Window(_) => String::new(),
+        }
+    }
+
+    fn to_restore_target(&self) -> ScreenCastSourceTarget {
+        match self {
+            Self::Monitor(out) => ScreenCastSourceTarget::Monitor {
+                output_name: out.name.clone().unwrap_or_default(),
+            },
+            Self::Window(win) => ScreenCastSourceTarget::Window {
+                identifier: win.identifier.clone(),
+                app_id: win.app_id.clone(),
+                title: win.title.clone(),
+            },
+        }
+    }
+
+    fn pw_stream_name(&self) -> String {
+        match self {
+            Self::Monitor(out) => match out.name.as_deref() {
+                Some(name) if !name.is_empty() => format!("tema-monitor-{name}"),
+                _ => format!("tema-monitor-{}", out.wl_output_id),
+            },
+            Self::Window(win) => {
+                if !win.app_id.is_empty() {
+                    format!("tema-window-{}", win.app_id)
+                } else if !win.title.is_empty() {
+                    format!("tema-window-{}", win.title)
+                } else {
+                    format!("tema-window-{}", win.handle_id)
+                }
+            }
+        }
+    }
+}
+
+fn resolve_screencast_targets(
+    outputs: &[OutputInfo],
+    toplevels: &[ForeignToplevelInfo],
+    can_capture_outputs: bool,
+    can_capture_toplevels: bool,
+    options: &ScreenCastSelectOptions,
+) -> Result<Vec<ResolvedTarget>, String> {
+    let allow_monitor = (options.source_types & SOURCE_TYPE_MONITOR) != 0 && can_capture_outputs;
+    let allow_window = (options.source_types & SOURCE_TYPE_WINDOW) != 0 && can_capture_toplevels;
+
+    let mut targets = Vec::new();
+    let mut seen_outputs = Vec::new();
+    let mut seen_windows = Vec::new();
+
+    if let Some(ref restore) = options.restore_data {
+        for item in &restore.sources {
+            match item {
+                ScreenCastSourceTarget::Monitor { output_name } if allow_monitor => {
+                    if let Some(out) = outputs
+                        .iter()
+                        .find(|o| o.name.as_deref() == Some(output_name.as_str()))
+                    {
+                        if !seen_outputs.contains(&out.wl_output_id) {
+                            seen_outputs.push(out.wl_output_id);
+                            targets.push(ResolvedTarget::Monitor(out.clone()));
+                        }
+                    }
+                }
+                ScreenCastSourceTarget::Window { identifier, app_id, title } if allow_window => {
+                    let matched = if !identifier.is_empty() {
+                        toplevels.iter().find(|t| t.identifier == *identifier)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if !app_id.is_empty() || !title.is_empty() {
+                            toplevels
+                                .iter()
+                                .find(|t| t.app_id == *app_id && t.title == *title)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(win) = matched {
+                        if !seen_windows.contains(&win.handle_id) {
+                            seen_windows.push(win.handle_id);
+                            targets.push(ResolvedTarget::Window(win.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !options.multiple && !targets.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        if allow_monitor {
+            if let Some(first) = outputs.first() {
+                targets.push(ResolvedTarget::Monitor(first.clone()));
+            }
+        }
+        if targets.is_empty() && allow_window {
+            if let Some(first) = toplevels.first() {
+                targets.push(ResolvedTarget::Window(first.clone()));
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Err("no matching ScreenCast capture sources available".to_string());
+    }
+    if !options.multiple {
+        targets.truncate(1);
+    }
+    Ok(targets)
+}
+
+fn build_stream_video_spec(
+    constraints: &CaptureConstraints,
+    cursor_metadata: bool,
+    dmabuf_disabled: bool,
+) -> StreamVideoSpec {
+    let dmabuf_formats = if dmabuf_disabled {
+        Vec::new()
+    } else {
+        constraints
+            .dmabuf_formats
+            .iter()
+            .filter(|(fmt, mods)| {
+                !mods.is_empty() && drm_format_to_spa_video_format(*fmt).is_some()
+            })
+            .cloned()
+            .collect()
+    };
+    let shm_formats = constraints
+        .shm_formats
+        .iter()
+        .copied()
+        .filter(|&fmt| fmt == wl_shm::FORMAT_ARGB8888 || fmt == wl_shm::FORMAT_XRGB8888)
+        .collect();
+    StreamVideoSpec {
+        width: constraints.width,
+        height: constraints.height,
+        framerate_num: 60,
+        framerate_denom: 1,
+        dmabuf_formats,
+        shm_formats,
+        cursor_metadata,
+    }
+}
+
+fn apply_cursor_session_event(state: &mut CursorMetaState, event: CursorSessionEvent) {
+    match event {
+        CursorSessionEvent::Enter { .. } => state.visible = true,
+        CursorSessionEvent::Leave { .. } => state.visible = false,
+        CursorSessionEvent::Position { x, y, .. } => {
+            state.x = x;
+            state.y = y;
+        }
+        CursorSessionEvent::Hotspot { x, y, .. } => {
+            state.hotspot_x = x;
+            state.hotspot_y = y;
+        }
+    }
+}
+
+struct CaptureSlot {
+    slot_id: u64,
+    wl_buffer_id: u32,
+    needs_full_damage: bool,
+    _bo: Option<GbmBo>,
+    _shm_buf: Option<ShmCaptureBuffer>,
+}
+
+struct InFlightFrame {
+    frame_id: u32,
+    slot_id: u64,
+}
+
+struct ScreenCastStream {
+    stream_id: u64,
+    session_handle: zbus::OwnedObjectPath,
+    target: ResolvedTarget,
+    source_id: u32,
+    capture_session_id: u32,
+    cursor_session: Option<(u32, u32)>,
+    cursor_mode: u32,
+    cursor_state: CursorMetaState,
+    constraints: CaptureConstraints,
+    spec: Option<StreamVideoSpec>,
+    pw_created: bool,
+    dmabuf_disabled: bool,
+    slots_ready: bool,
+    node_id: Option<u32>,
+    streaming: bool,
+    slots: Vec<CaptureSlot>,
+    available_slots: VecDeque<u64>,
+    in_flight_frame: Option<InFlightFrame>,
+}
+
+struct PendingStart {
+    handle: zbus::OwnedObjectPath,
+    session_handle: zbus::OwnedObjectPath,
+    stream_ids: Vec<u64>,
+    ready_nodes: HashMap<u64, u32>,
+    restore_descriptor: Option<RestoreSourceDescriptor>,
+    effective_persist_mode: u32,
+    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+}
+
+fn retire_capture_slots(
+    client: &mut WaylandClient,
+    slots: &mut Vec<CaptureSlot>,
+    available_slots: &mut VecDeque<u64>,
+) {
+    available_slots.clear();
+    for slot in slots.drain(..) {
+        client.destroy_buffer(slot.wl_buffer_id);
+        drop(slot);
+    }
+}
+
+struct ScreenCastManager {
+    pw_handle: PipeWireStreamHandle,
+    session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
+    epoch: Instant,
+    next_stream_id: u64,
+    next_slot_id: u64,
+    streams: HashMap<u64, ScreenCastStream>,
+    capture_session_to_stream: HashMap<u32, u64>,
+    cursor_session_to_stream: HashMap<u32, u64>,
+    frame_to_stream: HashMap<u32, u64>,
+    pending_starts: Vec<PendingStart>,
+}
+
+impl ScreenCastManager {
+    fn new(
+        pw_event_tx: async_channel::Sender<PwStreamEvent>,
+        wakeup_fd: Arc<OwnedFd>,
+        session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
+    ) -> Self {
+        Self {
+            pw_handle: PipeWireStreamHandle::new(pw_event_tx, wakeup_fd),
+            session_closed_tx,
+            epoch: Instant::now(),
+            next_stream_id: 1,
+            next_slot_id: 1,
+            streams: HashMap::new(),
+            capture_session_to_stream: HashMap::new(),
+            cursor_session_to_stream: HashMap::new(),
+            frame_to_stream: HashMap::new(),
+            pending_starts: Vec::new(),
+        }
+    }
+
+    fn alloc_stream_id(&mut self) -> u64 {
+        let id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_slot_id(&mut self) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id = self.next_slot_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn handle_work(&mut self, client: &mut WaylandClient, work: ScreenCastWork) {
+        match work {
+            ScreenCastWork::StartSession {
+                handle,
+                session_handle,
+                app_id: _,
+                options,
+                reply_tx,
+            } => self.handle_start_session(client, handle, session_handle, options, reply_tx),
+            ScreenCastWork::CancelRequest { handle } => self.handle_cancel_request(client, &handle),
+            ScreenCastWork::StopSession { session_handle } => {
+                self.handle_stop_session(client, &session_handle);
+            }
+        }
+    }
+
+    fn handle_start_session(
+        &mut self,
+        client: &mut WaylandClient,
+        handle: zbus::OwnedObjectPath,
+        session_handle: zbus::OwnedObjectPath,
+        options: ScreenCastSelectOptions,
+        reply_tx: async_channel::Sender<ScreenCastStartReply>,
+    ) {
+        let toplevels = client.toplevels();
+        let targets = match resolve_screencast_targets(
+            client.outputs(),
+            &toplevels,
+            client.can_capture_outputs(),
+            client.can_capture_toplevels(),
+            &options,
+        ) {
+            Ok(targets) => targets,
+            Err(err) => {
+                let _ = reply_tx.try_send(ScreenCastStartReply::Error(err));
+                return;
+            }
+        };
+
+        let paint_cursors = options.cursor_mode == CURSOR_MODE_EMBEDDED;
+        let want_cursor_meta = options.cursor_mode == CURSOR_MODE_METADATA && client.has_pointer();
+        let effective_persist_mode = options.persist_mode.min(2);
+        let restore_descriptor = if effective_persist_mode > 0 {
+            Some(RestoreSourceDescriptor {
+                sources: targets
+                    .iter()
+                    .map(ResolvedTarget::to_restore_target)
+                    .collect(),
+                cursor_mode: options.cursor_mode,
+            })
+        } else {
+            None
+        };
+
+        let mut created_ids = Vec::with_capacity(targets.len());
+        for target in targets {
+            let capture_res = match &target {
+                ResolvedTarget::Monitor(out) => {
+                    client.create_output_capture_session(out.wl_output_id, paint_cursors)
+                }
+                ResolvedTarget::Window(win) => {
+                    client.create_toplevel_capture_session(win.handle_id, paint_cursors)
+                }
+            };
+            let (source_id, capture_session_id) = match capture_res {
+                Ok(ids) => ids,
+                Err(err) => {
+                    for id in created_ids {
+                        self.teardown_stream(client, id, false);
+                    }
+                    let _ = reply_tx.try_send(ScreenCastStartReply::Error(format!(
+                        "failed to create Wayland capture session: {err}"
+                    )));
+                    return;
+                }
+            };
+
+            let cursor_session = if want_cursor_meta {
+                match client.create_pointer_cursor_session(source_id) {
+                    Ok(ids) => Some(ids),
+                    Err(err) => {
+                        log::warn!(
+                            "failed to create cursor session for source {source_id}: {err}; continuing without cursor metadata"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let stream_id = self.alloc_stream_id();
+            self.capture_session_to_stream
+                .insert(capture_session_id, stream_id);
+            if let Some((cs_id, _)) = cursor_session {
+                self.cursor_session_to_stream.insert(cs_id, stream_id);
+            }
+            self.streams.insert(
+                stream_id,
+                ScreenCastStream {
+                    stream_id,
+                    session_handle: session_handle.clone(),
+                    target,
+                    source_id,
+                    capture_session_id,
+                    cursor_session,
+                    cursor_mode: options.cursor_mode,
+                    cursor_state: CursorMetaState::default(),
+                    constraints: CaptureConstraints::default(),
+                    spec: None,
+                    pw_created: false,
+                    dmabuf_disabled: false,
+                    slots_ready: false,
+                    node_id: None,
+                    streaming: false,
+                    slots: Vec::new(),
+                    available_slots: VecDeque::new(),
+                    in_flight_frame: None,
+                },
+            );
+            created_ids.push(stream_id);
+        }
+
+        self.pending_starts.push(PendingStart {
+            handle,
+            session_handle,
+            stream_ids: created_ids,
+            ready_nodes: HashMap::new(),
+            restore_descriptor,
+            effective_persist_mode,
+            reply_tx,
+        });
+    }
+
+    fn handle_cancel_request(
+        &mut self,
+        client: &mut WaylandClient,
+        handle: &zbus::OwnedObjectPath,
+    ) {
+        let Some(pos) = self.pending_starts.iter().position(|p| p.handle == *handle) else {
+            return;
+        };
+        let pending = self.pending_starts.remove(pos);
+        for id in pending.stream_ids {
+            self.teardown_stream(client, id, false);
+        }
+        let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+    }
+
+    fn handle_stop_session(
+        &mut self,
+        client: &mut WaylandClient,
+        session_handle: &zbus::OwnedObjectPath,
+    ) {
+        let mut idx = 0;
+        while idx < self.pending_starts.len() {
+            if self.pending_starts[idx].session_handle == *session_handle {
+                let pending = self.pending_starts.remove(idx);
+                for id in pending.stream_ids {
+                    self.teardown_stream(client, id, false);
+                }
+                let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+            } else {
+                idx += 1;
+            }
+        }
+
+        let matching_ids: Vec<u64> = self
+            .streams
+            .values()
+            .filter(|s| s.session_handle == *session_handle)
+            .map(|s| s.stream_id)
+            .collect();
+        for id in matching_ids {
+            self.teardown_stream(client, id, false);
+        }
+    }
+
+    fn drain_cursor_events(&mut self, client: &mut WaylandClient) {
+        for event in client.drain_cursor_session_events() {
+            let cursor_session_id = match event {
+                CursorSessionEvent::Enter { cursor_session_id }
+                | CursorSessionEvent::Leave { cursor_session_id }
+                | CursorSessionEvent::Position { cursor_session_id, .. }
+                | CursorSessionEvent::Hotspot { cursor_session_id, .. } => cursor_session_id,
+            };
+            if let Some(&stream_id) = self.cursor_session_to_stream.get(&cursor_session_id) {
+                if let Some(stream) = self.streams.get_mut(&stream_id) {
+                    apply_cursor_session_event(&mut stream.cursor_state, event);
+                }
+            }
+        }
+    }
+
+    fn handle_capture_constraints(
+        &mut self,
+        client: &mut WaylandClient,
+        session_id: u32,
+        constraints: CaptureConstraints,
+    ) -> bool {
+        let Some(&stream_id) = self.capture_session_to_stream.get(&session_id) else {
+            return false;
+        };
+        if constraints.width == 0 || constraints.height == 0 {
+            self.fail_or_teardown_stream(
+                client,
+                stream_id,
+                format!("empty capture constraints {}x{}", constraints.width, constraints.height),
+            );
+            return true;
+        }
+
+        let cmd = {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                return true;
+            };
+            let cursor_meta =
+                stream.cursor_mode == CURSOR_MODE_METADATA && stream.cursor_session.is_some();
+            let spec = build_stream_video_spec(&constraints, cursor_meta, stream.dmabuf_disabled);
+            if spec.dmabuf_formats.is_empty() && spec.shm_formats.is_empty() {
+                None
+            } else {
+                stream.constraints = constraints;
+                stream.spec = Some(spec.clone());
+                stream.slots_ready = false;
+                if !stream.pw_created {
+                    stream.pw_created = true;
+                    Some(PwStreamCommand::CreateStream {
+                        stream_id,
+                        name: stream.target.pw_stream_name(),
+                        spec,
+                    })
+                } else {
+                    Some(PwStreamCommand::UpdateSpec { stream_id, spec })
+                }
+            }
+        };
+
+        let Some(cmd) = cmd else {
+            self.fail_or_teardown_stream(
+                client,
+                stream_id,
+                "no supported DMABUF or SHM formats in capture constraints".to_string(),
+            );
+            return true;
+        };
+
+        if let Err(err) = self.pw_handle.send(cmd) {
+            self.fail_or_teardown_stream(client, stream_id, err);
+        }
+        true
+    }
+
+    fn handle_capture_frame_ready(&mut self, client: &mut WaylandClient, frame_id: u32) -> bool {
+        let Some(stream_id) = self.frame_to_stream.remove(&frame_id) else {
+            return false;
+        };
+        client.destroy_capture_frame(frame_id);
+        self.drain_cursor_events(client);
+
+        let deliver_cmd = {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                return true;
+            };
+            let Some(in_flight) = stream.in_flight_frame.take() else {
+                return true;
+            };
+            if in_flight.frame_id != frame_id {
+                return true;
+            }
+            if !stream.streaming || !stream.slots_ready {
+                if stream.slots.iter().any(|s| s.slot_id == in_flight.slot_id)
+                    && !stream.available_slots.contains(&in_flight.slot_id)
+                {
+                    stream.available_slots.push_back(in_flight.slot_id);
+                }
+                None
+            } else {
+                let pts_ns = self.epoch.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                let cursor = if stream.cursor_mode == CURSOR_MODE_METADATA
+                    && stream.cursor_session.is_some()
+                {
+                    Some(stream.cursor_state)
+                } else {
+                    None
+                };
+                Some(PwStreamCommand::DeliverFrame {
+                    stream_id,
+                    slot_id: in_flight.slot_id,
+                    pts_ns,
+                    cursor,
+                })
+            }
+        };
+
+        if let Some(cmd) = deliver_cmd {
+            if let Err(err) = self.pw_handle.send(cmd) {
+                self.fail_or_teardown_stream(client, stream_id, err);
+                return true;
+            }
+            self.maybe_schedule_capture(client, stream_id);
+        }
+        true
+    }
+
+    fn handle_capture_frame_failed(
+        &mut self,
+        client: &mut WaylandClient,
+        frame_id: u32,
+        reason: u32,
+    ) -> bool {
+        let Some(stream_id) = self.frame_to_stream.remove(&frame_id) else {
+            return false;
+        };
+        client.destroy_capture_frame(frame_id);
+
+        if reason == ext_image_copy_capture_frame_v1::FAILURE_STOPPED {
+            self.fail_or_teardown_stream(client, stream_id, "capture session stopped".to_string());
+            return true;
+        }
+
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            if let Some(in_flight) = stream.in_flight_frame.take() {
+                if reason == ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS {
+                    stream.slots_ready = false;
+                } else {
+                    if let Some(slot) = stream
+                        .slots
+                        .iter_mut()
+                        .find(|s| s.slot_id == in_flight.slot_id)
+                    {
+                        slot.needs_full_damage = true;
+                    }
+                    if stream.slots.iter().any(|s| s.slot_id == in_flight.slot_id)
+                        && !stream.available_slots.contains(&in_flight.slot_id)
+                    {
+                        stream.available_slots.push_back(in_flight.slot_id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_capture_session_stopped(
+        &mut self,
+        client: &mut WaylandClient,
+        session_id: u32,
+    ) -> bool {
+        let Some(&stream_id) = self.capture_session_to_stream.get(&session_id) else {
+            return false;
+        };
+        self.fail_or_teardown_stream(
+            client,
+            stream_id,
+            "Wayland capture session stopped".to_string(),
+        );
+        true
+    }
+
+    fn handle_output_removed(&mut self, client: &mut WaylandClient, wl_output_id: u32) {
+        let affected: Vec<u64> = self
+            .streams
+            .values()
+            .filter(|s| matches!(&s.target, ResolvedTarget::Monitor(out) if out.wl_output_id == wl_output_id))
+            .map(|s| s.stream_id)
+            .collect();
+        for stream_id in affected {
+            self.fail_or_teardown_stream(
+                client,
+                stream_id,
+                "target Wayland output was removed".to_string(),
+            );
+        }
+    }
+
+    fn handle_pw_event(
+        &mut self,
+        client: &mut WaylandClient,
+        gbm_cache: &mut Option<Rc<GbmAllocator>>,
+        event: PwStreamEvent,
+    ) {
+        match event {
+            PwStreamEvent::NodeReady { stream_id, node_id } => {
+                let Some(stream) = self.streams.get_mut(&stream_id) else {
+                    return;
+                };
+                stream.node_id = Some(node_id);
+
+                let Some(pos) = self
+                    .pending_starts
+                    .iter()
+                    .position(|p| p.stream_ids.contains(&stream_id))
+                else {
+                    return;
+                };
+                self.pending_starts[pos]
+                    .ready_nodes
+                    .insert(stream_id, node_id);
+                let all_ready = self.pending_starts[pos]
+                    .stream_ids
+                    .iter()
+                    .all(|id| self.pending_starts[pos].ready_nodes.contains_key(id));
+                if !all_ready {
+                    return;
+                }
+
+                let pending = self.pending_starts.remove(pos);
+                let mut started_streams = Vec::with_capacity(pending.stream_ids.len());
+                for id in &pending.stream_ids {
+                    let Some(stream) = self.streams.get(id) else {
+                        continue;
+                    };
+                    let Some(node_id) = pending.ready_nodes.get(id).copied() else {
+                        continue;
+                    };
+                    let (w, h) = stream
+                        .spec
+                        .as_ref()
+                        .map_or((stream.constraints.width, stream.constraints.height), |s| {
+                            (s.width, s.height)
+                        });
+                    started_streams.push(StartedStreamInfo {
+                        node_id,
+                        source_type: stream.target.source_type(),
+                        position: None,
+                        size: (w as i32, h as i32),
+                        mapping_id: stream.target.mapping_id(),
+                    });
+                }
+
+                let _ = pending.reply_tx.try_send(ScreenCastStartReply::Started {
+                    streams: started_streams,
+                    restore_descriptor: pending.restore_descriptor,
+                    effective_persist_mode: pending.effective_persist_mode,
+                });
+            }
+            PwStreamEvent::FormatNegotiated { stream_id, width, height, kind } => {
+                self.handle_format_negotiated(client, gbm_cache, stream_id, width, height, kind);
+            }
+            PwStreamEvent::StreamingChanged { stream_id, active } => {
+                if let Some(stream) = self.streams.get_mut(&stream_id) {
+                    stream.streaming = active;
+                    if !active {
+                        if let Some(in_flight) = stream.in_flight_frame.take() {
+                            self.frame_to_stream.remove(&in_flight.frame_id);
+                            client.destroy_capture_frame(in_flight.frame_id);
+                            if let Some(slot) = stream
+                                .slots
+                                .iter_mut()
+                                .find(|s| s.slot_id == in_flight.slot_id)
+                            {
+                                slot.needs_full_damage = true;
+                            }
+                            if stream.slots.iter().any(|s| s.slot_id == in_flight.slot_id)
+                                && !stream.available_slots.contains(&in_flight.slot_id)
+                            {
+                                stream.available_slots.push_back(in_flight.slot_id);
+                            }
+                        }
+                    }
+                }
+                if active {
+                    self.maybe_schedule_capture(client, stream_id);
+                }
+            }
+            PwStreamEvent::BufferAvailable { stream_id, slot_id } => {
+                if let Some(stream) = self.streams.get_mut(&stream_id) {
+                    let known_slot = stream.slots.iter().any(|s| s.slot_id == slot_id);
+                    let in_flight = stream
+                        .in_flight_frame
+                        .as_ref()
+                        .is_some_and(|f| f.slot_id == slot_id);
+                    if known_slot && !in_flight && !stream.available_slots.contains(&slot_id) {
+                        stream.available_slots.push_back(slot_id);
+                    }
+                }
+                self.maybe_schedule_capture(client, stream_id);
+            }
+            PwStreamEvent::StreamError { stream_id, message } => {
+                log::warn!("PipeWire ScreenCast stream {stream_id} error: {message}");
+                self.fail_or_teardown_stream(client, stream_id, message);
+            }
+        }
+    }
+
+    fn handle_format_negotiated(
+        &mut self,
+        client: &mut WaylandClient,
+        gbm_cache: &mut Option<Rc<GbmAllocator>>,
+        stream_id: u64,
+        width: u32,
+        height: u32,
+        kind: NegotiatedBufferKind,
+    ) {
+        let (dmabuf_dev, can_fallback_shm) = {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                return;
+            };
+            if let Some(in_flight) = stream.in_flight_frame.take() {
+                self.frame_to_stream.remove(&in_flight.frame_id);
+                client.destroy_capture_frame(in_flight.frame_id);
+            }
+            retire_capture_slots(client, &mut stream.slots, &mut stream.available_slots);
+            stream.slots_ready = false;
+            let can_shm = !stream.dmabuf_disabled
+                && stream
+                    .spec
+                    .as_ref()
+                    .is_some_and(|s| !s.shm_formats.is_empty());
+            (stream.constraints.dmabuf_device, can_shm)
+        };
+
+        let allocated = match kind {
+            NegotiatedBufferKind::DmaBuf { drm_format, modifiers } => {
+                match self.allocate_dmabuf_slots(
+                    client, gbm_cache, dmabuf_dev, width, height, drm_format, &modifiers,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if can_fallback_shm {
+                            log::warn!(
+                                "DMABUF capture allocation failed on stream {stream_id} ({err}); falling back to SHM"
+                            );
+                            let fallback_cmd = {
+                                let Some(stream) = self.streams.get_mut(&stream_id) else {
+                                    return;
+                                };
+                                stream.dmabuf_disabled = true;
+                                let cursor_meta = stream.cursor_mode == CURSOR_MODE_METADATA
+                                    && stream.cursor_session.is_some();
+                                let spec =
+                                    build_stream_video_spec(&stream.constraints, cursor_meta, true);
+                                stream.spec = Some(spec.clone());
+                                PwStreamCommand::UpdateSpec { stream_id, spec }
+                            };
+                            if let Err(send_err) = self.pw_handle.send(fallback_cmd) {
+                                self.fail_or_teardown_stream(client, stream_id, send_err);
+                            }
+                            return;
+                        }
+                        self.fail_or_teardown_stream(client, stream_id, err);
+                        return;
+                    }
+                }
+            }
+            NegotiatedBufferKind::MemFd { drm_format } => {
+                match self.allocate_memfd_slots(client, width, height, drm_format) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.fail_or_teardown_stream(client, stream_id, err);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let (capture_slots, pw_slots) = allocated;
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.slots = capture_slots;
+            stream.slots_ready = true;
+        }
+        if let Err(err) = self
+            .pw_handle
+            .send(PwStreamCommand::ProvideSlots { stream_id, slots: pw_slots })
+        {
+            self.fail_or_teardown_stream(client, stream_id, err);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_dmabuf_slots(
+        &mut self,
+        client: &mut WaylandClient,
+        gbm_cache: &mut Option<Rc<GbmAllocator>>,
+        preferred_dev: Option<libc::dev_t>,
+        width: u32,
+        height: u32,
+        drm_format: u32,
+        modifiers: &[u64],
+    ) -> Result<(Vec<CaptureSlot>, Vec<PwSlotDescriptor>), String> {
+        let gbm = ensure_gbm_allocator(gbm_cache, client, preferred_dev)?;
+        let mut capture_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
+        let mut pw_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
+
+        for _ in 0..SCREENCAST_SLOT_COUNT {
+            let res: Result<(CaptureSlot, PwSlotDescriptor), String> = (|| {
+                let bo = gbm
+                    .allocate_format(width, height, drm_format, modifiers)
+                    .map_err(|e| format!("GBM allocate_format failed: {e}"))?;
+                let planes = bo
+                    .export_planes()
+                    .map_err(|e| format!("GBM export_planes failed: {e}"))?;
+                let wl_buffer_id = client
+                    .import_dmabuf_buffer(
+                        bo.width(),
+                        bo.height(),
+                        bo.fourcc(),
+                        bo.modifier(),
+                        &planes,
+                    )
+                    .map_err(|e| format!("Wayland import_dmabuf_buffer failed: {e}"))?;
+                let slot_id = self.alloc_slot_id();
+                let modifier = bo.modifier();
+                let mut pw_planes = Vec::with_capacity(planes.len());
+                for plane in planes {
+                    let fd = plane
+                        .fd
+                        .try_clone()
+                        .map_err(|e| format!("dup DMABUF plane fd failed: {e}"))?;
+                    pw_planes.push(PwPlaneDescriptor {
+                        fd,
+                        offset: plane.offset,
+                        stride: plane.stride,
+                        size: (plane.stride as usize).saturating_mul(height as usize),
+                    });
+                }
+                Ok((
+                    CaptureSlot {
+                        slot_id,
+                        wl_buffer_id,
+                        needs_full_damage: true,
+                        _bo: Some(bo),
+                        _shm_buf: None,
+                    },
+                    PwSlotDescriptor {
+                        slot_id,
+                        planes: pw_planes,
+                        width,
+                        height,
+                        drm_format,
+                        modifier: Some(modifier),
+                    },
+                ))
+            })();
+
+            match res {
+                Ok((cap_slot, pw_slot)) => {
+                    capture_slots.push(cap_slot);
+                    pw_slots.push(pw_slot);
+                }
+                Err(err) => {
+                    for slot in capture_slots {
+                        client.destroy_buffer(slot.wl_buffer_id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok((capture_slots, pw_slots))
+    }
+
+    fn allocate_memfd_slots(
+        &mut self,
+        client: &mut WaylandClient,
+        width: u32,
+        height: u32,
+        drm_format: u32,
+    ) -> Result<(Vec<CaptureSlot>, Vec<PwSlotDescriptor>), String> {
+        let shm_fmt = drm_format_to_shm_format(drm_format).ok_or_else(|| {
+            format!("unsupported DRM format {drm_format:#x} for SHM fallback capture")
+        })?;
+        let mut capture_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
+        let mut pw_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
+
+        for _ in 0..SCREENCAST_SLOT_COUNT {
+            let res: Result<(CaptureSlot, PwSlotDescriptor), String> = (|| {
+                let buf = client
+                    .create_capture_shm_buffer(width, height, shm_fmt)
+                    .map_err(|e| format!("create_capture_shm_buffer failed: {e}"))?;
+                let fd = buf
+                    .try_clone_fd()
+                    .map_err(|e| format!("ShmCaptureBuffer::try_clone_fd failed: {e}"))?;
+                let stride = buf.stride();
+                let size = (stride as usize).saturating_mul(height as usize);
+                let wl_buffer_id = buf.buffer_id;
+                let slot_id = self.alloc_slot_id();
+
+                Ok((
+                    CaptureSlot {
+                        slot_id,
+                        wl_buffer_id,
+                        needs_full_damage: true,
+                        _bo: None,
+                        _shm_buf: Some(buf),
+                    },
+                    PwSlotDescriptor {
+                        slot_id,
+                        planes: vec![PwPlaneDescriptor { fd, offset: 0, stride, size }],
+                        width,
+                        height,
+                        drm_format,
+                        modifier: None,
+                    },
+                ))
+            })();
+
+            match res {
+                Ok((cap_slot, pw_slot)) => {
+                    capture_slots.push(cap_slot);
+                    pw_slots.push(pw_slot);
+                }
+                Err(err) => {
+                    for slot in capture_slots {
+                        client.destroy_buffer(slot.wl_buffer_id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok((capture_slots, pw_slots))
+    }
+
+    fn maybe_schedule_capture(&mut self, client: &mut WaylandClient, stream_id: u64) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if !stream.streaming || !stream.slots_ready || stream.in_flight_frame.is_some() {
+            return;
+        }
+        let Some(slot_id) = stream.available_slots.pop_front() else {
+            return;
+        };
+        let Some(slot) = stream.slots.iter_mut().find(|s| s.slot_id == slot_id) else {
+            return;
+        };
+
+        let damage_buffer = slot.needs_full_damage;
+        slot.needs_full_damage = false;
+        let (w, h) = stream
+            .spec
+            .as_ref()
+            .map_or((stream.constraints.width, stream.constraints.height), |s| (s.width, s.height));
+        let frame_id = client.start_capture_frame(
+            stream.capture_session_id,
+            slot.wl_buffer_id,
+            w,
+            h,
+            damage_buffer,
+        );
+        stream.in_flight_frame = Some(InFlightFrame { frame_id, slot_id });
+        self.frame_to_stream.insert(frame_id, stream_id);
+    }
+
+    fn fail_pending_start_if_any(
+        &mut self,
+        client: &mut WaylandClient,
+        stream_id: u64,
+        message: String,
+    ) -> bool {
+        let Some(pos) = self
+            .pending_starts
+            .iter()
+            .position(|p| p.stream_ids.contains(&stream_id))
+        else {
+            return false;
+        };
+        let pending = self.pending_starts.remove(pos);
+        for id in pending.stream_ids {
+            self.teardown_stream(client, id, false);
+        }
+        let _ = pending
+            .reply_tx
+            .try_send(ScreenCastStartReply::Error(message));
+        true
+    }
+
+    fn fail_or_teardown_stream(
+        &mut self,
+        client: &mut WaylandClient,
+        stream_id: u64,
+        message: String,
+    ) {
+        if !self.fail_pending_start_if_any(client, stream_id, message) {
+            self.teardown_stream(client, stream_id, true);
+        }
+    }
+
+    fn teardown_stream(
+        &mut self,
+        client: &mut WaylandClient,
+        stream_id: u64,
+        emit_session_closed_if_empty: bool,
+    ) {
+        let Some(mut stream) = self.streams.remove(&stream_id) else {
+            return;
+        };
+        self.capture_session_to_stream
+            .remove(&stream.capture_session_id);
+        if let Some((cs_id, ccs_id)) = stream.cursor_session.take() {
+            self.cursor_session_to_stream.remove(&cs_id);
+            client.destroy_cursor_session(cs_id, ccs_id);
+        }
+        if let Some(frame) = stream.in_flight_frame.take() {
+            self.frame_to_stream.remove(&frame.frame_id);
+            client.destroy_capture_frame(frame.frame_id);
+        }
+        retire_capture_slots(client, &mut stream.slots, &mut stream.available_slots);
+        client.destroy_capture_session(stream.source_id, stream.capture_session_id);
+        let _ = self
+            .pw_handle
+            .send(PwStreamCommand::DestroyStream { stream_id });
+
+        if emit_session_closed_if_empty {
+            let session_has_streams = self
+                .streams
+                .values()
+                .any(|s| s.session_handle == stream.session_handle);
+            if !session_has_streams {
+                let _ = self.session_closed_tx.try_send(stream.session_handle);
+            }
+        }
+    }
+
+    fn shutdown_all(&mut self, client: &mut WaylandClient) {
+        for pending in self.pending_starts.drain(..) {
+            let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+        }
+        let ids: Vec<u64> = self.streams.keys().copied().collect();
+        for id in ids {
+            self.teardown_stream(client, id, false);
+        }
+        self.pw_handle.shutdown();
+    }
+}
+
 fn handle_shell_event(
     client: &mut WaylandClient,
     gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
     active: &mut Option<ActiveRequest>,
+    screencast: &mut ScreenCastManager,
     config: &ShellConfig,
     event: ShellEvent,
 ) {
@@ -704,6 +1874,7 @@ fn handle_shell_event(
                 matches!(req.phase, RequestPhase::WaitingConstraints { session_id: s, .. } if s == session_id)
             });
             if !matches {
+                screencast.handle_capture_constraints(client, session_id, constraints);
                 return;
             }
             let Some(fmt) = select_capture_shm_format(&constraints) else {
@@ -754,7 +1925,13 @@ fn handle_shell_event(
             }
         }
         ShellEvent::CaptureFrameReady { frame_id } => {
-            handle_capture_frame_ready(client, gpu, active, frame_id);
+            if active.as_ref().is_some_and(|req| {
+                matches!(req.phase, RequestPhase::WaitingFrame { frame_id: f, .. } if f == frame_id)
+            }) {
+                handle_capture_frame_ready(client, gpu, gbm_cache, active, frame_id);
+            } else {
+                screencast.handle_capture_frame_ready(client, frame_id);
+            }
         }
         ShellEvent::CaptureFrameFailed { frame_id, reason } => {
             let matches = active.as_ref().is_some_and(|req| {
@@ -766,6 +1943,8 @@ fn handle_shell_event(
                     client,
                     ScreenshotReply::Error(format!("capture frame failed (reason {reason})")),
                 );
+            } else {
+                screencast.handle_capture_frame_failed(client, frame_id, reason);
             }
         }
         ShellEvent::CaptureSessionStopped { session_id } => {
@@ -782,6 +1961,8 @@ fn handle_shell_event(
                         "capture session stopped before frame ready".to_string(),
                     ),
                 );
+            } else {
+                screencast.handle_capture_session_stopped(client, session_id);
             }
         }
         ShellEvent::OutputRemoved { wl_output_id } => {
@@ -795,6 +1976,7 @@ fn handle_shell_event(
                     ScreenshotReply::Error("target Wayland output was removed".to_string()),
                 );
             }
+            screencast.handle_output_removed(client, wl_output_id);
         }
         ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
             let res = {
@@ -1142,16 +2324,23 @@ fn handle_shell_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     client: &mut WaylandClient,
     mut config: ShellConfig,
     wakeup_read_fd: OwnedFd,
+    wakeup_write_fd: Arc<OwnedFd>,
     work_rx: async_channel::Receiver<ScreenshotWork>,
+    screencast_rx: async_channel::Receiver<ScreenCastWork>,
+    session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
     config_rx: async_channel::Receiver<ShellConfig>,
     shutdown_rx: async_channel::Receiver<()>,
 ) {
+    let mut gbm_cache: Option<Rc<GbmAllocator>> = None;
     let mut gpu: Option<PortalGpuState> = None;
     let mut active: Option<ActiveRequest> = None;
+    let (pw_event_tx, pw_event_rx) = async_channel::unbounded();
+    let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, session_closed_tx);
 
     loop {
         if let Err(err) = client.flush() {
@@ -1200,8 +2389,17 @@ fn run_worker_loop(
         if wl_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP) {
             match client.dispatch_pending() {
                 Ok(events) => {
+                    screencast.drain_cursor_events(client);
                     for event in events {
-                        handle_shell_event(client, &mut gpu, &mut active, &config, event);
+                        handle_shell_event(
+                            client,
+                            &mut gpu,
+                            &mut gbm_cache,
+                            &mut active,
+                            &mut screencast,
+                            &config,
+                            event,
+                        );
                     }
                 }
                 Err(err) => {
@@ -1221,6 +2419,7 @@ fn run_worker_loop(
 
             if shutdown_rx.try_recv().is_ok() {
                 finish_request(&mut active, client, ScreenshotReply::Cancelled);
+                screencast.shutdown_all(client);
                 let _ = client.flush();
                 break;
             }
@@ -1263,10 +2462,19 @@ fn run_worker_loop(
                     }
                 }
             }
+
+            while let Ok(work) = screencast_rx.try_recv() {
+                screencast.handle_work(client, work);
+            }
+
+            while let Ok(pw_event) = pw_event_rx.try_recv() {
+                screencast.handle_pw_event(client, &mut gbm_cache, pw_event);
+            }
         }
     }
 
     finish_request(&mut active, client, ScreenshotReply::Cancelled);
+    screencast.shutdown_all(client);
     let _ = client.flush();
 }
 
@@ -1321,5 +2529,164 @@ mod tests {
         assert_eq!(map_logical_to_buffer_coords(-5.0, f64::NAN, 1920, 1080, 1920, 1080), (0, 0));
 
         assert_eq!(normalize_srgb_u8_to_f64((0, 255, 51)), (0.0, 1.0, 51.0 / 255.0));
+    }
+
+    #[test]
+    fn resolve_screencast_targets_prefers_restore_data_and_falls_back_by_source_type() {
+        let outputs = vec![
+            OutputInfo {
+                global_name: 1,
+                wl_output_id: 10,
+                name: Some("DP-1".to_string()),
+                width: 2560,
+                height: 1440,
+                scale: 1,
+            },
+            OutputInfo {
+                global_name: 2,
+                wl_output_id: 11,
+                name: Some("HDMI-A-1".to_string()),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+            },
+        ];
+        let toplevels = vec![
+            ForeignToplevelInfo {
+                handle_id: 20,
+                identifier: "win-a".to_string(),
+                title: "Editor".to_string(),
+                app_id: "org.example.Editor".to_string(),
+            },
+            ForeignToplevelInfo {
+                handle_id: 21,
+                identifier: "win-b".to_string(),
+                title: "Terminal".to_string(),
+                app_id: "org.example.Term".to_string(),
+            },
+        ];
+
+        // Default fallback picks first monitor when MONITOR is allowed.
+        let opts_default = ScreenCastSelectOptions::default();
+        assert_eq!(
+            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_default).unwrap(),
+            vec![ResolvedTarget::Monitor(outputs[0].clone())]
+        );
+
+        // Window-only selects first toplevel when no restore_data matches.
+        let opts_win =
+            ScreenCastSelectOptions { source_types: SOURCE_TYPE_WINDOW, ..Default::default() };
+        assert_eq!(
+            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_win).unwrap(),
+            vec![ResolvedTarget::Window(toplevels[0].clone())]
+        );
+
+        // Restore by monitor name selects matching second output.
+        let opts_restore_mon = ScreenCastSelectOptions {
+            restore_data: Some(RestoreSourceDescriptor {
+                sources: vec![ScreenCastSourceTarget::Monitor {
+                    output_name: "HDMI-A-1".to_string(),
+                }],
+                cursor_mode: 1,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_restore_mon)
+                .unwrap(),
+            vec![ResolvedTarget::Monitor(outputs[1].clone())]
+        );
+
+        // Restore window falls back to (app_id, title) when identifier changed, and caps when multiple == false.
+        let opts_restore_win = ScreenCastSelectOptions {
+            source_types: SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW,
+            multiple: false,
+            restore_data: Some(RestoreSourceDescriptor {
+                sources: vec![
+                    ScreenCastSourceTarget::Window {
+                        identifier: "stale-id".to_string(),
+                        app_id: "org.example.Term".to_string(),
+                        title: "Terminal".to_string(),
+                    },
+                    ScreenCastSourceTarget::Monitor { output_name: "DP-1".to_string() },
+                ],
+                cursor_mode: 1,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_restore_win)
+                .unwrap(),
+            vec![ResolvedTarget::Window(toplevels[1].clone())]
+        );
+
+        // multiple == true returns both restored targets deduplicated.
+        let opts_multi = ScreenCastSelectOptions { multiple: true, ..opts_restore_win };
+        assert_eq!(
+            resolve_screencast_targets(&outputs, &toplevels, true, true, &opts_multi).unwrap(),
+            vec![
+                ResolvedTarget::Window(toplevels[1].clone()),
+                ResolvedTarget::Monitor(outputs[0].clone()),
+            ]
+        );
+
+        // Missing capture capability or no sources returns Err.
+        assert!(
+            resolve_screencast_targets(&outputs, &toplevels, false, false, &opts_default).is_err()
+        );
+        assert!(resolve_screencast_targets(&[], &[], true, true, &opts_default).is_err());
+    }
+
+    #[test]
+    fn build_stream_video_spec_filters_formats_and_respects_dmabuf_disabled() {
+        let constraints = CaptureConstraints {
+            width: 1920,
+            height: 1080,
+            shm_formats: vec![wl_shm::FORMAT_ARGB8888, 0x9999_9999, wl_shm::FORMAT_XRGB8888],
+            dmabuf_device: None,
+            dmabuf_formats: vec![
+                (proto::DRM_FORMAT_ARGB8888, vec![proto::DRM_FORMAT_MOD_LINEAR]),
+                (proto::DRM_FORMAT_XRGB8888, vec![]), // empty modifiers skipped
+                (0xdead_beef, vec![0]),               // unknown fourcc skipped
+            ],
+        };
+
+        let enabled = build_stream_video_spec(&constraints, true, false);
+        assert_eq!(enabled.width, 1920);
+        assert_eq!(enabled.height, 1080);
+        assert!(enabled.cursor_metadata);
+        assert_eq!(
+            enabled.dmabuf_formats,
+            vec![(proto::DRM_FORMAT_ARGB8888, vec![proto::DRM_FORMAT_MOD_LINEAR])]
+        );
+        assert_eq!(enabled.shm_formats, vec![wl_shm::FORMAT_ARGB8888, wl_shm::FORMAT_XRGB8888]);
+
+        let disabled = build_stream_video_spec(&constraints, false, true);
+        assert!(!disabled.cursor_metadata);
+        assert!(disabled.dmabuf_formats.is_empty());
+        assert_eq!(disabled.shm_formats, vec![wl_shm::FORMAT_ARGB8888, wl_shm::FORMAT_XRGB8888]);
+    }
+
+    #[test]
+    fn apply_cursor_session_event_updates_cursor_meta_state() {
+        let mut state = CursorMetaState::default();
+        assert!(!state.visible);
+
+        apply_cursor_session_event(&mut state, CursorSessionEvent::Enter { cursor_session_id: 7 });
+        apply_cursor_session_event(
+            &mut state,
+            CursorSessionEvent::Position { cursor_session_id: 7, x: 320, y: 240 },
+        );
+        apply_cursor_session_event(
+            &mut state,
+            CursorSessionEvent::Hotspot { cursor_session_id: 7, x: 4, y: 8 },
+        );
+        assert_eq!(
+            state,
+            CursorMetaState { visible: true, x: 320, y: 240, hotspot_x: 4, hotspot_y: 8 }
+        );
+
+        apply_cursor_session_event(&mut state, CursorSessionEvent::Leave { cursor_session_id: 7 });
+        assert!(!state.visible);
     }
 }
