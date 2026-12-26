@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     rc::Rc,
     sync::{mpsc, Arc},
@@ -17,6 +17,7 @@ use {
 
 use {
     super::{
+        inhibit::InhibitWork,
         pipewire_stream::{
             drm_format_to_shm_format, drm_format_to_spa_video_format, CursorMetaState,
             NegotiatedBufferKind, PipeWireStreamHandle, PwPlaneDescriptor, PwSlotDescriptor,
@@ -49,17 +50,18 @@ use {
                 self, ext_image_copy_capture_frame_v1, wl_pointer, wl_shm,
                 wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor,
             },
-            shm::ShmCaptureBuffer,
+            shm::{ShmBuffer, ShmCaptureBuffer},
         },
     },
 };
 
 const SCREENCAST_SLOT_COUNT: usize = 3;
 
-/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast`.
+/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit`.
 pub struct PortalWaylandHandle {
     pub work_tx: async_channel::Sender<ScreenshotWork>,
     pub screencast_tx: async_channel::Sender<ScreenCastWork>,
+    pub inhibit_tx: async_channel::Sender<InhibitWork>,
     pub session_closed_rx: async_channel::Receiver<zbus::OwnedObjectPath>,
     pub wakeup_fd: Arc<OwnedFd>,
     config_tx: async_channel::Sender<ShellConfig>,
@@ -76,6 +78,7 @@ impl PortalWaylandHandle {
         let worker_wakeup_fd = Arc::clone(&wakeup_fd);
         let (work_tx, work_rx) = async_channel::unbounded();
         let (screencast_tx, screencast_rx) = async_channel::unbounded();
+        let (inhibit_tx, inhibit_rx) = async_channel::unbounded();
         let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
         let (config_tx, config_rx) = async_channel::unbounded();
         let (shutdown_tx, shutdown_rx) = async_channel::bounded(1);
@@ -102,6 +105,7 @@ impl PortalWaylandHandle {
                     worker_wakeup_fd,
                     work_rx,
                     screencast_rx,
+                    inhibit_rx,
                     session_closed_tx,
                     config_rx,
                     shutdown_rx,
@@ -113,6 +117,7 @@ impl PortalWaylandHandle {
             Ok(Ok(())) => Ok(Self {
                 work_tx,
                 screencast_tx,
+                inhibit_tx,
                 session_closed_rx,
                 wakeup_fd,
                 config_tx,
@@ -1870,12 +1875,193 @@ impl ScreenCastManager {
     }
 }
 
+struct IdleInhibitSurface {
+    output_id: u32,
+    ids: LayerSurfaceIds,
+    shm_buf: Option<ShmBuffer>,
+    inhibitor_id: Option<u32>,
+}
+
+/// Reference-counted Wayland idle inhibitor backed by a zero-GPU 1x1 transparent
+/// click-through layer surface and `zwp_idle_inhibitor_v1`.
+#[derive(Default)]
+struct IdleInhibitManager {
+    active_tokens: HashSet<String>,
+    surface: Option<IdleInhibitSurface>,
+}
+
+impl IdleInhibitManager {
+    fn acquire_token(&mut self, token: String) -> bool {
+        let was_empty = self.active_tokens.is_empty();
+        self.active_tokens.insert(token);
+        was_empty
+    }
+
+    fn release_token(&mut self, token: &str) -> bool {
+        self.active_tokens.remove(token) && self.active_tokens.is_empty()
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        !self.active_tokens.is_empty()
+    }
+
+    fn handle_work(&mut self, client: &mut WaylandClient, work: InhibitWork) {
+        match work {
+            InhibitWork::AcquireIdle { token } => {
+                let _ = self.acquire_token(token);
+                if self.surface.is_none() {
+                    self.ensure_surface(client);
+                }
+            }
+            InhibitWork::ReleaseIdle { token } => {
+                if self.release_token(&token) {
+                    self.destroy_surface(client);
+                }
+            }
+        }
+    }
+
+    fn ensure_surface(&mut self, client: &mut WaylandClient) {
+        if self.surface.is_some() || self.active_tokens.is_empty() {
+            return;
+        }
+        if !client.can_inhibit_idle() {
+            log::warn!(
+                "cannot activate idle inhibit: compositor does not advertise zwp_idle_inhibit_manager_v1"
+            );
+            return;
+        }
+        let Some(out) = client.outputs().first() else {
+            log::debug!("deferring idle inhibit surface until a Wayland output is ready");
+            return;
+        };
+        let output_id = out.wl_output_id;
+        let ids = match client.create_layer_surface(
+            Some(output_id),
+            zwlr_layer_shell_v1::LAYER_TOP,
+            "tema-portal-inhibit",
+            1,
+            1,
+            Anchor::TOP | Anchor::LEFT,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                log::warn!("failed to create idle inhibit layer surface: {err}");
+                return;
+            }
+        };
+        client.set_input_region(ids.surface_id, &[]);
+        self.surface =
+            Some(IdleInhibitSurface { output_id, ids, shm_buf: None, inhibitor_id: None });
+    }
+
+    fn destroy_surface(&mut self, client: &mut WaylandClient) {
+        let Some(s) = self.surface.take() else {
+            return;
+        };
+        if let Some(id) = s.inhibitor_id {
+            client.destroy_idle_inhibitor(id);
+        }
+        if let Some(buf) = s.shm_buf {
+            client.destroy_buffer(buf.buffer_id);
+        }
+        client.destroy_layer_surface(&s.ids);
+    }
+
+    fn handle_layer_configured(
+        &mut self,
+        client: &mut WaylandClient,
+        surface_id: u32,
+        serial: u32,
+    ) -> bool {
+        let mut present_failed = false;
+        let Some(s) = self.surface.as_mut() else {
+            return false;
+        };
+        if s.ids.surface_id != surface_id {
+            return false;
+        }
+        if let Some(buf) = s.shm_buf {
+            client.present_buffer(&s.ids, Some(serial), buf.buffer_id, 1, 1, 1, 1);
+        } else {
+            match client.ack_and_present_solid(
+                &s.ids,
+                Some(serial),
+                1,
+                1,
+                120,
+                Rgba::new(0, 0, 0, 0),
+            ) {
+                Ok(buf) => s.shm_buf = Some(buf),
+                Err(err) => {
+                    log::warn!("failed to present idle inhibit SHM buffer: {err}");
+                    present_failed = true;
+                }
+            }
+        }
+        if !present_failed && s.inhibitor_id.is_none() {
+            match client.create_idle_inhibitor(s.ids.surface_id) {
+                Ok(id) => s.inhibitor_id = Some(id),
+                Err(err) => log::warn!("failed to create zwp_idle_inhibitor_v1: {err}"),
+            }
+        }
+        if present_failed {
+            self.destroy_surface(client);
+        }
+        true
+    }
+
+    fn handle_layer_closed(&mut self, client: &mut WaylandClient, surface_id: u32) -> bool {
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.ids.surface_id == surface_id)
+        {
+            self.destroy_surface(client);
+            if !self.active_tokens.is_empty() {
+                self.ensure_surface(client);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_output_removed(&mut self, client: &mut WaylandClient, wl_output_id: u32) {
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.output_id == wl_output_id)
+        {
+            self.destroy_surface(client);
+            if !self.active_tokens.is_empty() {
+                self.ensure_surface(client);
+            }
+        }
+    }
+
+    fn handle_output_ready(&mut self, client: &mut WaylandClient) {
+        if !self.active_tokens.is_empty() && self.surface.is_none() {
+            self.ensure_surface(client);
+        }
+    }
+
+    fn shutdown(&mut self, client: &mut WaylandClient) {
+        self.active_tokens.clear();
+        self.destroy_surface(client);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_shell_event(
     client: &mut WaylandClient,
     gpu: &mut Option<PortalGpuState>,
     gbm_cache: &mut Option<Rc<GbmAllocator>>,
     active: &mut Option<ActiveRequest>,
     screencast: &mut ScreenCastManager,
+    idle_inhibit: &mut IdleInhibitManager,
     config: &ShellConfig,
     event: ShellEvent,
 ) {
@@ -1976,6 +2162,9 @@ fn handle_shell_event(
                 screencast.handle_capture_session_stopped(client, session_id);
             }
         }
+        ShellEvent::OutputReady(_) => {
+            idle_inhibit.handle_output_ready(client);
+        }
         ShellEvent::OutputRemoved { wl_output_id } => {
             if active
                 .as_ref()
@@ -1988,8 +2177,12 @@ fn handle_shell_event(
                 );
             }
             screencast.handle_output_removed(client, wl_output_id);
+            idle_inhibit.handle_output_removed(client, wl_output_id);
         }
         ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
+            if idle_inhibit.handle_layer_configured(client, surface_id, serial) {
+                return;
+            }
             let res = {
                 let Some(req) = active.as_mut() else {
                     return;
@@ -2014,6 +2207,9 @@ fn handle_shell_event(
             }
         }
         ShellEvent::LayerClosed { surface_id } => {
+            if idle_inhibit.handle_layer_closed(client, surface_id) {
+                return;
+            }
             let matches = active.as_ref().is_some_and(|req| {
                 matches!(&req.phase, RequestPhase::ShowingOverlay { overlay, .. } if overlay.ids.surface_id == surface_id)
             });
@@ -2343,6 +2539,7 @@ fn run_worker_loop(
     wakeup_write_fd: Arc<OwnedFd>,
     work_rx: async_channel::Receiver<ScreenshotWork>,
     screencast_rx: async_channel::Receiver<ScreenCastWork>,
+    inhibit_rx: async_channel::Receiver<InhibitWork>,
     session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
     config_rx: async_channel::Receiver<ShellConfig>,
     shutdown_rx: async_channel::Receiver<()>,
@@ -2352,6 +2549,7 @@ fn run_worker_loop(
     let mut active: Option<ActiveRequest> = None;
     let (pw_event_tx, pw_event_rx) = async_channel::unbounded();
     let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, session_closed_tx);
+    let mut idle_inhibit = IdleInhibitManager::default();
 
     loop {
         if let Err(err) = client.flush() {
@@ -2408,6 +2606,7 @@ fn run_worker_loop(
                             &mut gbm_cache,
                             &mut active,
                             &mut screencast,
+                            &mut idle_inhibit,
                             &config,
                             event,
                         );
@@ -2431,6 +2630,7 @@ fn run_worker_loop(
             if shutdown_rx.try_recv().is_ok() {
                 finish_request(&mut active, client, ScreenshotReply::Cancelled);
                 screencast.shutdown_all(client);
+                idle_inhibit.shutdown(client);
                 let _ = client.flush();
                 break;
             }
@@ -2478,6 +2678,10 @@ fn run_worker_loop(
                 screencast.handle_work(client, work);
             }
 
+            while let Ok(work) = inhibit_rx.try_recv() {
+                idle_inhibit.handle_work(client, work);
+            }
+
             while let Ok(pw_event) = pw_event_rx.try_recv() {
                 screencast.handle_pw_event(client, &mut gbm_cache, pw_event);
             }
@@ -2486,6 +2690,7 @@ fn run_worker_loop(
 
     finish_request(&mut active, client, ScreenshotReply::Cancelled);
     screencast.shutdown_all(client);
+    idle_inhibit.shutdown(client);
     let _ = client.flush();
 }
 
@@ -2699,5 +2904,35 @@ mod tests {
 
         apply_cursor_session_event(&mut state, CursorSessionEvent::Leave { cursor_session_id: 7 });
         assert!(!state.visible);
+    }
+
+    #[test]
+    fn idle_inhibit_token_refcount_tracks_active_transitions() {
+        let mut mgr = IdleInhibitManager::default();
+        assert!(!mgr.is_active());
+
+        // 0 -> 1 activates.
+        assert!(mgr.acquire_token("/req/1".to_string()));
+        assert!(mgr.is_active());
+
+        // Duplicate token is idempotent and does not trigger 0 -> 1 again.
+        assert!(!mgr.acquire_token("/req/1".to_string()));
+        assert!(mgr.is_active());
+
+        // 1 -> 2 stays active.
+        assert!(!mgr.acquire_token("/req/2".to_string()));
+        assert!(mgr.is_active());
+
+        // 2 -> 1 stays active.
+        assert!(!mgr.release_token("/req/1"));
+        assert!(mgr.is_active());
+
+        // Unknown token is a no-op.
+        assert!(!mgr.release_token("/req/unknown"));
+        assert!(mgr.is_active());
+
+        // 1 -> 0 deactivates.
+        assert!(mgr.release_token("/req/2"));
+        assert!(!mgr.is_active());
     }
 }

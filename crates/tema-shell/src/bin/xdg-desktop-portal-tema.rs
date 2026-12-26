@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc,
     },
     thread,
@@ -21,6 +21,7 @@ use {
     tema_shell::{
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
+            inhibit::{self, build_state_changed_map, InhibitMonitorStore, InhibitPortal},
             request::PortalRegistry,
             screencast::{ScreenCastPortal, ScreenCastSessionStore},
             screenshot::ScreenshotPortal,
@@ -280,10 +281,12 @@ enum DaemonEvent {
     BusDisconnected,
     NameOwnerChanged(NameOwnerChanged),
     SessionClosed(zbus::OwnedObjectPath),
+    SessionLockChanged(bool),
 }
 
 struct PortalServices {
     settings: SettingsPortal,
+    inhibit: InhibitPortal,
     screenshot: Option<ScreenshotPortal>,
     screencast: Option<ScreenCastPortal>,
 }
@@ -294,8 +297,10 @@ async fn run_dbus_daemon(
     wayland_handle: Option<&PortalWaylandHandle>,
     registry: PortalRegistry,
     config_rx: async_channel::Receiver<ShellConfig>,
+    lock_rx: async_channel::Receiver<bool>,
     shutdown_rx: async_channel::Receiver<()>,
 ) -> Result<(), String> {
+    let monitor_store = portals.inhibit.monitor_store().clone();
     let conn = Connection::session()
         .await
         .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
@@ -304,6 +309,11 @@ async fn run_dbus_daemon(
         .at(PORTAL_OBJECT_PATH, portals.settings)
         .await
         .map_err(|e| format!("failed to export Settings at {PORTAL_OBJECT_PATH}: {e}"))?;
+
+    conn.object_server()
+        .at(PORTAL_OBJECT_PATH, portals.inhibit)
+        .await
+        .map_err(|e| format!("failed to export Inhibit at {PORTAL_OBJECT_PATH}: {e}"))?;
 
     if let Some(screenshot_portal) = portals.screenshot {
         conn.object_server()
@@ -324,6 +334,12 @@ async fn run_dbus_daemon(
         .interface::<_, SettingsPortal>(PORTAL_OBJECT_PATH)
         .await
         .map_err(|e| format!("failed to look up exported Settings interface: {e}"))?;
+
+    let inhibit_iface_ref = conn
+        .object_server()
+        .interface::<_, InhibitPortal>(PORTAL_OBJECT_PATH)
+        .await
+        .map_err(|e| format!("failed to look up exported Inhibit interface: {e}"))?;
 
     let dbus_proxy = DBusProxy::new(&conn)
         .await
@@ -374,15 +390,23 @@ async fn run_dbus_daemon(
                             None => DaemonEvent::BusDisconnected,
                         }
                     },
-                    async {
-                        match wayland_handle {
-                            Some(handle) => match handle.session_closed_rx.recv().await {
-                                Ok(path) => DaemonEvent::SessionClosed(path),
+                    future::or(
+                        async {
+                            match wayland_handle {
+                                Some(handle) => match handle.session_closed_rx.recv().await {
+                                    Ok(path) => DaemonEvent::SessionClosed(path),
+                                    Err(_) => future::pending().await,
+                                },
+                                None => future::pending().await,
+                            }
+                        },
+                        async {
+                            match lock_rx.recv().await {
+                                Ok(locked) => DaemonEvent::SessionLockChanged(locked),
                                 Err(_) => future::pending().await,
-                            },
-                            None => future::pending().await,
-                        }
-                    },
+                            }
+                        },
+                    ),
                 ),
             ),
         )
@@ -428,6 +452,21 @@ async fn run_dbus_daemon(
             DaemonEvent::SessionClosed(path) => {
                 log::info!("closing ScreenCast session from backend: {path}");
                 registry.close_session_from_backend(&conn, &path).await;
+            }
+            DaemonEvent::SessionLockChanged(locked) => {
+                if let Some(sessions) = monitor_store.set_screensaver_active(locked) {
+                    for session in sessions {
+                        if let Err(err) = InhibitPortal::state_changed(
+                            inhibit_iface_ref.signal_emitter(),
+                            session.as_ref(),
+                            build_state_changed_map(locked),
+                        )
+                        .await
+                        {
+                            log::warn!("failed to emit Inhibit.StateChanged for {session}: {err}");
+                        }
+                    }
+                }
             }
             DaemonEvent::ConfigReloaded(next_config) => {
                 if let Some(handle) = wayland_handle {
@@ -484,11 +523,19 @@ fn run() -> Result<(), String> {
         Ok(handle) => Some(handle),
         Err(err) => {
             log::warn!(
-                "Wayland unavailable ({err}); serving Settings portal without Screenshot/PickColor/ScreenCast"
+                "Wayland unavailable ({err}); serving Settings/Inhibit portals without Screenshot/PickColor/ScreenCast/idle-inhibit"
             );
             None
         }
     };
+    let monitor_store = InhibitMonitorStore::new();
+    let inhibit_portal = InhibitPortal::new(
+        registry.clone(),
+        monitor_store.clone(),
+        wayland_handle
+            .as_ref()
+            .map(|handle| (handle.inhibit_tx.clone(), Arc::clone(&handle.wakeup_fd))),
+    );
     let screencast_store = ScreenCastSessionStore::new();
     let screenshot_portal = wayland_handle.as_ref().map(|handle| {
         ScreenshotPortal::new(
@@ -514,22 +561,31 @@ fn run() -> Result<(), String> {
     let watcher_handle =
         spawn_watcher_thread(opts.config_path.clone(), sig_read_fd, config_tx, shutdown_tx)?;
 
+    let (lock_tx, lock_rx) = async_channel::unbounded();
+    let lock_stop_flag = Arc::new(AtomicBool::new(false));
+    let lock_watcher_handle =
+        inhibit::spawn_session_lock_watcher(lock_tx, Arc::clone(&lock_stop_flag));
+
     let result = zbus::block_on(run_dbus_daemon(
         &opts,
         PortalServices {
             settings: settings_portal,
+            inhibit: inhibit_portal,
             screenshot: screenshot_portal,
             screencast: screencast_portal,
         },
         wayland_handle.as_ref(),
         registry,
         config_rx,
+        lock_rx,
         shutdown_rx,
     ));
 
+    lock_stop_flag.store(true, Ordering::Release);
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
     write_wakeup_byte(&sig_write_fd);
     let _ = watcher_handle.join();
+    let _ = lock_watcher_handle.join();
     if let Some(handle) = wayland_handle.as_mut() {
         handle.shutdown();
     }
