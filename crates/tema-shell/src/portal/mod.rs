@@ -1,3 +1,4 @@
+pub mod global_shortcuts;
 pub mod inhibit;
 pub mod pipewire_stream;
 pub mod request;
