@@ -39,6 +39,17 @@ general {
     // The value must be a quoted string: "on", "off" or "auto".
     vrr "on"
 
+    // Retina-style 2x supersampling for fractional scales between 1.0 and 2.0.
+    // "off" disables supersampling, "auto" uses hardware KMS plane scaling (with GPU fallback
+    // where supported), and "gpu" forces GPU downsampling. A per-output `supersample-2x`
+    // setting inside `output "<name>"` replaces this for that connector. Applies on reload.
+    // The value must be a quoted string: "off", "auto" or "gpu".
+    supersample-2x "off"
+
+    // Downsampling filter used when GPU supersampling is active: "catmull", "lanczos2",
+    // or "mitchell". Applies on reload.
+    supersample-filter "catmull"
+
     // Hide Top-layer surfaces (such as panels and bars) behind a mapped fullscreen window
     // on the same output, sizing fullscreen windows to the full output bounds so direct
     // scanout can engage. Overlay-layer surfaces stay visible above fullscreen. Applies on reload.
@@ -241,6 +252,7 @@ window-rule app-id="tema-settings" {
 // - scale: fixed scale per DRM output name, or "auto".
 // - tearing: replace general.allow-tearing for one connector.
 // - vrr: replace general.vrr for one connector ("on", "off", or "auto").
+// - supersample-2x: replace general.supersample-2x for one connector ("off", "auto", or "gpu").
 // - workspaces: replace general.workspaces for one connector (1..=32).
 // - color: SDR/HDR image description per connector. Omitted connectors use tf "gamma22",
 //   primaries "srgb", sdr-white 80, and bitdepth 8. tf "srgb" is the IEC 61966-2-1 piecewise
@@ -256,6 +268,7 @@ window-rule app-id="tema-settings" {
 //     scale "auto"
 //     tearing #false
 //     vrr "auto"
+//     supersample-2x "auto"
 //     workspaces 6
 //     color {
 //         tf "gamma22"

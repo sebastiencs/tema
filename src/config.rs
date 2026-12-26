@@ -52,6 +52,44 @@ pub enum VrrMode {
     Auto,
 }
 
+/// `general.supersample-2x` and per-output `supersample-2x`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SupersampleMode {
+    #[default]
+    Off,
+    Auto,
+    Gpu,
+}
+
+impl fmt::Display for SupersampleMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+        })
+    }
+}
+
+/// `general.supersample-filter`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SupersampleFilter {
+    #[default]
+    Catmull,
+    Lanczos2,
+    Mitchell,
+}
+
+impl fmt::Display for SupersampleFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Catmull => "catmull",
+            Self::Lanczos2 => "lanczos2",
+            Self::Mitchell => "mitchell",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputScaleSetting {
     Auto,
@@ -208,6 +246,7 @@ pub struct RuntimeConfig {
     output_scales: BTreeMap<String, OutputScaleSetting>,
     output_tearing: BTreeMap<String, bool>,
     output_vrr: BTreeMap<String, VrrMode>,
+    output_supersample_2x: BTreeMap<String, SupersampleMode>,
     output_workspaces: BTreeMap<String, usize>,
     output_color: BTreeMap<String, OutputColorConfig>,
     output_mirrors: BTreeMap<String, String>,
@@ -542,6 +581,8 @@ pub struct GeneralConfig {
     pub send_content_type: bool,
     pub fullscreen_hides_top_layer: bool,
     pub vrr: VrrMode,
+    pub supersample_2x: SupersampleMode,
+    pub supersample_filter: SupersampleFilter,
     pub workspaces: usize,
     pub exec_once: Vec<String>,
     pub anr_timeout_ms: u32,
@@ -1095,6 +1136,7 @@ pub(crate) struct OutputConfigFile {
     pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
     pub(crate) tearing: BTreeMap<String, bool>,
     pub(crate) vrr: BTreeMap<String, String>,
+    pub(crate) supersample_2x: BTreeMap<String, String>,
     pub(crate) workspaces: BTreeMap<String, usize>,
     pub(crate) color: BTreeMap<String, OutputColorFile>,
     pub(crate) mirrors: BTreeMap<String, String>,
@@ -1376,6 +1418,8 @@ pub(crate) struct GeneralConfigFile {
     pub(crate) send_content_type: bool,
     pub(crate) fullscreen_hides_top_layer: bool,
     pub(crate) vrr: String,
+    pub(crate) supersample_2x: String,
+    pub(crate) supersample_filter: String,
     pub(crate) workspaces: usize,
     pub(crate) exec_once: Vec<String>,
     pub(crate) anr_timeout_ms: u32,
@@ -1575,6 +1619,15 @@ impl RuntimeConfig {
             output_vrr.insert(name, mode);
         }
 
+        let mut output_supersample_2x = BTreeMap::new();
+        for (name, value) in parsed.output.supersample_2x {
+            let mode = parse_supersample_mode(
+                &value,
+                &format!("output.supersample_2x value for `{name}`"),
+            )?;
+            output_supersample_2x.insert(name, mode);
+        }
+
         let general_workspaces =
             parse_workspace_count(parsed.general.workspaces, "general.workspaces")?;
         let mut output_workspaces = BTreeMap::new();
@@ -1711,6 +1764,14 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
+                supersample_2x: parse_supersample_mode(
+                    &parsed.general.supersample_2x,
+                    "general.supersample_2x",
+                )?,
+                supersample_filter: parse_supersample_filter(
+                    &parsed.general.supersample_filter,
+                    "general.supersample_filter",
+                )?,
                 workspaces: general_workspaces,
                 exec_once: parse_exec_once(parsed.general.exec_once)?,
                 anr_timeout_ms: parsed.general.anr_timeout_ms,
@@ -1750,6 +1811,7 @@ impl RuntimeConfig {
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
+            output_supersample_2x,
             output_workspaces,
             output_color: output_colors_from_file(parsed.output.color)?,
             output_mirrors,
@@ -1912,6 +1974,19 @@ impl RuntimeConfig {
             match parse_vrr_mode(&value, &format!("output.vrr value for `{name}`")) {
                 Ok(mode) => {
                     output_vrr.insert(name, mode);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let mut output_supersample_2x = BTreeMap::new();
+        for (name, value) in parsed.output.supersample_2x {
+            match parse_supersample_mode(
+                &value,
+                &format!("output.supersample_2x value for `{name}`"),
+            ) {
+                Ok(mode) => {
+                    output_supersample_2x.insert(name, mode);
                 }
                 Err(err) => errors.push(format!("{err:#}")),
             }
@@ -2209,6 +2284,19 @@ impl RuntimeConfig {
             defaults.general.vrr,
             &mut errors,
         );
+        let supersample_2x = ok_or_push(
+            parse_supersample_mode(&parsed.general.supersample_2x, "general.supersample_2x"),
+            defaults.general.supersample_2x,
+            &mut errors,
+        );
+        let supersample_filter = ok_or_push(
+            parse_supersample_filter(
+                &parsed.general.supersample_filter,
+                "general.supersample_filter",
+            ),
+            defaults.general.supersample_filter,
+            &mut errors,
+        );
         let scaling_mode = ok_or_push(
             parse_xwayland_scaling_mode(&parsed.xwayland.scaling_mode),
             defaults.xwayland.scaling_mode,
@@ -2230,6 +2318,8 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr,
+                supersample_2x,
+                supersample_filter,
                 workspaces: general_workspaces,
                 exec_once,
                 anr_timeout_ms: parsed.general.anr_timeout_ms,
@@ -2266,6 +2356,7 @@ impl RuntimeConfig {
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
+            output_supersample_2x,
             output_workspaces,
             output_color,
             output_mirrors,
@@ -2296,6 +2387,8 @@ impl RuntimeConfig {
                 send_content_type: GeneralConfig::default_send_content_type(),
                 fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
                 vrr: GeneralConfig::default_vrr(),
+                supersample_2x: GeneralConfig::default_supersample_2x(),
+                supersample_filter: GeneralConfig::default_supersample_filter(),
                 workspaces: GeneralConfig::default_workspaces(),
                 exec_once: Vec::new(),
                 anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
@@ -2315,6 +2408,7 @@ impl RuntimeConfig {
             output_scales: BTreeMap::new(),
             output_tearing: BTreeMap::new(),
             output_vrr: BTreeMap::new(),
+            output_supersample_2x: BTreeMap::new(),
             output_workspaces: BTreeMap::new(),
             output_color: BTreeMap::new(),
             output_mirrors: BTreeMap::new(),
@@ -2387,6 +2481,19 @@ impl RuntimeConfig {
     /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.
     pub fn output_vrr_entry(&self, output_name: &str) -> Option<VrrMode> {
         self.output_vrr.get(output_name).copied()
+    }
+
+    /// Per-output override when present, otherwise `general.supersample_2x`.
+    pub fn output_supersample_2x(&self, output_name: &str) -> SupersampleMode {
+        self.output_supersample_2x
+            .get(output_name)
+            .copied()
+            .unwrap_or(self.general.supersample_2x)
+    }
+
+    /// The per-output `supersample-2x` entry for this connector, without the `general.supersample_2x` fallback.
+    pub fn output_supersample_2x_entry(&self, output_name: &str) -> Option<SupersampleMode> {
+        self.output_supersample_2x.get(output_name).copied()
     }
 
     /// Per-output workspace count override when present, otherwise `general.workspaces`.
@@ -2552,6 +2659,14 @@ impl GeneralConfig {
         VrrMode::On
     }
 
+    pub fn default_supersample_2x() -> SupersampleMode {
+        SupersampleMode::Off
+    }
+
+    pub fn default_supersample_filter() -> SupersampleFilter {
+        SupersampleFilter::Catmull
+    }
+
     pub fn default_workspaces() -> usize {
         DEFAULT_WORKSPACES_PER_OUTPUT
     }
@@ -2684,6 +2799,8 @@ impl Default for GeneralConfigFile {
             send_content_type: GeneralConfig::default_send_content_type(),
             fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
             vrr: "on".to_string(),
+            supersample_2x: GeneralConfig::default_supersample_2x().to_string(),
+            supersample_filter: GeneralConfig::default_supersample_filter().to_string(),
             workspaces: GeneralConfig::default_workspaces(),
             exec_once: Vec::new(),
             anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
@@ -2715,6 +2832,26 @@ fn parse_vrr_mode(raw: &str, key: &str) -> anyhow::Result<VrrMode> {
         "on" => Ok(VrrMode::On),
         "auto" => Ok(VrrMode::Auto),
         _ => bail!("invalid {key} `{raw}`; expected \"on\", \"off\", or \"auto\""),
+    }
+}
+
+fn parse_supersample_mode(raw: &str, key: &str) -> anyhow::Result<SupersampleMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(SupersampleMode::Off),
+        "auto" => Ok(SupersampleMode::Auto),
+        "gpu" => Ok(SupersampleMode::Gpu),
+        _ => bail!("invalid {key} `{raw}`; expected \"off\", \"auto\", or \"gpu\""),
+    }
+}
+
+fn parse_supersample_filter(raw: &str, key: &str) -> anyhow::Result<SupersampleFilter> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "catmull" => Ok(SupersampleFilter::Catmull),
+        "lanczos2" => Ok(SupersampleFilter::Lanczos2),
+        "mitchell" => Ok(SupersampleFilter::Mitchell),
+        _ => {
+            bail!("invalid {key} `{raw}`; expected \"catmull\", \"lanczos2\", or \"mitchell\"")
+        }
     }
 }
 
@@ -3203,6 +3340,9 @@ pub fn reload_from_disk(
         != state.config.general.send_content_type
         || next.general.vrr != state.config.general.vrr
         || next.output_vrr != state.config.output_vrr
+        || next.general.supersample_2x != state.config.general.supersample_2x
+        || next.general.supersample_filter != state.config.general.supersample_filter
+        || next.output_supersample_2x != state.config.output_supersample_2x
         || fullscreen_layer_changed;
     let previous_blur = state.config.effects.blur;
     let night_light_changed = next.night_light != state.config.night_light;
@@ -6500,6 +6640,131 @@ mod tests {
 
         assert!(!changed);
         assert!(!output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn supersample_defaults_and_parses_all_modes_and_filters() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.general.supersample_2x, SupersampleMode::Off);
+        assert_eq!(defaults.general.supersample_filter, SupersampleFilter::Catmull);
+        assert_eq!(defaults.output_supersample_2x("DP-1"), SupersampleMode::Off);
+        assert_eq!(defaults.output_supersample_2x_entry("DP-1"), None);
+        assert_eq!(SupersampleMode::Off.to_string(), "off");
+        assert_eq!(SupersampleMode::Auto.to_string(), "auto");
+        assert_eq!(SupersampleMode::Gpu.to_string(), "gpu");
+        assert_eq!(SupersampleFilter::Catmull.to_string(), "catmull");
+        assert_eq!(SupersampleFilter::Lanczos2.to_string(), "lanczos2");
+        assert_eq!(SupersampleFilter::Mitchell.to_string(), "mitchell");
+
+        let config = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-2x \" Auto \"\n    supersample-filter \"LANCZOS2\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(config.general.supersample_2x, SupersampleMode::Auto);
+        assert_eq!(config.general.supersample_filter, SupersampleFilter::Lanczos2);
+
+        let gpu_mitchell = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-2x \"gpu\"\n    supersample-filter \"mitchell\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(gpu_mitchell.general.supersample_2x, SupersampleMode::Gpu);
+        assert_eq!(gpu_mitchell.general.supersample_filter, SupersampleFilter::Mitchell);
+
+        let off_catmull = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-2x \"off\"\n    supersample-filter \"catmull\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(off_catmull.general.supersample_2x, SupersampleMode::Off);
+        assert_eq!(off_catmull.general.supersample_filter, SupersampleFilter::Catmull);
+    }
+
+    #[test]
+    fn supersample_per_output_override_beats_general() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-2x \"auto\"\n}\n\noutput \"DP-1\" {\n    supersample-2x \"OFF\"\n}\n\noutput \"eDP-1\" {\n    supersample-2x \"gpu\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(config.general.supersample_2x, SupersampleMode::Auto);
+        assert_eq!(config.output_supersample_2x("DP-1"), SupersampleMode::Off);
+        assert_eq!(config.output_supersample_2x_entry("DP-1"), Some(SupersampleMode::Off));
+        assert_eq!(config.output_supersample_2x("eDP-1"), SupersampleMode::Gpu);
+        assert_eq!(config.output_supersample_2x_entry("eDP-1"), Some(SupersampleMode::Gpu));
+        assert_eq!(config.output_supersample_2x("HDMI-A-1"), SupersampleMode::Auto);
+        assert_eq!(config.output_supersample_2x_entry("HDMI-A-1"), None);
+        assert_eq!(config.output_supersample_2x("dp-1"), SupersampleMode::Auto);
+    }
+
+    #[test]
+    fn supersample_rejects_invalid_mode_and_filter() {
+        let xkb = Xkb::new();
+        let error =
+            RuntimeConfig::parse_for_test("general {\n    supersample-2x \"maybe\"\n}\n", &xkb)
+                .err()
+                .expect("unknown general.supersample_2x");
+        assert!(format!("{error:#}").contains("invalid general.supersample_2x `maybe`"));
+
+        let error = RuntimeConfig::parse_for_test(
+            "output \"DP-1\" {\n    supersample-2x \"fast\"\n}\n",
+            &xkb,
+        )
+        .err()
+        .expect("unknown output.supersample_2x");
+        assert!(format!("{error:#}").contains("`DP-1`"));
+
+        let error = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-filter \"bicubic\"\n}\n",
+            &xkb,
+        )
+        .err()
+        .expect("unknown general.supersample_filter");
+        assert!(format!("{error:#}").contains("invalid general.supersample_filter `bicubic`"));
+
+        let (lenient, errors) = RuntimeConfig::compile_permissive(
+            PathBuf::from("config.kdl"),
+            crate::kdl_config::parse_config_file(
+                "general {\n    supersample-2x \"bad\"\n    supersample-filter \"bad\"\n}\noutput \"DP-1\" {\n    supersample-2x \"bad\"\n}\n",
+            )
+            .unwrap(),
+            &xkb,
+        );
+        assert_eq!(lenient.general.supersample_2x, SupersampleMode::Off);
+        assert_eq!(lenient.general.supersample_filter, SupersampleFilter::Catmull);
+        assert_eq!(lenient.output_supersample_2x_entry("DP-1"), None);
+        assert_eq!(errors.len(), 3);
+    }
+
+    #[test]
+    fn supersample_reload_requests_frame_when_policy_changes() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    supersample-2x \"off\"\n}\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(
+            &path,
+            "general {\n    supersample-2x \"off\"\n}\n\noutput \"DP-1\" {\n    supersample-2x \"auto\"\n}\n",
+        )
+        .unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert_eq!(state.config.output_supersample_2x("DP-1"), SupersampleMode::Auto);
+        assert!(output_frame_requested(&dispatcher, output_id));
     }
 
     #[test]
