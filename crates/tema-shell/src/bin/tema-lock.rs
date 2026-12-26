@@ -6,8 +6,12 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::mpsc::{self, TryRecvError},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        mpsc::{self, TryRecvError},
+        Arc, Condvar, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {
@@ -22,7 +26,11 @@ use {
 };
 
 use tema_shell::{
-    config::{self, Rgba, ShellConfig, WallpaperMode},
+    config::{self, LockScreenNotificationMode, Rgba, ShellConfig, WallpaperMode},
+    ctl::{
+        default_ctl_socket_path, send_ctl_request_with_timeout, CtlReply, CtlRequest,
+        LockNotificationItem,
+    },
     pam::{self, AuthResult},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
@@ -232,6 +240,116 @@ fn drain_wakeup_pipe(read_fd: BorrowedFd<'_>) {
             continue;
         }
         break;
+    }
+}
+
+fn signal_wakeup_pipe(fd: &OwnedFd) {
+    let byte = [1u8; 1];
+    loop {
+        let n = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if n >= 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::BrokenPipe) {
+            break;
+        }
+        break;
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct LockNotificationsSnapshot {
+    total_count: usize,
+    items: Vec<LockNotificationItem>,
+}
+
+struct LockNotifPoller {
+    shared: Arc<Mutex<LockNotificationsSnapshot>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl LockNotifPoller {
+    fn start(mode: LockScreenNotificationMode, wakeup_write: &OwnedFd) -> Option<Self> {
+        if mode == LockScreenNotificationMode::Off {
+            return None;
+        }
+        let wakeup_fd = match wakeup_write.try_clone() {
+            Ok(fd) => fd,
+            Err(err) => {
+                log::warn!("failed to clone wakeup pipe for lock notification poller: {err}");
+                return None;
+            }
+        };
+
+        let shared = Arc::new(Mutex::new(LockNotificationsSnapshot::default()));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let shared_worker = Arc::clone(&shared);
+        let stop_worker = Arc::clone(&stop);
+        let sock_path = default_ctl_socket_path();
+
+        let thread = thread::Builder::new()
+            .name("tema-lock-notifs".to_string())
+            .spawn(move || {
+                let (stop_lock, cvar) = &*stop_worker;
+                loop {
+                    let next = match send_ctl_request_with_timeout(
+                        &sock_path,
+                        &CtlRequest::GetLockNotifications,
+                        Duration::from_millis(150),
+                    ) {
+                        Ok(CtlReply::LockNotifications { total_count, items, .. }) => {
+                            LockNotificationsSnapshot { total_count, items }
+                        }
+                        _ => LockNotificationsSnapshot::default(),
+                    };
+
+                    {
+                        let mut guard = shared_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard != next {
+                            *guard = next;
+                            signal_wakeup_pipe(&wakeup_fd);
+                        }
+                    }
+
+                    let stopped = stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = cvar
+                        .wait_timeout_while(stopped, Duration::from_secs(2), |s| !*s)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(Self { shared, stop, thread: Some(thread) })
+    }
+
+    fn snapshot(&self) -> LockNotificationsSnapshot {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for LockNotifPoller {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        cvar.notify_one();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -455,6 +573,28 @@ fn map_lock_surface_for_output(
     })
 }
 
+fn format_relative_age(age_secs: u64) -> String {
+    if age_secs < 60 {
+        "just now".to_string()
+    } else if age_secs < 3600 {
+        format!("{}m ago", age_secs / 60)
+    } else {
+        format!("{}h ago", age_secs / 3600)
+    }
+}
+
+fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_lock_card_tree(
     config: &ShellConfig,
@@ -462,6 +602,7 @@ fn build_lock_card_tree(
     password: &PasswordInput,
     clock_time: &str,
     clock_date: &str,
+    lock_notifs: &LockNotificationsSnapshot,
     phys_w: f32,
     phys_h: f32,
     scale: f32,
@@ -667,6 +808,222 @@ fn build_lock_card_tree(
         content: UiContent::Container(card_children),
     };
 
+    let mut root_children = vec![card];
+
+    if !lock_notifs.items.is_empty() {
+        let notif_pad_x = 20.0 * scale;
+        let notif_pad_y = 14.0 * scale;
+        let notif_inner_w = (card_w - 2.0 * notif_pad_x - 2.0 * border_w).max(60.0);
+        let mut notif_children = vec![UiNode {
+            style: Style {
+                max_size: Size {
+                    width: LengthPercentageAuto::length(notif_inner_w),
+                    height: LengthPercentageAuto::auto(),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: format!("Notifications ({})", lock_notifs.total_count),
+                font_family: theme.font.clone(),
+                font_size_px: 11.5 * scale,
+                bold: true,
+                color: theme.muted,
+            }),
+        }];
+
+        let visible_items = lock_notifs.items.iter().take(3);
+        let shown_count = lock_notifs.items.len().min(3);
+        for item in visible_items {
+            let app_label = if item.app_name.trim().is_empty() {
+                "Notification".to_string()
+            } else {
+                sanitize_and_truncate(&item.app_name, 26)
+            };
+            let age_label = format_relative_age(item.age_secs);
+            let top_line = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SPACE_BETWEEN,
+                    align_items: AlignItems::CENTER,
+                    size: Size {
+                        width: Dimension::length(notif_inner_w),
+                        height: Dimension::auto(),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * scale),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    UiNode {
+                        style: Style {
+                            flex_shrink: 1.0,
+                            max_size: Size {
+                                width: LengthPercentageAuto::length(
+                                    (notif_inner_w - 64.0 * scale).max(40.0),
+                                ),
+                                height: LengthPercentageAuto::auto(),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Text(TextSpec {
+                            text: app_label,
+                            font_family: theme.font.clone(),
+                            font_size_px: 10.5 * scale,
+                            bold: false,
+                            color: theme.muted,
+                        }),
+                    },
+                    UiNode {
+                        style: Style { flex_shrink: 0.0, ..Default::default() },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Text(TextSpec {
+                            text: age_label,
+                            font_family: theme.font.clone(),
+                            font_size_px: 10.5 * scale,
+                            bold: false,
+                            color: theme.muted,
+                        }),
+                    },
+                ]),
+            };
+
+            let mut row_children = vec![
+                top_line,
+                UiNode {
+                    style: Style {
+                        max_size: Size {
+                            width: LengthPercentageAuto::length(notif_inner_w),
+                            height: LengthPercentageAuto::auto(),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: sanitize_and_truncate(&item.summary, 44),
+                        font_family: theme.font.clone(),
+                        font_size_px: 12.5 * scale,
+                        bold: true,
+                        color: theme.text,
+                    }),
+                },
+            ];
+
+            if let Some(body) = item.body.as_deref() {
+                let body_text = sanitize_and_truncate(body, 72);
+                if !body_text.is_empty() {
+                    row_children.push(UiNode {
+                        style: Style {
+                            max_size: Size {
+                                width: LengthPercentageAuto::length(notif_inner_w),
+                                height: LengthPercentageAuto::auto(),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Text(TextSpec {
+                            text: body_text,
+                            font_family: theme.font.clone(),
+                            font_size_px: 11.0 * scale,
+                            bold: false,
+                            color: theme.secondary_text,
+                        }),
+                    });
+                }
+            }
+
+            notif_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    size: Size {
+                        width: Dimension::length(notif_inner_w),
+                        height: Dimension::auto(),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(2.0 * scale),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(row_children),
+            });
+        }
+
+        if lock_notifs.total_count > shown_count {
+            notif_children.push(UiNode {
+                style: Style {
+                    max_size: Size {
+                        width: LengthPercentageAuto::length(notif_inner_w),
+                        height: LengthPercentageAuto::auto(),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Text(TextSpec {
+                    text: format!("+{} more", lock_notifs.total_count - shown_count),
+                    font_family: theme.font.clone(),
+                    font_size_px: 11.0 * scale,
+                    bold: false,
+                    color: theme.muted,
+                }),
+            });
+        }
+
+        let notif_card = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FLEX_START,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::length(card_w), height: Dimension::auto() },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(notif_pad_x),
+                    right: LengthPercentage::length(notif_pad_x),
+                    top: LengthPercentage::length(notif_pad_y),
+                    bottom: LengthPercentage::length(notif_pad_y),
+                },
+                border: taffy::Rect {
+                    left: LengthPercentage::length(border_w),
+                    right: LengthPercentage::length(border_w),
+                    top: LengthPercentage::length(border_w),
+                    bottom: LengthPercentage::length(border_w),
+                },
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(8.0 * scale),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(RoundedRectStyle {
+                fill: theme.surface,
+                radius: 14.0 * scale,
+                border_width: border_w,
+                border_color: theme.accent,
+                shadow_radius: 16.0 * scale,
+                shadow_offset_y: 6.0 * scale,
+                shadow_color: Rgba::new(0, 0, 0, 96),
+            }),
+            hit_id: None,
+            content: UiContent::Container(notif_children),
+        };
+        root_children.push(notif_card);
+    }
+
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -677,14 +1034,19 @@ fn build_lock_card_tree(
                 width: Dimension::length(phys_w.max(1.0)),
                 height: Dimension::length(phys_h.max(1.0)),
             },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(16.0 * scale),
+            },
             ..Default::default()
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![card]),
+        content: UiContent::Container(root_children),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn present_lock_surface(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -692,6 +1054,7 @@ fn present_lock_surface(
     config: &ShellConfig,
     username: &str,
     password: &PasswordInput,
+    lock_notifs: &LockNotificationsSnapshot,
 ) -> Result<(), String> {
     let Some((logical_w, logical_h)) = surface.configured else {
         return Ok(());
@@ -737,6 +1100,7 @@ fn present_lock_surface(
             password,
             &clock_time,
             &clock_date,
+            lock_notifs,
             phys_w as f32,
             phys_h as f32,
             scale,
@@ -793,10 +1157,19 @@ fn redraw_configured_surfaces(
     config: &ShellConfig,
     username: &str,
     password: &PasswordInput,
+    lock_notifs: &LockNotificationsSnapshot,
 ) -> Result<(), String> {
     for surface in surfaces.iter_mut() {
         if surface.configured.is_some() {
-            present_lock_surface(client, gpu.as_deref_mut(), surface, config, username, password)?;
+            present_lock_surface(
+                client,
+                gpu.as_deref_mut(),
+                surface,
+                config,
+                username,
+                password,
+                lock_notifs,
+            )?;
         }
     }
     Ok(())
@@ -857,6 +1230,8 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
     let mut auth_rx: Option<mpsc::Receiver<AuthResult>> = None;
     let mut last_anim_tick = Instant::now();
     let mut last_clock_minute = format_local_time(b"%H:%M\0");
+    let notif_poller = LockNotifPoller::start(config.notifications.lock_screen, &wakeup_write);
+    let mut lock_notifs = LockNotificationsSnapshot::default();
 
     let loop_result: Result<(), String> = 'main_loop: loop {
         if let Err(err) = client.flush() {
@@ -892,6 +1267,23 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             .is_some_and(|flags| flags.contains(PollFlags::POLLIN));
         if wakeup_ready {
             drain_wakeup_pipe(wake_fd);
+            if let Some(poller) = &notif_poller {
+                let next = poller.snapshot();
+                if next != lock_notifs {
+                    lock_notifs = next;
+                    if let Err(err) = redraw_configured_surfaces(
+                        &mut client,
+                        gpu.as_mut(),
+                        &mut surfaces,
+                        &config,
+                        &username,
+                        &password,
+                        &lock_notifs,
+                    ) {
+                        break 'main_loop Err(err);
+                    }
+                }
+            }
         }
 
         let events = match client.dispatch_pending() {
@@ -962,6 +1354,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                             &config,
                             &username,
                             &password,
+                            &lock_notifs,
                         ) {
                             break 'main_loop Err(err);
                         }
@@ -980,6 +1373,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 &password,
+                                &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1023,6 +1417,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 &password,
+                                &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1039,6 +1434,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 &password,
+                                &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1059,6 +1455,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 &password,
+                                &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1124,6 +1521,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &config,
                         &username,
                         &password,
+                        &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
                     }
@@ -1140,6 +1538,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &config,
                         &username,
                         &password,
+                        &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
                     }
@@ -1182,6 +1581,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 &config,
                 &username,
                 &password,
+                &lock_notifs,
             ) {
                 break 'main_loop Err(err);
             }
@@ -1205,6 +1605,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &config,
                         &username,
                         &password,
+                        &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
                     }
@@ -1307,12 +1708,14 @@ mod tests {
         let mut pw = PasswordInput::new();
 
         // Placeholder state.
+        let empty_notifs = LockNotificationsSnapshot::default();
         let tree_idle = build_lock_card_tree(
             &config,
             "alice",
             &pw,
             "12:34",
             "Monday, May 04",
+            &empty_notifs,
             1920.0,
             1080.0,
             1.0,
@@ -1337,6 +1740,7 @@ mod tests {
             &pw,
             "12:34",
             "Monday, May 04",
+            &empty_notifs,
             1920.0,
             1080.0,
             1.0,
@@ -1355,6 +1759,7 @@ mod tests {
             &pw,
             "12:34",
             "Monday, May 04",
+            &empty_notifs,
             1920.0,
             1080.0,
             1.0,
@@ -1375,6 +1780,7 @@ mod tests {
             &pw,
             "12:34",
             "Monday, May 04",
+            &empty_notifs,
             1920.0,
             1080.0,
             1.0,
@@ -1389,5 +1795,191 @@ mod tests {
             .draw_ops
             .iter()
             .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.danger)));
+    }
+
+    fn collect_node_texts(node: &UiNode, out: &mut Vec<String>) {
+        assert!(node.hit_id.is_none(), "lock screen tree must remain non-interactive");
+        match &node.content {
+            UiContent::Container(children) => {
+                for child in children {
+                    collect_node_texts(child, out);
+                }
+            }
+            UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+        }
+    }
+
+    #[test]
+    fn lock_tree_renders_private_full_and_overflow_notifications() {
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+        let pw = PasswordInput::new();
+
+        // 1. Empty snapshot renders only the lock card + password pill (2 RoundedRects).
+        let empty = LockNotificationsSnapshot::default();
+        let empty_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &empty,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let empty_out = compute_layout(&empty_tree, 1920.0, 1080.0, &mut text);
+        assert!(empty_out.hit_rects.is_empty());
+        let empty_rects = empty_out
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::RoundedRect { .. }))
+            .count();
+        assert_eq!(empty_rects, 2);
+        let mut empty_texts = Vec::new();
+        collect_node_texts(&empty_tree, &mut empty_texts);
+        assert!(!empty_texts.iter().any(|t| t.starts_with("Notifications (")));
+
+        // 2. Private snapshot (body: None) renders header, app fallback, relative ages, and no body.
+        let private = LockNotificationsSnapshot {
+            total_count: 2,
+            items: vec![
+                LockNotificationItem {
+                    app_name: "Signal".to_string(),
+                    summary: "New message".to_string(),
+                    body: None,
+                    urgency: 1,
+                    age_secs: 15,
+                },
+                LockNotificationItem {
+                    app_name: "  ".to_string(),
+                    summary: "Build finished".to_string(),
+                    body: None,
+                    urgency: 0,
+                    age_secs: 300,
+                },
+            ],
+        };
+        let private_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &private,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let private_out = compute_layout(&private_tree, 1920.0, 1080.0, &mut text);
+        assert!(private_out.hit_rects.is_empty());
+        let private_rects: Vec<_> = private_out
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { rect, style } => Some((rect, style)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(private_rects.len(), 3);
+        // Notification card is placed below the lock card.
+        assert!(private_rects[2].0.y > private_rects[0].0.y + private_rects[0].0.height);
+        assert_eq!(private_rects[2].1.radius, 14.0);
+        let mut private_texts = Vec::new();
+        collect_node_texts(&private_tree, &mut private_texts);
+        assert!(private_texts.contains(&"Notifications (2)".to_string()));
+        assert!(private_texts.contains(&"Signal".to_string()));
+        assert!(private_texts.contains(&"just now".to_string()));
+        assert!(private_texts.contains(&"Notification".to_string()));
+        assert!(private_texts.contains(&"5m ago".to_string()));
+        assert!(private_texts.contains(&"New message".to_string()));
+        assert!(private_texts.contains(&"Build finished".to_string()));
+        assert!(!private_texts.iter().any(|t| t.contains("more")));
+
+        // 3. Full snapshot renders body text and truncates overly long summaries/bodies cleanly.
+        let long_summary = "S".repeat(60);
+        let long_body = "B".repeat(90);
+        let full = LockNotificationsSnapshot {
+            total_count: 1,
+            items: vec![LockNotificationItem {
+                app_name: "Mail".to_string(),
+                summary: long_summary,
+                body: Some(long_body),
+                urgency: 2,
+                age_secs: 7200,
+            }],
+        };
+        let full_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &full,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let full_out = compute_layout(&full_tree, 1920.0, 1080.0, &mut text);
+        assert!(full_out.hit_rects.is_empty());
+        let mut full_texts = Vec::new();
+        collect_node_texts(&full_tree, &mut full_texts);
+        assert!(full_texts.contains(&"Notifications (1)".to_string()));
+        assert!(full_texts.contains(&"2h ago".to_string()));
+        assert!(full_texts
+            .iter()
+            .any(|t| t.starts_with("SSS") && t.ends_with('…') && t.chars().count() == 44));
+        assert!(full_texts
+            .iter()
+            .any(|t| t.starts_with("BBB") && t.ends_with('…') && t.chars().count() == 72));
+
+        // 4. Overflow snapshot renders "+2 more" footer when total_count exceeds displayed items.
+        let overflow = LockNotificationsSnapshot {
+            total_count: 5,
+            items: vec![
+                LockNotificationItem {
+                    app_name: "App1".to_string(),
+                    summary: "First".to_string(),
+                    body: Some("Body one".to_string()),
+                    urgency: 1,
+                    age_secs: 10,
+                },
+                LockNotificationItem {
+                    app_name: "App2".to_string(),
+                    summary: "Second".to_string(),
+                    body: None,
+                    urgency: 1,
+                    age_secs: 120,
+                },
+                LockNotificationItem {
+                    app_name: "App3".to_string(),
+                    summary: "Third".to_string(),
+                    body: None,
+                    urgency: 0,
+                    age_secs: 3600,
+                },
+            ],
+        };
+        let overflow_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &overflow,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let overflow_out = compute_layout(&overflow_tree, 1920.0, 1080.0, &mut text);
+        assert!(overflow_out.hit_rects.is_empty());
+        let mut overflow_texts = Vec::new();
+        collect_node_texts(&overflow_tree, &mut overflow_texts);
+        assert!(overflow_texts.contains(&"Notifications (5)".to_string()));
+        assert!(overflow_texts.contains(&"+2 more".to_string()));
+
+        // Off mode returns None immediately from LockNotifPoller::start.
+        let (_r, w) = create_wakeup_pipe().expect("wakeup pipe");
+        assert!(LockNotifPoller::start(LockScreenNotificationMode::Off, &w).is_none());
     }
 }
