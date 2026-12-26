@@ -11,10 +11,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use {
@@ -24,7 +24,7 @@ use {
 
 use crate::{
     calendar::{self, CalendarDate},
-    config::CalendarConfig,
+    config::{CalDavAccountConfig, CalendarConfig},
 };
 
 const MAX_ICS_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
@@ -132,12 +132,14 @@ fn drain_pipe(fd: &OwnedFd, closed_flag: Option<&AtomicBool>) -> bool {
 enum AgendaCmd {
     SetConfig(CalendarConfig),
     SetWindow(i32, u8),
+    RefreshRemote,
+    RemoteUpdate { generation: u64, entries: Vec<(String, String)>, error: Option<String> },
     Shutdown,
 }
 
 pub struct AgendaRuntime {
     cmd_tx: mpsc::Sender<AgendaCmd>,
-    ctrl_write: Option<OwnedFd>,
+    ctrl_write: Option<Arc<OwnedFd>>,
     snapshot: Arc<Mutex<Arc<AgendaSnapshot>>>,
     wakeup_read: Option<OwnedFd>,
     wakeup_closed: AtomicBool,
@@ -151,13 +153,13 @@ impl AgendaRuntime {
             None => (None, None),
         };
         let (ctrl_read, ctrl_write) = match create_nonblocking_pipe() {
-            Some((r, w)) => (Some(r), Some(w)),
+            Some((r, w)) => (Some(r), Some(Arc::new(w))),
             None => (None, None),
         };
 
         let initial_month = initial_month.clamp(1, 12);
         let initial_snapshot = AgendaSnapshot {
-            enabled: !config.ics_paths.is_empty(),
+            enabled: config.has_agenda_sources(),
             window_year: initial_year,
             window_month: initial_month,
             events_by_date: BTreeMap::new(),
@@ -167,6 +169,8 @@ impl AgendaRuntime {
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let snap_bg = Arc::clone(&snapshot);
+        let worker_cmd_tx = cmd_tx.clone();
+        let worker_ctrl_write = ctrl_write.clone();
         let thread = thread::Builder::new()
             .name("tema-agenda".into())
             .spawn(move || {
@@ -177,6 +181,8 @@ impl AgendaRuntime {
                     snap_bg,
                     wakeup_write,
                     ctrl_read,
+                    worker_cmd_tx,
+                    worker_ctrl_write,
                     cmd_rx,
                 )
             })
@@ -222,21 +228,26 @@ impl AgendaRuntime {
 
     pub fn set_config(&self, config: CalendarConfig) {
         let _ = self.cmd_tx.send(AgendaCmd::SetConfig(config));
-        notify_pipe(self.ctrl_write.as_ref());
+        notify_pipe(self.ctrl_write.as_deref());
     }
 
     pub fn set_window(&self, year: i32, month: u8) {
         let _ = self
             .cmd_tx
             .send(AgendaCmd::SetWindow(year, month.clamp(1, 12)));
-        notify_pipe(self.ctrl_write.as_ref());
+        notify_pipe(self.ctrl_write.as_deref());
+    }
+
+    pub fn refresh_now(&self) {
+        let _ = self.cmd_tx.send(AgendaCmd::RefreshRemote);
+        notify_pipe(self.ctrl_write.as_deref());
     }
 }
 
 impl Drop for AgendaRuntime {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(AgendaCmd::Shutdown);
-        notify_pipe(self.ctrl_write.as_ref());
+        notify_pipe(self.ctrl_write.as_deref());
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -434,11 +445,14 @@ fn read_and_parse_ics_file(
 
 fn scan_agenda_snapshot(
     ics_paths: &[String],
+    remote_ics: &[(String, String)],
+    remote_error: Option<&str>,
+    has_any_source: bool,
     window_year: i32,
     window_month: u8,
 ) -> AgendaSnapshot {
     let window_month = window_month.clamp(1, 12);
-    if ics_paths.is_empty() {
+    if !has_any_source {
         return AgendaSnapshot {
             enabled: false,
             window_year,
@@ -455,7 +469,7 @@ fn scan_agenda_snapshot(
     let local_offset = local_utc_offset_secs();
 
     let mut events_by_date: BTreeMap<CalendarDate, Vec<AgendaEvent>> = BTreeMap::new();
-    let mut last_error = None;
+    let mut local_err = None;
 
     for raw in ics_paths {
         let path = expand_home_path(raw);
@@ -463,7 +477,7 @@ fn scan_agenda_snapshot(
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                last_error = Some(format!("failed to access {}: {err}", path.display()));
+                local_err = Some(format!("failed to access {}: {err}", path.display()));
                 continue;
             }
         };
@@ -472,7 +486,7 @@ fn scan_agenda_snapshot(
             let entries = match fs::read_dir(&path) {
                 Ok(e) => e,
                 Err(err) => {
-                    last_error = Some(format!("failed to read dir {}: {err}", path.display()));
+                    local_err = Some(format!("failed to read dir {}: {err}", path.display()));
                     continue;
                 }
             };
@@ -491,7 +505,7 @@ fn scan_agenda_snapshot(
                     window_end,
                     local_offset,
                     &mut events_by_date,
-                    &mut last_error,
+                    &mut local_err,
                 );
             }
         } else {
@@ -501,8 +515,15 @@ fn scan_agenda_snapshot(
                 window_end,
                 local_offset,
                 &mut events_by_date,
-                &mut last_error,
+                &mut local_err,
             );
+        }
+    }
+
+    for (source_label, raw_ics) in remote_ics {
+        let label = if source_label.trim().is_empty() { "Calendar" } else { source_label.as_str() };
+        for ev in ics::parse_ics_window(raw_ics, label, window_start, window_end, local_offset) {
+            events_by_date.entry(ev.date).or_default().push(ev);
         }
     }
 
@@ -516,6 +537,8 @@ fn scan_agenda_snapshot(
         });
     }
 
+    let last_error = local_err.or_else(|| remote_error.map(str::to_string));
+
     AgendaSnapshot {
         enabled: true,
         window_year,
@@ -525,29 +548,375 @@ fn scan_agenda_snapshot(
     }
 }
 
+fn caldav_account_label(account: &CalDavAccountConfig) -> String {
+    account
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CalDAV")
+        .to_string()
+}
+
+fn collect_cache_ics(
+    cache: &caldav::CalDavCacheFile,
+    label: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    for (_etag, raw_ics) in cache.resources.values() {
+        out.push((label.to_string(), raw_ics.clone()));
+    }
+}
+
+fn preload_caldav_cache(accounts: &[CalDavAccountConfig]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for acct in accounts {
+        if let Some(cache) = caldav::load_caldav_cache(&acct.url) {
+            let label = caldav_account_label(acct);
+            collect_cache_ics(&cache, &label, &mut out);
+        }
+    }
+    out
+}
+
+fn sync_remote_sources(
+    caldav_accounts: &[CalDavAccountConfig],
+    eds_enabled: bool,
+    cache_by_url: &mut HashMap<String, caldav::CalDavCacheFile>,
+) -> (Vec<(String, String)>, Option<String>) {
+    cache_by_url.retain(|url, _| caldav_accounts.iter().any(|a| &a.url == url));
+
+    let mut entries = Vec::new();
+    let mut error = None;
+
+    for acct in caldav_accounts {
+        let label = caldav_account_label(acct);
+        let existing = cache_by_url
+            .get(&acct.url)
+            .cloned()
+            .or_else(|| caldav::load_caldav_cache(&acct.url));
+
+        match caldav::sync_caldav_account(acct, existing.clone()) {
+            Ok((updated, _did_net)) => {
+                collect_cache_ics(&updated, &label, &mut entries);
+                cache_by_url.insert(acct.url.clone(), updated);
+            }
+            Err(err) => {
+                if let Some(cached) = existing {
+                    collect_cache_ics(&cached, &label, &mut entries);
+                    cache_by_url.entry(acct.url.clone()).or_insert(cached);
+                }
+                if error.is_none() {
+                    error = Some(err);
+                }
+            }
+        }
+    }
+
+    if eds_enabled {
+        match eds::fetch_eds_calendars_blocking() {
+            Ok(calendars) => {
+                for (display_name, ics_blobs) in calendars {
+                    for raw_ics in ics_blobs {
+                        entries.push((display_name.clone(), raw_ics));
+                    }
+                }
+            }
+            Err(err) => {
+                if error.is_none() {
+                    error = Some(err);
+                }
+            }
+        }
+    }
+
+    (entries, error)
+}
+
+struct SyncSignal {
+    generation: u64,
+    caldav: Vec<CalDavAccountConfig>,
+    eds_enabled: bool,
+    pending_sync: bool,
+    shutdown: bool,
+}
+
+struct RemoteSyncWorker {
+    shared: Arc<(Mutex<SyncSignal>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RemoteSyncWorker {
+    fn spawn(
+        generation: u64,
+        caldav: Vec<CalDavAccountConfig>,
+        eds_enabled: bool,
+        cmd_tx: mpsc::Sender<AgendaCmd>,
+        ctrl_write: Option<Arc<OwnedFd>>,
+    ) -> Option<Self> {
+        let shared = Arc::new((
+            Mutex::new(SyncSignal {
+                generation,
+                caldav,
+                eds_enabled,
+                pending_sync: true,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        match thread::Builder::new()
+            .name("tema-agenda-sync".into())
+            .spawn(move || run_remote_sync_worker(bg, cmd_tx, ctrl_write))
+        {
+            Ok(handle) => Some(Self { shared, handle: Some(handle) }),
+            Err(err) => {
+                log::warn!("failed to spawn tema-agenda-sync worker thread: {err}");
+                None
+            }
+        }
+    }
+
+    fn reconfigure(&self, generation: u64, caldav: Vec<CalDavAccountConfig>, eds_enabled: bool) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation = generation;
+        guard.caldav = caldav;
+        guard.eds_enabled = eds_enabled;
+        guard.pending_sync = true;
+        self.shared.1.notify_one();
+    }
+
+    fn trigger_refresh(&self) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_sync = true;
+        self.shared.1.notify_one();
+    }
+
+    fn stop_inner(&mut self) {
+        {
+            let mut guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+            guard.shutdown = true;
+        }
+        self.shared.1.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.stop_inner();
+    }
+}
+
+impl Drop for RemoteSyncWorker {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn run_remote_sync_worker(
+    shared: Arc<(Mutex<SyncSignal>, Condvar)>,
+    cmd_tx: mpsc::Sender<AgendaCmd>,
+    ctrl_write: Option<Arc<OwnedFd>>,
+) {
+    let (lock, cv) = &*shared;
+    let interval = Duration::from_secs(caldav::CALDAV_REFRESH_INTERVAL_SECS);
+    let mut cache_by_url: HashMap<String, caldav::CalDavCacheFile> = HashMap::new();
+
+    loop {
+        let (generation, caldav_accounts, eds_enabled) = {
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.shutdown {
+                break;
+            }
+            if !guard.pending_sync {
+                let (next_guard, wait_res) = cv
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = next_guard;
+                if guard.shutdown {
+                    break;
+                }
+                if !guard.pending_sync && !wait_res.timed_out() {
+                    continue;
+                }
+            }
+            guard.pending_sync = false;
+            (guard.generation, guard.caldav.clone(), guard.eds_enabled)
+        };
+
+        let (entries, error) =
+            sync_remote_sources(&caldav_accounts, eds_enabled, &mut cache_by_url);
+
+        if lock.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
+            break;
+        }
+
+        if cmd_tx
+            .send(AgendaCmd::RemoteUpdate { generation, entries, error })
+            .is_err()
+        {
+            break;
+        }
+        notify_pipe(ctrl_write.as_deref());
+    }
+}
+
+struct AgendaWorkerState {
+    cfg: CalendarConfig,
+    window_year: i32,
+    window_month: u8,
+    watcher: Option<AgendaWatcher>,
+    remote_generation: u64,
+    remote_ics: Vec<(String, String)>,
+    remote_error: Option<String>,
+    remote_sync: Option<RemoteSyncWorker>,
+    cmd_tx: mpsc::Sender<AgendaCmd>,
+    ctrl_write: Option<Arc<OwnedFd>>,
+}
+
+impl AgendaWorkerState {
+    fn handle_cmd(&mut self, cmd: AgendaCmd) -> (bool, bool, bool) {
+        match cmd {
+            AgendaCmd::Shutdown => (false, false, true),
+            AgendaCmd::SetConfig(new_cfg) => {
+                let ics_changed = new_cfg.ics_paths != self.cfg.ics_paths;
+                let caldav_changed = new_cfg.caldav != self.cfg.caldav;
+                let eds_changed = new_cfg.eds_enabled != self.cfg.eds_enabled;
+                let remote_changed = caldav_changed || eds_changed;
+                let enabled_changed = new_cfg.has_agenda_sources() != self.cfg.has_agenda_sources();
+
+                self.cfg = new_cfg;
+
+                if remote_changed {
+                    self.remote_generation = self.remote_generation.wrapping_add(1);
+                    self.remote_error = None;
+
+                    if !self.cfg.caldav.is_empty() || self.cfg.eds_enabled {
+                        if caldav_changed || !self.cfg.eds_enabled {
+                            self.remote_ics = preload_caldav_cache(&self.cfg.caldav);
+                        }
+                        if let Some(ref sync) = self.remote_sync {
+                            sync.reconfigure(
+                                self.remote_generation,
+                                self.cfg.caldav.clone(),
+                                self.cfg.eds_enabled,
+                            );
+                        } else {
+                            self.remote_sync = RemoteSyncWorker::spawn(
+                                self.remote_generation,
+                                self.cfg.caldav.clone(),
+                                self.cfg.eds_enabled,
+                                self.cmd_tx.clone(),
+                                self.ctrl_write.clone(),
+                            );
+                        }
+                    } else {
+                        self.remote_ics.clear();
+                        if let Some(sync) = self.remote_sync.take() {
+                            sync.shutdown_and_join();
+                        }
+                    }
+                }
+
+                (ics_changed || remote_changed || enabled_changed, ics_changed, false)
+            }
+            AgendaCmd::SetWindow(y, m) => {
+                let m = m.clamp(1, 12);
+                if y != self.window_year || m != self.window_month {
+                    self.window_year = y;
+                    self.window_month = m;
+                    (true, false, false)
+                } else {
+                    (false, false, false)
+                }
+            }
+            AgendaCmd::RefreshRemote => {
+                if let Some(ref sync) = self.remote_sync {
+                    sync.trigger_refresh();
+                }
+                (false, false, false)
+            }
+            AgendaCmd::RemoteUpdate { generation, entries, error } => {
+                if generation == self.remote_generation {
+                    self.remote_ics = entries;
+                    self.remote_error = error;
+                    (true, false, false)
+                } else {
+                    (false, false, false)
+                }
+            }
+        }
+    }
+
+    fn publish_current(
+        &self,
+        snapshot: &Arc<Mutex<Arc<AgendaSnapshot>>>,
+        wakeup_write: Option<&OwnedFd>,
+    ) {
+        let snap = scan_agenda_snapshot(
+            &self.cfg.ics_paths,
+            &self.remote_ics,
+            self.remote_error.as_deref(),
+            self.cfg.has_agenda_sources(),
+            self.window_year,
+            self.window_month,
+        );
+        publish_snapshot(snapshot, wakeup_write, snap);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_agenda_worker(
-    mut cfg: CalendarConfig,
-    mut window_year: i32,
-    mut window_month: u8,
+    cfg: CalendarConfig,
+    window_year: i32,
+    window_month: u8,
     snapshot: Arc<Mutex<Arc<AgendaSnapshot>>>,
     wakeup_write: Option<OwnedFd>,
     ctrl_read: Option<OwnedFd>,
+    cmd_tx: mpsc::Sender<AgendaCmd>,
+    ctrl_write: Option<Arc<OwnedFd>>,
     cmd_rx: mpsc::Receiver<AgendaCmd>,
 ) {
-    let mut watcher: Option<AgendaWatcher> = None;
+    let mut state = AgendaWorkerState {
+        cfg,
+        window_year,
+        window_month: window_month.clamp(1, 12),
+        watcher: None,
+        remote_generation: 0,
+        remote_ics: Vec::new(),
+        remote_error: None,
+        remote_sync: None,
+        cmd_tx,
+        ctrl_write,
+    };
 
-    if !cfg.ics_paths.is_empty() {
-        AgendaWatcher::sync(&mut watcher, &cfg.ics_paths);
-        let snap = scan_agenda_snapshot(&cfg.ics_paths, window_year, window_month);
-        publish_snapshot(&snapshot, wakeup_write.as_ref(), snap);
+    if state.cfg.has_agenda_sources() {
+        if !state.cfg.ics_paths.is_empty() {
+            AgendaWatcher::sync(&mut state.watcher, &state.cfg.ics_paths);
+        }
+        if !state.cfg.caldav.is_empty() {
+            state.remote_ics = preload_caldav_cache(&state.cfg.caldav);
+        }
+        state.publish_current(&snapshot, wakeup_write.as_ref());
+        if !state.cfg.caldav.is_empty() || state.cfg.eds_enabled {
+            state.remote_sync = RemoteSyncWorker::spawn(
+                state.remote_generation,
+                state.cfg.caldav.clone(),
+                state.cfg.eds_enabled,
+                state.cmd_tx.clone(),
+                state.ctrl_write.clone(),
+            );
+        }
     }
 
     loop {
         if let Some(ref ctrl_fd) = ctrl_read {
             let mut pollfds = Vec::with_capacity(2);
             pollfds.push(PollFd::new(ctrl_fd.as_fd(), PollFlags::POLLIN));
-            // SAFETY: `watcher.inotify` remains alive for the duration of `poll()`.
-            let inotify_borrowed = watcher
+            // SAFETY: `state.watcher.inotify` remains alive for the duration of `poll()`.
+            let inotify_borrowed = state
+                .watcher
                 .as_ref()
                 .map(|w| unsafe { BorrowedFd::borrow_raw(w.inotify.as_raw_fd()) });
             if let Some(fd) = inotify_borrowed {
@@ -567,19 +936,15 @@ fn run_agenda_worker(
             let Ok(cmd) = cmd_rx.recv() else {
                 break;
             };
-            match cmd {
-                AgendaCmd::Shutdown => break,
-                AgendaCmd::SetConfig(new_cfg) => {
-                    cfg = new_cfg;
-                    let snap = scan_agenda_snapshot(&cfg.ics_paths, window_year, window_month);
-                    publish_snapshot(&snapshot, wakeup_write.as_ref(), snap);
-                }
-                AgendaCmd::SetWindow(y, m) => {
-                    window_year = y;
-                    window_month = m.clamp(1, 12);
-                    let snap = scan_agenda_snapshot(&cfg.ics_paths, window_year, window_month);
-                    publish_snapshot(&snapshot, wakeup_write.as_ref(), snap);
-                }
+            let (need_rescan, need_watch_sync, shutdown) = state.handle_cmd(cmd);
+            if shutdown {
+                break;
+            }
+            if need_watch_sync {
+                AgendaWatcher::sync(&mut state.watcher, &state.cfg.ics_paths);
+            }
+            if need_rescan {
+                state.publish_current(&snapshot, wakeup_write.as_ref());
             }
             continue;
         }
@@ -589,28 +954,12 @@ fn run_agenda_worker(
         let mut shutdown = false;
 
         while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                AgendaCmd::Shutdown => {
-                    shutdown = true;
-                    break;
-                }
-                AgendaCmd::SetConfig(new_cfg) => {
-                    if new_cfg.ics_paths != cfg.ics_paths {
-                        cfg = new_cfg;
-                        need_watch_sync = true;
-                        need_rescan = true;
-                    } else {
-                        cfg = new_cfg;
-                    }
-                }
-                AgendaCmd::SetWindow(y, m) => {
-                    let m = m.clamp(1, 12);
-                    if y != window_year || m != window_month {
-                        window_year = y;
-                        window_month = m;
-                        need_rescan = true;
-                    }
-                }
+            let (rescan, watch_sync, is_shutdown) = state.handle_cmd(cmd);
+            need_rescan |= rescan;
+            need_watch_sync |= watch_sync;
+            if is_shutdown {
+                shutdown = true;
+                break;
             }
         }
 
@@ -618,20 +967,23 @@ fn run_agenda_worker(
             break;
         }
 
-        if let Some(ref mut w) = watcher {
+        if let Some(ref mut w) = state.watcher {
             if w.drain_relevant_change() {
                 need_rescan = true;
             }
         }
 
         if need_watch_sync {
-            AgendaWatcher::sync(&mut watcher, &cfg.ics_paths);
+            AgendaWatcher::sync(&mut state.watcher, &state.cfg.ics_paths);
         }
 
         if need_rescan {
-            let snap = scan_agenda_snapshot(&cfg.ics_paths, window_year, window_month);
-            publish_snapshot(&snapshot, wakeup_write.as_ref(), snap);
+            state.publish_current(&snapshot, wakeup_write.as_ref());
         }
+    }
+
+    if let Some(sync) = state.remote_sync.take() {
+        sync.shutdown_and_join();
     }
 }
 
@@ -716,6 +1068,119 @@ mod tests {
         );
 
         drop(rt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_ics_entries_merge_and_reexpand_across_windows() {
+        let dir = unique_temp_dir("remote-merge");
+        let local_ics = dir.join("personal.ics");
+        fs::write(
+            &local_ics,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:local-1\r\nDTSTART;VALUE=DATE:20260410\r\nSUMMARY:Local Holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .expect("write local ics");
+
+        let remote_ics = vec![(
+            "Work".to_string(),
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:remote-rec\r\nDTSTART;VALUE=DATE:20260415\r\nRRULE:FREQ=MONTHLY;COUNT=3\r\nSUMMARY:Monthly Review\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:remote-timed\r\nDTSTART:20260410T093000\r\nDTEND:20260410T100000\r\nSUMMARY:Morning Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                .to_string(),
+        )];
+
+        let local_paths = vec![local_ics.to_string_lossy().into_owned()];
+
+        let disabled = scan_agenda_snapshot(&[], &[], None, false, 2026, 4);
+        assert!(!disabled.enabled);
+
+        let empty_enabled = scan_agenda_snapshot(&[], &[], Some("sync error"), true, 2026, 4);
+        assert!(empty_enabled.enabled);
+        assert_eq!(empty_enabled.last_error.as_deref(), Some("sync error"));
+
+        let apr_snap = scan_agenda_snapshot(&local_paths, &remote_ics, None, true, 2026, 4);
+        assert!(apr_snap.enabled);
+        assert!(apr_snap.last_error.is_none());
+
+        let apr10 = apr_snap.events_on(CalendarDate { year: 2026, month: 4, day: 10 });
+        assert_eq!(apr10.len(), 2);
+        assert_eq!(apr10[0].summary, "Local Holiday");
+        assert_eq!(apr10[0].source_label, "personal");
+        assert_eq!(apr10[1].summary, "Morning Standup");
+        assert_eq!(apr10[1].source_label, "Work");
+
+        // April window [Mar 1, May 31] covers Apr 15 and May 15 occurrences, not Jun 15.
+        assert_eq!(apr_snap.event_count_on(CalendarDate { year: 2026, month: 4, day: 15 }), 1);
+        assert_eq!(apr_snap.event_count_on(CalendarDate { year: 2026, month: 5, day: 15 }), 1);
+        assert_eq!(apr_snap.event_count_on(CalendarDate { year: 2026, month: 6, day: 15 }), 0);
+
+        // Moving to June window [May 1, Jul 31] re-expands remote RRULE without network I/O.
+        let jun_snap = scan_agenda_snapshot(&local_paths, &remote_ics, None, true, 2026, 6);
+        assert_eq!(jun_snap.event_count_on(CalendarDate { year: 2026, month: 4, day: 15 }), 0);
+        assert_eq!(jun_snap.event_count_on(CalendarDate { year: 2026, month: 5, day: 15 }), 1);
+        assert_eq!(jun_snap.event_count_on(CalendarDate { year: 2026, month: 6, day: 15 }), 1);
+
+        // Test generation filtering and window re-expansion via AgendaWorkerState.
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let mut worker_state = AgendaWorkerState {
+            cfg: CalendarConfig {
+                ics_paths: local_paths.clone(),
+                caldav: vec![CalDavAccountConfig {
+                    url: "https://cal.example.com/work/".to_string(),
+                    username: None,
+                    password_cmd: Vec::new(),
+                    label: Some("Work".to_string()),
+                }],
+                eds_enabled: false,
+                ..CalendarConfig::default()
+            },
+            window_year: 2026,
+            window_month: 4,
+            watcher: None,
+            remote_generation: 2,
+            remote_ics: Vec::new(),
+            remote_error: None,
+            remote_sync: None,
+            cmd_tx,
+            ctrl_write: None,
+        };
+
+        // Stale generation update is ignored.
+        let (rescan_stale, _, _) = worker_state.handle_cmd(AgendaCmd::RemoteUpdate {
+            generation: 1,
+            entries: remote_ics.clone(),
+            error: Some("stale".to_string()),
+        });
+        assert!(!rescan_stale);
+        assert!(worker_state.remote_ics.is_empty());
+
+        // Matching generation updates remote_ics and triggers rescan.
+        let (rescan_ok, _, _) = worker_state.handle_cmd(AgendaCmd::RemoteUpdate {
+            generation: 2,
+            entries: remote_ics,
+            error: None,
+        });
+        assert!(rescan_ok);
+
+        let snap_store = Arc::new(Mutex::new(Arc::new(AgendaSnapshot::default())));
+        worker_state.publish_current(&snap_store, None);
+        assert_eq!(
+            snap_store
+                .lock()
+                .expect("snap lock")
+                .event_count_on(CalendarDate { year: 2026, month: 6, day: 15 }),
+            0
+        );
+
+        let (rescan_win, _, _) = worker_state.handle_cmd(AgendaCmd::SetWindow(2026, 6));
+        assert!(rescan_win);
+        worker_state.publish_current(&snap_store, None);
+        assert_eq!(
+            snap_store
+                .lock()
+                .expect("snap lock")
+                .event_count_on(CalendarDate { year: 2026, month: 6, day: 15 }),
+            1
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

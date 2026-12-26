@@ -6272,7 +6272,7 @@ fn resize_audio_popup(
 }
 
 fn calendar_popup_show_agenda(config: &ShellConfig, agenda_snap: &AgendaSnapshot) -> bool {
-    agenda_snap.enabled || !config.calendar.ics_paths.is_empty()
+    agenda_snap.enabled || config.calendar.has_agenda_sources()
 }
 
 fn sync_calendar_popup_size_and_margins(
@@ -24227,6 +24227,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             if dbus_snap.network_reconnect_seq != last_network_reconnect_seq {
                 last_network_reconnect_seq = dbus_snap.network_reconnect_seq;
                 weather.refresh_now();
+                agenda.refresh_now();
             }
             let wakeup_now = Instant::now();
             if dbus_snap.notifications.sound_seq != last_sound_seq {

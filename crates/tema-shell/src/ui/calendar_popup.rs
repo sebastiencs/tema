@@ -283,7 +283,7 @@ impl CalendarPopupView {
             left_children.push(self.build_weather_card(theme, &mut next_hit_id, s, border_w));
         }
 
-        let show_agenda = self.agenda.enabled || !self.config.ics_paths.is_empty();
+        let show_agenda = self.agenda.enabled || self.config.has_agenda_sources();
         let (root_direction, root_gap, root_children) = if show_agenda {
             let left_w =
                 (calendar_popup_logical_width(self.config.show_week_numbers) - 24) as f32 * s;
