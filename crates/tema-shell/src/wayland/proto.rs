@@ -1811,6 +1811,184 @@ pub mod xdg_toplevel {
     }
 }
 
+pub mod ext_data_control_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_data_control_manager_v1";
+
+    pub mod req {
+        pub const CREATE_DATA_SOURCE: u16 = 0;
+        pub const GET_DATA_DEVICE: u16 = 1;
+        pub const DESTROY: u16 = 2;
+    }
+
+    pub fn create_data_source(mgr: u32, id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(id);
+        b.finish(mgr, req::CREATE_DATA_SOURCE)
+    }
+
+    pub fn get_data_device(mgr: u32, id: u32, seat: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(id).u32(seat);
+        b.finish(mgr, req::GET_DATA_DEVICE)
+    }
+
+    pub fn destroy(mgr: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(mgr, req::DESTROY)
+    }
+}
+
+pub mod ext_data_control_device_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_data_control_device_v1";
+
+    pub mod req {
+        pub const SET_SELECTION: u16 = 0;
+        pub const DESTROY: u16 = 1;
+        pub const SET_PRIMARY_SELECTION: u16 = 2;
+    }
+
+    pub mod evt {
+        pub const DATA_OFFER: u16 = 0;
+        pub const SELECTION: u16 = 1;
+        pub const FINISHED: u16 = 2;
+        pub const PRIMARY_SELECTION: u16 = 3;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        DataOffer { id: u32 },
+        Selection { id: Option<u32> },
+        Finished,
+        PrimarySelection { id: Option<u32> },
+    }
+
+    pub fn set_selection(dev: u32, source: Option<u32>) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(source.unwrap_or(0));
+        b.finish(dev, req::SET_SELECTION)
+    }
+
+    pub fn destroy(dev: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(dev, req::DESTROY)
+    }
+
+    pub fn set_primary_selection(dev: u32, source: Option<u32>) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(source.unwrap_or(0));
+        b.finish(dev, req::SET_PRIMARY_SELECTION)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::DATA_OFFER => Ok(Some(Event::DataOffer { id: r.u32()? })),
+            evt::SELECTION => {
+                let raw = r.u32()?;
+                Ok(Some(Event::Selection { id: (raw != 0).then_some(raw) }))
+            }
+            evt::FINISHED => Ok(Some(Event::Finished)),
+            evt::PRIMARY_SELECTION => {
+                let raw = r.u32()?;
+                Ok(Some(Event::PrimarySelection { id: (raw != 0).then_some(raw) }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_data_control_offer_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_data_control_offer_v1";
+
+    pub mod req {
+        pub const RECEIVE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const OFFER: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Event {
+        Offer { mime_type: String },
+    }
+
+    pub fn receive(
+        offer: u32,
+        mime_type: &str,
+        fd: &impl AsFd,
+    ) -> Result<EncodedMessage, WireError> {
+        let mut b = MsgBuilder::new();
+        b.str(mime_type);
+        b.fd(fd)?;
+        Ok(b.finish(offer, req::RECEIVE))
+    }
+
+    pub fn destroy(offer: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(offer, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::OFFER => Ok(Some(Event::Offer { mime_type: r.str()?.to_string() })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_data_control_source_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_data_control_source_v1";
+
+    pub mod req {
+        pub const OFFER: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const SEND: u16 = 0;
+        pub const CANCELLED: u16 = 1;
+    }
+
+    #[derive(Debug)]
+    pub enum Event {
+        Send { mime_type: String, fd: OwnedFd },
+        Cancelled,
+    }
+
+    pub fn offer(source: u32, mime_type: &str) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.str(mime_type);
+        b.finish(source, req::OFFER)
+    }
+
+    pub fn destroy(source: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(source, req::DESTROY)
+    }
+
+    pub fn decode(
+        opcode: u16,
+        payload: &[u8],
+        inbound_fds: &mut VecDeque<OwnedFd>,
+    ) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::SEND => {
+                Ok(Some(Event::Send { mime_type: r.str()?.to_string(), fd: r.fd(inbound_fds)? }))
+            }
+            evt::CANCELLED => Ok(Some(Event::Cancelled)),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2550,5 +2728,212 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 5);
         assert_eq!(r.u32().unwrap(), 88);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn ext_data_control_encode_and_decode_round_trip() {
+        use {
+            nix::sys::memfd::{memfd_create, MFdFlags},
+            std::ffi::CStr,
+        };
+
+        // ext_data_control_manager_v1 requests
+        let cds = ext_data_control_manager_v1::create_data_source(60, 61);
+        assert_eq!(u32::from_ne_bytes(cds.bytes[0..4].try_into().unwrap()), 60);
+        assert_eq!(
+            (u32::from_ne_bytes(cds.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_manager_v1::req::CREATE_DATA_SOURCE
+        );
+        let mut r = MsgReader::new(&cds.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 61);
+        assert_eq!(r.remaining(), 0);
+
+        let gdd = ext_data_control_manager_v1::get_data_device(60, 62, 5);
+        assert_eq!(
+            (u32::from_ne_bytes(gdd.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_manager_v1::req::GET_DATA_DEVICE
+        );
+        let mut r = MsgReader::new(&gdd.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 62);
+        assert_eq!(r.u32().unwrap(), 5);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_mgr = ext_data_control_manager_v1::destroy(60);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_mgr.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_manager_v1::req::DESTROY
+        );
+        assert_eq!(destroy_mgr.bytes.len(), 8);
+
+        // ext_data_control_device_v1 requests & events
+        let set_sel = ext_data_control_device_v1::set_selection(62, Some(61));
+        assert_eq!(
+            (u32::from_ne_bytes(set_sel.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_device_v1::req::SET_SELECTION
+        );
+        assert_eq!(MsgReader::new(&set_sel.bytes[8..]).u32().unwrap(), 61);
+
+        let clear_sel = ext_data_control_device_v1::set_selection(62, None);
+        assert_eq!(MsgReader::new(&clear_sel.bytes[8..]).u32().unwrap(), 0);
+
+        let set_pri = ext_data_control_device_v1::set_primary_selection(62, Some(61));
+        assert_eq!(
+            (u32::from_ne_bytes(set_pri.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_device_v1::req::SET_PRIMARY_SELECTION
+        );
+        assert_eq!(MsgReader::new(&set_pri.bytes[8..]).u32().unwrap(), 61);
+
+        let clear_pri = ext_data_control_device_v1::set_primary_selection(62, None);
+        assert_eq!(MsgReader::new(&clear_pri.bytes[8..]).u32().unwrap(), 0);
+
+        let destroy_dev = ext_data_control_device_v1::destroy(62);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_dev.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_device_v1::req::DESTROY
+        );
+        assert_eq!(destroy_dev.bytes.len(), 8);
+
+        let mut b = MsgBuilder::new();
+        b.u32(0xff00_0001);
+        let offer_msg = b.finish(62, ext_data_control_device_v1::evt::DATA_OFFER);
+        assert_eq!(
+            ext_data_control_device_v1::decode(
+                ext_data_control_device_v1::evt::DATA_OFFER,
+                &offer_msg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_data_control_device_v1::Event::DataOffer { id: 0xff00_0001 })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(0xff00_0001);
+        let sel_msg = b.finish(62, ext_data_control_device_v1::evt::SELECTION);
+        assert_eq!(
+            ext_data_control_device_v1::decode(
+                ext_data_control_device_v1::evt::SELECTION,
+                &sel_msg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_data_control_device_v1::Event::Selection { id: Some(0xff00_0001) })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(0);
+        let sel_null = b.finish(62, ext_data_control_device_v1::evt::SELECTION);
+        assert_eq!(
+            ext_data_control_device_v1::decode(
+                ext_data_control_device_v1::evt::SELECTION,
+                &sel_null.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_data_control_device_v1::Event::Selection { id: None })
+        );
+
+        assert_eq!(
+            ext_data_control_device_v1::decode(ext_data_control_device_v1::evt::FINISHED, &[])
+                .unwrap(),
+            Some(ext_data_control_device_v1::Event::Finished)
+        );
+
+        let mut b = MsgBuilder::new();
+        b.u32(0xff00_0002);
+        let pri_msg = b.finish(62, ext_data_control_device_v1::evt::PRIMARY_SELECTION);
+        assert_eq!(
+            ext_data_control_device_v1::decode(
+                ext_data_control_device_v1::evt::PRIMARY_SELECTION,
+                &pri_msg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_data_control_device_v1::Event::PrimarySelection { id: Some(0xff00_0002) })
+        );
+        assert_eq!(ext_data_control_device_v1::decode(99, &[]).unwrap(), None);
+
+        // ext_data_control_offer_v1 requests & events
+        let fd = memfd_create(
+            CStr::from_bytes_with_nul(b"data-control-proto\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let recv_msg =
+            ext_data_control_offer_v1::receive(0xff00_0001, "text/plain;charset=utf-8", &fd)
+                .unwrap();
+        assert_eq!(
+            (u32::from_ne_bytes(recv_msg.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_offer_v1::req::RECEIVE
+        );
+        assert_eq!(recv_msg.fds.len(), 1);
+        let mut r = MsgReader::new(&recv_msg.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "text/plain;charset=utf-8");
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_offer = ext_data_control_offer_v1::destroy(0xff00_0001);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_offer.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_offer_v1::req::DESTROY
+        );
+        assert_eq!(destroy_offer.bytes.len(), 8);
+
+        let mut b = MsgBuilder::new();
+        b.str("image/png");
+        let mime_evt = b.finish(0xff00_0001, ext_data_control_offer_v1::evt::OFFER);
+        assert_eq!(
+            ext_data_control_offer_v1::decode(
+                ext_data_control_offer_v1::evt::OFFER,
+                &mime_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_data_control_offer_v1::Event::Offer { mime_type: "image/png".to_string() })
+        );
+        assert_eq!(ext_data_control_offer_v1::decode(99, &[]).unwrap(), None);
+
+        // ext_data_control_source_v1 requests & events
+        let offer_req = ext_data_control_source_v1::offer(61, "text/plain;charset=utf-8");
+        assert_eq!(
+            (u32::from_ne_bytes(offer_req.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_source_v1::req::OFFER
+        );
+        let mut r = MsgReader::new(&offer_req.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "text/plain;charset=utf-8");
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_src = ext_data_control_source_v1::destroy(61);
+        assert_eq!(
+            (u32::from_ne_bytes(destroy_src.bytes[4..8].try_into().unwrap()) & 0xFFFF) as u16,
+            ext_data_control_source_v1::req::DESTROY
+        );
+        assert_eq!(destroy_src.bytes.len(), 8);
+
+        let mut inbound_fds = VecDeque::new();
+        inbound_fds.push_back(fd);
+        let mut b = MsgBuilder::new();
+        b.str("text/plain;charset=utf-8");
+        let send_evt = b.finish(61, ext_data_control_source_v1::evt::SEND);
+        match ext_data_control_source_v1::decode(
+            ext_data_control_source_v1::evt::SEND,
+            &send_evt.bytes[8..],
+            &mut inbound_fds,
+        )
+        .unwrap()
+        {
+            Some(ext_data_control_source_v1::Event::Send { mime_type, .. }) => {
+                assert_eq!(mime_type, "text/plain;charset=utf-8");
+            }
+            other => panic!("unexpected source send decode: {other:?}"),
+        }
+        assert!(inbound_fds.is_empty());
+
+        assert!(matches!(
+            ext_data_control_source_v1::decode(
+                ext_data_control_source_v1::evt::CANCELLED,
+                &[],
+                &mut inbound_fds,
+            )
+            .unwrap(),
+            Some(ext_data_control_source_v1::Event::Cancelled)
+        ));
+        assert!(matches!(
+            ext_data_control_source_v1::decode(99, &[], &mut inbound_fds).unwrap(),
+            None
+        ));
     }
 }
