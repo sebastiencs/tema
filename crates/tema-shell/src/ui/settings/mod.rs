@@ -386,6 +386,14 @@ pub enum SettingsAction {
     TailscaleSetRunning(bool),
     TailscaleLogin,
     OpenTailscaleAuthUrl(String),
+    TailscaleSetExitNode(Option<String>),
+    TailscaleSetExitNodeAllowLan(bool),
+    TailscaleSetCorpDns(bool),
+    TailscaleSetRouteAll(bool),
+    TailscaleSetShieldsUp(bool),
+    TailscaleSwitchProfile(String),
+    ToggleTailscalePeers,
+    CopyTailscaleIp(String),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -553,6 +561,7 @@ pub struct SettingsView {
     laid_out_modal_scroll: f32,
     confirming_remove_printer: Option<String>,
     confirm_remove_vpn: Option<String>,
+    tailscale_peers_expanded: bool,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -609,6 +618,7 @@ impl SettingsView {
             laid_out_modal_scroll: 0.0,
             confirming_remove_printer: None,
             confirm_remove_vpn: None,
+            tailscale_peers_expanded: false,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -1383,6 +1393,13 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
+    /// Toggle whether the Tailscale peer list is expanded on the Wi-Fi & Network page.
+    pub fn toggle_tailscale_peers_expanded(&mut self) {
+        self.tailscale_peers_expanded = !self.tailscale_peers_expanded;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
     pub fn set_active_page(&mut self, page: SettingsPage) {
         self.active_page = page;
@@ -1923,6 +1940,7 @@ impl SettingsView {
             self.spinner_frame,
             self.confirming_remove_printer.as_deref(),
             self.confirm_remove_vpn.as_deref(),
+            self.tailscale_peers_expanded,
             &mut self.content_hits,
         );
         let content_column = UiNode {
@@ -3630,6 +3648,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut direct_hits,
         );
@@ -3722,6 +3741,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut dummy_hits,
         );
@@ -3768,6 +3788,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut empty_hits,
         );
@@ -7116,6 +7137,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut hidden_hits,
         );
@@ -7169,6 +7191,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut running_hits,
         );
@@ -7239,6 +7262,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut login_hits,
         );
@@ -7287,6 +7311,7 @@ mod tests {
             None,
             0,
             None,
+            false,
             &mut next_hit_id,
             &mut no_url_hits,
         );
@@ -7298,5 +7323,256 @@ mod tests {
         assert!(no_url_hits
             .values()
             .any(|a| *a == SettingsAction::TailscaleLogin));
+    }
+
+    #[test]
+    fn wifi_page_tailscale_advanced_controls_and_collapsible_peers() {
+        use crate::vpn::{
+            TailscaleBackendState, TailscaleExitNode, TailscalePeer, TailscaleProfile,
+            TailscaleState, VpnServicesState,
+        };
+
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let wifi = WifiState::default();
+
+        let vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                want_running: true,
+                exit_node_id: Some("nExit1".to_string()),
+                exit_node_allow_lan: true,
+                corp_dns: true,
+                route_all: false,
+                shields_up: true,
+                exit_nodes: vec![
+                    TailscaleExitNode {
+                        id: "nExit1".to_string(),
+                        host_name: "us-sea-exit".to_string(),
+                        location: Some("Seattle, US".to_string()),
+                        online: true,
+                    },
+                    TailscaleExitNode {
+                        id: "nExit2".to_string(),
+                        host_name: "nl-ams-exit".to_string(),
+                        location: None,
+                        online: true,
+                    },
+                ],
+                peers: vec![
+                    TailscalePeer {
+                        id: "p1".to_string(),
+                        host_name: "peer-alpha".to_string(),
+                        dns_name: "peer-alpha.tailnet.ts.net".to_string(),
+                        ipv4: Some("100.64.0.21".to_string()),
+                        online: true,
+                        is_exit_node_option: false,
+                    },
+                    TailscalePeer {
+                        id: "p2".to_string(),
+                        host_name: String::new(),
+                        dns_name: "peer-beta.tailnet.ts.net".to_string(),
+                        ipv4: None,
+                        online: false,
+                        is_exit_node_option: false,
+                    },
+                ],
+                profiles: vec![
+                    TailscaleProfile {
+                        id: "prof-1".to_string(),
+                        name: "Work".to_string(),
+                        login_name: "work@example.com".to_string(),
+                    },
+                    TailscaleProfile {
+                        id: "prof-2".to_string(),
+                        name: String::new(),
+                        login_name: "personal@example.com".to_string(),
+                    },
+                ],
+                current_profile_id: Some("prof-1".to_string()),
+                ..Default::default()
+            },
+        };
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+
+        let mut collapsed_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let collapsed_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut collapsed_hits,
+        );
+        let mut collapsed_labels = Vec::new();
+        for node in &collapsed_nodes {
+            collect_texts(node, &mut collapsed_labels);
+        }
+        for expected in [
+            "Exit Node",
+            "None",
+            "us-sea-exit (Seattle, US)",
+            "nl-ams-exit",
+            "Allow LAN Access",
+            "Accept DNS (MagicDNS)",
+            "Accept Subnet Routes",
+            "Shields Up",
+            "Account",
+            "Work",
+            "personal@example.com",
+            "Peers",
+            "Show Peers (2)",
+        ] {
+            assert!(
+                collapsed_labels.iter().any(|t| t == expected),
+                "missing collapsed label {expected:?}: {collapsed_labels:?}"
+            );
+        }
+        for hidden in ["peer-alpha", "100.64.0.21", "peer-beta.tailnet.ts.net", "Hide Peers (2)"] {
+            assert!(
+                !collapsed_labels.iter().any(|t| t == hidden),
+                "unexpected collapsed peer label {hidden:?}: {collapsed_labels:?}"
+            );
+        }
+
+        for expected_action in [
+            SettingsAction::TailscaleSetExitNode(None),
+            SettingsAction::TailscaleSetExitNode(Some("nExit1".to_string())),
+            SettingsAction::TailscaleSetExitNode(Some("nExit2".to_string())),
+            SettingsAction::TailscaleSetExitNodeAllowLan(false),
+            SettingsAction::TailscaleSetCorpDns(false),
+            SettingsAction::TailscaleSetRouteAll(true),
+            SettingsAction::TailscaleSetShieldsUp(false),
+            SettingsAction::TailscaleSwitchProfile("prof-1".to_string()),
+            SettingsAction::TailscaleSwitchProfile("prof-2".to_string()),
+            SettingsAction::ToggleTailscalePeers,
+        ] {
+            let (cx, cy) = hit_center(&view, &expected_action)
+                .unwrap_or_else(|| panic!("missing hit rect for {expected_action:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(expected_action));
+        }
+        assert!(
+            hit_center(&view, &SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
+                .is_none(),
+            "CopyTailscaleIp hit rect should not exist while peers are collapsed"
+        );
+
+        // Expand peers via toggle_tailscale_peers_expanded and re-layout.
+        view.toggle_tailscale_peers_expanded();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        let mut expanded_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let expanded_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            true,
+            &mut next_hit_id,
+            &mut expanded_hits,
+        );
+        let mut expanded_labels = Vec::new();
+        for node in &expanded_nodes {
+            collect_texts(node, &mut expanded_labels);
+        }
+        for expected in [
+            "Hide Peers (2)",
+            "peer-alpha",
+            "Online",
+            "100.64.0.21",
+            "peer-beta.tailnet.ts.net",
+            "Offline",
+        ] {
+            assert!(
+                expanded_labels.iter().any(|t| t == expected),
+                "missing expanded label {expected:?}: {expanded_labels:?}"
+            );
+        }
+        let (copy_x, copy_y) =
+            hit_center(&view, &SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
+                .expect("missing CopyTailscaleIp hit rect when peers expanded");
+        assert_eq!(
+            view.hit_test(copy_x, copy_y),
+            Some(SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
+        );
+
+        // Without an active exit node or multiple profiles, Allow LAN Access and Account are hidden.
+        let minimal_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                want_running: true,
+                exit_node_id: None,
+                exit_nodes: vpn.tailscale.exit_nodes.clone(),
+                profiles: vec![vpn.tailscale.profiles[0].clone()],
+                ..Default::default()
+            },
+        };
+        let mut minimal_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let minimal_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &minimal_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut minimal_hits,
+        );
+        let mut minimal_labels = Vec::new();
+        for node in &minimal_nodes {
+            collect_texts(node, &mut minimal_labels);
+        }
+        assert!(!minimal_labels.iter().any(|t| t == "Allow LAN Access"));
+        assert!(!minimal_labels.iter().any(|t| t == "Account"));
+        assert!(minimal_labels.iter().any(|t| t == "Exit Node"));
     }
 }

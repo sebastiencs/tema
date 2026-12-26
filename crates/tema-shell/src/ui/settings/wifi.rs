@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -15,8 +15,9 @@ use crate::{
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, hairline_divider, icon_badge,
-        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, section_group,
-        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, row_with_control,
+        section_group, section_header_row, setting_header, status_pill, text_node, toggle_switch,
+        uniform_padding,
     },
     HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
@@ -192,6 +193,7 @@ pub(super) fn build_wifi_page(
     wifi_list_height_px: Option<f32>,
     spinner_frame: u8,
     confirm_remove_vpn: Option<&str>,
+    tailscale_peers_expanded: bool,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -691,6 +693,178 @@ pub(super) fn build_wifi_page(
             ts_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
         }
 
+        if !ts.exit_nodes.is_empty() || ts.exit_node_id.is_some() {
+            let mut exit_pills = Vec::with_capacity(ts.exit_nodes.len() + 1);
+            exit_pills.push(pill_button(
+                theme,
+                "None",
+                ts.exit_node_id.is_none(),
+                Some(SettingsAction::TailscaleSetExitNode(None)),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
+            for node in &ts.exit_nodes {
+                let base_name = if node.host_name.is_empty() {
+                    node.id.as_str()
+                } else {
+                    node.host_name.as_str()
+                };
+                let label = match node.location.as_deref().filter(|l| !l.is_empty()) {
+                    Some(loc) => format!("{base_name} ({loc})"),
+                    None => base_name.to_string(),
+                };
+                let active = ts.exit_node_id.as_deref() == Some(node.id.as_str());
+                exit_pills.push(pill_button(
+                    theme,
+                    &label,
+                    active,
+                    Some(SettingsAction::TailscaleSetExitNode(Some(node.id.clone()))),
+                    hovered,
+                    s,
+                    border_w,
+                    next_hit_id,
+                    hits,
+                ));
+            }
+            ts_rows.push(wrapped_pills_row(theme, "Exit Node", exit_pills, s));
+        }
+
+        if ts.exit_node_id.is_some() {
+            ts_rows.push(ts_toggle_row(
+                theme,
+                "Allow LAN Access",
+                Some("Access local network devices while using an exit node"),
+                ts.exit_node_allow_lan,
+                SettingsAction::TailscaleSetExitNodeAllowLan(!ts.exit_node_allow_lan),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
+        }
+
+        for (title, subtitle, enabled, action) in [
+            (
+                "Accept DNS (MagicDNS)",
+                "Use Tailscale MagicDNS resolvers",
+                ts.corp_dns,
+                SettingsAction::TailscaleSetCorpDns(!ts.corp_dns),
+            ),
+            (
+                "Accept Subnet Routes",
+                "Accept subnet routes advertised by other nodes",
+                ts.route_all,
+                SettingsAction::TailscaleSetRouteAll(!ts.route_all),
+            ),
+            (
+                "Shields Up",
+                "Block incoming connections from the tailnet",
+                ts.shields_up,
+                SettingsAction::TailscaleSetShieldsUp(!ts.shields_up),
+            ),
+        ] {
+            ts_rows.push(ts_toggle_row(
+                theme,
+                title,
+                Some(subtitle),
+                enabled,
+                action,
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
+        }
+
+        if ts.profiles.len() > 1 {
+            let account_pills = ts
+                .profiles
+                .iter()
+                .map(|p| {
+                    let label = if !p.name.is_empty() {
+                        p.name.as_str()
+                    } else if !p.login_name.is_empty() {
+                        p.login_name.as_str()
+                    } else {
+                        p.id.as_str()
+                    };
+                    let active = ts.current_profile_id.as_deref() == Some(p.id.as_str());
+                    pill_button(
+                        theme,
+                        label,
+                        active,
+                        Some(SettingsAction::TailscaleSwitchProfile(p.id.clone())),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    )
+                })
+                .collect();
+            ts_rows.push(wrapped_pills_row(theme, "Account", account_pills, s));
+        }
+
+        if !ts.peers.is_empty() {
+            let peer_count = ts.peers.len();
+            let toggle_label = if tailscale_peers_expanded {
+                format!("Hide Peers ({peer_count})")
+            } else {
+                format!("Show Peers ({peer_count})")
+            };
+            let peers_btn = ghost_button(
+                theme,
+                &toggle_label,
+                false,
+                Some(SettingsAction::ToggleTailscalePeers),
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            );
+            ts_rows.push(card_row(vec![row_with_control(theme, "Peers", None, peers_btn, s)], s));
+
+            if tailscale_peers_expanded {
+                for peer in &ts.peers {
+                    let peer_name = if !peer.host_name.is_empty() {
+                        peer.host_name.as_str()
+                    } else if !peer.dns_name.is_empty() {
+                        peer.dns_name.as_str()
+                    } else {
+                        peer.id.as_str()
+                    };
+                    let peer_status = if peer.online { "Online" } else { "Offline" };
+                    let left_col = growing_column(
+                        vec![
+                            text_node(peer_name, theme, 12.5 * s, peer.online, theme.text),
+                            text_node(peer_status, theme, 11.0 * s, false, theme.muted),
+                        ],
+                        2.0 * s,
+                    );
+                    let mut row_children = vec![left_col];
+                    if let Some(ip) = peer.ipv4.as_deref().filter(|v| !v.is_empty()) {
+                        row_children.push(pill_button(
+                            theme,
+                            ip,
+                            false,
+                            Some(SettingsAction::CopyTailscaleIp(ip.to_string())),
+                            hovered,
+                            s,
+                            border_w,
+                            next_hit_id,
+                            hits,
+                        ));
+                    }
+                    ts_rows.push(card_row(row_children, s));
+                }
+            }
+        }
+
         cards.push(section_group(
             section_header_row(theme, "Tailscale", None, s),
             grouped_card(theme, ts_rows, s, border_w),
@@ -717,5 +891,67 @@ pub(super) fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(controls),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ts_toggle_row(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    enabled: bool,
+    action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let toggle = toggle_switch(theme, enabled, action, hovered, s, border_w, next_hit_id, hits);
+    card_row(vec![row_with_control(theme, title, subtitle, toggle, s)], s)
+}
+
+fn wrapped_pills_row(theme: &ThemeConfig, title: &str, pills: Vec<UiNode>, s: f32) -> UiNode {
+    let pills_wrap = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(pills),
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FLEX_START,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(11.0 * s),
+                bottom: LengthPercentage::length(11.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 13.0 * s, true, theme.text),
+            pills_wrap,
+        ]),
     }
 }

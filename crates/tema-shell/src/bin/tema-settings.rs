@@ -719,6 +719,14 @@ fn apply_shell_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::TailscaleSetExitNode(_)
+        | SettingsAction::TailscaleSetExitNodeAllowLan(_)
+        | SettingsAction::TailscaleSetCorpDns(_)
+        | SettingsAction::TailscaleSetRouteAll(_)
+        | SettingsAction::TailscaleSetShieldsUp(_)
+        | SettingsAction::TailscaleSwitchProfile(_)
+        | SettingsAction::ToggleTailscalePeers
+        | SettingsAction::CopyTailscaleIp(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1183,6 +1191,14 @@ fn apply_compositor_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::TailscaleSetExitNode(_)
+        | SettingsAction::TailscaleSetExitNodeAllowLan(_)
+        | SettingsAction::TailscaleSetCorpDns(_)
+        | SettingsAction::TailscaleSetRouteAll(_)
+        | SettingsAction::TailscaleSetShieldsUp(_)
+        | SettingsAction::TailscaleSwitchProfile(_)
+        | SettingsAction::ToggleTailscalePeers
+        | SettingsAction::CopyTailscaleIp(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1672,6 +1688,56 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                 Err(err) => {
                     window.status = SettingsStatus {
                         message: Some(format!("Failed to open browser: {err}")),
+                        is_error: true,
+                    };
+                }
+            }
+        }
+        SettingsAction::TailscaleSetExitNode(exit_node_id) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetExitNode(exit_node_id));
+        }
+        SettingsAction::TailscaleSetExitNodeAllowLan(allow) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetExitNodeAllowLan(allow));
+        }
+        SettingsAction::TailscaleSetCorpDns(enabled) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetCorpDns(enabled));
+        }
+        SettingsAction::TailscaleSetRouteAll(enabled) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetRouteAll(enabled));
+        }
+        SettingsAction::TailscaleSetShieldsUp(enabled) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetShieldsUp(enabled));
+        }
+        SettingsAction::TailscaleSwitchProfile(profile_id) => {
+            dbus.send_vpn(VpnCommand::TailscaleSwitchProfile(profile_id));
+        }
+        SettingsAction::ToggleTailscalePeers => {
+            window.view.toggle_tailscale_peers_expanded();
+        }
+        SettingsAction::CopyTailscaleIp(ip) => {
+            match Command::new("wl-copy")
+                .arg("--")
+                .arg(&ip)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    window.status =
+                        SettingsStatus { message: Some(format!("Copied {ip}")), is_error: false };
+                    if let Err(err) = thread::Builder::new()
+                        .name("tema-wl-copy".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        })
+                    {
+                        log::warn!("failed to spawn tema-wl-copy thread: {err}");
+                    }
+                }
+                Err(err) => {
+                    window.status = SettingsStatus {
+                        message: Some(format!("Failed to copy IP: {err}")),
                         is_error: true,
                     };
                 }
@@ -2623,6 +2689,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::TailscaleSetRunning(_)
                                 | SettingsAction::TailscaleLogin
                                 | SettingsAction::OpenTailscaleAuthUrl(_)
+                                | SettingsAction::TailscaleSetExitNode(_)
+                                | SettingsAction::TailscaleSetExitNodeAllowLan(_)
+                                | SettingsAction::TailscaleSetCorpDns(_)
+                                | SettingsAction::TailscaleSetRouteAll(_)
+                                | SettingsAction::TailscaleSetShieldsUp(_)
+                                | SettingsAction::TailscaleSwitchProfile(_)
+                                | SettingsAction::ToggleTailscalePeers
+                                | SettingsAction::CopyTailscaleIp(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {

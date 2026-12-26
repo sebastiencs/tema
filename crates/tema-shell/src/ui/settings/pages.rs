@@ -45,7 +45,7 @@ pub(super) fn build_page_content(
 ) -> Vec<UiNode> {
     build_page_content_with_options(
         page, config, compositor, dbus, audio, about, desktop, hovered, s, border_w, None, 0, None,
-        None, hits,
+        None, false, hits,
     )
 }
 
@@ -65,6 +65,7 @@ pub(super) fn build_page_content_with_options(
     spinner_frame: u8,
     confirming_remove_printer: Option<&str>,
     confirm_remove_vpn: Option<&str>,
+    tailscale_peers_expanded: bool,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let theme = &config.theme;
@@ -81,6 +82,7 @@ pub(super) fn build_page_content_with_options(
             wifi_list_height_px,
             spinner_frame,
             confirm_remove_vpn,
+            tailscale_peers_expanded,
             &mut next_hit_id,
             hits,
         ),
