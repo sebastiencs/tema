@@ -7,6 +7,7 @@ pub mod config;
 pub mod ctl;
 pub mod dbus;
 pub mod greetd;
+pub mod hotplug_udev;
 pub mod icons;
 pub mod ipc;
 pub mod launcher;
