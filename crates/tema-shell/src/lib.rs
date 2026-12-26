@@ -23,6 +23,7 @@ pub mod pinentry;
 pub mod polkit;
 pub mod portal;
 pub mod printers;
+pub mod process_ctl;
 pub mod render;
 pub mod screenshot;
 pub mod settings;
