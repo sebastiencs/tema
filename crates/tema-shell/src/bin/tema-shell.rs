@@ -91,6 +91,7 @@ use tema_shell::{
     },
     system::{read_system_backlight, BrightnessState, PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
+    theme_export,
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         badge_placement_for_anr, calendar_popup_logical_height,
@@ -12629,7 +12630,11 @@ fn reload_config(
     match config::load_from_path(config_path) {
         Ok(new_config) => {
             log::info!("reloaded config from {}", config_path.display());
+            let theme_changed = new_config.theme != config.theme;
             *config = new_config;
+            if theme_changed {
+                theme_export::export_gtk_colors(&config.theme);
+            }
             dbus.send_notification(NotificationCommand::SetPolicy(NotificationPolicy::from(
                 &config.notifications,
             )));
@@ -15446,6 +15451,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             ShellConfig::default()
         }
     };
+    theme_export::export_gtk_colors(&config.theme);
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut wallpapers = Vec::new();
