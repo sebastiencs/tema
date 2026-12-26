@@ -1,4 +1,5 @@
 pub mod request;
+pub mod screencast;
 pub mod screenshot;
 pub mod settings;
 pub mod wayland_worker;
