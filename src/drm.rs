@@ -5289,9 +5289,19 @@ impl Drm {
             ) else {
                 return false;
             };
+            let failed_mode = output.drm_mode;
+            let (crtc_w, crtc_h) = failed_mode.size();
             let failed_buffers = output
                 .pipeline
                 .restore_buffers(retired.buffers, retired.displayed_buffer_index);
+            let failed_fb_size =
+                (failed_buffers[0].width.max(0) as u32, failed_buffers[0].height.max(0) as u32);
+            if failed_fb_size != (u32::from(crtc_w), u32::from(crtc_h)) {
+                if let Some(failed_fourcc) = failed_buffers[0].bo.dmabuf().map(|d| d.format.drm) {
+                    output.hw_kms_rejected_probe =
+                        Some((failed_mode, failed_fourcc, failed_fb_size));
+                }
+            }
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
@@ -8894,20 +8904,20 @@ fn reconcile_output_supersample(
     output_id: OutputId,
     dispatcher: &mut Dispatcher,
 ) {
-    let (output_name, candidate, policy) = {
+    let (output_name, is_mirror, candidate, policy) = {
         let Some(output) = state.outputs.try_get(output_id) else {
             return;
         };
-        if output.mirror_of.is_some() {
-            return;
-        }
+        let is_mirror = output.mirror_of.is_some();
+        let candidate = if is_mirror { None } else { output.supersample_candidate_size() };
         (
             output.name.clone(),
-            output.supersample_candidate_size(),
+            is_mirror,
+            candidate,
             state.config.output_supersample_2x(&output.name),
         )
     };
-    if policy == crate::config::SupersampleMode::Gpu {
+    if !is_mirror && policy == crate::config::SupersampleMode::Gpu {
         static LOGGED_GPU_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
         LOGGED_GPU_UNAVAILABLE.call_once(|| {
             log::info!(
@@ -10134,6 +10144,13 @@ impl DrmOutputModel {
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
             );
+            reconcile_output_supersample(
+                state,
+                self.drm_id,
+                drm_crtc_id,
+                self.output_id,
+                dispatcher,
+            );
             if state
                 .outputs
                 .try_get(self.output_id)
@@ -10142,13 +10159,6 @@ impl DrmOutputModel {
                 self.render_mirror_frame(state, dispatcher, decision, drm_crtc_id);
                 return;
             }
-            reconcile_output_supersample(
-                state,
-                self.drm_id,
-                drm_crtc_id,
-                self.output_id,
-                dispatcher,
-            );
             let planner_started_at = Instant::now();
             if crate::capture::output_capture_pending(state, self.output_id) {
                 let drm = state.drm.get_mut(self.drm_id);
