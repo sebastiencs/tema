@@ -5719,6 +5719,7 @@ impl Drm {
                 blur_reference: None,
                 clear_color,
                 linear_blend,
+                supersample: None,
             },
         ) {
             Ok(completion) => Ok(completion),
@@ -6040,6 +6041,7 @@ impl Drm {
                     blur_reference: None,
                     clear_color: Some(CURSOR_CLEAR),
                     linear_blend: None,
+                    supersample: None,
                 },
             )
         };
@@ -9498,6 +9500,7 @@ fn render_prepared_toplevels(
                         blur_reference: Some((reference_width, reference_height)),
                         clear_color: None,
                         linear_blend: None,
+                        supersample: None,
                     },
                 )
                 .is_err()
@@ -12455,6 +12458,7 @@ pub(crate) fn render_virtual_output_capture(
                         blur_reference,
                         clear_color: Some(clear_color),
                         linear_blend,
+                        supersample: None,
                     },
                 )
                 .ok()

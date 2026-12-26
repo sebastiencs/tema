@@ -257,6 +257,8 @@ pub struct RendererCapabilities {
     pub explicit_sync: bool,
     /// Maximum 2D render target / texture dimension in pixels (`0` if unknown).
     pub max_render_target_size: u32,
+    /// Whether the renderer supports linear-light two-pass FP16 GPU downsampling (`gpu-2pass`).
+    pub supports_gpu_supersample: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -339,6 +341,59 @@ pub struct ShmImage<'a> {
     pub fourcc: DrmFourcc,
 }
 
+/// Parameters for linear-light two-pass separable GPU downsampling (`gpu-2pass`).
+///
+/// The scene recipe and `damage` are expressed in `(render_width, render_height)` pixels
+/// (`2x` logical); the renderer composites into an FP16 linear target of that size, runs
+/// a horizontal + vertical separable filter, and encodes `output_tf` into the physical
+/// `RenderTarget`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuSupersampleFrame {
+    pub render_width: i32,
+    pub render_height: i32,
+    pub filter: crate::config::SupersampleFilter,
+    pub output_tf: crate::color::TransferFunction,
+}
+
+/// 1D separable reconstruction kernel weight for distance `x` (support `|x| < 2.0`).
+/// Starts with `let x = x.abs();` so negative distances are handled identically.
+pub fn supersample_kernel_weight(filter: crate::config::SupersampleFilter, x: f32) -> f32 {
+    let x = x.abs();
+    match filter {
+        crate::config::SupersampleFilter::Catmull => {
+            if x < 1.0 {
+                1.5 * x * x * x - 2.5 * x * x + 1.0
+            } else if x < 2.0 {
+                -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+            } else {
+                0.0
+            }
+        }
+        crate::config::SupersampleFilter::Mitchell => {
+            if x < 1.0 {
+                (7.0 * x * x * x - 12.0 * x * x + 16.0 / 3.0) / 6.0
+            } else if x < 2.0 {
+                (-7.0 / 3.0 * x * x * x + 12.0 * x * x - 20.0 * x + 32.0 / 3.0) / 6.0
+            } else {
+                0.0
+            }
+        }
+        crate::config::SupersampleFilter::Lanczos2 => {
+            if x < 1e-5 {
+                1.0
+            } else if x < 2.0 {
+                let sinc = |t: f32| {
+                    let pt = std::f32::consts::PI * t;
+                    pt.sin() / pt
+                };
+                sinc(x) * sinc(x * 0.5)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 /// One composited draw into an existing target.
 ///
 /// The backend builds its projection from the target size and
@@ -361,6 +416,8 @@ pub struct RenderFrame<'a> {
     /// `None` blends in the framebuffer encoding. A PQ output sets this to
     /// [`crate::color::TransferFunction::St2084Pq`].
     pub linear_blend: Option<crate::color::TransferFunction>,
+    /// Linear-light two-pass separable GPU downsample parameters (`gpu-2pass`).
+    pub supersample: Option<GpuSupersampleFrame>,
 }
 
 /// One renderer for one DRM device.
@@ -597,5 +654,46 @@ mod tests {
         assert_eq!(cache.len(), 1);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn supersample_kernel_weights_partition_of_unity_and_support() {
+        use crate::config::SupersampleFilter;
+
+        for filter in
+            [SupersampleFilter::Catmull, SupersampleFilter::Lanczos2, SupersampleFilter::Mitchell]
+        {
+            assert_eq!(super::supersample_kernel_weight(filter, 2.0), 0.0);
+            assert_eq!(super::supersample_kernel_weight(filter, -2.0), 0.0);
+            assert_eq!(super::supersample_kernel_weight(filter, 2.5), 0.0);
+            assert_eq!(
+                super::supersample_kernel_weight(filter, -0.35),
+                super::supersample_kernel_weight(filter, 0.35),
+            );
+        }
+
+        assert!(
+            (super::supersample_kernel_weight(SupersampleFilter::Catmull, 0.0) - 1.0).abs() < 1e-6
+        );
+        assert!(
+            (super::supersample_kernel_weight(SupersampleFilter::Lanczos2, 0.0) - 1.0).abs() < 1e-6
+        );
+        assert!(
+            (super::supersample_kernel_weight(SupersampleFilter::Mitchell, 0.0) - 8.0 / 9.0).abs()
+                < 1e-6
+        );
+
+        for filter in [SupersampleFilter::Catmull, SupersampleFilter::Mitchell] {
+            for step in 0..16 {
+                let f = step as f32 / 16.0;
+                let sum: f32 = (-1..=2)
+                    .map(|k| super::supersample_kernel_weight(filter, (f - k as f32).abs()))
+                    .sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-5,
+                    "{filter:?} partition of unity failed at f={f}: sum={sum}"
+                );
+            }
+        }
     }
 }

@@ -280,6 +280,7 @@ fn render_offscreen_with_blur_ref(
                 blur_reference,
                 clear_color,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render offscreen");
@@ -659,6 +660,7 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
                 blur_reference: None,
                 clear_color: Some([0.0, 1.0, 0.0, 1.0]),
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render output target");
@@ -741,6 +743,7 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             ),
             Err(RendererError::RenderFailed)
@@ -771,6 +774,7 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             ),
             Err(RendererError::RenderFailed)
@@ -1363,6 +1367,7 @@ fn live_compare_vulkan_blending_transforms_and_damage_preservation() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("amd frame 1");
@@ -1378,6 +1383,7 @@ fn live_compare_vulkan_blending_transforms_and_damage_preservation() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("vk frame 1");
@@ -1396,6 +1402,7 @@ fn live_compare_vulkan_blending_transforms_and_damage_preservation() {
                     blur_reference: None,
                     clear_color: second_clear,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("amd frame 2");
@@ -1411,6 +1418,7 @@ fn live_compare_vulkan_blending_transforms_and_damage_preservation() {
                     blur_reference: None,
                     clear_color: second_clear,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("vk frame 2");
@@ -1598,6 +1606,7 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
                         blur_reference: None,
                         clear_color: Some([0.2, 0.4, 0.8, 0.0]),
                         linear_blend: None,
+                        supersample: None,
                     },
                 )
                 .expect("render 10-bit output target");
@@ -1639,6 +1648,7 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
                     blur_reference: None,
                     clear_color: Some([0.1, 0.2, 0.3, 0.5]),
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render xrgb8888 raw byte-3");
@@ -1813,6 +1823,7 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
                                 blur_reference: None,
                                 clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                                 linear_blend: None,
+                                supersample: None,
                             },
                         )
                         .expect("cursor render");
@@ -1869,6 +1880,7 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
                         blur_reference: None,
                         clear_color: Some(color),
                         linear_blend: None,
+                        supersample: None,
                     },
                 )
                 .expect("write live client dmabuf");
@@ -2667,6 +2679,7 @@ fn live_compare_vulkan_window_and_surface_blur_backdrops() {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("amd 10-bit blur render");
@@ -2682,6 +2695,7 @@ fn live_compare_vulkan_window_and_surface_blur_backdrops() {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("vk 8-bit blur render");
@@ -2889,6 +2903,7 @@ fn paint_offscreen_linear_blend(
                 blur_reference: None,
                 clear_color,
                 linear_blend,
+                supersample: None,
             },
         )
         .expect("render offscreen linear_blend");
@@ -4016,6 +4031,7 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: Some(pq),
+                supersample: None,
             },
         )
         .expect("render 64x64 linear_blend ExplicitInFence");
@@ -4041,6 +4057,7 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: Some(pq),
+                supersample: None,
             },
         )
         .expect("render 96x64 linear_blend BlockingFinishFallback");
@@ -4457,6 +4474,7 @@ fn live_compare_vulkan_tiled_and_dcc_client_sampling() {
                     blur_reference: None,
                     clear_color: Some(write_clear),
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .unwrap_or_else(|e| panic!("vulkan render into {} failed: {e}", case.name));
@@ -4658,6 +4676,7 @@ fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
                     blur_reference: None,
                     clear_color: Some(OUTPUT_BACKGROUND),
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .unwrap_or_else(|e| panic!("amdgpu render({}) failed: {e}", case.name));
@@ -4801,6 +4820,7 @@ fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
                         blur_reference: None,
                         clear_color: Some(OUTPUT_BACKGROUND),
                         linear_blend: Some(TransferFunction::Gamma22),
+                        supersample: None,
                     },
                 )
                 .unwrap_or_else(|e| {
