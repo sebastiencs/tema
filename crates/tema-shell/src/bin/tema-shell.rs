@@ -55,7 +55,7 @@ use tema_shell::{
         OverlaySurfaceConfig, OverlaySurfaceHost, PresentOutcome,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
-    polkit::{PolkitCommand, PolkitRequest, PolkitState},
+    polkit::{PolkitCommand, PolkitPrompt, PolkitRequest, PolkitState},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
         GlesTexture, RectF, TextEngine,
@@ -695,6 +695,7 @@ struct PolkitModalSurface {
     host: OverlaySurfaceHost,
     view: PolkitModalView,
     password: PasswordInput,
+    last_prompt_seq: u64,
     last_error_seq: u64,
     last_frame_at: Instant,
 }
@@ -6096,12 +6097,30 @@ fn sync_polkit_error(
     false
 }
 
+fn polkit_can_submit(password: &PasswordInput) -> bool {
+    !password.is_submitting() && (!password.is_empty() || password.allow_empty_submit())
+}
+
+fn apply_polkit_prompt(
+    password: &mut PasswordInput,
+    view: &mut PolkitModalView,
+    prompt: Option<&PolkitPrompt>,
+) {
+    if let Some(prompt) = prompt {
+        password.set_echo_visible(prompt.echo_visible);
+        password.set_allow_empty_submit(prompt.allow_empty_submit);
+        view.set_prompt_placeholder(Some(prompt.message.clone()));
+    } else {
+        password.set_echo_visible(false);
+        password.set_allow_empty_submit(false);
+        view.set_prompt_placeholder(None);
+    }
+}
+
 fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f32) -> bool {
     match modal.view.hit_test(phys_x, phys_y) {
         Some(PolkitModalAction::Cancel | PolkitModalAction::ToggleReveal) => true,
-        Some(PolkitModalAction::Submit) => {
-            !modal.password.is_submitting() && !modal.password.is_empty()
-        }
+        Some(PolkitModalAction::Submit) => polkit_can_submit(&modal.password),
         None => false,
     }
 }
@@ -6538,11 +6557,16 @@ fn sync_polkit_modal(
         let mut view = PolkitModalView::new();
         let open_now = Instant::now();
         view.start_open(config.animations.style, open_now);
+        let mut password = PasswordInput::new();
+        password.set_info_message(polkit.info_message.clone());
+        password.set_error_message(polkit.last_error.clone());
+        apply_polkit_prompt(&mut password, &mut view, polkit.prompt.as_ref());
         *polkit_modal = Some(PolkitModalSurface {
             request: req.clone(),
             host: OverlaySurfaceHost::new(ids, 120),
             view,
-            password: PasswordInput::new(),
+            password,
+            last_prompt_seq: polkit.prompt_seq,
             last_error_seq: polkit.error_seq,
             last_frame_at: open_now,
         });
@@ -6556,10 +6580,28 @@ fn sync_polkit_modal(
 
     if let Some(modal) = polkit_modal.as_mut() {
         modal.request = req.clone();
+        let mut needs_present = false;
+        if modal.password.info_message() != polkit.info_message.as_deref() {
+            modal.password.set_info_message(polkit.info_message.clone());
+            needs_present = true;
+        }
+        if polkit.last_error.is_none() && modal.password.error_message().is_some() {
+            modal.password.set_error_message(None);
+            needs_present = true;
+        }
+        if polkit.prompt_seq != modal.last_prompt_seq {
+            modal.last_prompt_seq = polkit.prompt_seq;
+            modal.password.set_submitting(false);
+            apply_polkit_prompt(&mut modal.password, &mut modal.view, polkit.prompt.as_ref());
+            needs_present = true;
+        }
         if sync_polkit_error(&mut modal.password, &mut modal.last_error_seq, polkit) {
             let now = Instant::now();
             modal.view.trigger_shake(now);
             modal.last_frame_at = now;
+            needs_present = true;
+        }
+        if needs_present {
             if let Some((w, h)) = modal.host.configured {
                 present_polkit_modal(
                     client,
@@ -16956,9 +16998,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             )?;
                                         }
                                         Some(PolkitModalAction::Submit) => {
-                                            if !modal.password.is_submitting()
-                                                && !modal.password.is_empty()
-                                            {
+                                            if polkit_can_submit(&modal.password) {
                                                 modal.password.set_submitting(true);
                                                 let pw = modal.password.take_password();
                                                 let cookie = modal.request.cookie.clone();
@@ -22831,6 +22871,7 @@ mod tests {
             }),
             last_error: Some("stale error".to_string()),
             error_seq: 7,
+            ..Default::default()
         };
 
         // Initializing last_error_seq from snapshot prevents spurious shake on open.

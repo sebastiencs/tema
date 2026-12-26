@@ -25,7 +25,7 @@ use crate::{
     notifications::{
         InternalNotificationSpec, NotificationCommand, NotificationPolicy, NotificationState,
     },
-    polkit::{PolkitCommand, PolkitState},
+    polkit::{PolkitCommand, PolkitHelperEvent, PolkitState},
     printers::{PrinterCommand, PrintersState},
     storage::{StorageCommand, StorageOpFeedback, StorageState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
@@ -110,7 +110,7 @@ enum RuntimeCommand {
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
     SniReg(Option<(String, String)>),
-    PolkitHelper(Result<(String, Result<(), String>), async_channel::RecvError>),
+    PolkitHelper(Result<(String, u64, PolkitHelperEvent), async_channel::RecvError>),
     Upower(Option<zbus::fdo::PropertiesChanged>),
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Mpris(Option<zbus::fdo::PropertiesChanged>),
@@ -490,8 +490,9 @@ async fn run_dbus_loop(
     }
 
     let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+    let polkit_helpers: polkit::ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
     let (polkit_helper_tx, polkit_helper_rx) =
-        async_channel::unbounded::<(String, Result<(), String>)>();
+        async_channel::unbounded::<(String, u64, PolkitHelperEvent)>();
 
     let polkit_session_id = if daemon {
         match system_conn.as_ref() {
@@ -501,6 +502,8 @@ async fn run_dbus_loop(
                     &snapshot,
                     wakeup_write_fd.clone(),
                     &polkit_pending,
+                    &polkit_helpers,
+                    &polkit_helper_tx,
                 )
                 .await
             }
@@ -713,6 +716,7 @@ async fn run_dbus_loop(
                             &snapshot,
                             wakeup_write_fd.as_deref(),
                             &polkit_pending,
+                            &polkit_helpers,
                             &polkit_helper_tx,
                             &mut polkit_cmd,
                         );
@@ -805,13 +809,16 @@ async fn run_dbus_loop(
             }
         }
 
-        while let Ok((cookie, res)) = polkit_helper_rx.try_recv() {
-            polkit::handle_polkit_helper_result(
+        while let Ok((cookie, session_id, event)) = polkit_helper_rx.try_recv() {
+            polkit::handle_polkit_helper_event(
                 &polkit_pending,
+                &polkit_helpers,
                 &snapshot,
                 wakeup_write_fd.as_deref(),
+                &polkit_helper_tx,
                 cookie,
-                res,
+                Some(session_id),
+                event,
             );
         }
 
@@ -956,6 +963,7 @@ async fn run_dbus_loop(
                         &snapshot,
                         wakeup_write_fd.as_deref(),
                         &polkit_pending,
+                        &polkit_helpers,
                         &polkit_helper_tx,
                         &mut polkit_cmd,
                     );
@@ -1026,13 +1034,16 @@ async fn run_dbus_loop(
                     locale_cmd,
                 );
             }
-            LoopEvent::PolkitHelper(Ok((cookie, res))) => {
-                polkit::handle_polkit_helper_result(
+            LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
+                polkit::handle_polkit_helper_event(
                     &polkit_pending,
+                    &polkit_helpers,
                     &snapshot,
                     wakeup_write_fd.as_deref(),
+                    &polkit_helper_tx,
                     cookie,
-                    res,
+                    Some(session_id),
+                    event,
                 );
             }
             LoopEvent::PolkitHelper(Err(_)) => {}
@@ -1333,7 +1344,12 @@ async fn run_dbus_loop(
     } else {
         pending_pairing_replies.cancel_all(&snapshot, wakeup_write_fd.as_deref());
     }
-    polkit::cancel_all_pending_polkit(&polkit_pending, &snapshot, wakeup_write_fd.as_deref());
+    polkit::cancel_all_pending_polkit(
+        &polkit_pending,
+        &polkit_helpers,
+        &snapshot,
+        wakeup_write_fd.as_deref(),
+    );
     if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
         polkit::unregister_polkit_agent(conn, session_id).await;
     }
@@ -1425,8 +1441,9 @@ mod tests {
         crate::{battery::BatteryStatus, pam::current_username, polkit::PolkitRequest},
         mpris::assemble_selected_mpris_state,
         polkit::{
-            extract_unix_user_uid, handle_polkit_command, handle_polkit_helper_result,
-            resolve_identity_username, PendingPolkitMap,
+            cancel_all_pending_polkit, extract_unix_user_uid, handle_polkit_command,
+            handle_polkit_helper_event, resolve_identity_username, ActivePolkitHelpers,
+            PendingPolkitMap,
         },
         tray::pick_best_icon_pixmap,
     };
@@ -1542,6 +1559,7 @@ mod tests {
     fn polkit_command_cancel_and_helper_result_update_state() {
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+        let helpers: ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
         let (helper_tx, _helper_rx) = async_channel::unbounded();
 
         // Wrong password keeps BeginAuthentication pending and bumps error_seq.
@@ -1554,12 +1572,15 @@ mod tests {
             username: "alice".to_string(),
         });
 
-        handle_polkit_helper_result(
+        handle_polkit_helper_event(
             &pending,
+            &helpers,
             &snapshot,
             None,
+            &helper_tx,
             "cookie-1".to_string(),
-            Err("Authentication failure".to_string()),
+            None,
+            PolkitHelperEvent::Finished(Err(Some("Authentication failure".to_string()))),
         );
         {
             let snap = snapshot.lock().unwrap();
@@ -1570,20 +1591,34 @@ mod tests {
         assert!(rx1.try_recv().is_err());
 
         // Second identical error still increments error_seq.
-        handle_polkit_helper_result(
+        handle_polkit_helper_event(
             &pending,
+            &helpers,
             &snapshot,
             None,
+            &helper_tx,
             "cookie-1".to_string(),
-            Err("Authentication failure".to_string()),
+            None,
+            PolkitHelperEvent::Finished(Err(Some("Authentication failure".to_string()))),
         );
         assert_eq!(snapshot.lock().unwrap().polkit.error_seq, 2);
 
         // Success clears active & last_error and resolves BeginAuthentication.
-        handle_polkit_helper_result(&pending, &snapshot, None, "cookie-1".to_string(), Ok(()));
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-1".to_string(),
+            None,
+            PolkitHelperEvent::Finished(Ok(())),
+        );
         {
             let snap = snapshot.lock().unwrap();
             assert_eq!(snap.polkit.active, None);
+            assert_eq!(snap.polkit.prompt, None);
+            assert_eq!(snap.polkit.info_message, None);
             assert_eq!(snap.polkit.last_error, None);
         }
         assert!(matches!(rx1.try_recv(), Ok(Ok(()))));
@@ -1599,9 +1634,174 @@ mod tests {
         });
 
         let mut cancel_cmd = PolkitCommand::Cancel { cookie: "cookie-2".to_string() };
-        handle_polkit_command(&snapshot, None, &pending, &helper_tx, &mut cancel_cmd);
+        handle_polkit_command(&snapshot, None, &pending, &helpers, &helper_tx, &mut cancel_cmd);
         assert_eq!(snapshot.lock().unwrap().polkit.active, None);
+        assert_eq!(snapshot.lock().unwrap().polkit.prompt, None);
+        assert_eq!(snapshot.lock().unwrap().polkit.info_message, None);
         assert!(matches!(rx2.try_recv(), Ok(Err(PolkitError::Cancelled(_)))));
+    }
+
+    #[test]
+    fn polkit_helper_event_updates_prompt_info_and_error_seq() {
+        use crate::polkit::PolkitPrompt;
+
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
+        let helpers: ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
+        let (helper_tx, _helper_rx) = async_channel::unbounded();
+
+        let (tx, rx) = async_channel::bounded(1);
+        pending
+            .lock()
+            .unwrap()
+            .insert("cookie-stream".to_string(), tx);
+        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
+            cookie: "cookie-stream".to_string(),
+            action_id: "org.example.action".to_string(),
+            message: "Authenticate".to_string(),
+            username: "alice".to_string(),
+        });
+        snapshot.lock().unwrap().polkit.last_error = Some("Stale error".to_string());
+
+        // Info sets info_message and clears previous last_error.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Info("Touch security key".to_string()),
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.polkit.info_message.as_deref(), Some("Touch security key"));
+            assert_eq!(snap.polkit.last_error, None);
+            assert_eq!(snap.polkit.prompt_seq, 0);
+            assert_eq!(snap.polkit.error_seq, 0);
+        }
+
+        // Prompt sets prompt with allow_empty_submit = true and bumps prompt_seq.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Prompt {
+                message: "Verification code: ".to_string(),
+                echo_visible: true,
+            },
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(
+                snap.polkit.prompt,
+                Some(PolkitPrompt {
+                    message: "Verification code: ".to_string(),
+                    echo_visible: true,
+                    allow_empty_submit: true,
+                })
+            );
+            assert_eq!(snap.polkit.prompt_seq, 1);
+            assert_eq!(snap.polkit.info_message.as_deref(), Some("Touch security key"));
+        }
+
+        // Error sets last_error and increments error_seq.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Error("Invalid code".to_string()),
+        );
+        assert_eq!(snapshot.lock().unwrap().polkit.last_error.as_deref(), Some("Invalid code"));
+        assert_eq!(snapshot.lock().unwrap().polkit.error_seq, 1);
+
+        // Finished(Err(None)) clears prompt and info_message without double-incrementing error_seq.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Finished(Err(None)),
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.polkit.active.is_some());
+            assert_eq!(snap.polkit.prompt, None);
+            assert_eq!(snap.polkit.info_message, None);
+            assert_eq!(snap.polkit.last_error.as_deref(), Some("Invalid code"));
+            assert_eq!(snap.polkit.error_seq, 1);
+        }
+
+        // Mismatched cookie and stale session_id are ignored.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "other-cookie".to_string(),
+            None,
+            PolkitHelperEvent::Info("Ignored".to_string()),
+        );
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            Some(42),
+            PolkitHelperEvent::Error("Stale session".to_string()),
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.polkit.info_message, None);
+            assert_eq!(snap.polkit.last_error.as_deref(), Some("Invalid code"));
+            assert_eq!(snap.polkit.error_seq, 1);
+        }
+
+        // cancel_all_pending_polkit clears prompt/info/error/active and cancels pending rx.
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Info("Waiting...".to_string()),
+        );
+        handle_polkit_helper_event(
+            &pending,
+            &helpers,
+            &snapshot,
+            None,
+            &helper_tx,
+            "cookie-stream".to_string(),
+            None,
+            PolkitHelperEvent::Prompt { message: "Password: ".to_string(), echo_visible: false },
+        );
+        cancel_all_pending_polkit(&pending, &helpers, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.polkit.active, None);
+            assert_eq!(snap.polkit.prompt, None);
+            assert_eq!(snap.polkit.info_message, None);
+            assert_eq!(snap.polkit.last_error, None);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Err(PolkitError::Cancelled(_)))));
     }
 
     #[test]

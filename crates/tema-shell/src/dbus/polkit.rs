@@ -4,7 +4,6 @@ use std::{
     os::{fd::OwnedFd, raw::c_char},
     ptr,
     sync::{Arc, Mutex},
-    thread,
 };
 
 use zbus::Connection;
@@ -14,7 +13,8 @@ use {
     crate::{
         pam::current_username,
         polkit::{
-            find_helper_binary, resolve_session_id, run_helper_auth, PolkitCommand, PolkitRequest,
+            find_helper_binary, resolve_session_id, PolkitCommand, PolkitHelperEvent,
+            PolkitHelperSession, PolkitPrompt, PolkitRequest,
         },
     },
 };
@@ -44,10 +44,14 @@ pub enum PolkitError {
 pub(super) type PendingPolkitMap =
     Arc<Mutex<HashMap<String, async_channel::Sender<Result<(), PolkitError>>>>>;
 
+pub(super) type ActivePolkitHelpers = Arc<Mutex<HashMap<String, PolkitHelperSession>>>;
+
 struct PolkitAgent {
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     pending: PendingPolkitMap,
+    helpers: ActivePolkitHelpers,
+    helper_tx: async_channel::Sender<(String, u64, PolkitHelperEvent)>,
 }
 
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
@@ -63,7 +67,12 @@ impl PolkitAgent {
     ) -> Result<(), PolkitError> {
         let _ = (icon_name, details);
         let username = resolve_identity_username(&identities);
-        let request = PolkitRequest { cookie: cookie.clone(), action_id, message, username };
+        let request = PolkitRequest {
+            cookie: cookie.clone(),
+            action_id,
+            message,
+            username: username.clone(),
+        };
 
         let (tx, rx) = async_channel::bounded(1);
         let prev_tx = {
@@ -79,11 +88,32 @@ impl PolkitAgent {
             )));
         }
 
+        if let Some(old) = self
+            .helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&cookie)
+        {
+            old.cancel();
+        }
+
         update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
             snap.polkit.active = Some(request);
+            snap.polkit.prompt = None;
+            snap.polkit.info_message = None;
             snap.polkit.last_error = None;
             true
         });
+
+        spawn_and_insert_polkit_session(
+            &self.helpers,
+            &self.snapshot,
+            self.wakeup_write_fd.as_deref(),
+            &self.helper_tx,
+            &username,
+            &cookie,
+            None,
+        );
 
         let result = rx.recv().await.unwrap_or_else(|_| {
             Err(PolkitError::Cancelled("Authentication agent shutting down".to_string()))
@@ -107,6 +137,7 @@ impl PolkitAgent {
     async fn cancel_authentication(&self, cookie: String) -> Result<(), PolkitError> {
         resolve_pending_polkit(
             &self.pending,
+            &self.helpers,
             &self.snapshot,
             self.wakeup_write_fd.as_deref(),
             &cookie,
@@ -175,13 +206,95 @@ pub(super) fn resolve_identity_username(
         .unwrap_or_else(current_username)
 }
 
+fn set_polkit_error(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    write_fd: Option<&OwnedFd>,
+    cookie: &str,
+    msg: String,
+) {
+    update_snapshot(snapshot, write_fd, |snap| {
+        if snap
+            .polkit
+            .active
+            .as_ref()
+            .is_some_and(|req| req.cookie == cookie)
+        {
+            snap.polkit.last_error = Some(msg);
+            snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn spawn_and_insert_polkit_session(
+    helpers: &ActivePolkitHelpers,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    write_fd: Option<&OwnedFd>,
+    helper_tx: &async_channel::Sender<(String, u64, PolkitHelperEvent)>,
+    username: &str,
+    cookie: &str,
+    initial_password: Option<&mut String>,
+) {
+    let Some(helper) = find_helper_binary() else {
+        let old = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(cookie);
+        if let Some(old) = old {
+            old.cancel();
+        }
+        set_polkit_error(snapshot, write_fd, cookie, "polkit-agent-helper-1 not found".to_string());
+        return;
+    };
+
+    let (spawn_res, old) = {
+        let mut guard = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match PolkitHelperSession::spawn(&helper, username, cookie, helper_tx.clone()) {
+            Ok(session) => {
+                if let Some(password) = initial_password {
+                    let _ = session.respond(std::mem::take(password));
+                }
+                let old = guard.insert(cookie.to_string(), session);
+                (Ok(()), old)
+            }
+            Err(err) => {
+                let old = guard.remove(cookie);
+                (Err(err), old)
+            }
+        }
+    };
+
+    if let Some(old) = old {
+        old.cancel();
+    }
+
+    if let Err(err) = spawn_res {
+        log::warn!("failed to start polkit helper: {err}");
+        set_polkit_error(snapshot, write_fd, cookie, err);
+    }
+}
+
 fn resolve_pending_polkit(
     pending: &PendingPolkitMap,
+    helpers: &ActivePolkitHelpers,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     write_fd: Option<&OwnedFd>,
     cookie: &str,
     result: Result<(), PolkitError>,
 ) {
+    let helper = {
+        let mut guard = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(cookie)
+    };
+    if let Some(helper) = helper {
+        helper.cancel();
+    }
     let tx = {
         let mut guard = pending
             .lock()
@@ -199,6 +312,8 @@ fn resolve_pending_polkit(
             .is_some_and(|req| req.cookie == cookie)
         {
             snap.polkit.active = None;
+            snap.polkit.prompt = None;
+            snap.polkit.info_message = None;
             snap.polkit.last_error = None;
             true
         } else {
@@ -209,9 +324,19 @@ fn resolve_pending_polkit(
 
 pub(super) fn cancel_all_pending_polkit(
     pending: &PendingPolkitMap,
+    helpers: &ActivePolkitHelpers,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     write_fd: Option<&OwnedFd>,
 ) {
+    let active_helpers: Vec<_> = {
+        let mut guard = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.drain().map(|(_, helper)| helper).collect()
+    };
+    for helper in active_helpers {
+        helper.cancel();
+    }
     let txs: Vec<_> = {
         let mut guard = pending
             .lock()
@@ -224,8 +349,14 @@ pub(super) fn cancel_all_pending_polkit(
         )));
     }
     update_snapshot(snapshot, write_fd, |snap| {
-        if snap.polkit.active.is_some() || snap.polkit.last_error.is_some() {
+        if snap.polkit.active.is_some()
+            || snap.polkit.prompt.is_some()
+            || snap.polkit.info_message.is_some()
+            || snap.polkit.last_error.is_some()
+        {
             snap.polkit.active = None;
+            snap.polkit.prompt = None;
+            snap.polkit.info_message = None;
             snap.polkit.last_error = None;
             true
         } else {
@@ -239,6 +370,8 @@ pub(super) async fn setup_polkit_agent(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     pending: &PendingPolkitMap,
+    helpers: &ActivePolkitHelpers,
+    helper_tx: &async_channel::Sender<(String, u64, PolkitHelperEvent)>,
 ) -> Option<String> {
     let Some(session_id) = resolve_session_id() else {
         log::debug!("polkit agent skipped: no session ID available");
@@ -249,6 +382,8 @@ pub(super) async fn setup_polkit_agent(
         snapshot: Arc::clone(snapshot),
         wakeup_write_fd,
         pending: Arc::clone(pending),
+        helpers: Arc::clone(helpers),
+        helper_tx: helper_tx.clone(),
     };
 
     if let Err(err) = conn.object_server().at(POLKIT_AGENT_PATH, agent).await {
@@ -308,13 +443,15 @@ pub(super) fn handle_polkit_command(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     pending: &PendingPolkitMap,
-    helper_tx: &async_channel::Sender<(String, Result<(), String>)>,
+    helpers: &ActivePolkitHelpers,
+    helper_tx: &async_channel::Sender<(String, u64, PolkitHelperEvent)>,
     cmd: &mut PolkitCommand,
 ) {
     match cmd {
         PolkitCommand::Cancel { cookie } => {
             resolve_pending_polkit(
                 pending,
+                helpers,
                 snapshot,
                 wakeup_write_fd,
                 cookie,
@@ -322,7 +459,6 @@ pub(super) fn handle_polkit_command(
             );
         }
         PolkitCommand::Submit { cookie, password } => {
-            let pw = std::mem::take(password);
             let active_username = snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -332,72 +468,55 @@ pub(super) fn handle_polkit_command(
                 .filter(|req| req.cookie == *cookie)
                 .map(|req| req.username.clone());
             let Some(username) = active_username else {
-                *password = pw;
                 return;
             };
 
-            let Some(helper) = find_helper_binary() else {
-                *password = pw;
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap
-                        .polkit
-                        .active
-                        .as_ref()
-                        .is_some_and(|req| req.cookie == *cookie)
-                    {
-                        snap.polkit.last_error =
-                            Some("polkit-agent-helper-1 not found".to_string());
-                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                return;
-            };
-
-            let cookie_owned = cookie.clone();
-            let tx = helper_tx.clone();
-            if let Err(err) = thread::Builder::new()
-                .name("tema-polkit-helper".to_string())
-                .spawn(move || {
-                    let result = run_helper_auth(&helper, &username, &cookie_owned, pw);
-                    let _ = tx.try_send((cookie_owned, result));
-                })
+            if let Some(session) = helpers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(cookie)
             {
-                log::warn!("failed to spawn polkit helper thread: {err}");
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap
-                        .polkit
-                        .active
-                        .as_ref()
-                        .is_some_and(|req| req.cookie == *cookie)
-                    {
-                        snap.polkit.last_error =
-                            Some(format!("failed to start polkit helper: {err}"));
-                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let _ = session.respond(std::mem::take(password));
+                return;
             }
+
+            spawn_and_insert_polkit_session(
+                helpers,
+                snapshot,
+                wakeup_write_fd,
+                helper_tx,
+                &username,
+                cookie,
+                Some(password),
+            );
         }
     }
 }
 
-pub(super) fn handle_polkit_helper_result(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_polkit_helper_event(
     pending: &PendingPolkitMap,
+    helpers: &ActivePolkitHelpers,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    helper_tx: &async_channel::Sender<(String, u64, PolkitHelperEvent)>,
     cookie: String,
-    res: Result<(), String>,
+    session_id: Option<u64>,
+    event: PolkitHelperEvent,
 ) {
-    match res {
-        Ok(()) => {
-            resolve_pending_polkit(pending, snapshot, wakeup_write_fd, &cookie, Ok(()));
+    if let Some(sid) = session_id {
+        let current_sid = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cookie)
+            .map(PolkitHelperSession::session_id);
+        if current_sid != Some(sid) {
+            return;
         }
-        Err(msg) => {
+    }
+
+    match event {
+        PolkitHelperEvent::Prompt { message, echo_visible } => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 if snap
                     .polkit
@@ -405,13 +524,80 @@ pub(super) fn handle_polkit_helper_result(
                     .as_ref()
                     .is_some_and(|req| req.cookie == cookie)
                 {
-                    snap.polkit.last_error = Some(msg);
-                    snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+                    snap.polkit.prompt =
+                        Some(PolkitPrompt { message, echo_visible, allow_empty_submit: true });
+                    snap.polkit.prompt_seq = snap.polkit.prompt_seq.wrapping_add(1);
                     true
                 } else {
                     false
                 }
             });
+        }
+        PolkitHelperEvent::Info(msg) => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap
+                    .polkit
+                    .active
+                    .as_ref()
+                    .is_some_and(|req| req.cookie == cookie)
+                {
+                    snap.polkit.info_message = Some(msg);
+                    snap.polkit.last_error = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        PolkitHelperEvent::Error(msg) => {
+            set_polkit_error(snapshot, wakeup_write_fd, &cookie, msg);
+        }
+        PolkitHelperEvent::Finished(Ok(())) => {
+            resolve_pending_polkit(pending, helpers, snapshot, wakeup_write_fd, &cookie, Ok(()));
+        }
+        PolkitHelperEvent::Finished(Err(maybe_msg)) => {
+            let removed = helpers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&cookie);
+            let saw_progress = removed
+                .as_ref()
+                .is_some_and(PolkitHelperSession::saw_progress);
+
+            let mut active_username = None;
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap
+                    .polkit
+                    .active
+                    .as_ref()
+                    .is_some_and(|req| req.cookie == cookie)
+                {
+                    active_username = snap.polkit.active.as_ref().map(|req| req.username.clone());
+                    snap.polkit.info_message = None;
+                    snap.polkit.prompt = None;
+                    if let Some(msg) = maybe_msg {
+                        snap.polkit.last_error = Some(msg);
+                        snap.polkit.error_seq = snap.polkit.error_seq.wrapping_add(1);
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+
+            if saw_progress && removed.is_some() {
+                if let Some(username) = active_username {
+                    spawn_and_insert_polkit_session(
+                        helpers,
+                        snapshot,
+                        wakeup_write_fd,
+                        helper_tx,
+                        &username,
+                        &cookie,
+                        None,
+                    );
+                }
+            }
         }
     }
 }
