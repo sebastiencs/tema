@@ -70,8 +70,13 @@ const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
 const HIT_MODAL_CARD: HitId = HitId(91);
 const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
+const HIT_SIDEBAR_NAV_SLOT: HitId = HitId(96);
+const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
 const FIRST_MODAL_HIT_ID: u64 = 5000;
 const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
+const FIRST_SIDEBAR_NAV_HIT_ID: u64 = 8000;
+#[allow(dead_code)]
+const FIRST_MODAL_BODY_HIT_ID: u64 = 9000;
 const WIFI_LIST_MAX_HEIGHT_LOGICAL: f32 = 260.0;
 
 const BAR_HEIGHT_MIN: u32 = 24;
@@ -105,6 +110,7 @@ pub enum SettingsPage {
     Displays,
     MouseTouchpad,
     Keyboard,
+    Printers,
     NotificationsApps,
     DateTime,
     UsersAbout,
@@ -125,6 +131,7 @@ impl SettingsPage {
             Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::Keyboard => "Keyboard & Shortcuts",
+            Self::Printers => "Printers",
             Self::NotificationsApps => "Notifications & Apps",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
@@ -364,10 +371,22 @@ pub struct SettingsView {
     content_layout: LayoutOutput,
     chrome_hits: HashMap<HitId, SettingsAction>,
     content_hits: HashMap<HitId, SettingsAction>,
+    sidebar_nav_rect: Option<RectF>,
+    sidebar_nav_layout: LayoutOutput,
+    sidebar_nav_hits: HashMap<HitId, SettingsAction>,
+    sidebar_scroll: f32,
+    sidebar_max_scroll: f32,
+    laid_out_sidebar_scroll: f32,
     slider_rects: Vec<(SettingsSlider, RectF)>,
     modal: Option<SettingsModal>,
     modal_layout: LayoutOutput,
     modal_hits: HashMap<HitId, SettingsAction>,
+    modal_body_rect: Option<RectF>,
+    modal_body_layout: LayoutOutput,
+    modal_body_hits: HashMap<HitId, SettingsAction>,
+    modal_scroll: f32,
+    modal_max_scroll: f32,
+    laid_out_modal_scroll: f32,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -406,10 +425,22 @@ impl SettingsView {
             content_layout: LayoutOutput::default(),
             chrome_hits: HashMap::new(),
             content_hits: HashMap::new(),
+            sidebar_nav_rect: None,
+            sidebar_nav_layout: LayoutOutput::default(),
+            sidebar_nav_hits: HashMap::new(),
+            sidebar_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
+            laid_out_sidebar_scroll: 0.0,
             slider_rects: Vec::new(),
             modal: None,
             modal_layout: LayoutOutput::default(),
             modal_hits: HashMap::new(),
+            modal_body_rect: None,
+            modal_body_layout: LayoutOutput::default(),
+            modal_body_hits: HashMap::new(),
+            modal_scroll: 0.0,
+            modal_max_scroll: 0.0,
+            laid_out_modal_scroll: 0.0,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -431,6 +462,7 @@ impl SettingsView {
             show_password: false,
             error: None,
         });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -443,6 +475,7 @@ impl SettingsView {
             captured: None,
             error: None,
         });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -450,6 +483,7 @@ impl SettingsView {
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -501,12 +535,14 @@ impl SettingsView {
                     input: TextInput::new(32),
                     error: None,
                 });
+                self.modal_scroll = 0.0;
                 self.hovered = None;
                 self.layout_valid = false;
                 true
             }
             (None, Some(SettingsModal::BluetoothPairing { .. })) => {
                 self.modal = None;
+                self.modal_scroll = 0.0;
                 self.hovered = None;
                 self.layout_valid = false;
                 true
@@ -536,6 +572,7 @@ impl SettingsView {
             SettingsModal::WifiPassword { input, error, .. } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -551,6 +588,7 @@ impl SettingsView {
                 let request_id = prompt.request_id;
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(
                         request_id,
@@ -594,6 +632,7 @@ impl SettingsView {
                         }
                     };
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Action(action);
                 }
@@ -609,6 +648,7 @@ impl SettingsView {
             SettingsModal::ShortcutCapture { old_combo, captured, error, .. } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -659,13 +699,25 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
-    /// Scrolls the content pane immediately by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
+    /// Scrolls the active scrollable modal body or content pane immediately by `delta_phys_px`
+    /// physical pixels, clamped to its scroll bounds.
     pub fn scroll_by(&mut self, delta_phys_px: f32) -> bool {
-        if self.modal.is_some() {
-            return false;
-        }
         if !delta_phys_px.is_finite() {
             return false;
+        }
+        if self.modal.is_some() {
+            if self.modal_max_scroll <= 0.0 {
+                return false;
+            }
+            let next = (self.modal_scroll + delta_phys_px).clamp(0.0, self.modal_max_scroll);
+            if (next - self.modal_scroll).abs() < 1e-3 {
+                return false;
+            }
+            self.modal_scroll = next;
+            if self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return true;
         }
         let next = (self.scroll_offset + delta_phys_px).clamp(0.0, self.max_scroll);
         self.scroll_target = next;
@@ -702,12 +754,44 @@ impl SettingsView {
         scale: f32,
         pointer_phys: Option<(f32, f32)>,
     ) -> bool {
-        if self.modal.is_some() || !logical_delta.is_finite() {
+        if !logical_delta.is_finite() {
             return false;
         }
         let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
         let mult = if logical_delta.abs() < 8.0 { 1.5 } else { 4.0 };
         let delta_phys = logical_delta as f32 * mult * s;
+
+        if self.modal.is_some() {
+            if self.modal_max_scroll <= 0.0 {
+                return false;
+            }
+            let next = (self.modal_scroll + delta_phys).clamp(0.0, self.modal_max_scroll);
+            if (next - self.modal_scroll).abs() < 1e-3 {
+                return false;
+            }
+            self.modal_scroll = next;
+            if self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return true;
+        }
+
+        if let (Some((px, py)), Some(clip)) = (pointer_phys, self.sidebar_nav_rect) {
+            if rect_contains(clip, px, py) {
+                if self.sidebar_max_scroll <= 0.0 {
+                    return false;
+                }
+                let next = (self.sidebar_scroll + delta_phys).clamp(0.0, self.sidebar_max_scroll);
+                if (next - self.sidebar_scroll).abs() < 1e-3 {
+                    return false;
+                }
+                self.sidebar_scroll = next;
+                if self.layout_valid {
+                    self.sync_cached_scroll_offsets();
+                }
+                return true;
+            }
+        }
 
         if self.wifi_list_max_scroll > 0.0 {
             if let (Some((px, py)), Some(clip)) = (pointer_phys, self.wifi_list_visible_clip()) {
@@ -932,6 +1016,13 @@ impl SettingsView {
     /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<SettingsAction> {
         if self.modal.is_some() {
+            if let Some(clip) = self.modal_body_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.modal_body_layout.hit_test(phys_x, phys_y) {
+                        return self.modal_body_hits.get(&id).cloned();
+                    }
+                }
+            }
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             return self.modal_hits.get(&id).cloned();
         }
@@ -947,6 +1038,13 @@ impl SettingsView {
                 return self.slider_value_for_x(slider, phys_x);
             }
             return self.content_hits.get(&id).cloned();
+        }
+        if let Some(clip) = self.sidebar_nav_rect {
+            if rect_contains(clip, phys_x, phys_y) {
+                if let Some(id) = self.sidebar_nav_layout.hit_test(phys_x, phys_y) {
+                    return self.sidebar_nav_hits.get(&id).cloned();
+                }
+            }
         }
         let id = self.chrome_layout.hit_test(phys_x, phys_y)?;
         self.chrome_hits.get(&id).cloned()
@@ -1005,8 +1103,16 @@ impl SettingsView {
         self.chrome_hits.clear();
         self.content_hits.clear();
         self.slider_rects.clear();
+        self.sidebar_nav_rect = None;
+        self.sidebar_nav_layout = LayoutOutput::default();
+        self.sidebar_nav_hits.clear();
+        self.sidebar_max_scroll = 0.0;
         self.modal_hits.clear();
         self.modal_layout = LayoutOutput::default();
+        self.modal_body_rect = None;
+        self.modal_body_layout = LayoutOutput::default();
+        self.modal_body_hits.clear();
+        self.modal_max_scroll = 0.0;
         self.wifi_list_rect = None;
         self.wifi_list_max_scroll = 0.0;
         self.wifi_list_content_height = 0.0;
@@ -1041,6 +1147,35 @@ impl SettingsView {
             &mut self.chrome_hits,
         );
         self.chrome_layout = compute_layout(&chrome_root, w, h, text);
+        if let Some(pos) = self
+            .chrome_layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_SIDEBAR_NAV_SLOT)
+        {
+            let slot = self.chrome_layout.hit_rects.remove(pos).rect;
+            let nav_tree = chrome::build_sidebar_nav_tree(
+                &config.theme,
+                self.active_page,
+                self.hovered.as_ref(),
+                sidebar_w,
+                s,
+                border_w,
+                &mut self.sidebar_nav_hits,
+            );
+            let mut nav_layout = compute_layout(
+                &nav_tree,
+                slot.width.max(1.0),
+                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                text,
+            );
+            let natural_h = measure_layout_bottom(&nav_layout) + 8.0 * s;
+            self.sidebar_max_scroll = (natural_h - slot.height).max(0.0);
+            self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
+            offset_layout(&mut nav_layout, slot.x, slot.y - self.sidebar_scroll);
+            self.sidebar_nav_rect = Some(slot);
+            self.sidebar_nav_layout = nav_layout;
+        }
 
         let pad = CONTENT_PADDING_LOGICAL * s;
         let mut pending_wifi_layout: Option<(LayoutOutput, f32)> = None;
@@ -1169,8 +1304,8 @@ impl SettingsView {
         self.content_layout = content_layout;
 
         if let Some(modal) = &self.modal {
-            let modal_root = match modal {
-                SettingsModal::WifiPassword { ssid, input, show_password, error } => {
+            let (modal_root, pending_modal_body): (UiNode, Option<UiNode>) = match modal {
+                SettingsModal::WifiPassword { ssid, input, show_password, error } => (
                     widgets::build_wifi_password_modal(
                         &config.theme,
                         ssid,
@@ -1183,9 +1318,10 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
-                SettingsModal::BluetoothPairing { prompt, input, error } => {
+                    ),
+                    None,
+                ),
+                SettingsModal::BluetoothPairing { prompt, input, error } => (
                     widgets::build_bluetooth_pairing_modal(
                         &config.theme,
                         prompt,
@@ -1197,9 +1333,10 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
-                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => {
+                    ),
+                    None,
+                ),
+                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => (
                     widgets::build_shortcut_capture_modal(
                         &config.theme,
                         old_combo,
@@ -1212,10 +1349,33 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
+                    ),
+                    None,
+                ),
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
+            if let Some(pos) = self
+                .modal_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_MODAL_BODY_SLOT)
+            {
+                let slot = self.modal_layout.hit_rects.remove(pos).rect;
+                if let Some(body_node) = pending_modal_body {
+                    let mut body_layout = compute_layout(
+                        &body_node,
+                        slot.width.max(1.0),
+                        CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                        text,
+                    );
+                    let natural_h = measure_layout_bottom(&body_layout) + 8.0 * s;
+                    self.modal_max_scroll = (natural_h - slot.height).max(0.0);
+                    self.modal_scroll = self.modal_scroll.clamp(0.0, self.modal_max_scroll);
+                    offset_layout(&mut body_layout, slot.x, slot.y - self.modal_scroll);
+                    self.modal_body_rect = Some(slot);
+                    self.modal_body_layout = body_layout;
+                }
+            }
         }
 
         self.layout_valid = true;
@@ -1223,6 +1383,8 @@ impl SettingsView {
         self.laid_out_atlas_gen = text.atlas().generation();
         self.laid_out_scroll_offset = self.scroll_offset;
         self.laid_out_wifi_scroll = self.wifi_list_scroll;
+        self.laid_out_sidebar_scroll = self.sidebar_scroll;
+        self.laid_out_modal_scroll = self.modal_scroll;
     }
 
     fn sync_cached_scroll_offsets(&mut self) {
@@ -1242,6 +1404,16 @@ impl SettingsView {
         if dy_wifi.abs() > 1e-4 {
             offset_layout(&mut self.wifi_list_layout, 0.0, dy_wifi);
             self.laid_out_wifi_scroll = self.wifi_list_scroll;
+        }
+        let dy_sidebar = -(self.sidebar_scroll - self.laid_out_sidebar_scroll);
+        if dy_sidebar.abs() > 1e-4 {
+            offset_layout(&mut self.sidebar_nav_layout, 0.0, dy_sidebar);
+            self.laid_out_sidebar_scroll = self.sidebar_scroll;
+        }
+        let dy_modal = -(self.modal_scroll - self.laid_out_modal_scroll);
+        if dy_modal.abs() > 1e-4 {
+            offset_layout(&mut self.modal_body_layout, 0.0, dy_modal);
+            self.laid_out_modal_scroll = self.modal_scroll;
         }
     }
 
@@ -1300,6 +1472,12 @@ impl SettingsView {
     ) {
         self.chrome_layout.paint(renderer, text);
 
+        if let Some(clip) = self.sidebar_nav_rect {
+            renderer.set_clip(Some(clip));
+            self.sidebar_nav_layout.paint(renderer, text);
+            renderer.set_clip(None);
+        }
+
         renderer.set_clip(Some(self.content_rect));
         self.content_layout.paint(renderer, text);
         renderer.set_clip(None);
@@ -1339,11 +1517,51 @@ impl SettingsView {
 
         if self.modal.is_some() {
             self.modal_layout.paint(renderer, text);
+            if let Some(clip) = self.modal_body_rect {
+                renderer.set_clip(Some(clip));
+                self.modal_body_layout.paint(renderer, text);
+                if self.modal_max_scroll > 0.0 {
+                    let s =
+                        if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+                    let pad = 4.0 * s;
+                    let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+                    let total_h = (clip.height + self.modal_max_scroll).max(1.0);
+                    let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+                    let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+                    let frac = (self.modal_scroll / self.modal_max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+                    let thumb_w = 4.0 * s;
+                    let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
+                    let thumb_rect =
+                        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+                    renderer.draw_rounded_rect(
+                        thumb_rect,
+                        rounded_style(
+                            fade_rgba(config.theme.muted, 0.55),
+                            thumb_rect.width * 0.5,
+                            0.0,
+                            Rgba::new(0, 0, 0, 0),
+                        ),
+                    );
+                }
+                renderer.set_clip(None);
+            }
         }
     }
 
     fn hover_target_at(&self, phys_x: f32, phys_y: f32) -> Option<HoverTarget> {
         if self.modal.is_some() {
+            if let Some(clip) = self.modal_body_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.modal_body_layout.hit_test(phys_x, phys_y) {
+                        return self
+                            .modal_body_hits
+                            .get(&id)
+                            .cloned()
+                            .map(HoverTarget::Action);
+                    }
+                }
+            }
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             if id == HIT_MODAL_BACKDROP || id == HIT_MODAL_CARD {
                 return None;
@@ -1376,6 +1594,17 @@ impl SettingsView {
                 return Some(HoverTarget::Slider(slider));
             }
             return self.content_hits.get(&id).cloned().map(HoverTarget::Action);
+        }
+        if let Some(clip) = self.sidebar_nav_rect {
+            if rect_contains(clip, phys_x, phys_y) {
+                if let Some(id) = self.sidebar_nav_layout.hit_test(phys_x, phys_y) {
+                    return self
+                        .sidebar_nav_hits
+                        .get(&id)
+                        .cloned()
+                        .map(HoverTarget::Action);
+                }
+            }
         }
         let id = self.chrome_layout.hit_test(phys_x, phys_y)?;
         let action = self.chrome_hits.get(&id)?;
@@ -1577,15 +1806,19 @@ mod tests {
         let hit_id = view
             .chrome_hits
             .iter()
+            .chain(view.sidebar_nav_hits.iter())
             .chain(view.content_hits.iter())
             .chain(view.wifi_list_hits.iter())
+            .chain(view.modal_body_hits.iter())
             .find_map(|(id, act)| (act == target).then_some(*id))?;
         let hr = view
             .chrome_layout
             .hit_rects
             .iter()
+            .chain(view.sidebar_nav_layout.hit_rects.iter())
             .chain(view.content_layout.hit_rects.iter())
             .chain(view.wifi_list_layout.hit_rects.iter())
+            .chain(view.modal_body_layout.hit_rects.iter())
             .find(|hr| hr.id == hit_id)?;
         Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
     }
@@ -2233,22 +2466,18 @@ mod tests {
             1.0,
         );
 
-        let mut chrome_hits = HashMap::new();
-        let chrome_tree = chrome::build_chrome_tree(
-            &config,
-            &status,
+        let mut nav_hits = HashMap::new();
+        let nav_tree = chrome::build_sidebar_nav_tree(
+            &config.theme,
             view.active_page(),
             None,
             SIDEBAR_WIDTH_LOGICAL,
-            HEADER_HEIGHT_LOGICAL,
-            920.0,
-            640.0,
             1.0,
             1.0,
-            &mut chrome_hits,
+            &mut nav_hits,
         );
         let mut labels = Vec::new();
-        collect_texts(&chrome_tree, &mut labels);
+        collect_texts(&nav_tree, &mut labels);
         assert!(labels.iter().any(|t| t == "SYSTEM"), "missing SYSTEM section label: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "HARDWARE"),
@@ -2279,6 +2508,7 @@ mod tests {
             labels.iter().any(|t| t == "Keyboard & Shortcuts"),
             "missing Keyboard & Shortcuts nav pill: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "Printers"), "missing Printers nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Notifications & Apps"),
             "missing Notifications & Apps nav pill: {labels:?}"
@@ -2292,6 +2522,9 @@ mod tests {
             "missing Users & About nav pill: {labels:?}"
         );
 
+        let nav_rect = view.sidebar_nav_rect.expect("missing sidebar_nav_rect");
+        let nav_center = (nav_rect.x + nav_rect.width * 0.5, nav_rect.y + nav_rect.height * 0.5);
+
         for page in [
             SettingsPage::Wifi,
             SettingsPage::Bluetooth,
@@ -2300,6 +2533,7 @@ mod tests {
             SettingsPage::Displays,
             SettingsPage::MouseTouchpad,
             SettingsPage::Keyboard,
+            SettingsPage::Printers,
             SettingsPage::NotificationsApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
@@ -2310,14 +2544,114 @@ mod tests {
             SettingsPage::TilingGaps,
         ] {
             let target = SettingsAction::SelectPage(page);
-            let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
-            assert!(
-                (0.0..640.0).contains(&cy),
-                "nav pill {page:?} overflows 640px height: cy={cy}"
-            );
-            assert_eq!(view.hit_test(cx, cy), Some(target));
+            loop {
+                let (cx, cy) = hit_center(&view, &target)
+                    .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
+                if cy < 640.0 {
+                    assert!(
+                        (nav_rect.y..640.0).contains(&cy),
+                        "nav pill {page:?} outside visible sidebar slot: cy={cy}"
+                    );
+                    assert_eq!(view.hit_test(cx, cy), Some(target));
+                    break;
+                }
+                assert!(
+                    view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)),
+                    "failed to scroll sidebar down to reach {page:?} (cy={cy})"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_reach_all_pages_at_min_height() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+        assert!(view.sidebar_max_scroll > 0.0, "sidebar must overflow at 720x480");
+
+        let nav_rect = view.sidebar_nav_rect.expect("missing sidebar_nav_rect");
+        let nav_center = (nav_rect.x + nav_rect.width * 0.5, nav_rect.y + nav_rect.height * 0.5);
+
+        for page in [SettingsPage::Printers, SettingsPage::TilingGaps] {
+            let target = SettingsAction::SelectPage(page);
+            loop {
+                let (cx, cy) = hit_center(&view, &target)
+                    .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
+                if (nav_rect.y..480.0).contains(&cy) {
+                    assert_eq!(view.hit_test(cx, cy), Some(target));
+                    break;
+                }
+                let delta = if cy >= 480.0 { 15.0 } else { -15.0 };
+                assert!(
+                    view.scroll_axis_smooth(delta, 1.0, Some(nav_center)),
+                    "failed to scroll sidebar to reach {page:?} (cy={cy})"
+                );
+            }
+        }
+
+        // Scroll to the very bottom and confirm boundary returns false without scrolling content.
+        while view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)) {}
+        assert!(!view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)));
+        assert_eq!(view.scroll_offset, 0.0);
+        assert_eq!(view.scroll_target, 0.0);
+    }
+
+    #[test]
+    fn select_printers_page_sets_active_page_and_title() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+
+        let target = SettingsAction::SelectPage(SettingsPage::Printers);
+        let (cx, cy) = hit_center(&view, &target).expect("missing Printers sidebar hit rect");
+        assert_eq!(view.hit_test(cx, cy), Some(target));
+
+        view.set_active_page(SettingsPage::Printers);
+        assert_eq!(view.active_page(), SettingsPage::Printers);
+        assert_eq!(SettingsPage::Printers.title(), "Printers");
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
     }
 
     #[test]

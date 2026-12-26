@@ -655,6 +655,9 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Printers => {
+            vec![setting_header(theme, "Printers", Some("Manage local and network printers."), s)]
+        }
         SettingsPage::NotificationsApps => super::desktop::build_notifications_apps_page(
             theme,
             desktop,
