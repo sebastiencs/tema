@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod bluetooth;
+pub mod firewall;
 pub mod fprintd;
 pub mod fwupd;
 pub mod locale;
@@ -49,6 +50,10 @@ mod tray;
 mod vpn;
 
 pub use {
+    firewall::{
+        validate_firewall_port, FirewallCommand, FirewallPort, FirewallProtocol, FirewallState,
+        FirewallZoneInfo, COMMON_FIREWALL_SERVICES,
+    },
     fprintd::{FingerprintCommand, FingerprintEnrollPhase, FingerprintState},
     fwupd::{FirmwareCommand, FirmwareDevice, FirmwareRelease, FirmwareState},
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
@@ -102,6 +107,7 @@ pub struct DbusSnapshot {
     pub fingerprint: FingerprintState,
     pub permissions: PermissionsState,
     pub firmware: FirmwareState,
+    pub firewall: FirewallState,
 }
 
 enum RuntimeCommand {
@@ -119,6 +125,7 @@ enum RuntimeCommand {
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
+    Firewall(FirewallCommand),
     Shutdown,
 }
 
@@ -187,6 +194,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy fwupd firmware updates backend (`SettingsClient` only).
     pub fn supports_firmware(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy `firewalld` backend (`SettingsClient` only).
+    pub fn supports_firewall(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -429,6 +441,11 @@ impl DbusRuntime {
     /// Queue a lazy firmware update command (handled in `SettingsClient` mode).
     pub fn send_firmware(&self, cmd: FirmwareCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Firmware(cmd));
+    }
+
+    /// Queue a lazy `firewalld` command (handled in `SettingsClient` mode).
+    pub fn send_firewall(&self, cmd: FirewallCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Firewall(cmd));
     }
 }
 
@@ -875,6 +892,15 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Firewall(firewall_cmd) => {
+                    dispatch_firewall_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        firewall_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -1200,6 +1226,15 @@ async fn run_dbus_loop(
                     fw_cmd,
                 )
                 .await;
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Firewall(firewall_cmd))) => {
+                dispatch_firewall_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    firewall_cmd,
+                );
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
                 polkit::handle_polkit_helper_event(
@@ -1658,6 +1693,25 @@ async fn dispatch_firmware_command(
         wakeup_write_fd.cloned(),
         cmd,
     );
+}
+
+fn dispatch_firewall_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: FirewallCommand,
+) {
+    if !mode.supports_firewall() {
+        log::debug!("ignoring firewall command in daemon mode");
+    } else {
+        firewall::spawn_firewall_command(
+            system_conn.cloned(),
+            Arc::clone(snapshot),
+            wakeup_write_fd.cloned(),
+            cmd,
+        );
+    }
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -2247,6 +2301,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_firmware());
         assert!(!DbusMode::Daemon.supports_firmware());
         assert_eq!(DbusSnapshot::default().firmware, FirmwareState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_firewall_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_firewall());
+        assert!(!DbusMode::Daemon.supports_firewall());
+        assert_eq!(DbusSnapshot::default().firewall, FirewallState::default());
     }
 
     #[test]

@@ -62,6 +62,7 @@ pub(super) fn build_page_content(
         false,
         "right-index-finger",
         None,
+        None,
         &mut dropdowns,
         hits,
     )
@@ -85,6 +86,7 @@ pub(super) fn build_page_content_with_options(
     confirm_remove_vpn: Option<&str>,
     tailscale_peers_expanded: bool,
     selected_enroll_finger: &str,
+    selected_firewall_zone: Option<&str>,
     open_dropdown: Option<DropdownId>,
     dropdowns: &mut DropdownRegistry,
     hits: &mut HashMap<HitId, SettingsAction>,
@@ -93,20 +95,35 @@ pub(super) fn build_page_content_with_options(
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
     match page {
-        SettingsPage::Wifi => super::wifi::build_wifi_page(
-            theme,
-            &dbus.wifi,
-            &dbus.vpn,
-            hovered,
-            s,
-            border_w,
-            wifi_list_height_px,
-            spinner_frame,
-            confirm_remove_vpn,
-            tailscale_peers_expanded,
-            &mut next_hit_id,
-            hits,
-        ),
+        SettingsPage::Wifi => {
+            let mut nodes = super::wifi::build_wifi_page(
+                theme,
+                &dbus.wifi,
+                &dbus.vpn,
+                hovered,
+                s,
+                border_w,
+                wifi_list_height_px,
+                spinner_frame,
+                confirm_remove_vpn,
+                tailscale_peers_expanded,
+                &mut next_hit_id,
+                hits,
+            );
+            nodes.extend(super::firewall::build_firewall_sections(
+                &dbus.firewall,
+                selected_firewall_zone,
+                theme,
+                hovered,
+                s,
+                border_w,
+                open_dropdown,
+                dropdowns,
+                &mut next_hit_id,
+                hits,
+            ));
+            nodes
+        }
         SettingsPage::Bluetooth => super::bluetooth::build_bluetooth_page(
             theme,
             &dbus.bluetooth,

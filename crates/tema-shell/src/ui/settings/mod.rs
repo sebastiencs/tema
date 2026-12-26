@@ -15,7 +15,7 @@ use crate::{
         NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
         Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
-    dbus::{DbusSnapshot, PermissionCategory, PermissionDecision},
+    dbus::{DbusSnapshot, FirewallProtocol, PermissionCategory, PermissionDecision},
     launcher::desktop::DesktopEntry,
     network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
@@ -45,6 +45,7 @@ mod desktop;
 mod displays;
 mod fingerprint;
 mod firmware;
+mod firewall;
 mod input;
 mod keyboard;
 mod locale;
@@ -256,6 +257,12 @@ pub enum SettingsModal {
         ppd_search: TextInput,
         selected_ppd: Option<String>,
         focused: PrinterDetailsField,
+        error: Option<String>,
+    },
+    AddFirewallPort {
+        zone: String,
+        port: TextInput,
+        protocol: FirewallProtocol,
         error: Option<String>,
     },
 }
@@ -595,6 +602,22 @@ pub enum SettingsAction {
     RefreshFirmwareMetadata,
     InstallFirmwareUpdates,
     InstallFirmwareDevice(String),
+    SelectFirewallZone(String),
+    SetFirewallPanicMode(bool),
+    ToggleFirewallService {
+        zone: String,
+        service: String,
+        allowed: bool,
+    },
+    OpenAddFirewallPortModal(String),
+    SetFirewallModalProtocol(FirewallProtocol),
+    SubmitAddFirewallPort,
+    RemoveFirewallPort {
+        zone: String,
+        port: String,
+        protocol: FirewallProtocol,
+    },
+    RefreshFirewall,
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }
@@ -630,6 +653,7 @@ pub enum DropdownId {
     LauncherTerminal,
     AddAutostartApp,
     FingerprintFinger,
+    FirewallZone,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -731,6 +755,7 @@ pub struct SettingsView {
     confirm_remove_vpn: Option<String>,
     tailscale_peers_expanded: bool,
     selected_enroll_finger: String,
+    selected_firewall_zone: Option<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -799,6 +824,7 @@ impl SettingsView {
             confirm_remove_vpn: None,
             tailscale_peers_expanded: false,
             selected_enroll_finger: "right-index-finger".to_string(),
+            selected_firewall_zone: None,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -969,6 +995,48 @@ impl SettingsView {
         match &self.modal {
             Some(SettingsModal::AddAutostart { name, command, .. }) => {
                 Some((name.text(), command.text()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Select the active firewall zone displayed in the Wi-Fi & Network firewall section.
+    pub fn set_selected_firewall_zone(&mut self, zone: String) {
+        self.selected_firewall_zone = Some(zone);
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Open the inline modal to add a custom firewall port or range in `zone`.
+    pub fn open_add_firewall_port_modal(&mut self, zone: String) {
+        self.close_dropdown();
+        self.modal = Some(SettingsModal::AddFirewallPort {
+            zone,
+            port: TextInput::new(32),
+            protocol: FirewallProtocol::Tcp,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Update the protocol pill selected in the Add Firewall Port modal.
+    pub fn set_firewall_modal_protocol(&mut self, protocol: FirewallProtocol) {
+        if let Some(SettingsModal::AddFirewallPort { protocol: slot, error, .. }) = &mut self.modal
+        {
+            *slot = protocol;
+            *error = None;
+        }
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Return `(zone, port, protocol)` when the Add Firewall Port modal is open.
+    pub fn add_firewall_port_submission(&self) -> Option<(String, String, FirewallProtocol)> {
+        match &self.modal {
+            Some(SettingsModal::AddFirewallPort { zone, port, protocol, .. }) => {
+                Some((zone.clone(), port.text().trim().to_string(), *protocol))
             }
             _ => None,
         }
@@ -1281,7 +1349,8 @@ impl SettingsView {
             | Some(SettingsModal::AddAutostart { error: slot, .. })
             | Some(SettingsModal::AddPrinter { error: slot, .. })
             | Some(SettingsModal::PrinterOptions { error: slot, .. })
-            | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
+            | Some(SettingsModal::PrinterDetails { error: slot, .. })
+            | Some(SettingsModal::AddFirewallPort { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -1645,6 +1714,21 @@ impl SettingsView {
                     PrinterDetailsField::PpdSearch => ppd_search,
                 };
                 if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::AddFirewallPort { port, error, .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitAddFirewallPort);
+                }
+                if port.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
                 }
                 SettingsKeyOutcome::Redraw
@@ -2343,6 +2427,7 @@ impl SettingsView {
             self.confirm_remove_vpn.as_deref(),
             self.tailscale_peers_expanded,
             &self.selected_enroll_finger,
+            self.selected_firewall_zone.as_deref(),
             self.open_dropdown,
             &mut dropdown_registry,
             &mut self.content_hits,
@@ -2709,6 +2794,22 @@ impl SettingsView {
                         self.hovered.as_ref(),
                         w,
                         h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
+                SettingsModal::AddFirewallPort { zone, port, protocol, error } => (
+                    firewall::build_add_firewall_port_modal(
+                        zone,
+                        port,
+                        *protocol,
+                        error.as_deref(),
+                        w,
+                        h,
+                        &config.theme,
+                        self.hovered.as_ref(),
                         s,
                         border_w,
                         &mut self.modal_hits,
