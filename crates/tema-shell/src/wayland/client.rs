@@ -13,15 +13,16 @@ use {
         proto::{
             self, ext_foreign_toplevel_handle_v1,
             ext_foreign_toplevel_image_capture_source_manager_v1, ext_foreign_toplevel_list_v1,
-            ext_image_capture_source_v1, ext_image_copy_capture_frame_v1,
-            ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1,
-            ext_output_image_capture_source_manager_v1, ext_session_lock_manager_v1,
-            ext_session_lock_surface_v1, ext_session_lock_v1, wl_buffer, wl_callback, wl_display,
-            wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
-            wp_cursor_shape_manager_v1, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
-            wp_viewport, wp_viewporter, xdg_surface, xdg_toplevel, xdg_wm_base,
-            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
-            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
+            ext_image_capture_source_v1, ext_image_copy_capture_cursor_session_v1,
+            ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+            ext_image_copy_capture_session_v1, ext_output_image_capture_source_manager_v1,
+            ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+            wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
+            wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
+            wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
+            xdg_surface, xdg_toplevel, xdg_wm_base, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+            zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor,
+            SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -261,6 +262,14 @@ pub enum ShellEvent {
     XdgToplevelClosed { surface_id: u32 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorSessionEvent {
+    Enter { cursor_session_id: u32 },
+    Leave { cursor_session_id: u32 },
+    Position { cursor_session_id: u32, x: i32, y: i32 },
+    Hotspot { cursor_session_id: u32, x: i32, y: i32 },
+}
+
 #[derive(Clone, Debug)]
 struct ForeignToplevelEntry {
     info: ForeignToplevelInfo,
@@ -300,6 +309,7 @@ enum ObjectKind {
     ImageCaptureSource,
     ImageCopyCaptureManager,
     ImageCopyCaptureSession,
+    ImageCopyCaptureCursorSession,
     ImageCopyCaptureFrame,
     Surface,
     LayerSurface { surface_id: u32 },
@@ -340,6 +350,7 @@ pub struct WaylandClient {
     foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
     toplevel_by_identifier: HashMap<String, u32>,
     pending_capture_constraints: HashMap<u32, CaptureConstraints>,
+    cursor_session_events: Vec<CursorSessionEvent>,
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
@@ -387,6 +398,7 @@ impl WaylandClient {
             foreign_toplevels: HashMap::new(),
             toplevel_by_identifier: HashMap::new(),
             pending_capture_constraints: HashMap::new(),
+            cursor_session_events: Vec::new(),
             outputs: Vec::new(),
             output_versions: HashMap::new(),
             pointer_surface_id: None,
@@ -751,6 +763,71 @@ impl WaylandClient {
 
     pub fn toplevel_handle_by_identifier(&self, identifier: &str) -> Option<u32> {
         self.toplevel_by_identifier.get(identifier).copied()
+    }
+
+    pub fn toplevels(&self) -> Vec<ForeignToplevelInfo> {
+        self.foreign_toplevels
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect()
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        self.pointer_id.is_some()
+    }
+
+    pub fn drain_cursor_session_events(&mut self) -> Vec<CursorSessionEvent> {
+        std::mem::take(&mut self.cursor_session_events)
+    }
+
+    pub fn create_pointer_cursor_session(
+        &mut self,
+        source_id: u32,
+    ) -> Result<(u32, u32), WireError> {
+        let capture_mgr_id = self.image_copy_capture_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_image_copy_capture_manager_v1".into())
+        })?;
+        let pointer_id = self
+            .pointer_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_pointer".into()))?;
+
+        let cursor_session_id = self.socket.alloc_id();
+        self.objects
+            .insert(cursor_session_id, ObjectKind::ImageCopyCaptureCursorSession);
+        self.socket
+            .send(ext_image_copy_capture_manager_v1::create_pointer_cursor_session(
+                capture_mgr_id,
+                cursor_session_id,
+                source_id,
+                pointer_id,
+            ));
+
+        let cursor_capture_session_id = self.socket.alloc_id();
+        self.objects
+            .insert(cursor_capture_session_id, ObjectKind::ImageCopyCaptureSession);
+        self.socket
+            .send(ext_image_copy_capture_cursor_session_v1::get_capture_session(
+                cursor_session_id,
+                cursor_capture_session_id,
+            ));
+
+        Ok((cursor_session_id, cursor_capture_session_id))
+    }
+
+    pub fn destroy_cursor_session(
+        &mut self,
+        cursor_session_id: u32,
+        cursor_capture_session_id: u32,
+    ) {
+        self.socket
+            .send(ext_image_copy_capture_session_v1::destroy(cursor_capture_session_id));
+        self.objects.remove(&cursor_capture_session_id);
+        self.pending_capture_constraints
+            .remove(&cursor_capture_session_id);
+        self.socket
+            .send(ext_image_copy_capture_cursor_session_v1::destroy(cursor_session_id));
+        self.objects.remove(&cursor_session_id);
+        self.pending_capture_constraints.remove(&cursor_session_id);
     }
 
     pub fn can_capture_outputs(&self) -> bool {
@@ -1825,6 +1902,35 @@ impl WaylandClient {
                                 });
                             }
                         }
+                    }
+                }
+                ObjectKind::ImageCopyCaptureCursorSession => {
+                    if let Some(evt) =
+                        ext_image_copy_capture_cursor_session_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        let mapped = match evt {
+                            ext_image_copy_capture_cursor_session_v1::Event::Enter => {
+                                CursorSessionEvent::Enter { cursor_session_id: msg.object_id }
+                            }
+                            ext_image_copy_capture_cursor_session_v1::Event::Leave => {
+                                CursorSessionEvent::Leave { cursor_session_id: msg.object_id }
+                            }
+                            ext_image_copy_capture_cursor_session_v1::Event::Position { x, y } => {
+                                CursorSessionEvent::Position {
+                                    cursor_session_id: msg.object_id,
+                                    x,
+                                    y,
+                                }
+                            }
+                            ext_image_copy_capture_cursor_session_v1::Event::Hotspot { x, y } => {
+                                CursorSessionEvent::Hotspot {
+                                    cursor_session_id: msg.object_id,
+                                    x,
+                                    y,
+                                }
+                            }
+                        };
+                        self.cursor_session_events.push(mapped);
                     }
                 }
                 ObjectKind::ImageCopyCaptureFrame => {
@@ -3720,6 +3826,161 @@ mod tests {
                 (ids.toplevel_id, xdg_toplevel::req::DESTROY),
                 (ids.xdg_surface_id, xdg_surface::req::DESTROY),
                 (ids.surface_id, wl_surface::req::DESTROY),
+            ]
+        );
+    }
+
+    #[test]
+    fn client_cursor_session_sends_get_capture_session_and_drains_events() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 4, "ext_output_image_capture_source_manager_v1", 1),
+            );
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 5, "ext_image_copy_capture_manager_v1", 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut capture_mgr_id = None;
+            let mut sync2_id = None;
+            while seat_id.is_none() || capture_mgr_id.is_none() || sync2_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == wl_seat::INTERFACE {
+                            seat_id = Some(new_id);
+                        } else if iface == ext_image_copy_capture_manager_v1::INTERFACE {
+                            capture_mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let capture_mgr_id = capture_mgr_id.unwrap();
+
+            let mut caps = MsgBuilder::new();
+            caps.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, caps.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id.unwrap()));
+
+            let mut pointer_id = None;
+            while pointer_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER {
+                        pointer_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            (server, capture_mgr_id, pointer_id.unwrap())
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        client.flush().unwrap();
+        let (mut server, capture_mgr_id, pointer_id) = server_thread.join().unwrap();
+
+        assert!(client.has_pointer());
+        assert!(client.toplevels().is_empty());
+
+        let (source_id, _session_id) = client.create_output_capture_session(1, false).unwrap();
+        let (cursor_session_id, cursor_capture_session_id) =
+            client.create_pointer_cursor_session(source_id).unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == capture_mgr_id
+                && m.opcode == ext_image_copy_capture_manager_v1::req::CREATE_POINTER_CURSOR_SESSION
+                && {
+                    let mut r = MsgReader::new(&m.payload);
+                    r.u32().unwrap() == cursor_session_id
+                        && r.u32().unwrap() == source_id
+                        && r.u32().unwrap() == pointer_id
+                }
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == cursor_session_id
+                && m.opcode == ext_image_copy_capture_cursor_session_v1::req::GET_CAPTURE_SESSION
+                && MsgReader::new(&m.payload).u32().unwrap() == cursor_capture_session_id
+        }));
+
+        send_evt(
+            &mut server,
+            MsgBuilder::new()
+                .finish(cursor_session_id, ext_image_copy_capture_cursor_session_v1::evt::ENTER),
+        );
+        let mut pos = MsgBuilder::new();
+        pos.i32(100).i32(200);
+        send_evt(
+            &mut server,
+            pos.finish(cursor_session_id, ext_image_copy_capture_cursor_session_v1::evt::POSITION),
+        );
+        let mut hs = MsgBuilder::new();
+        hs.i32(4).i32(6);
+        send_evt(
+            &mut server,
+            hs.finish(cursor_session_id, ext_image_copy_capture_cursor_session_v1::evt::HOTSPOT),
+        );
+        send_evt(
+            &mut server,
+            MsgBuilder::new()
+                .finish(cursor_session_id, ext_image_copy_capture_cursor_session_v1::evt::LEAVE),
+        );
+
+        let shell_events = client.dispatch_pending().unwrap();
+        assert!(shell_events.is_empty());
+        assert_eq!(
+            client.drain_cursor_session_events(),
+            vec![
+                CursorSessionEvent::Enter { cursor_session_id },
+                CursorSessionEvent::Position { cursor_session_id, x: 100, y: 200 },
+                CursorSessionEvent::Hotspot { cursor_session_id, x: 4, y: 6 },
+                CursorSessionEvent::Leave { cursor_session_id },
+            ]
+        );
+        assert!(client.drain_cursor_session_events().is_empty());
+
+        client.destroy_cursor_session(cursor_session_id, cursor_capture_session_id);
+        client.flush().unwrap();
+        assert!(!client.objects.contains_key(&cursor_session_id));
+        assert!(!client.objects.contains_key(&cursor_capture_session_id));
+        let msgs = server.read_messages().unwrap();
+        let destroy_order: Vec<(u32, u16)> = msgs.iter().map(|m| (m.object_id, m.opcode)).collect();
+        assert_eq!(
+            destroy_order,
+            vec![
+                (cursor_capture_session_id, ext_image_copy_capture_session_v1::req::DESTROY),
+                (cursor_session_id, ext_image_copy_capture_cursor_session_v1::req::DESTROY),
             ]
         );
     }
