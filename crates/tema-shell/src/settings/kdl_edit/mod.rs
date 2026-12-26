@@ -46,8 +46,8 @@ mod tests {
     use {
         super::{ast::TMP_SEQ, *},
         crate::config::{
-            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, SwitcherAnimation,
-            SwitcherStyle, ThemePreset, WallpaperMode,
+            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, NotificationMonitor,
+            NotificationPosition, SwitcherAnimation, SwitcherStyle, ThemePreset, WallpaperMode,
         },
         std::{
             collections::BTreeMap,
@@ -657,6 +657,110 @@ shell {
             crate::config::parse_unified_kdl(&unified_out).expect("parse unified");
         assert!(saw_shell);
         assert_eq!(unified_cfg.switcher.animation, SwitcherAnimation::Both);
+    }
+
+    #[test]
+    fn unified_notifications_patch_roundtrips_and_preserves_comments() {
+        let source = r#"// Unified config header
+general {
+    outer-gap 10
+}
+
+shell {
+    // Keep theme comment
+    theme preset="tokyo_night"
+    notifications {
+        // Keep existing notif comment
+        enabled #true
+        width 360
+    }
+}
+"#;
+        let patch = ShellSettingsPatch {
+            notifications_enabled: Some(false),
+            notifications_position: Some(NotificationPosition::TopCenter),
+            notifications_monitor: Some(NotificationMonitor::Focused),
+            notifications_width: Some(440),
+            notifications_max_visible: Some(2),
+            notifications_history_limit: Some(100),
+            notifications_timeout_low_ms: Some(3_000),
+            notifications_timeout_normal_ms: Some(7_500),
+            notifications_critical_bypass_dnd: Some(false),
+            notifications_silence_in_fullscreen: Some(true),
+            notifications_show_countdown: Some(false),
+            notifications_hide_body: Some(true),
+            notifications_pause_on_hover: Some(false),
+            ..Default::default()
+        };
+
+        let updated = apply_unified_shell_patch_to_str(source, &patch)
+            .expect("apply unified notifications patch");
+
+        assert!(updated.contains("// Unified config header"));
+        assert!(updated.contains("// Keep theme comment"));
+        assert!(updated.contains("// Keep existing notif comment"));
+        assert!(updated.contains("general {\n    outer-gap 10\n}"));
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse updated unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert!(!cfg.notifications.enabled);
+        assert_eq!(cfg.notifications.position, NotificationPosition::TopCenter);
+        assert_eq!(cfg.notifications.monitor, NotificationMonitor::Focused);
+        assert_eq!(cfg.notifications.width, 440);
+        assert_eq!(cfg.notifications.max_visible, 2);
+        assert_eq!(cfg.notifications.history_limit, 100);
+        assert_eq!(cfg.notifications.timeout_low_ms, 3_000);
+        assert_eq!(cfg.notifications.timeout_normal_ms, 7_500);
+        assert!(!cfg.notifications.critical_bypass_dnd);
+        assert!(cfg.notifications.silence_in_fullscreen);
+        assert!(!cfg.notifications.show_countdown);
+        assert!(cfg.notifications.hide_body);
+        assert!(!cfg.notifications.pause_on_hover);
+
+        // Also test creating `shell { notifications { ... } }` from scratch without an existing shell block.
+        let fresh = apply_unified_shell_patch_to_str(
+            "general {\n    outer-gap 4\n}\n",
+            &ShellSettingsPatch {
+                notifications_position: Some(NotificationPosition::BottomLeft),
+                notifications_width: Some(300),
+                ..Default::default()
+            },
+        )
+        .expect("create shell notifications block");
+        let (fresh_cfg, fresh_saw_shell) =
+            crate::config::parse_unified_kdl(&fresh).expect("parse fresh unified kdl");
+        assert!(fresh_saw_shell);
+        assert_eq!(fresh_cfg.notifications.position, NotificationPosition::BottomLeft);
+        assert_eq!(fresh_cfg.notifications.width, 300);
+    }
+
+    #[test]
+    fn notifications_patch_rejects_out_of_bounds() {
+        let cases = [
+            ShellSettingsPatch { notifications_width: Some(239), ..Default::default() },
+            ShellSettingsPatch { notifications_width: Some(601), ..Default::default() },
+            ShellSettingsPatch { notifications_max_visible: Some(0), ..Default::default() },
+            ShellSettingsPatch { notifications_max_visible: Some(9), ..Default::default() },
+            ShellSettingsPatch { notifications_history_limit: Some(201), ..Default::default() },
+            ShellSettingsPatch {
+                notifications_timeout_low_ms: Some(60_001),
+                ..Default::default()
+            },
+            ShellSettingsPatch {
+                notifications_timeout_normal_ms: Some(60_001),
+                ..Default::default()
+            },
+        ];
+
+        for patch in cases {
+            let err = apply_unified_shell_patch_to_str("", &patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
     }
 
     #[test]

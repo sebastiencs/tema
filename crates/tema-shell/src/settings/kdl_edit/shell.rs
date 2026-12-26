@@ -3,13 +3,15 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, SwitcherAnimation, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, LauncherLayout, NotificationMonitor, NotificationPosition,
+    SwitcherAnimation, SwitcherStyle, ThemePreset,
 };
 
 use super::{
     ast::{
         ensure_block_node, ensure_nested_block, find_or_append_top_node, normalize_shell_key,
-        parse_doc_v2, remove_property, upsert_property, write_atomic_preserving_symlink,
+        parse_doc_v2, remove_property, upsert_child_scalar, upsert_property,
+        write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
@@ -31,6 +33,19 @@ pub struct ShellSettingsPatch {
     pub switcher_style: Option<SwitcherStyle>,
     pub switcher_card_width: Option<u32>,
     pub switcher_animation: Option<SwitcherAnimation>,
+    pub notifications_enabled: Option<bool>,
+    pub notifications_position: Option<NotificationPosition>,
+    pub notifications_monitor: Option<NotificationMonitor>,
+    pub notifications_width: Option<u32>,
+    pub notifications_max_visible: Option<u32>,
+    pub notifications_history_limit: Option<u32>,
+    pub notifications_timeout_low_ms: Option<u32>,
+    pub notifications_timeout_normal_ms: Option<u32>,
+    pub notifications_critical_bypass_dnd: Option<bool>,
+    pub notifications_silence_in_fullscreen: Option<bool>,
+    pub notifications_show_countdown: Option<bool>,
+    pub notifications_hide_body: Option<bool>,
+    pub notifications_pause_on_hover: Option<bool>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -77,6 +92,25 @@ fn switcher_animation_str(animation: SwitcherAnimation) -> &'static str {
         SwitcherAnimation::Lift => "lift",
         SwitcherAnimation::Glide => "glide",
         SwitcherAnimation::Both => "both",
+    }
+}
+
+fn notification_position_str(pos: NotificationPosition) -> &'static str {
+    match pos {
+        NotificationPosition::Auto => "auto",
+        NotificationPosition::TopRight => "top-right",
+        NotificationPosition::TopLeft => "top-left",
+        NotificationPosition::TopCenter => "top-center",
+        NotificationPosition::BottomRight => "bottom-right",
+        NotificationPosition::BottomLeft => "bottom-left",
+        NotificationPosition::BottomCenter => "bottom-center",
+    }
+}
+
+fn notification_monitor_str(monitor: NotificationMonitor) -> &'static str {
+    match monitor {
+        NotificationMonitor::Primary => "primary",
+        NotificationMonitor::Focused => "focused",
     }
 }
 
@@ -129,7 +163,39 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             });
         }
     }
+    for (val, field, min, max) in [
+        (patch.notifications_width, "notifications.width", 240, 600),
+        (patch.notifications_max_visible, "notifications.max-visible", 1, 8),
+        (patch.notifications_history_limit, "notifications.history-limit", 0, 200),
+        (patch.notifications_timeout_low_ms, "notifications.timeout-low-ms", 0, 60_000),
+        (patch.notifications_timeout_normal_ms, "notifications.timeout-normal-ms", 0, 60_000),
+    ] {
+        if let Some(v) = val {
+            if !(min..=max).contains(&v) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: field.into(),
+                    message: format!("expected integer in {min}..={max}, got {v}"),
+                });
+            }
+        }
+    }
     Ok(())
+}
+
+fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
+    patch.notifications_enabled.is_some()
+        || patch.notifications_position.is_some()
+        || patch.notifications_monitor.is_some()
+        || patch.notifications_width.is_some()
+        || patch.notifications_max_visible.is_some()
+        || patch.notifications_history_limit.is_some()
+        || patch.notifications_timeout_low_ms.is_some()
+        || patch.notifications_timeout_normal_ms.is_some()
+        || patch.notifications_critical_bypass_dnd.is_some()
+        || patch.notifications_silence_in_fullscreen.is_some()
+        || patch.notifications_show_countdown.is_some()
+        || patch.notifications_hide_body.is_some()
+        || patch.notifications_pause_on_hover.is_some()
 }
 
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
@@ -146,6 +212,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.switcher_style.is_some()
         || patch.switcher_card_width.is_some()
         || patch.switcher_animation.is_some()
+        || shell_patch_has_notifications(patch)
 }
 
 fn build_plain_node(name: &str, indent: &str) -> KdlNode {
@@ -405,6 +472,57 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
                 "animation",
                 KdlValue::String(switcher_animation_str(animation).into()),
             );
+        }
+    }
+
+    if shell_patch_has_notifications(patch) {
+        let notif_block = ensure_nested_block(doc, "notifications", indent);
+        let child_indent = format!("{indent}    ");
+        if let Some(enabled) = patch.notifications_enabled {
+            upsert_child_scalar(notif_block, "enabled", KdlValue::Bool(enabled), &child_indent);
+        }
+        if let Some(pos) = patch.notifications_position {
+            upsert_child_scalar(
+                notif_block,
+                "position",
+                KdlValue::String(notification_position_str(pos).into()),
+                &child_indent,
+            );
+        }
+        if let Some(monitor) = patch.notifications_monitor {
+            upsert_child_scalar(
+                notif_block,
+                "monitor",
+                KdlValue::String(notification_monitor_str(monitor).into()),
+                &child_indent,
+            );
+        }
+        for (opt, key) in [
+            (patch.notifications_width, "width"),
+            (patch.notifications_max_visible, "max-visible"),
+            (patch.notifications_history_limit, "history-limit"),
+            (patch.notifications_timeout_low_ms, "timeout-low-ms"),
+            (patch.notifications_timeout_normal_ms, "timeout-normal-ms"),
+        ] {
+            if let Some(val) = opt {
+                upsert_child_scalar(
+                    notif_block,
+                    key,
+                    KdlValue::Integer(i128::from(val)),
+                    &child_indent,
+                );
+            }
+        }
+        for (opt, key) in [
+            (patch.notifications_critical_bypass_dnd, "critical-bypass-dnd"),
+            (patch.notifications_silence_in_fullscreen, "silence-in-fullscreen"),
+            (patch.notifications_show_countdown, "show-countdown"),
+            (patch.notifications_hide_body, "hide-body"),
+            (patch.notifications_pause_on_hover, "pause-on-hover"),
+        ] {
+            if let Some(val) = opt {
+                upsert_child_scalar(notif_block, key, KdlValue::Bool(val), &child_indent);
+            }
         }
     }
 }

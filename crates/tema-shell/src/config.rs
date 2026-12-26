@@ -272,6 +272,62 @@ impl Default for SwitcherConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotificationPosition {
+    #[default]
+    Auto,
+    TopRight,
+    TopLeft,
+    TopCenter,
+    BottomRight,
+    BottomLeft,
+    BottomCenter,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotificationMonitor {
+    #[default]
+    Primary,
+    Focused,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+    pub position: NotificationPosition,
+    pub monitor: NotificationMonitor,
+    pub width: u32,
+    pub max_visible: u32,
+    pub history_limit: u32,
+    pub timeout_low_ms: u32,
+    pub timeout_normal_ms: u32,
+    pub critical_bypass_dnd: bool,
+    pub silence_in_fullscreen: bool,
+    pub show_countdown: bool,
+    pub hide_body: bool,
+    pub pause_on_hover: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: NotificationPosition::Auto,
+            monitor: NotificationMonitor::Primary,
+            width: 360,
+            max_visible: 4,
+            history_limit: 50,
+            timeout_low_ms: 4_000,
+            timeout_normal_ms: 5_000,
+            critical_bypass_dnd: true,
+            silence_in_fullscreen: false,
+            show_countdown: true,
+            hide_body: false,
+            pause_on_hover: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -281,6 +337,7 @@ pub struct ShellConfig {
     pub animations: AnimationsConfig,
     pub launcher: LauncherConfig,
     pub switcher: SwitcherConfig,
+    pub notifications: NotificationsConfig,
 }
 
 impl ShellConfig {
@@ -404,6 +461,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "animations" => parse_animations_node(node, &mut config.animations)?,
             "launcher" => parse_launcher_node(node, &mut config.launcher)?,
             "switcher" => parse_switcher_node(node, &mut config.switcher)?,
+            "notifications" => parse_notifications_node(node, &mut config.notifications)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1636,6 +1694,95 @@ fn parse_switcher_node(node: &KdlNode, switcher: &mut SwitcherConfig) -> Result<
     Ok(())
 }
 
+fn parse_bounded_u32(
+    field: &str,
+    value: &KdlValue,
+    min: u32,
+    max: u32,
+) -> Result<u32, ConfigError> {
+    let v = expect_u32(field, value)?;
+    if !(min..=max).contains(&v) {
+        return Err(invalid(field, format!("expected integer in {min}..={max}, got {v}")));
+    }
+    Ok(v)
+}
+
+fn parse_notifications_node(
+    node: &KdlNode,
+    notif: &mut NotificationsConfig,
+) -> Result<(), ConfigError> {
+    ensure_no_entries(node, "notifications")?;
+    let Some(children) = node.children() else {
+        return Ok(());
+    };
+
+    for child in children.nodes() {
+        let raw_name = child.name().value();
+        let field = format!("notifications.{raw_name}");
+        ensure_no_children(child, &field)?;
+
+        let entries = child.entries();
+        if entries.len() != 1 || entries[0].name().is_some() {
+            return Err(invalid(&field, "expected exactly 1 positional argument"));
+        }
+        let value = entries[0].value();
+
+        match normalize_key(raw_name).as_str() {
+            "enabled" => notif.enabled = expect_bool(&field, value)?,
+            "position" => {
+                let s = expect_string(&field, value)?;
+                notif.position = match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+                    "auto" => NotificationPosition::Auto,
+                    "top-right" => NotificationPosition::TopRight,
+                    "top-left" => NotificationPosition::TopLeft,
+                    "top-center" => NotificationPosition::TopCenter,
+                    "bottom-right" => NotificationPosition::BottomRight,
+                    "bottom-left" => NotificationPosition::BottomLeft,
+                    "bottom-center" => NotificationPosition::BottomCenter,
+                    _ => {
+                        return Err(invalid(
+                            &field,
+                            format!(
+                                "expected \"auto\", \"top-right\", \"top-left\", \"top-center\", \"bottom-right\", \"bottom-left\", or \"bottom-center\", got `{s}`"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "monitor" => {
+                let s = expect_string(&field, value)?;
+                notif.monitor = match s.trim().to_ascii_lowercase().as_str() {
+                    "primary" => NotificationMonitor::Primary,
+                    "focused" => NotificationMonitor::Focused,
+                    _ => {
+                        return Err(invalid(
+                            &field,
+                            format!("expected \"primary\" or \"focused\", got `{s}`"),
+                        ));
+                    }
+                };
+            }
+            "width" => notif.width = parse_bounded_u32(&field, value, 240, 600)?,
+            "max_visible" => notif.max_visible = parse_bounded_u32(&field, value, 1, 8)?,
+            "history_limit" => notif.history_limit = parse_bounded_u32(&field, value, 0, 200)?,
+            "timeout_low_ms" => notif.timeout_low_ms = parse_bounded_u32(&field, value, 0, 60_000)?,
+            "timeout_normal_ms" => {
+                notif.timeout_normal_ms = parse_bounded_u32(&field, value, 0, 60_000)?
+            }
+            "critical_bypass_dnd" => notif.critical_bypass_dnd = expect_bool(&field, value)?,
+            "silence_in_fullscreen" => notif.silence_in_fullscreen = expect_bool(&field, value)?,
+            "show_countdown" => notif.show_countdown = expect_bool(&field, value)?,
+            "hide_body" => notif.hide_body = expect_bool(&field, value)?,
+            "pause_on_hover" => notif.pause_on_hover = expect_bool(&field, value)?,
+            _ => {
+                return Err(invalid(&field, format!("unknown child node `{raw_name}`")));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -2335,5 +2482,109 @@ mod tests {
         assert_eq!(cfg_standalone.bar.height, 36);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_defaults_match_spec() {
+        let cfg = NotificationsConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.position, NotificationPosition::Auto);
+        assert_eq!(cfg.monitor, NotificationMonitor::Primary);
+        assert_eq!(cfg.width, 360);
+        assert_eq!(cfg.max_visible, 4);
+        assert_eq!(cfg.history_limit, 50);
+        assert_eq!(cfg.timeout_low_ms, 4_000);
+        assert_eq!(cfg.timeout_normal_ms, 5_000);
+        assert!(cfg.critical_bypass_dnd);
+        assert!(!cfg.silence_in_fullscreen);
+        assert!(cfg.show_countdown);
+        assert!(!cfg.hide_body);
+        assert!(cfg.pause_on_hover);
+        assert_eq!(ShellConfig::default().notifications, cfg);
+    }
+
+    #[test]
+    fn parses_notifications_block_all_fields() {
+        let block = r#"
+            notifications {
+                enabled #false
+                position "bottom-left"
+                monitor "focused"
+                width 480
+                max-visible 6
+                history-limit 120
+                timeout-low-ms 2500
+                timeout-normal-ms 8000
+                critical-bypass-dnd #false
+                silence-in-fullscreen #true
+                show-countdown #false
+                hide-body #true
+                pause-on-hover #false
+            }
+        "#;
+
+        let check = |cfg: &ShellConfig| {
+            let n = &cfg.notifications;
+            assert!(!n.enabled);
+            assert_eq!(n.position, NotificationPosition::BottomLeft);
+            assert_eq!(n.monitor, NotificationMonitor::Focused);
+            assert_eq!(n.width, 480);
+            assert_eq!(n.max_visible, 6);
+            assert_eq!(n.history_limit, 120);
+            assert_eq!(n.timeout_low_ms, 2500);
+            assert_eq!(n.timeout_normal_ms, 8000);
+            assert!(!n.critical_bypass_dnd);
+            assert!(n.silence_in_fullscreen);
+            assert!(!n.show_countdown);
+            assert!(n.hide_body);
+            assert!(!n.pause_on_hover);
+        };
+
+        let standalone = parse_kdl(block).expect("parse standalone notifications");
+        check(&standalone);
+
+        let unified_src = format!("general {{ outer-gap 8 }}\nshell {{\n{block}\n}}\n");
+        let (unified, saw_shell) =
+            parse_unified_kdl(&unified_src).expect("parse unified notifications");
+        assert!(saw_shell);
+        check(&unified);
+
+        // Empty notifications node keeps defaults, and underscore position variants are accepted.
+        let empty = parse_kdl("notifications\n").expect("empty notifications node");
+        assert_eq!(empty.notifications, NotificationsConfig::default());
+
+        let underscore = parse_kdl("notifications { position \"top_center\" }\n")
+            .expect("underscore position variant");
+        assert_eq!(underscore.notifications.position, NotificationPosition::TopCenter);
+    }
+
+    #[test]
+    fn rejects_invalid_notifications_values() {
+        let invalid_snippets = [
+            "notifications enabled=#true",
+            "notifications \"arg\"",
+            "notifications { enabled }",
+            "notifications { enabled #true #false }",
+            "notifications { enabled value=#true }",
+            "notifications { enabled #true { nested; } }",
+            "notifications { width 239 }",
+            "notifications { width 601 }",
+            "notifications { max-visible 0 }",
+            "notifications { max-visible 9 }",
+            "notifications { history-limit 201 }",
+            "notifications { timeout-low-ms 60001 }",
+            "notifications { timeout-normal-ms 60001 }",
+            "notifications { position \"center\" }",
+            "notifications { monitor \"secondary\" }",
+            "notifications { unknown-key #true }",
+        ];
+
+        for snippet in invalid_snippets {
+            let err = parse_kdl(snippet).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { .. }),
+                "expected InvalidValue for `{snippet}`, got {err:?}"
+            );
+        }
     }
 }
