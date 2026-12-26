@@ -25709,19 +25709,10 @@ mod phase_tests {
             Some((5120, 2880))
         );
 
-        // Off or Gpu -> None (M3a)
+        // Off -> None
         assert_eq!(
             super::resolve_hw_kms_target_size(
                 SupersampleMode::Off,
-                Some((5120, 2880)),
-                (16384, 16384),
-                16384,
-            ),
-            None
-        );
-        assert_eq!(
-            super::resolve_hw_kms_target_size(
-                SupersampleMode::Gpu,
                 Some((5120, 2880)),
                 (16384, 16384),
                 16384,
@@ -25962,24 +25953,13 @@ mod phase_tests {
     }
 
     #[test]
-    fn resolve_supersample_gpu_mode_uses_gpu_2pass_and_skips_when_unsupported() {
+    fn resolve_supersample_gpu_2pass_checks_limits_and_off_mode() {
         use crate::config::SupersampleMode;
 
-        // Gpu mode never selects hw-kms.
-        assert_eq!(
-            super::resolve_hw_kms_target_size(
-                SupersampleMode::Gpu,
-                Some((5120, 2880)),
-                (16384, 16384),
-                16384,
-            ),
-            None
-        );
-
-        // Gpu mode with supported renderer & CRTC-sized buffer -> Some((5120, 2880)).
+        // Auto with supported renderer & CRTC-sized buffer -> Some((5120, 2880)).
         assert_eq!(
             super::resolve_gpu_supersample_size(
-                SupersampleMode::Gpu,
+                SupersampleMode::Auto,
                 Some((5120, 2880)),
                 16384,
                 true,
@@ -25989,10 +25969,10 @@ mod phase_tests {
             Some((5120, 2880))
         );
 
-        // Unsupported renderer (e.g. amdgpu / GLES 2) -> None (native fractional scaling).
+        // Unsupported renderer (e.g. GLES 2) -> None (native fractional scaling).
         assert_eq!(
             super::resolve_gpu_supersample_size(
-                SupersampleMode::Gpu,
+                SupersampleMode::Auto,
                 Some((5120, 2880)),
                 16384,
                 false,
@@ -26005,7 +25985,7 @@ mod phase_tests {
         // Scanout buffer still at hw-kms size -> None until reverted to CRTC size.
         assert_eq!(
             super::resolve_gpu_supersample_size(
-                SupersampleMode::Gpu,
+                SupersampleMode::Auto,
                 Some((5120, 2880)),
                 16384,
                 true,
@@ -26018,7 +25998,7 @@ mod phase_tests {
         // Exceeds gpu_max or missing candidate -> None.
         assert_eq!(
             super::resolve_gpu_supersample_size(
-                SupersampleMode::Gpu,
+                SupersampleMode::Auto,
                 Some((5120, 2880)),
                 4096,
                 true,
@@ -26029,7 +26009,7 @@ mod phase_tests {
         );
         assert_eq!(
             super::resolve_gpu_supersample_size(
-                SupersampleMode::Gpu,
+                SupersampleMode::Auto,
                 None,
                 16384,
                 true,

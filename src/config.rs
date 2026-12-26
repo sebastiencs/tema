@@ -53,12 +53,18 @@ pub enum VrrMode {
 }
 
 /// `general.supersample-2x` and per-output `supersample-2x`.
+///
+/// Controls Retina-style 2× supersampling for fractional scales strictly between
+/// `1.0` and `2.0` (inactive at integer scales such as `1.0`, `2.0`, `3.0`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SupersampleMode {
+    /// Disable 2× supersampling and use native fractional scaling directly.
     Off,
+    /// Enable 2× supersampling automatically: uses hardware KMS plane scaling
+    /// on Apple Silicon DCP, or two-pass linear-light FP16 GPU downsampling on
+    /// renderers that support it, falling back to native fractional scaling.
     #[default]
     Auto,
-    Gpu,
 }
 
 impl fmt::Display for SupersampleMode {
@@ -66,17 +72,21 @@ impl fmt::Display for SupersampleMode {
         f.write_str(match self {
             Self::Off => "off",
             Self::Auto => "auto",
-            Self::Gpu => "gpu",
         })
     }
 }
 
 /// `general.supersample-filter`.
+///
+/// Separable two-pass linear-light downsampling kernel used by `gpu-2pass`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SupersampleFilter {
+    /// Catmull-Rom cubic (`B=0, C=0.5`): balanced sharpness and ringing.
     #[default]
     Catmull,
+    /// 2-lobe Lanczos windowed sinc: sharpest detail with slight high-contrast ringing.
     Lanczos2,
+    /// Mitchell-Netravali cubic (`B=1/3, C=1/3`): smoothest anti-aliasing, minimal ringing.
     Mitchell,
 }
 
@@ -2839,8 +2849,7 @@ fn parse_supersample_mode(raw: &str, key: &str) -> anyhow::Result<SupersampleMod
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Ok(SupersampleMode::Off),
         "auto" => Ok(SupersampleMode::Auto),
-        "gpu" => Ok(SupersampleMode::Gpu),
-        _ => bail!("invalid {key} `{raw}`; expected \"off\", \"auto\", or \"gpu\""),
+        _ => bail!("invalid {key} `{raw}`; expected \"off\" or \"auto\""),
     }
 }
 
@@ -6653,7 +6662,6 @@ mod tests {
         assert_eq!(defaults.output_supersample_2x_entry("DP-1"), None);
         assert_eq!(SupersampleMode::Off.to_string(), "off");
         assert_eq!(SupersampleMode::Auto.to_string(), "auto");
-        assert_eq!(SupersampleMode::Gpu.to_string(), "gpu");
         assert_eq!(SupersampleFilter::Catmull.to_string(), "catmull");
         assert_eq!(SupersampleFilter::Lanczos2.to_string(), "lanczos2");
         assert_eq!(SupersampleFilter::Mitchell.to_string(), "mitchell");
@@ -6666,13 +6674,13 @@ mod tests {
         assert_eq!(config.general.supersample_2x, SupersampleMode::Auto);
         assert_eq!(config.general.supersample_filter, SupersampleFilter::Lanczos2);
 
-        let gpu_mitchell = RuntimeConfig::parse_for_test(
-            "general {\n    supersample-2x \"gpu\"\n    supersample-filter \"mitchell\"\n}\n",
+        let auto_mitchell = RuntimeConfig::parse_for_test(
+            "general {\n    supersample-2x \"auto\"\n    supersample-filter \"mitchell\"\n}\n",
             &xkb,
         )
         .unwrap();
-        assert_eq!(gpu_mitchell.general.supersample_2x, SupersampleMode::Gpu);
-        assert_eq!(gpu_mitchell.general.supersample_filter, SupersampleFilter::Mitchell);
+        assert_eq!(auto_mitchell.general.supersample_2x, SupersampleMode::Auto);
+        assert_eq!(auto_mitchell.general.supersample_filter, SupersampleFilter::Mitchell);
 
         let off_catmull = RuntimeConfig::parse_for_test(
             "general {\n    supersample-2x \"off\"\n    supersample-filter \"catmull\"\n}\n",
@@ -6687,15 +6695,15 @@ mod tests {
     fn supersample_per_output_override_beats_general() {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
-            "general {\n    supersample-2x \"auto\"\n}\n\noutput \"DP-1\" {\n    supersample-2x \"OFF\"\n}\n\noutput \"eDP-1\" {\n    supersample-2x \"gpu\"\n}\n",
+            "general {\n    supersample-2x \"auto\"\n}\n\noutput \"DP-1\" {\n    supersample-2x \"OFF\"\n}\n\noutput \"eDP-1\" {\n    supersample-2x \"auto\"\n}\n",
             &xkb,
         )
         .unwrap();
         assert_eq!(config.general.supersample_2x, SupersampleMode::Auto);
         assert_eq!(config.output_supersample_2x("DP-1"), SupersampleMode::Off);
         assert_eq!(config.output_supersample_2x_entry("DP-1"), Some(SupersampleMode::Off));
-        assert_eq!(config.output_supersample_2x("eDP-1"), SupersampleMode::Gpu);
-        assert_eq!(config.output_supersample_2x_entry("eDP-1"), Some(SupersampleMode::Gpu));
+        assert_eq!(config.output_supersample_2x("eDP-1"), SupersampleMode::Auto);
+        assert_eq!(config.output_supersample_2x_entry("eDP-1"), Some(SupersampleMode::Auto));
         assert_eq!(config.output_supersample_2x("HDMI-A-1"), SupersampleMode::Auto);
         assert_eq!(config.output_supersample_2x_entry("HDMI-A-1"), None);
         assert_eq!(config.output_supersample_2x("dp-1"), SupersampleMode::Auto);
