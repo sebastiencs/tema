@@ -21,7 +21,10 @@ use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::BluetoothCommand,
-    config::{self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig},
+    config::{
+        self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig,
+        TextRenderingMode,
+    },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
@@ -186,7 +189,7 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
+fn init_gpu(client: &WaylandClient, text_rendering: TextRenderingMode) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -214,16 +217,19 @@ fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
         }
     };
 
-    let renderer = match GlesRenderer::new(egl) {
+    let mut renderer = match GlesRenderer::new(egl) {
         Ok(renderer) => renderer,
         Err(err) => {
             log::warn!("GPU init failed (GLES3 renderer): {err}; falling back to wl_shm");
             return None;
         }
     };
+    renderer.set_text_rendering(text_rendering);
+    let mut text = TextEngine::new();
+    text.set_text_rendering(text_rendering);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { _gbm: gbm, renderer, text: TextEngine::new() })
+    Some(GpuState { _gbm: gbm, renderer, text })
 }
 
 struct WindowState {
@@ -2293,7 +2299,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         .map_err(|e| format!("create_xdg_toplevel: {e}"))?;
 
     // Declare `gpu` before `window` so local reverse drop order drops `window` before `gpu`.
-    let mut gpu = init_gpu(&client);
+    let mut gpu = init_gpu(&client, config.theme.text_rendering);
     let mut window = WindowState::new();
     if let Some(page) = opts.initial_page {
         window.view.set_active_page(page);
@@ -2459,6 +2465,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     Ok(new_cfg) => {
                         if new_cfg != config {
                             config = new_cfg;
+                            if let Some(gpu) = gpu.as_mut() {
+                                gpu.renderer.set_text_rendering(config.theme.text_rendering);
+                                gpu.text.set_text_rendering(config.theme.text_rendering);
+                            }
                             window.dirty = true;
                             window.layout_dirty = true;
                         }

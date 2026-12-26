@@ -25,7 +25,7 @@ use tema_shell::{
         self, BarModule, BarPosition, ConfigWatcher, DeviceRuleCategory, DeviceRuleEvent,
         LockScreenNotificationMode, NotificationMonitor, NotificationPosition,
         NotificationSoundPreset, NotificationsConfig, Rgba, ShellConfig, SwitcherConfig,
-        SwitcherStyle, WallpaperMode,
+        SwitcherStyle, TextRenderingMode, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode, LockNotificationItem},
     dbus::{DbusRuntime, DbusSnapshot, PeripheralBattery},
@@ -337,16 +337,19 @@ struct WallpaperGpu {
     drm_device: libc::dev_t,
     wallpaper: WallpaperRenderer,
     renderer: GlesRenderer,
+    text_rendering: TextRenderingMode,
 }
 
 impl WallpaperGpu {
     fn into_gpu_state(self) -> GpuState {
+        let mut text = TextEngine::new();
+        text.set_text_rendering(self.text_rendering);
         GpuState {
             _gbm: self.gbm,
             drm_device: self.drm_device,
             wallpaper: self.wallpaper,
             renderer: self.renderer,
-            text: TextEngine::new(),
+            text,
         }
     }
 }
@@ -354,6 +357,7 @@ impl WallpaperGpu {
 fn init_wallpaper_gpu(
     client: &WaylandClient,
     wallpaper_mode: &WallpaperMode,
+    text_rendering: TextRenderingMode,
 ) -> Option<WallpaperGpu> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
@@ -389,11 +393,12 @@ fn init_wallpaper_gpu(
             return None;
         }
     };
+    renderer.set_text_rendering(text_rendering);
 
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer })
+    Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer, text_rendering })
 }
 
 struct BarSurface {
@@ -8919,6 +8924,8 @@ fn reload_config(
             if let Some(gpu) = gpu.as_deref_mut() {
                 gpu.wallpaper =
                     WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
+                gpu.renderer.set_text_rendering(config.theme.text_rendering);
+                gpu.text.set_text_rendering(config.theme.text_rendering);
             }
             for wp in wallpapers.iter_mut() {
                 if let Some((w, h)) = wp.configured {
@@ -11169,7 +11176,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
     client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
 
-    let mut wallpaper_gpu = init_wallpaper_gpu(&client, &config.wallpaper);
+    let mut wallpaper_gpu =
+        init_wallpaper_gpu(&client, &config.wallpaper, config.theme.text_rendering);
 
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut pending_startup_events: Vec<ShellEvent> = Vec::new();
