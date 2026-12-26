@@ -425,6 +425,7 @@ mod tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),

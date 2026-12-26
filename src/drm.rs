@@ -1196,6 +1196,7 @@ struct SceneItemState {
     color_description_id: u64,
     render_intent: RenderIntent,
     representation: crate::color::ColorRepresentation,
+    anr_dim: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8965,6 +8966,7 @@ fn render_prepared_toplevels(
                 None,
                 false,
                 None,
+                false,
             );
             push_scene_item_frame_elements(&mut elements, item_start..items.len());
             translate_scene_items(&mut items, -bounds.x, -bounds.y);
@@ -11395,6 +11397,7 @@ fn collect_protected_scene(
             Some(&output_color),
             true,
             night_light,
+            false,
         );
     }
     push_scene_item_frame_elements(&mut frame_elements, surface_start..items.len());
@@ -11424,6 +11427,7 @@ fn lock_blank_item(
             color_description_id,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         },
         mask: SceneItemMask::None,
         texture,
@@ -12051,6 +12055,7 @@ fn named_cursor_scene_item(
             color_description_id,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         },
         mask: SceneItemMask::None,
         texture,
@@ -12581,6 +12586,7 @@ fn push_scene_items_from_snapshots(
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
     night_light: Option<[[f64; 3]; 3]>,
+    anr_dim: bool,
 ) {
     let Drm { outputs, single_pixel_textures, renderer, .. } = drm;
     let output = outputs.get(&drm_crtc_id);
@@ -12607,6 +12613,7 @@ fn push_scene_items_from_snapshots(
         output_color,
         consume_for_output,
         night_light,
+        anr_dim,
         primary_allows_in_fence_fd,
         |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
         |buffer, wl| {
@@ -12695,6 +12702,7 @@ fn push_scene_items_from_snapshots_with(
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
     night_light: Option<[[f64; 3]; 3]>,
+    anr_dim: bool,
     primary_allows_in_fence_fd: bool,
     mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
     mut import_texture: impl FnMut(
@@ -12784,6 +12792,15 @@ fn push_scene_items_from_snapshots_with(
             surface_state.render_intent,
             night_light,
         );
+        let color_result = if anr_dim {
+            color_result.with_post_linear_matrix(
+                output_color
+                    .map_or(crate::color::TransferFunction::Gamma22, |o| o.transfer_function()),
+                Some(crate::anr::ANR_DIM_DESAT_MATRIX),
+            )
+        } else {
+            color_result
+        };
         let color = color_result.transform().map(Rc::new);
         // A singular transform has to stay off scanout; a non-identity transform requires
         // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
@@ -12867,6 +12884,7 @@ fn push_scene_items_from_snapshots_with(
                 color_description_id: surface_state.color_description.id(),
                 render_intent: surface_state.render_intent,
                 representation: surface_state.representation,
+                anr_dim,
             },
             mask,
             texture,
@@ -13135,6 +13153,7 @@ fn collect_software_cursor_items(
         Some(output_color),
         true,
         night_light,
+        false,
     );
     (items, None)
 }
@@ -14092,6 +14111,7 @@ fn append_closing_snapshots(
                 color_description_id: snapshot.color_description().id(),
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: snapshot.texture(),
@@ -14361,6 +14381,7 @@ fn collect_input_popup_render_items(
         let mut snapshots = Vec::new();
         collect_surface_snapshots(state, popup.surface, base_x, base_y, true, &mut snapshots);
         let output_scale = output_fractional_scale(state, output_id);
+        let anr_dim = crate::anr::is_surface_unresponsive(state, popup.surface);
         let (objects, drm_map) = (&mut state.objects, &mut state.drm);
         let drm = drm_map.get_mut(drm_id);
         push_scene_items_from_snapshots(
@@ -14379,6 +14400,7 @@ fn collect_input_popup_render_items(
             Some(&output_color),
             true,
             night_light,
+            anr_dim,
         );
     }
 }
@@ -14443,6 +14465,7 @@ fn collect_dnd_render_items(
         Some(&output_color),
         true,
         night_light,
+        false,
     );
 }
 
@@ -14930,6 +14953,7 @@ fn render_composed_entry(
     let mut snapshots = Vec::new();
     collect_surface_snapshots(state, root_surface, 0, 0, true, &mut snapshots);
     let client_blur = client_blur_for_snapshots(state, &snapshots, visual_state);
+    let anr_dim = crate::anr::is_surface_unresponsive(state, root_surface);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
     let item_start = items.len();
@@ -14951,6 +14975,7 @@ fn render_composed_entry(
         Some(output_color),
         true,
         night_light,
+        anr_dim,
     );
     push_scene_items_with_client_blur(
         frame_elements,
@@ -16386,6 +16411,7 @@ mod window_animation_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: super::SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
@@ -16539,6 +16565,7 @@ mod window_animation_tests {
             Some(&output_color),
             true,
             None,
+            false,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -18024,6 +18051,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
@@ -18081,6 +18109,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::RoundedClipUnderBorder { clip },
             texture: crate::render::inert_texture(),
@@ -18189,6 +18218,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::CornerRoundedClip { clip },
             texture: crate::render::inert_texture(),
@@ -18350,6 +18380,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
@@ -18424,6 +18455,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
@@ -19112,6 +19144,7 @@ mod render_recipe_tests {
             false,
             None,
             false,
+            false,
             |_| None,
             |_, _| {
                 import_calls += 1;
@@ -19190,6 +19223,7 @@ mod render_recipe_tests {
                     color_description_id: 0,
                     render_intent: crate::color::RenderIntent::Perceptual,
                     representation: crate::color::ColorRepresentation::default(),
+                    anr_dim: false,
                 },
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
@@ -19228,6 +19262,7 @@ mod render_recipe_tests {
                     color_description_id: 0,
                     render_intent: crate::color::RenderIntent::Perceptual,
                     representation: crate::color::ColorRepresentation::default(),
+                    anr_dim: false,
                 },
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
@@ -19417,6 +19452,7 @@ mod render_recipe_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
@@ -19597,6 +19633,7 @@ mod presentation_timing_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
@@ -20903,6 +20940,7 @@ mod presentation_timing_tests {
             color_description_id: 0,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         }];
 
         let selected = select_presentation_output_for_scene(&state, drm_id, &scene);
@@ -20934,6 +20972,7 @@ mod presentation_timing_tests {
             color_description_id: 0,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         }];
 
         let selected = select_presentation_output_for_scene(&state, drm_id, &scene);
@@ -21135,6 +21174,7 @@ mod presentation_timing_tests {
             false,
             None,
             false,
+            false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| true,
@@ -21164,6 +21204,7 @@ mod presentation_timing_tests {
             false,
             None,
             false,
+            false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| true,
@@ -21175,6 +21216,171 @@ mod presentation_timing_tests {
         assert!(offload_items[0].scanout_candidate);
         assert!(offload_items[0].scanout_buffer.is_some());
         assert!(offload_items[0].overlay_buffer.is_some());
+    }
+
+    #[test]
+    fn anr_unresponsive_surface_receives_dim_desat_color_transform_and_marks_scene_state() {
+        use {
+            crate::{
+                protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+                runner::Dispatcher,
+                wayland_objects::{
+                    wl_surface::Role,
+                    xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+                    xdg_wm_base::XdgWmBase,
+                },
+            },
+            std::time::{Duration, Instant},
+        };
+
+        let mut state = state_for_tests();
+        let client_id = crate::clients::ClientId::from_raw(1);
+        let wm_base_id = XdgWmBaseId::from(10);
+        let wm_base_oid = state.insert_object(XdgWmBase::new(wm_base_id));
+        let wm_base = crate::clients::Resolved::new(client_id, wm_base_id, wm_base_oid);
+
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let client = crate::clients::Client::new_for_tests(client_id);
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            surface_key
+                .ref_mut(&mut state)
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .unwrap();
+        }
+        let xdg_id = XdgSurfaceId::from(110);
+        let xdg_oid = state.insert_object(XdgSurface::new(xdg_id, wm_base, surface_key, 7));
+        let xdg_surface = crate::clients::Resolved::new(client_id, xdg_id, xdg_oid);
+        surface_key
+            .ref_mut(&mut state)
+            .set_xdg_surface_impl(xdg_surface);
+
+        let window = state.allocate_window_id();
+        let toplevel_id = XdgToplevelId::from(210);
+        let toplevel_obj = XdgToplevel::new(toplevel_id, xdg_surface, 7, window);
+        let toplevel_oid = state.insert_object(toplevel_obj);
+        let toplevel = crate::clients::Resolved::new(client_id, toplevel_id, toplevel_oid);
+        toplevel.ref_mut(&mut state).bind_object_id(toplevel_oid);
+        xdg_surface
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(toplevel);
+        state.insert_window(window, surface_key, toplevel_oid);
+
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved =
+            crate::clients::Resolved::new(client_id, buf_id, ObjectId::from(100usize));
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 100,
+            height: 100,
+            format: super::XRGB8888,
+            modifier: Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 400, fd }]),
+            sampling_device: None,
+        };
+        let attached = crate::buffer_content::AttachedBuffer {
+            object: buf_resolved,
+            content: crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false),
+        };
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+        let surface_snapshot = crate::wayland_objects::wl_surface::SurfaceRenderState {
+            surface: Some(surface_key),
+            content_revision: 1,
+            buffer: attached,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            tex_transform: transform::Mat3::identity(),
+            damage: DamageRegion::from_rect(output_bounds),
+            opaque_region: DamageRegion::from_rect(output_bounds),
+            sync: crate::sync::SurfaceSyncState::default(),
+            presentation_feedbacks: Vec::new(),
+            inherit_root_clip: false,
+            alpha_multiplier: u32::MAX,
+            color_description: state.color_manager.srgb_gamma22(),
+            render_intent: crate::color::RenderIntent::Perceptual,
+            representation: crate::color::ColorRepresentation::default(),
+            release_token: None,
+        };
+
+        let responsive_anr_dim = crate::anr::is_surface_unresponsive(&state, surface_key);
+        assert!(!responsive_anr_dim);
+        let mut responsive_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut responsive_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot.clone()],
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            responsive_anr_dim,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| false,
+            |_| false,
+            false,
+        );
+        assert_eq!(responsive_items.len(), 1);
+        assert!(!responsive_items[0].state.anr_dim);
+        assert!(responsive_items[0].color.is_none());
+
+        let t0 = Instant::now();
+        crate::anr::ping_window(&mut state, window, t0, &mut dispatcher);
+        crate::anr::on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
+        let unresponsive_anr_dim = crate::anr::is_surface_unresponsive(&state, surface_key);
+        assert!(unresponsive_anr_dim);
+
+        let mut unresponsive_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut unresponsive_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot],
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            unresponsive_anr_dim,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| false,
+            |_| false,
+            false,
+        );
+        assert_eq!(unresponsive_items.len(), 1);
+        assert!(unresponsive_items[0].state.anr_dim);
+        let transform = unresponsive_items[0]
+            .color
+            .as_ref()
+            .expect("unresponsive surface should carry dim/desat color transform");
+        for row in 0..3 {
+            for col in 0..3 {
+                assert!(
+                    (transform.matrix[row][col] - crate::anr::ANR_DIM_DESAT_MATRIX[row][col]).abs()
+                        < 1e-12
+                );
+            }
+            assert!((transform.matrix[row][3]).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -21212,6 +21418,7 @@ mod presentation_timing_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
@@ -21292,6 +21499,7 @@ mod presentation_timing_tests {
             true,
             None,
             false,
+            false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
@@ -21323,6 +21531,7 @@ mod presentation_timing_tests {
             Some(&output_color),
             true,
             None,
+            false,
             false,
             |_| None,
             |_, _| None,
@@ -21358,6 +21567,7 @@ mod presentation_timing_tests {
             false,
             None,
             false,
+            false,
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
@@ -21392,6 +21602,7 @@ mod presentation_timing_tests {
             Some(&output_color),
             true,
             None,
+            false,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -21471,6 +21682,7 @@ mod presentation_timing_tests {
             Some(&output_color),
             true,
             None,
+            false,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -23626,6 +23838,7 @@ mod tearing_policy_tests {
             color_description_id: 0,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         }
     }
 
@@ -23642,6 +23855,7 @@ mod tearing_policy_tests {
             color_description_id: 0,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
         }
     }
 
@@ -23980,6 +24194,7 @@ mod overlay_tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
