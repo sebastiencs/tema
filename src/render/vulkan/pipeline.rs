@@ -14,6 +14,31 @@ use super::{
 pub(super) const UBO_SLAB_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_FREE_UBO_SLABS: usize = 16;
 pub(super) const MAX_BLUR_POOL_ENTRIES: usize = 16;
+pub(super) const MAX_BLEND_POOL_ENTRIES: usize = 16;
+
+/// Fragment-stage push constants for the separable two-pass supersample downsample shader.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DownsamplePush {
+    pub src_size: [f32; 2],
+    pub dst_size: [f32; 2],
+    pub axis: [f32; 2],
+    pub filter: u32,
+    pub encode_tf: u32,
+    pub dst_bt1886_lb_over_lw: f32,
+    pub dst_power_exponent: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<DownsamplePush>() == 40);
+
+/// Maps [`crate::config::SupersampleFilter`] to the `filter_id` constant expected by `downsample.frag`.
+pub(super) fn downsample_filter_id(filter: crate::config::SupersampleFilter) -> u32 {
+    match filter {
+        crate::config::SupersampleFilter::Catmull => 0,
+        crate::config::SupersampleFilter::Lanczos2 => 1,
+        crate::config::SupersampleFilter::Mitchell => 2,
+    }
+}
 
 pub(super) type BlurScratchKey = (vk::Format, u32, u32);
 
@@ -109,8 +134,12 @@ pub(super) struct DrawState {
     effects: EffectGpu,
     /// Pipelines other than the identity blend-on program. Created on first use.
     texture_pipelines: HashMap<TexturePipelineKey, vk::Pipeline>,
-    /// FP16 linear intermediates keyed by `(width, height)`.
-    blend_images: HashMap<(i32, i32), Rc<resources::BlendImage>>,
+    /// FP16 linear intermediates keyed by `(width, height)`. Pooled so in-flight frames are never evicted.
+    blend_images: HashMap<(i32, i32), Vec<Rc<resources::BlendImage>>>,
+    nearest_sampler: vk::Sampler,
+    downsample_set_layout: vk::DescriptorSetLayout,
+    downsample_pipeline_layout: vk::PipelineLayout,
+    downsample_pipelines: HashMap<vk::Format, vk::Pipeline>,
     /// Attachment format selected for the frame being recorded.
     active: vk::Format,
     /// Render passes other than `B8G8R8A8`. A 10-bit target needs its own pipelines.
@@ -238,6 +267,24 @@ impl DrawState {
                 return Err(error);
             }
         };
+        let (nearest_sampler, downsample_set_layout, downsample_pipeline_layout) =
+            match create_downsample_layouts(&device.device) {
+                Ok(layouts) => layouts,
+                Err(error) => {
+                    drop(effects);
+                    unsafe {
+                        device.device.destroy_pipeline(pipeline, None);
+                        device.device.destroy_render_pass(render_pass, None);
+                        device.device.destroy_pipeline_layout(pipeline_layout, None);
+                        device.device.destroy_descriptor_pool(pool, None);
+                        device
+                            .device
+                            .destroy_descriptor_set_layout(set_layout, None);
+                        device.device.destroy_sampler(sampler, None);
+                    }
+                    return Err(error);
+                }
+            };
         Ok(Self {
             device: device.clone(),
             pipeline,
@@ -250,6 +297,10 @@ impl DrawState {
             effects,
             texture_pipelines: HashMap::new(),
             blend_images: HashMap::new(),
+            nearest_sampler,
+            downsample_set_layout,
+            downsample_pipeline_layout,
+            downsample_pipelines: HashMap::new(),
             active: vk::Format::B8G8R8A8_UNORM,
             extra: HashMap::new(),
             free_ubo_buffers: Vec::new(),
@@ -291,12 +342,17 @@ impl DrawState {
         width: i32,
         height: i32,
     ) -> Result<Rc<resources::BlendImage>, String> {
-        if let Some(existing) = self.blend_images.get(&(width, height)) {
-            return Ok(Rc::clone(existing));
+        if let Some(bucket) = self.blend_images.get(&(width, height)) {
+            if let Some(existing) = bucket.iter().find(|image| Rc::strong_count(image) == 1) {
+                return Ok(Rc::clone(existing));
+            }
         }
-        if self.blend_images.len() >= 8 {
-            self.blend_images
-                .retain(|_, image| Rc::strong_count(image) > 1);
+        let total: usize = self.blend_images.values().map(Vec::len).sum();
+        if total >= MAX_BLEND_POOL_ENTRIES {
+            self.blend_images.retain(|_, bucket| {
+                bucket.retain(|image| Rc::strong_count(image) > 1);
+                !bucket.is_empty()
+            });
         }
         let image = Rc::new(resources::BlendImage::new(
             &self.device,
@@ -304,8 +360,38 @@ impl DrawState {
             height,
             self.active_render_pass(),
         )?);
-        self.blend_images.insert((width, height), Rc::clone(&image));
+        self.blend_images
+            .entry((width, height))
+            .or_default()
+            .push(Rc::clone(&image));
         Ok(image)
+    }
+
+    pub(super) fn nearest_sampler(&self) -> vk::Sampler {
+        self.nearest_sampler
+    }
+
+    pub(super) fn downsample_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.downsample_set_layout
+    }
+
+    pub(super) fn downsample_pipeline_layout(&self) -> vk::PipelineLayout {
+        self.downsample_pipeline_layout
+    }
+
+    /// Returns the downsample pipeline for the currently active attachment format, compiling it on first use.
+    pub(super) fn downsample_pipeline(&mut self) -> Result<vk::Pipeline, String> {
+        let format = self.active;
+        if let Some(&pipeline) = self.downsample_pipelines.get(&format) {
+            return Ok(pipeline);
+        }
+        let pipeline = downsample_graphics_pipeline(
+            &self.device.device,
+            self.downsample_pipeline_layout,
+            self.active_render_pass(),
+        )?;
+        self.downsample_pipelines.insert(format, pipeline);
+        Ok(pipeline)
     }
 
     pub(super) fn pipeline(&self) -> vk::Pipeline {
@@ -574,6 +660,19 @@ impl Drop for DrawState {
         self.clear_pools();
         self.blend_images.clear();
         unsafe {
+            for pipeline in self.downsample_pipelines.values().copied() {
+                self.device.device.destroy_pipeline(pipeline, None);
+            }
+            self.downsample_pipelines.clear();
+            self.device
+                .device
+                .destroy_pipeline_layout(self.downsample_pipeline_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.downsample_set_layout, None);
+            self.device
+                .device
+                .destroy_sampler(self.nearest_sampler, None);
             for pipeline in self.texture_pipelines.values().copied() {
                 self.device.device.destroy_pipeline(pipeline, None);
             }
@@ -657,6 +756,81 @@ fn pipeline_layout(
         .map_err(|error| format!("vulkan pipeline layout failed: {error}"))
 }
 
+enum VertexInput {
+    None,
+    PositionOnly,
+    PositionTexcoord,
+}
+
+fn create_downsample_layouts(
+    device: &ash::Device,
+) -> Result<(vk::Sampler, vk::DescriptorSetLayout, vk::PipelineLayout), String> {
+    let sampler = unsafe {
+        device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            None,
+        )
+    }
+    .map_err(|error| format!("vulkan nearest sampler creation failed: {error}"))?;
+    let binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .immutable_samplers(std::slice::from_ref(&sampler));
+    let set_info =
+        vk::DescriptorSetLayoutCreateInfo::default().bindings(std::slice::from_ref(&binding));
+    let set_layout = match unsafe { device.create_descriptor_set_layout(&set_info, None) } {
+        Ok(layout) => layout,
+        Err(error) => {
+            unsafe { device.destroy_sampler(sampler, None) };
+            return Err(format!("vulkan downsample descriptor layout failed: {error}"));
+        }
+    };
+    let push_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(std::mem::size_of::<DownsamplePush>() as u32);
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(std::slice::from_ref(&set_layout))
+        .push_constant_ranges(std::slice::from_ref(&push_range));
+    let pipeline_layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
+        Ok(layout) => layout,
+        Err(error) => {
+            unsafe {
+                device.destroy_descriptor_set_layout(set_layout, None);
+                device.destroy_sampler(sampler, None);
+            }
+            return Err(format!("vulkan downsample pipeline layout failed: {error}"));
+        }
+    };
+    Ok((sampler, set_layout, pipeline_layout))
+}
+
+fn downsample_graphics_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    render_pass: vk::RenderPass,
+) -> Result<vk::Pipeline, String> {
+    build_graphics_pipeline(
+        device,
+        layout,
+        render_pass,
+        compiled_shaders::DOWNSAMPLE_VERT,
+        compiled_shaders::DOWNSAMPLE_FRAG,
+        VertexInput::None,
+        vk::PrimitiveTopology::TRIANGLE_LIST,
+        false,
+        &[],
+    )
+}
+
 fn graphics_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
@@ -664,6 +838,30 @@ fn graphics_pipeline(
     vertex_spirv: &[u8],
     fragment_spirv: &[u8],
     position_only: bool,
+    blend: bool,
+    specialization: &[(u32, u32)],
+) -> Result<vk::Pipeline, String> {
+    build_graphics_pipeline(
+        device,
+        layout,
+        render_pass,
+        vertex_spirv,
+        fragment_spirv,
+        if position_only { VertexInput::PositionOnly } else { VertexInput::PositionTexcoord },
+        vk::PrimitiveTopology::TRIANGLE_STRIP,
+        blend,
+        specialization,
+    )
+}
+
+fn build_graphics_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    render_pass: vk::RenderPass,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+    vertex_input_mode: VertexInput,
+    topology: vk::PrimitiveTopology,
     blend: bool,
     specialization: &[(u32, u32)],
 ) -> Result<vk::Pipeline, String> {
@@ -725,15 +923,16 @@ fn graphics_pipeline(
     };
     let attributes = [position, texcoord];
     let position_attributes = [position];
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(std::slice::from_ref(&binding))
-        .vertex_attribute_descriptions(if position_only {
-            &position_attributes
-        } else {
-            &attributes
-        });
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+    let vertex_input = match vertex_input_mode {
+        VertexInput::None => vk::PipelineVertexInputStateCreateInfo::default(),
+        VertexInput::PositionOnly => vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(std::slice::from_ref(&binding))
+            .vertex_attribute_descriptions(&position_attributes),
+        VertexInput::PositionTexcoord => vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(std::slice::from_ref(&binding))
+            .vertex_attribute_descriptions(&attributes),
+    };
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
@@ -1067,7 +1266,7 @@ fn destroy_uniform(
 
 #[cfg(test)]
 mod tests {
-    use super::align_ubo_offset;
+    use super::{align_ubo_offset, downsample_filter_id, DownsamplePush};
 
     #[test]
     fn align_ubo_offset_rounds_up_to_device_alignment_and_rejects_overflow() {
@@ -1083,5 +1282,17 @@ mod tests {
         assert_eq!(align_ubo_offset(257, 256), Some(512));
         assert_eq!(align_ubo_offset(usize::MAX - 10, 64), None);
         assert_eq!(align_ubo_offset(usize::MAX, 256), None);
+    }
+
+    #[test]
+    fn downsample_push_layout_and_filter_ids() {
+        use crate::config::SupersampleFilter;
+
+        assert_eq!(std::mem::size_of::<DownsamplePush>(), 40);
+        assert!(std::mem::size_of::<DownsamplePush>() <= 128);
+        assert_eq!(std::mem::align_of::<DownsamplePush>(), 4);
+        assert_eq!(downsample_filter_id(SupersampleFilter::Catmull), 0);
+        assert_eq!(downsample_filter_id(SupersampleFilter::Lanczos2), 1);
+        assert_eq!(downsample_filter_id(SupersampleFilter::Mitchell), 2);
     }
 }
