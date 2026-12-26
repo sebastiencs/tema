@@ -762,6 +762,8 @@ pub(crate) struct WorkspaceSwipeStart {
     pub(crate) group_id: WorkspaceGroupId,
     pub(crate) from: WorkspaceId,
     pub(crate) to: WorkspaceId,
+    pub(crate) direction: WorkspaceTransitionDirection,
+    pub(crate) rubberband: bool,
 }
 
 /// How a released tracking slide ended.
@@ -1464,6 +1466,23 @@ pub struct State {
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = crate::config::DEFAULT_WORKSPACES_PER_OUTPUT;
+
+fn non_wrapping_workspace_neighbor(
+    group: &WorkspaceGroup,
+    from: WorkspaceId,
+    direction: WorkspaceTransitionDirection,
+) -> Option<Option<WorkspaceId>> {
+    let index = group
+        .workspaces
+        .iter()
+        .position(|workspace| *workspace == from)?;
+    Some(match direction {
+        WorkspaceTransitionDirection::Next => group.workspaces.get(index + 1).copied(),
+        WorkspaceTransitionDirection::Previous => index
+            .checked_sub(1)
+            .and_then(|i| group.workspaces.get(i).copied()),
+    })
+}
 
 fn workspace_transition_direction(
     group: &WorkspaceGroup,
@@ -2360,8 +2379,9 @@ impl State {
     }
 
     /// Install a tracking slide from the active workspace of the active output's
-    /// group to its neighbor in `direction` (wrapping like `activate_adjacent_workspace`).
-    /// A running non-tracking transition hands off its current pose to the swipe.
+    /// group to its non-wrapping neighbor in `direction`, or an edge-rubberband
+    /// tracking transition when already at the first or last workspace.
+    /// A running non-tracking transition hands off its current pose to a normal slide.
     pub(crate) fn begin_workspace_swipe(
         &mut self,
         seat: crate::seats::SeatId,
@@ -2381,54 +2401,80 @@ impl State {
         let group_id = self.workspace_group_for_output(output_id)?;
         let group = self.workspace_groups.try_get_mut(group_id)?;
         let from = group.active_workspace?;
-        let len = group.workspaces.len();
-        if len <= 1 {
-            return None;
-        }
         let existing_transition = match group.transition {
             Some(transition) if transition.is_tracking() => return None,
             other => other,
         };
-        let index = group
-            .workspaces
-            .iter()
-            .position(|workspace| *workspace == from)?;
-        let to = group.workspaces[match direction {
-            WorkspaceTransitionDirection::Next => (index + 1) % len,
-            WorkspaceTransitionDirection::Previous => (index + len - 1) % len,
-        }];
-        group.transition = Some(match existing_transition {
-            Some(existing) => {
-                let (start_offset, start_alpha) =
-                    transition_workspace_pose(&self.config.animations, existing, from);
-                WorkspaceGroupTransition::tracking_interrupted(
-                    from,
-                    to,
-                    direction,
-                    start_offset,
-                    start_alpha,
-                )
+        let neighbor = non_wrapping_workspace_neighbor(group, from, direction)?;
+        let (to, rubberband, transition) = match neighbor {
+            Some(to) => {
+                let transition = match existing_transition {
+                    Some(existing) => {
+                        let (start_offset, start_alpha) =
+                            transition_workspace_pose(&self.config.animations, existing, from);
+                        WorkspaceGroupTransition::tracking_interrupted(
+                            from,
+                            to,
+                            direction,
+                            start_offset,
+                            start_alpha,
+                        )
+                    }
+                    None => WorkspaceGroupTransition::tracking(from, to, direction),
+                };
+                (to, false, transition)
             }
-            None => WorkspaceGroupTransition::tracking(from, to, direction),
-        });
-        Some(WorkspaceSwipeStart { group_id, from, to })
+            None => (from, true, WorkspaceGroupTransition::tracking_rubberband(from, direction)),
+        };
+        group.transition = Some(transition);
+        Some(WorkspaceSwipeStart { group_id, from, to, direction, rubberband })
     }
 
-    /// The group's transition, when it is still the tracking slide `from → to`.
+    /// Retarget an active tracked swipe to the opposite direction when crossing `0.0`.
+    pub(crate) fn retarget_workspace_swipe(
+        &mut self,
+        swipe: &mut WorkspaceSwipeStart,
+        new_direction: WorkspaceTransitionDirection,
+    ) -> bool {
+        if self.tracked_transition_mut(*swipe).is_none() {
+            return false;
+        }
+        let Some(group) = self.workspace_groups.try_get_mut(swipe.group_id) else {
+            return false;
+        };
+        let Some(neighbor) = non_wrapping_workspace_neighbor(group, swipe.from, new_direction)
+        else {
+            return false;
+        };
+        let (next_to, is_rubberband) = match neighbor {
+            Some(to) => (to, false),
+            None => (swipe.from, true),
+        };
+        let Some(transition) = group.transition.as_mut() else {
+            return false;
+        };
+        transition.retarget_tracking(next_to, new_direction, is_rubberband);
+        swipe.to = next_to;
+        swipe.direction = new_direction;
+        swipe.rubberband = is_rubberband;
+        true
+    }
+
+    /// The group's transition, when it still matches the tracked swipe `swipe`.
     fn tracked_transition_mut(
         &mut self,
-        group_id: WorkspaceGroupId,
-        from: WorkspaceId,
-        to: WorkspaceId,
+        swipe: WorkspaceSwipeStart,
     ) -> Option<&mut WorkspaceGroupTransition> {
         self.workspace_groups
-            .try_get_mut(group_id)?
+            .try_get_mut(swipe.group_id)?
             .transition
             .as_mut()
             .filter(|transition| {
                 transition.is_tracking()
-                    && transition.from_workspace() == from
-                    && transition.to_workspace() == to
+                    && transition.from_workspace() == swipe.from
+                    && transition.to_workspace() == swipe.to
+                    && transition.direction() == swipe.direction
+                    && transition.is_rubberband() == swipe.rubberband
             })
     }
 
@@ -2439,24 +2485,49 @@ impl State {
         progress: UnitValue,
     ) -> Option<bool> {
         Some(
-            self.tracked_transition_mut(swipe.group_id, swipe.from, swipe.to)?
+            self.tracked_transition_mut(swipe)?
                 .set_tracked_progress(progress),
         )
     }
 
-    /// Release a tracking slide. `commit` activates `to`; otherwise the slide
-    /// returns to `from`. `None`: the slide was no longer ours and nothing was done.
+    /// `None`: the slide is no longer ours. `Some(needs_frames)` otherwise.
+    pub(crate) fn set_workspace_swipe_target(
+        &mut self,
+        swipe: WorkspaceSwipeStart,
+        target: f64,
+        velocity_px_ms: f64,
+    ) -> Option<bool> {
+        Some(
+            self.tracked_transition_mut(swipe)?
+                .set_tracked_target(target, velocity_px_ms),
+        )
+    }
+
+    /// Release a tracking slide. `commit` activates `to` (never on edge rubberband);
+    /// otherwise the slide returns to `from` or rebounds to `0.0`.
+    /// `None`: the slide was no longer ours and nothing was done.
     pub(crate) fn settle_workspace_swipe(
         &mut self,
         swipe: WorkspaceSwipeStart,
         commit: bool,
     ) -> Option<WorkspaceSwipeSettle> {
-        self.tracked_transition_mut(swipe.group_id, swipe.from, swipe.to)?;
+        self.tracked_transition_mut(swipe)?;
+        if swipe.rubberband {
+            let session_active = self.session_active;
+            let transition = self.tracked_transition_mut(swipe)?;
+            if session_active && !transition.begin_rebound(0.0) {
+                return Some(WorkspaceSwipeSettle::Returning);
+            }
+            if let Some(group) = self.workspace_groups.try_get_mut(swipe.group_id) {
+                group.transition = None;
+            }
+            return Some(WorkspaceSwipeSettle::Dropped);
+        }
         if commit && self.activate_workspace(swipe.to) {
             return Some(WorkspaceSwipeSettle::Committed);
         }
         let session_active = self.session_active;
-        let transition = self.tracked_transition_mut(swipe.group_id, swipe.from, swipe.to)?;
+        let transition = self.tracked_transition_mut(swipe)?;
         if session_active && !transition.request_goal(UnitValue::ZERO) {
             return Some(WorkspaceSwipeSettle::Returning);
         }
@@ -10636,5 +10707,109 @@ mod tests {
         assert!(hdmi_workspaces
             .iter()
             .all(|ws| state.workspaces[*ws].home_output.is_none()));
+    }
+
+    #[test]
+    fn keyboard_adjacent_workspace_still_wraps_around() {
+        let mut state = state_for_tests();
+        let output = state.insert_output(crate::test_support::test_output_drm0_wh(800, 600));
+        let group_id = state.workspace_group_for_output(output).unwrap();
+        let workspaces = group_workspaces(&state, output);
+        assert!(workspaces.len() >= 2);
+        assert_eq!(
+            state
+                .workspace_groups
+                .try_get(group_id)
+                .unwrap()
+                .active_workspace,
+            Some(workspaces[0])
+        );
+
+        assert_eq!(
+            state
+                .activate_adjacent_workspace(SeatId::SEAT0, WorkspaceTransitionDirection::Previous),
+            Some(group_id)
+        );
+        assert_eq!(
+            state
+                .workspace_groups
+                .try_get(group_id)
+                .unwrap()
+                .active_workspace,
+            Some(*workspaces.last().unwrap())
+        );
+
+        assert_eq!(
+            state.activate_adjacent_workspace(SeatId::SEAT0, WorkspaceTransitionDirection::Next),
+            Some(group_id)
+        );
+        assert_eq!(
+            state
+                .workspace_groups
+                .try_get(group_id)
+                .unwrap()
+                .active_workspace,
+            Some(workspaces[0])
+        );
+    }
+
+    #[test]
+    fn begin_workspace_swipe_and_settle_workspace_swipe_handle_one_workspace_rubberband() {
+        let mut state = state_for_tests();
+        state.config.general.workspaces = 1;
+        state.config.animations.set_workspace_duration_msec(250);
+        let output = state.insert_output(crate::test_support::test_output_drm0_wh(800, 600));
+        let group_id = state.workspace_group_for_output(output).unwrap();
+        let workspaces = group_workspaces(&state, output);
+        assert_eq!(workspaces.len(), 1);
+
+        for direction in
+            [WorkspaceTransitionDirection::Next, WorkspaceTransitionDirection::Previous]
+        {
+            let swipe = state
+                .begin_workspace_swipe(SeatId::SEAT0, direction)
+                .expect("1-workspace group should enter rubberband");
+            assert!(swipe.rubberband);
+            assert_eq!(swipe.from, workspaces[0]);
+            assert_eq!(swipe.to, workspaces[0]);
+            assert_eq!(swipe.direction, direction);
+
+            assert_eq!(state.set_workspace_swipe_target(swipe, 0.4, 0.5), Some(true));
+            let base = Instant::now();
+            state.advance_visual_animations(base);
+            state.advance_visual_animations(base + Duration::from_millis(8));
+
+            assert_eq!(
+                state.settle_workspace_swipe(swipe, true),
+                Some(WorkspaceSwipeSettle::Returning)
+            );
+            assert_eq!(
+                state
+                    .workspace_groups
+                    .try_get(group_id)
+                    .unwrap()
+                    .active_workspace,
+                Some(workspaces[0])
+            );
+
+            for step in 0..120 {
+                state.advance_visual_animations(base + Duration::from_millis(16 + step * 8));
+                if state
+                    .workspace_groups
+                    .try_get(group_id)
+                    .unwrap()
+                    .transition
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            assert!(state
+                .workspace_groups
+                .try_get(group_id)
+                .unwrap()
+                .transition
+                .is_none());
+        }
     }
 }
