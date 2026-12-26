@@ -18,7 +18,7 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-const SUBSCRIBED_TOPICS: [Topic; 8] = [
+const SUBSCRIBED_TOPICS: [Topic; 9] = [
     Topic::Workspaces,
     Topic::FocusedWindow,
     Topic::Windows,
@@ -27,6 +27,7 @@ const SUBSCRIBED_TOPICS: [Topic; 8] = [
     Topic::WindowSwitcher,
     Topic::ConfigErrors,
     Topic::Anr,
+    Topic::SessionLock,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,6 +40,7 @@ pub struct TemaState {
     pub window_switcher: WindowSwitcherState,
     pub config_errors: Vec<String>,
     pub anr_windows: Vec<AnrWindow>,
+    pub session_locked: bool,
 }
 
 pub struct TemaIpcClient {
@@ -231,6 +233,25 @@ impl TemaIpcClient {
             .map(|_| ())
     }
 
+    pub fn set_output_mirror(&self, output: &str, source: Option<&str>) -> Result<(), String> {
+        match self.send_request(&Request::SetOutputMirror {
+            output: output.to_string(),
+            source: source.map(str::to_string),
+        })? {
+            Response::Done => Ok(()),
+            other => Err(format!("unexpected set_output_mirror reply: {other:?}")),
+        }
+    }
+
+    pub fn set_output_enabled(&self, output: &str, enabled: bool) -> Result<(), String> {
+        match self
+            .send_request(&Request::SetOutputEnabled { output: output.to_string(), enabled })?
+        {
+            Response::Done => Ok(()),
+            other => Err(format!("unexpected set_output_enabled reply: {other:?}")),
+        }
+    }
+
     fn connect_and_subscribe(&mut self) -> Result<UnixStream, String> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .map_err(|err| format!("connect failed: {err}"))?;
@@ -328,9 +349,11 @@ impl TemaIpcClient {
         self.backoff_ms = INITIAL_BACKOFF_MS;
         self.next_reconnect = Some(now + Duration::from_millis(INITIAL_BACKOFF_MS));
         let cleared = self.state.window_switcher != WindowSwitcherState::default()
-            || !self.state.anr_windows.is_empty();
+            || !self.state.anr_windows.is_empty()
+            || self.state.session_locked;
         self.state.window_switcher = WindowSwitcherState::default();
         self.state.anr_windows.clear();
+        self.state.session_locked = false;
         cleared
     }
 }
@@ -415,6 +438,14 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
         Event::Anr { windows } => {
             if state.anr_windows != windows {
                 state.anr_windows = windows;
+                true
+            } else {
+                false
+            }
+        }
+        Event::SessionLock { locked } => {
+            if state.session_locked != locked {
+                state.session_locked = locked;
                 true
             } else {
                 false
@@ -592,8 +623,8 @@ mod tests {
                 .expect("write streamed events");
             event_stream.flush().expect("flush streamed events");
 
-            // 3. SwitchWorkspace, ToggleNightLight, SetNightLight command connections.
-            for _ in 0..3 {
+            // 3. SwitchWorkspace, ToggleNightLight, SetNightLight, SetOutputMirror, SetOutputEnabled command connections.
+            for _ in 0..5 {
                 let (mut cmd_stream, _) = listener.accept().expect("accept cmd");
                 let req = read_json_line(&mut cmd_stream);
                 let reply = match req {
@@ -668,6 +699,23 @@ mod tests {
                 temperature: Some(3_200),
                 brightness: Some(0.8),
             }
+        );
+        client
+            .set_output_mirror("HDMI-A-1", Some("eDP-1"))
+            .expect("set_output_mirror");
+        assert_eq!(
+            done_rx.recv().expect("set output mirror"),
+            Request::SetOutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: Some("eDP-1".to_string()),
+            }
+        );
+        client
+            .set_output_enabled("eDP-1", false)
+            .expect("set_output_enabled");
+        assert_eq!(
+            done_rx.recv().expect("set output enabled"),
+            Request::SetOutputEnabled { output: "eDP-1".to_string(), enabled: false }
         );
 
         server.join().expect("server thread");
@@ -1010,6 +1058,78 @@ mod tests {
         assert!(client.drain_events(Instant::now()));
         assert!(!client.is_connected());
         assert!(client.state().anr_windows.is_empty());
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_event_session_lock_updates_state_and_reconnect_clears() {
+        let mut state = TemaState::default();
+        assert!(!state.session_locked);
+        assert!(!apply_event(&mut state, Event::SessionLock { locked: false }));
+        assert!(apply_event(&mut state, Event::SessionLock { locked: true }));
+        assert!(state.session_locked);
+        assert!(!apply_event(&mut state, Event::SessionLock { locked: true }));
+        assert!(apply_event(&mut state, Event::SessionLock { locked: false }));
+        assert!(!state.session_locked);
+
+        let dir = unique_temp_dir("ipc-session-lock");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+
+        let (eof_tx, eof_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept subscribe");
+            let sub_req = read_json_line(&mut event_stream);
+            assert_eq!(sub_req, Request::Subscribe { events: SUBSCRIBED_TOPICS.to_vec() });
+
+            event_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .expect("write subscribed");
+            event_stream.flush().expect("flush subscribed");
+
+            for _ in 0..6 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = match req {
+                    Request::Workspaces => Reply::Ok(Response::Workspaces(vec![])),
+                    Request::Windows => Reply::Ok(Response::Windows(vec![])),
+                    Request::FocusedWindow { .. } => Reply::Ok(Response::FocusedWindow(None)),
+                    Request::Outputs => Reply::Ok(Response::Outputs(vec![])),
+                    Request::GetNightLight => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
+                    Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(Vec::new())),
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write reply");
+                cmd_stream.flush().expect("flush reply");
+            }
+
+            event_stream
+                .write_all(&encode_line(&Event::SessionLock { locked: true }))
+                .expect("write session_lock event");
+            event_stream.flush().expect("flush session_lock event");
+
+            eof_rx.recv().expect("wait for eof signal");
+            drop(event_stream);
+        });
+
+        let mut client = TemaIpcClient::new(sock_path);
+        assert!(client.try_connect(Instant::now()));
+
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert!(client.state().session_locked);
+
+        eof_tx.send(()).expect("trigger eof");
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert!(!client.is_connected());
+        assert!(!client.state().session_locked);
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);

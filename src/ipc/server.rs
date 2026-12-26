@@ -357,6 +357,7 @@ impl IpcServer {
                             | proto::Topic::WindowSwitcher
                             | proto::Topic::ConfigErrors
                             | proto::Topic::Anr
+                            | proto::Topic::SessionLock
                     ))
                     || subscribed.contains(&topic)
                 {
@@ -405,6 +406,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.anr != next.anr {
         topics.push(proto::Topic::Anr);
+    }
+    if previous.session_locked != next.session_locked {
+        topics.push(proto::Topic::SessionLock);
     }
     topics
 }
@@ -1102,6 +1106,58 @@ mod tests {
             vec![encoded_event(&snoozed, proto::Topic::Anr)]
         );
         assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
+    }
+
+    #[test]
+    fn session_lock_changed_topics_emits_on_lock_and_unlock() {
+        let unlocked = IpcSnapshot { session_locked: false, ..IpcSnapshot::default() };
+        let locked = IpcSnapshot { session_locked: true, ..IpcSnapshot::default() };
+
+        assert_eq!(super::changed_topics(&unlocked, &unlocked), Vec::<proto::Topic>::new());
+        assert_eq!(super::changed_topics(&locked, &locked), Vec::<proto::Topic>::new());
+        assert_eq!(super::changed_topics(&unlocked, &locked), vec![proto::Topic::SessionLock]);
+        assert_eq!(super::changed_topics(&locked, &unlocked), vec![proto::Topic::SessionLock]);
+
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::SessionLock]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+        server.last = snapshot::build(&state);
+        assert!(!server.last.session_locked);
+
+        // Lock transition reaches explicit subscriber only.
+        let mut dispatcher = Dispatcher::default();
+        server.last.session_locked = false;
+        let next_locked = IpcSnapshot { session_locked: true, ..server.last.clone() };
+        let topics = super::changed_topics(&server.last, &next_locked);
+        assert_eq!(topics, vec![proto::Topic::SessionLock]);
+        server.last = next_locked;
+        let event = snapshot::topic(&server.last, proto::Topic::SessionLock).unwrap();
+        assert_eq!(event, proto::Event::SessionLock { locked: true });
+        let bytes = proto::encode_line(&event);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "{\"event\":\"session_lock\",\"locked\":true}\n"
+        );
+        // Also verify `refresh` skips opt-out `all_id` subscriber when `session_locked` differs.
+        server.last.session_locked = true;
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            sent_lines(&mut dispatcher, explicit_id),
+            vec!["{\"event\":\"session_lock\",\"locked\":false}\n"]
+        );
+        assert!(sent_lines(&mut dispatcher, all_id).is_empty());
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

@@ -98,6 +98,11 @@ pub enum Request {
         #[serde(default)]
         source: Option<String>,
     },
+    /// Transiently enable or disable an output without modifying `config.kdl`.
+    SetOutputEnabled {
+        output: String,
+        enabled: bool,
+    },
 }
 
 fn default_icon_size() -> u32 {
@@ -128,6 +133,7 @@ pub enum Topic {
     Bell,
     WindowSwitcher,
     Anr,
+    SessionLock,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,6 +177,7 @@ pub enum Event {
     Bell { window: Option<u64> },
     WindowSwitcher(WindowSwitcherState),
     Anr { windows: Vec<AnrWindow> },
+    SessionLock { locked: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -785,6 +792,14 @@ mod tests {
             .unwrap(),
             Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
         );
+        assert_json(
+            &Request::SetOutputEnabled { output: "eDP-1".into(), enabled: false },
+            r#"{"request":"set_output_enabled","output":"eDP-1","enabled":false}"#,
+        );
+        assert_json(
+            &Request::SetOutputEnabled { output: "eDP-1".into(), enabled: true },
+            r#"{"request":"set_output_enabled","output":"eDP-1","enabled":true}"#,
+        );
 
         let mut mirror_out = output();
         mirror_out.mirror_of = Some("eDP-1".into());
@@ -1200,6 +1215,19 @@ mod tests {
         assert_json(
             &Event::Anr { windows },
             r#"{"event":"anr","windows":[{"window_id":42,"app_id":"org.example.App","title":"Hung Window","pid":1234,"xwayland":false,"snoozed":false},{"window_id":7,"app_id":"xterm","title":"XTerm","pid":null,"xwayland":true,"snoozed":true}]}"#,
+        );
+    }
+
+    #[test]
+    fn session_lock_topic_and_event_round_trip() {
+        assert_json(&Topic::SessionLock, r#""session_lock""#);
+        assert_json(
+            &Event::SessionLock { locked: true },
+            r#"{"event":"session_lock","locked":true}"#,
+        );
+        assert_json(
+            &Event::SessionLock { locked: false },
+            r#"{"event":"session_lock","locked":false}"#,
         );
     }
 }

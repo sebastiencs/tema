@@ -460,6 +460,9 @@ fn apply_bar_clock_format(doc: &mut KdlDocument, fmt: &str, indent: &str) {
     ensure_last_child_terminated(right_children);
     right_children
         .nodes_mut()
+        .push(build_plain_node("drives", &module_indent));
+    right_children
+        .nodes_mut()
         .push(build_plain_node("stats", &module_indent));
     right_children
         .nodes_mut()

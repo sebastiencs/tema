@@ -1492,6 +1492,7 @@ mod tests {
             volume_pct: vol,
             muted,
             channels: 2,
+            ..Default::default()
         }
     }
 
@@ -1512,6 +1513,7 @@ mod tests {
                 sample_device(30, "firefox", "Firefox", true, 75, false),
                 sample_device(31, "spotify", "Spotify", true, 55, true),
             ],
+            ..Default::default()
         }
     }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
@@ -42,6 +42,7 @@ mod input;
 mod keyboard;
 mod pages;
 mod power;
+mod printers;
 mod sound;
 mod widgets;
 mod wifi;
@@ -71,8 +72,12 @@ const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
 const HIT_MODAL_CARD: HitId = HitId(91);
 const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
+const HIT_SIDEBAR_NAV_SLOT: HitId = HitId(96);
+const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
 const FIRST_MODAL_HIT_ID: u64 = 5000;
 const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
+const FIRST_SIDEBAR_NAV_HIT_ID: u64 = 8000;
+const FIRST_MODAL_BODY_HIT_ID: u64 = 9000;
 const WIFI_LIST_MAX_HEIGHT_LOGICAL: f32 = 260.0;
 
 const BAR_HEIGHT_MIN: u32 = 24;
@@ -106,6 +111,7 @@ pub enum SettingsPage {
     Displays,
     MouseTouchpad,
     Keyboard,
+    Printers,
     Notifications,
     DefaultApps,
     DateTime,
@@ -113,6 +119,31 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    /// Parse a case-insensitive CLI page name (e.g. `"displays"`, `"sound"`, `"wifi"`).
+    pub fn from_cli_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "wifi" => Some(Self::Wifi),
+            "bluetooth" => Some(Self::Bluetooth),
+            "sound" | "audio" => Some(Self::Sound),
+            "power" => Some(Self::Power),
+            "appearance" | "theme" => Some(Self::Appearance),
+            "bar" => Some(Self::Bar),
+            "launcher" => Some(Self::Launcher),
+            "switcher" | "window_switcher" => Some(Self::WindowSwitcher),
+            "tiling" | "tiling_gaps" => Some(Self::TilingGaps),
+            "displays" | "monitors" => Some(Self::Displays),
+            "mouse" | "mouse_touchpad" => Some(Self::MouseTouchpad),
+            "keyboard" => Some(Self::Keyboard),
+            "printers" => Some(Self::Printers),
+            "notifications" | "notifications_apps" => Some(Self::Notifications),
+            "default_apps" | "apps" => Some(Self::DefaultApps),
+            "datetime" | "date_time" => Some(Self::DateTime),
+            "about" | "users_about" => Some(Self::UsersAbout),
+            _ => None,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Wifi => "Wi-Fi & Network",
@@ -127,6 +158,7 @@ impl SettingsPage {
             Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::Keyboard => "Keyboard & Shortcuts",
+            Self::Printers => "Printers",
             Self::Notifications => "Notifications",
             Self::DefaultApps => "Default Applications",
             Self::DateTime => "Date & Time",
@@ -161,6 +193,33 @@ pub enum SettingsModal {
     },
     SetNotificationSoundFile {
         input: TextInput,
+        error: Option<String>,
+    },
+    AddPrinter {
+        uri: TextInput,
+        name: TextInput,
+        location: TextInput,
+        ppd_search: TextInput,
+        selected_ppd: Option<String>,
+        selected_info: String,
+        name_auto_filled: bool,
+        focused: AddPrinterField,
+        error: Option<String>,
+    },
+    PrinterOptions {
+        printer_name: String,
+        pending: BTreeMap<String, String>,
+        error: Option<String>,
+    },
+    PrinterDetails {
+        printer_name: String,
+        info: TextInput,
+        location: TextInput,
+        device_uri: TextInput,
+        shared: bool,
+        ppd_search: TextInput,
+        selected_ppd: Option<String>,
+        focused: PrinterDetailsField,
         error: Option<String>,
     },
 }
@@ -362,6 +421,53 @@ pub enum SettingsAction {
     SetNtp(bool),
     SetTimezone(String),
     SetBarClockFormat(String),
+    RefreshPrinters,
+    OpenAddPrinterModal,
+    DiscoverPrinters,
+    SelectDiscoveredPrinter { uri: String, info: String, location: String },
+    FocusAddPrinterField(AddPrinterField),
+    SubmitAddPrinter,
+    SetDefaultPrinter(String),
+    SetPrinterEnabled { name: String, enabled: bool },
+    PrintTestPage(String),
+    RequestRemovePrinter(String),
+    CancelRemovePrinter,
+    ConfirmRemovePrinter(String),
+    CancelPrintJob(i32),
+    HoldPrintJob(i32),
+    ResumePrintJob(i32),
+    RestartPrintJob(i32),
+    DismissPrinterFeedback,
+    OpenPrinterOptions(String),
+    SelectPrinterOption { key: String, value: String },
+    SubmitPrinterOptions,
+    OpenPrinterDetails(String),
+    FocusPrinterDetailsField(PrinterDetailsField),
+    TogglePrinterDetailsShared,
+    SelectPrinterDetailsPpd(Option<String>),
+    SubmitPrinterDetails,
+    SelectAddPrinterPpd(Option<String>),
+    LoadPrinterPpds,
+}
+
+/// Focusable text input fields in the Add Printer modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AddPrinterField {
+    #[default]
+    Uri,
+    Name,
+    Location,
+    PpdSearch,
+}
+
+/// Focusable text input fields in the Printer Details modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PrinterDetailsField {
+    #[default]
+    Info,
+    Location,
+    DeviceUri,
+    PpdSearch,
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -402,10 +508,23 @@ pub struct SettingsView {
     content_layout: LayoutOutput,
     chrome_hits: HashMap<HitId, SettingsAction>,
     content_hits: HashMap<HitId, SettingsAction>,
+    sidebar_nav_rect: Option<RectF>,
+    sidebar_nav_layout: LayoutOutput,
+    sidebar_nav_hits: HashMap<HitId, SettingsAction>,
+    sidebar_scroll: f32,
+    sidebar_max_scroll: f32,
+    laid_out_sidebar_scroll: f32,
     slider_rects: Vec<(SettingsSlider, RectF)>,
     modal: Option<SettingsModal>,
     modal_layout: LayoutOutput,
     modal_hits: HashMap<HitId, SettingsAction>,
+    modal_body_rect: Option<RectF>,
+    modal_body_layout: LayoutOutput,
+    modal_body_hits: HashMap<HitId, SettingsAction>,
+    modal_scroll: f32,
+    modal_max_scroll: f32,
+    laid_out_modal_scroll: f32,
+    confirming_remove_printer: Option<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -444,10 +563,23 @@ impl SettingsView {
             content_layout: LayoutOutput::default(),
             chrome_hits: HashMap::new(),
             content_hits: HashMap::new(),
+            sidebar_nav_rect: None,
+            sidebar_nav_layout: LayoutOutput::default(),
+            sidebar_nav_hits: HashMap::new(),
+            sidebar_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
+            laid_out_sidebar_scroll: 0.0,
             slider_rects: Vec::new(),
             modal: None,
             modal_layout: LayoutOutput::default(),
             modal_hits: HashMap::new(),
+            modal_body_rect: None,
+            modal_body_layout: LayoutOutput::default(),
+            modal_body_hits: HashMap::new(),
+            modal_scroll: 0.0,
+            modal_max_scroll: 0.0,
+            laid_out_modal_scroll: 0.0,
+            confirming_remove_printer: None,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -469,6 +601,7 @@ impl SettingsView {
             show_password: false,
             error: None,
         });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -481,6 +614,7 @@ impl SettingsView {
             captured: None,
             error: None,
         });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -489,6 +623,7 @@ impl SettingsView {
     pub fn open_add_notification_app_modal(&mut self) {
         self.modal =
             Some(SettingsModal::AddNotificationApp { input: TextInput::new(128), error: None });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -508,6 +643,7 @@ impl SettingsView {
             input.set_text(path);
         }
         self.modal = Some(SettingsModal::SetNotificationSoundFile { input, error: None });
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -520,9 +656,286 @@ impl SettingsView {
         }
     }
 
+    /// Open the Add Printer modal with discovery, manual URI inputs, and PPD driver picker.
+    pub fn open_add_printer_modal(&mut self) {
+        self.modal = Some(SettingsModal::AddPrinter {
+            uri: TextInput::new(256),
+            name: TextInput::new(64),
+            location: TextInput::new(128),
+            ppd_search: TextInput::new(128),
+            selected_ppd: None,
+            selected_info: String::new(),
+            name_auto_filled: true,
+            focused: AddPrinterField::Uri,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Focus a text field inside the Add Printer modal.
+    pub fn focus_add_printer_field(&mut self, field: AddPrinterField) {
+        if let Some(SettingsModal::AddPrinter { focused, .. }) = &mut self.modal {
+            *focused = field;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Select or clear the pending PPD driver inside the Add Printer modal.
+    pub fn select_add_printer_ppd(&mut self, ppd: Option<String>) {
+        if let Some(SettingsModal::AddPrinter { selected_ppd, error, .. }) = &mut self.modal {
+            *selected_ppd = ppd;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Populate Add Printer inputs from a discovered device and focus Queue Name.
+    pub fn select_discovered_printer(&mut self, uri: &str, info: &str, location: &str) {
+        if let Some(SettingsModal::AddPrinter {
+            uri: uri_input,
+            name: name_input,
+            location: location_input,
+            selected_ppd,
+            selected_info,
+            name_auto_filled,
+            focused,
+            error,
+            ..
+        }) = &mut self.modal
+        {
+            uri_input.set_text(uri);
+            *selected_ppd = None;
+            *selected_info = info.to_string();
+            if name_input.text().is_empty() || *name_auto_filled {
+                name_input.set_text(printers::sanitize_queue_name(info));
+                *name_auto_filled = true;
+            }
+            location_input.set_text(location);
+            *error = None;
+            *focused = AddPrinterField::Name;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Validate and consume the Add Printer modal submission, returning
+    /// `(name, uri, ppd, info, location)`.
+    pub fn take_add_printer_submission(
+        &mut self,
+    ) -> Result<(String, String, String, String, String), String> {
+        let Some(SettingsModal::AddPrinter {
+            uri,
+            name,
+            location,
+            selected_ppd,
+            selected_info,
+            error,
+            ..
+        }) = &mut self.modal
+        else {
+            return Err("Add Printer modal is not open".to_string());
+        };
+
+        let uri_val = uri.text().trim().to_string();
+        if !uri_val.contains("://") {
+            let msg =
+                "Enter a valid printer URI (e.g. ipp://, socket://, lpd://, usb://)".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let name_val = name.text().trim().to_string();
+        if name_val.is_empty()
+            || name_val
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '#' | '?'))
+        {
+            let msg = "Queue name must be non-empty without spaces, /, #, or ?".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let ppd_val = if let Some(ppd) = selected_ppd.as_ref() {
+            ppd.clone()
+        } else if crate::printers::uri_supports_everywhere(&uri_val) {
+            "everywhere".to_string()
+        } else {
+            let msg = "Select a driver/PPD below for non-IPP printers".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        };
+
+        let location_val = location.text().trim().to_string();
+        let info_val =
+            if selected_info.trim().is_empty() { name_val.clone() } else { selected_info.clone() };
+
+        self.modal = None;
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        Ok((name_val, uri_val, ppd_val, info_val, location_val))
+    }
+
+    /// Open the Printing Options modal for `printer_name`.
+    pub fn open_printer_options_modal(&mut self, printer_name: String) {
+        self.modal = Some(SettingsModal::PrinterOptions {
+            printer_name,
+            pending: BTreeMap::new(),
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Record a pending IPP option selection in the Printing Options modal.
+    pub fn select_printer_option(&mut self, key: String, value: String) {
+        if let Some(SettingsModal::PrinterOptions { pending, error, .. }) = &mut self.modal {
+            pending.insert(key, value);
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Consume the Printing Options modal, returning `(printer_name, changed_options)` if any
+    /// pending selections differ from `loaded_options`.
+    pub fn take_printer_options_submission(
+        &mut self,
+        loaded_options: &BTreeMap<String, crate::printers::PrinterOptions>,
+    ) -> Option<(String, BTreeMap<String, Option<String>>)> {
+        if !matches!(self.modal, Some(SettingsModal::PrinterOptions { .. })) {
+            return None;
+        }
+        let Some(SettingsModal::PrinterOptions { printer_name, pending, .. }) = self.modal.take()
+        else {
+            return None;
+        };
+
+        let current = loaded_options.get(&printer_name);
+        let mut changes = BTreeMap::new();
+        for (key, new_val) in pending {
+            let current_default = current.and_then(|opts| match key.as_str() {
+                "media" => opts.media_default.as_deref(),
+                "sides" => opts.sides_default.as_deref(),
+                "print-color-mode" => opts.color_mode_default.as_deref(),
+                "orientation-requested" => opts.orientation_default.as_deref(),
+                "print-quality" => opts.quality_default.as_deref(),
+                "printer-resolution" => opts.resolution_default.as_deref(),
+                _ => None,
+            });
+            if current_default != Some(new_val.as_str()) {
+                changes.insert(key, Some(new_val));
+            }
+        }
+
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        if changes.is_empty() {
+            None
+        } else {
+            Some((printer_name, changes))
+        }
+    }
+
+    /// Open the Printer Details modal pre-filled from `printer`.
+    pub fn open_printer_details_modal(&mut self, printer: &crate::printers::PrinterInfo) {
+        let mut info = TextInput::new(128);
+        info.set_text(&printer.info);
+        let mut location = TextInput::new(128);
+        location.set_text(&printer.location);
+        let mut device_uri = TextInput::new(256);
+        device_uri.set_text(&printer.device_uri);
+        self.modal = Some(SettingsModal::PrinterDetails {
+            printer_name: printer.name.clone(),
+            info,
+            location,
+            device_uri,
+            shared: printer.is_shared,
+            ppd_search: TextInput::new(128),
+            selected_ppd: None,
+            focused: PrinterDetailsField::Info,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Focus a text field inside the Printer Details modal.
+    pub fn focus_printer_details_field(&mut self, field: PrinterDetailsField) {
+        if let Some(SettingsModal::PrinterDetails { focused, .. }) = &mut self.modal {
+            *focused = field;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Toggle the network sharing flag inside the Printer Details modal.
+    pub fn toggle_printer_details_shared(&mut self) {
+        if let Some(SettingsModal::PrinterDetails { shared, error, .. }) = &mut self.modal {
+            *shared = !*shared;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Select or clear the pending PPD driver inside the Printer Details modal.
+    pub fn select_printer_details_ppd(&mut self, ppd: Option<String>) {
+        if let Some(SettingsModal::PrinterDetails { selected_ppd, error, .. }) = &mut self.modal {
+            *selected_ppd = ppd;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Validate and consume the Printer Details modal submission, returning
+    /// `(name, info, location, device_uri, shared, new_ppd)`.
+    #[allow(clippy::type_complexity)]
+    pub fn take_printer_details_submission(
+        &mut self,
+    ) -> Result<(String, String, String, String, bool, Option<String>), String> {
+        let Some(SettingsModal::PrinterDetails {
+            printer_name,
+            info,
+            location,
+            device_uri,
+            shared,
+            selected_ppd,
+            error,
+            ..
+        }) = &mut self.modal
+        else {
+            return Err("Printer Details modal is not open".to_string());
+        };
+
+        let uri_val = device_uri.text().trim().to_string();
+        if !uri_val.contains("://") {
+            let msg = "Enter a valid device URI (e.g. ipp://, socket://, usb://)".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let name_val = printer_name.clone();
+        let info_val = info.text().trim().to_string();
+        let location_val = location.text().trim().to_string();
+        let shared_val = *shared;
+        let ppd_val = selected_ppd.clone();
+
+        self.modal = None;
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        Ok((name_val, info_val, location_val, uri_val, shared_val, ppd_val))
+    }
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
+        self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -541,7 +954,10 @@ impl SettingsView {
             Some(SettingsModal::WifiPassword { error: slot, .. })
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
             | Some(SettingsModal::AddNotificationApp { error: slot, .. })
-            | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. }) => {
+            | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. })
+            | Some(SettingsModal::AddPrinter { error: slot, .. })
+            | Some(SettingsModal::PrinterOptions { error: slot, .. })
+            | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -576,12 +992,14 @@ impl SettingsView {
                     input: TextInput::new(32),
                     error: None,
                 });
+                self.modal_scroll = 0.0;
                 self.hovered = None;
                 self.layout_valid = false;
                 true
             }
             (None, Some(SettingsModal::BluetoothPairing { .. })) => {
                 self.modal = None;
+                self.modal_scroll = 0.0;
                 self.hovered = None;
                 self.layout_valid = false;
                 true
@@ -611,6 +1029,7 @@ impl SettingsView {
             SettingsModal::WifiPassword { input, error, .. } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -626,6 +1045,7 @@ impl SettingsView {
                 let request_id = prompt.request_id;
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(
                         request_id,
@@ -669,6 +1089,7 @@ impl SettingsView {
                         }
                     };
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Action(action);
                 }
@@ -684,6 +1105,7 @@ impl SettingsView {
             SettingsModal::ShortcutCapture { old_combo, captured, error, .. } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -711,6 +1133,7 @@ impl SettingsView {
             SettingsModal::AddNotificationApp { input, error } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -725,6 +1148,7 @@ impl SettingsView {
             SettingsModal::SetNotificationSoundFile { input, error } => {
                 if is_escape {
                     self.modal = None;
+                    self.modal_scroll = 0.0;
                     self.hovered = None;
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -732,6 +1156,122 @@ impl SettingsView {
                     return SettingsKeyOutcome::Action(SettingsAction::SubmitNotificationSoundFile);
                 }
                 if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                ppd_search,
+                name_auto_filled,
+                focused,
+                error,
+                ..
+            } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitAddPrinter);
+                }
+                let is_shift_tab = keysym == xkbcommon::xkb::keysyms::KEY_ISO_Left_Tab
+                    || (keysym == xkbcommon::xkb::keysyms::KEY_Tab && modifiers.shift);
+                let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
+                if is_shift_tab {
+                    *focused = match *focused {
+                        AddPrinterField::Uri => AddPrinterField::PpdSearch,
+                        AddPrinterField::Name => AddPrinterField::Uri,
+                        AddPrinterField::Location => AddPrinterField::Name,
+                        AddPrinterField::PpdSearch => AddPrinterField::Location,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_tab {
+                    *focused = match *focused {
+                        AddPrinterField::Uri => AddPrinterField::Name,
+                        AddPrinterField::Name => AddPrinterField::Location,
+                        AddPrinterField::Location => AddPrinterField::PpdSearch,
+                        AddPrinterField::PpdSearch => AddPrinterField::Uri,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                let target = match *focused {
+                    AddPrinterField::Uri => uri,
+                    AddPrinterField::Name => name,
+                    AddPrinterField::Location => location,
+                    AddPrinterField::PpdSearch => ppd_search,
+                };
+                if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                    if *focused == AddPrinterField::Name {
+                        *name_auto_filled = false;
+                    }
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::PrinterOptions { .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterOptions);
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::PrinterDetails {
+                info,
+                location,
+                device_uri,
+                ppd_search,
+                focused,
+                error,
+                ..
+            } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterDetails);
+                }
+                let is_shift_tab = keysym == xkbcommon::xkb::keysyms::KEY_ISO_Left_Tab
+                    || (keysym == xkbcommon::xkb::keysyms::KEY_Tab && modifiers.shift);
+                let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
+                if is_shift_tab {
+                    *focused = match *focused {
+                        PrinterDetailsField::Info => PrinterDetailsField::PpdSearch,
+                        PrinterDetailsField::Location => PrinterDetailsField::Info,
+                        PrinterDetailsField::DeviceUri => PrinterDetailsField::Location,
+                        PrinterDetailsField::PpdSearch => PrinterDetailsField::DeviceUri,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_tab {
+                    *focused = match *focused {
+                        PrinterDetailsField::Info => PrinterDetailsField::Location,
+                        PrinterDetailsField::Location => PrinterDetailsField::DeviceUri,
+                        PrinterDetailsField::DeviceUri => PrinterDetailsField::PpdSearch,
+                        PrinterDetailsField::PpdSearch => PrinterDetailsField::Info,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                let target = match *focused {
+                    PrinterDetailsField::Info => info,
+                    PrinterDetailsField::Location => location,
+                    PrinterDetailsField::DeviceUri => device_uri,
+                    PrinterDetailsField::PpdSearch => ppd_search,
+                };
+                if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
                 }
                 SettingsKeyOutcome::Redraw
@@ -744,9 +1284,16 @@ impl SettingsView {
         self.active_page
     }
 
-    /// Update the animated spinner frame used while Wi-Fi or Bluetooth is scanning.
+    /// Update the animated spinner frame used while Wi-Fi, Bluetooth, or Printers is busy.
     pub fn set_spinner_frame(&mut self, frame: u8) {
         self.spinner_frame = frame;
+        self.layout_valid = false;
+    }
+
+    /// Set or clear the printer name awaiting inline two-step remove confirmation.
+    pub fn set_confirming_remove_printer(&mut self, name: Option<String>) {
+        self.confirming_remove_printer = name;
+        self.hovered = None;
         self.layout_valid = false;
     }
 
@@ -758,17 +1305,30 @@ impl SettingsView {
         self.scrollbar_drag_grab_y = None;
         self.wifi_list_scroll = 0.0;
         self.wifi_list_drag_grab_y = None;
+        self.confirming_remove_printer = None;
         self.hovered = None;
         self.layout_valid = false;
     }
 
-    /// Scrolls the content pane immediately by `delta_phys_px` physical pixels, clamped to `0.0..=max_scroll`.
+    /// Scrolls the active scrollable modal body or content pane immediately by `delta_phys_px`
+    /// physical pixels, clamped to its scroll bounds.
     pub fn scroll_by(&mut self, delta_phys_px: f32) -> bool {
-        if self.modal.is_some() {
-            return false;
-        }
         if !delta_phys_px.is_finite() {
             return false;
+        }
+        if self.modal.is_some() {
+            if self.modal_max_scroll <= 0.0 {
+                return false;
+            }
+            let next = (self.modal_scroll + delta_phys_px).clamp(0.0, self.modal_max_scroll);
+            if (next - self.modal_scroll).abs() < 1e-3 {
+                return false;
+            }
+            self.modal_scroll = next;
+            if self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return true;
         }
         let next = (self.scroll_offset + delta_phys_px).clamp(0.0, self.max_scroll);
         self.scroll_target = next;
@@ -805,12 +1365,44 @@ impl SettingsView {
         scale: f32,
         pointer_phys: Option<(f32, f32)>,
     ) -> bool {
-        if self.modal.is_some() || !logical_delta.is_finite() {
+        if !logical_delta.is_finite() {
             return false;
         }
         let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
         let mult = if logical_delta.abs() < 8.0 { 1.5 } else { 4.0 };
         let delta_phys = logical_delta as f32 * mult * s;
+
+        if self.modal.is_some() {
+            if self.modal_max_scroll <= 0.0 {
+                return false;
+            }
+            let next = (self.modal_scroll + delta_phys).clamp(0.0, self.modal_max_scroll);
+            if (next - self.modal_scroll).abs() < 1e-3 {
+                return false;
+            }
+            self.modal_scroll = next;
+            if self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return true;
+        }
+
+        if let (Some((px, py)), Some(clip)) = (pointer_phys, self.sidebar_nav_rect) {
+            if rect_contains(clip, px, py) {
+                if self.sidebar_max_scroll <= 0.0 {
+                    return false;
+                }
+                let next = (self.sidebar_scroll + delta_phys).clamp(0.0, self.sidebar_max_scroll);
+                if (next - self.sidebar_scroll).abs() < 1e-3 {
+                    return false;
+                }
+                self.sidebar_scroll = next;
+                if self.layout_valid {
+                    self.sync_cached_scroll_offsets();
+                }
+                return true;
+            }
+        }
 
         if self.wifi_list_max_scroll > 0.0 {
             if let (Some((px, py)), Some(clip)) = (pointer_phys, self.wifi_list_visible_clip()) {
@@ -1035,6 +1627,13 @@ impl SettingsView {
     /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<SettingsAction> {
         if self.modal.is_some() {
+            if let Some(clip) = self.modal_body_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.modal_body_layout.hit_test(phys_x, phys_y) {
+                        return self.modal_body_hits.get(&id).cloned();
+                    }
+                }
+            }
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             return self.modal_hits.get(&id).cloned();
         }
@@ -1050,6 +1649,13 @@ impl SettingsView {
                 return self.slider_value_for_x(slider, phys_x);
             }
             return self.content_hits.get(&id).cloned();
+        }
+        if let Some(clip) = self.sidebar_nav_rect {
+            if rect_contains(clip, phys_x, phys_y) {
+                if let Some(id) = self.sidebar_nav_layout.hit_test(phys_x, phys_y) {
+                    return self.sidebar_nav_hits.get(&id).cloned();
+                }
+            }
         }
         let id = self.chrome_layout.hit_test(phys_x, phys_y)?;
         self.chrome_hits.get(&id).cloned()
@@ -1108,8 +1714,16 @@ impl SettingsView {
         self.chrome_hits.clear();
         self.content_hits.clear();
         self.slider_rects.clear();
+        self.sidebar_nav_rect = None;
+        self.sidebar_nav_layout = LayoutOutput::default();
+        self.sidebar_nav_hits.clear();
+        self.sidebar_max_scroll = 0.0;
         self.modal_hits.clear();
         self.modal_layout = LayoutOutput::default();
+        self.modal_body_rect = None;
+        self.modal_body_layout = LayoutOutput::default();
+        self.modal_body_hits.clear();
+        self.modal_max_scroll = 0.0;
         self.wifi_list_rect = None;
         self.wifi_list_max_scroll = 0.0;
         self.wifi_list_content_height = 0.0;
@@ -1144,6 +1758,35 @@ impl SettingsView {
             &mut self.chrome_hits,
         );
         self.chrome_layout = compute_layout(&chrome_root, w, h, text);
+        if let Some(pos) = self
+            .chrome_layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_SIDEBAR_NAV_SLOT)
+        {
+            let slot = self.chrome_layout.hit_rects.remove(pos).rect;
+            let nav_tree = chrome::build_sidebar_nav_tree(
+                &config.theme,
+                self.active_page,
+                self.hovered.as_ref(),
+                sidebar_w,
+                s,
+                border_w,
+                &mut self.sidebar_nav_hits,
+            );
+            let mut nav_layout = compute_layout(
+                &nav_tree,
+                slot.width.max(1.0),
+                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                text,
+            );
+            let natural_h = measure_layout_bottom(&nav_layout) + 8.0 * s;
+            self.sidebar_max_scroll = (natural_h - slot.height).max(0.0);
+            self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
+            offset_layout(&mut nav_layout, slot.x, slot.y - self.sidebar_scroll);
+            self.sidebar_nav_rect = Some(slot);
+            self.sidebar_nav_layout = nav_layout;
+        }
 
         let pad = CONTENT_PADDING_LOGICAL * s;
         let mut pending_wifi_layout: Option<(LayoutOutput, f32)> = None;
@@ -1191,6 +1834,7 @@ impl SettingsView {
             border_w,
             wifi_list_height_px,
             self.spinner_frame,
+            self.confirming_remove_printer.as_deref(),
             &mut self.content_hits,
         );
         let content_column = UiNode {
@@ -1272,8 +1916,8 @@ impl SettingsView {
         self.content_layout = content_layout;
 
         if let Some(modal) = &self.modal {
-            let modal_root = match modal {
-                SettingsModal::WifiPassword { ssid, input, show_password, error } => {
+            let (modal_root, pending_modal_body): (UiNode, Option<UiNode>) = match modal {
+                SettingsModal::WifiPassword { ssid, input, show_password, error } => (
                     widgets::build_wifi_password_modal(
                         &config.theme,
                         ssid,
@@ -1286,9 +1930,10 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
-                SettingsModal::BluetoothPairing { prompt, input, error } => {
+                    ),
+                    None,
+                ),
+                SettingsModal::BluetoothPairing { prompt, input, error } => (
                     widgets::build_bluetooth_pairing_modal(
                         &config.theme,
                         prompt,
@@ -1300,9 +1945,10 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
-                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => {
+                    ),
+                    None,
+                ),
+                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => (
                     widgets::build_shortcut_capture_modal(
                         &config.theme,
                         old_combo,
@@ -1315,9 +1961,93 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
+                    ),
+                    None,
+                ),
+                SettingsModal::AddPrinter {
+                    uri,
+                    name,
+                    location,
+                    ppd_search,
+                    selected_ppd,
+                    focused,
+                    error,
+                    ..
+                } => {
+                    let (shell, body) = printers::build_add_printer_modal(
+                        &config.theme,
+                        &dbus.printers,
+                        uri,
+                        name,
+                        location,
+                        ppd_search,
+                        selected_ppd.as_deref(),
+                        *focused,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
                 }
-                SettingsModal::AddNotificationApp { input, error } => {
+                SettingsModal::PrinterOptions { printer_name, pending, error } => {
+                    let (shell, body) = printers::build_printer_options_modal(
+                        &config.theme,
+                        printer_name,
+                        pending,
+                        error.as_deref(),
+                        &dbus.printers,
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
+                }
+                SettingsModal::PrinterDetails {
+                    printer_name,
+                    info,
+                    location,
+                    device_uri,
+                    shared,
+                    ppd_search,
+                    selected_ppd,
+                    focused,
+                    error,
+                } => {
+                    let (shell, body) = printers::build_printer_details_modal(
+                        &config.theme,
+                        &dbus.printers,
+                        printer_name,
+                        info,
+                        location,
+                        device_uri,
+                        *shared,
+                        ppd_search,
+                        selected_ppd.as_deref(),
+                        *focused,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
+                }
+                SettingsModal::AddNotificationApp { input, error } => (
                     widgets::build_add_notification_app_modal(
                         &config.theme,
                         input,
@@ -1328,9 +2058,10 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
-                SettingsModal::SetNotificationSoundFile { input, error } => {
+                    ),
+                    None,
+                ),
+                SettingsModal::SetNotificationSoundFile { input, error } => (
                     widgets::build_notification_sound_file_modal(
                         &config.theme,
                         input,
@@ -1341,10 +2072,33 @@ impl SettingsView {
                         s,
                         border_w,
                         &mut self.modal_hits,
-                    )
-                }
+                    ),
+                    None,
+                ),
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
+            if let Some(pos) = self
+                .modal_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_MODAL_BODY_SLOT)
+            {
+                let slot = self.modal_layout.hit_rects.remove(pos).rect;
+                if let Some(body_node) = pending_modal_body {
+                    let mut body_layout = compute_layout(
+                        &body_node,
+                        slot.width.max(1.0),
+                        CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                        text,
+                    );
+                    let natural_h = measure_layout_bottom(&body_layout) + 8.0 * s;
+                    self.modal_max_scroll = (natural_h - slot.height).max(0.0);
+                    self.modal_scroll = self.modal_scroll.clamp(0.0, self.modal_max_scroll);
+                    offset_layout(&mut body_layout, slot.x, slot.y - self.modal_scroll);
+                    self.modal_body_rect = Some(slot);
+                    self.modal_body_layout = body_layout;
+                }
+            }
         }
 
         self.layout_valid = true;
@@ -1352,6 +2106,8 @@ impl SettingsView {
         self.laid_out_atlas_gen = text.atlas().generation();
         self.laid_out_scroll_offset = self.scroll_offset;
         self.laid_out_wifi_scroll = self.wifi_list_scroll;
+        self.laid_out_sidebar_scroll = self.sidebar_scroll;
+        self.laid_out_modal_scroll = self.modal_scroll;
     }
 
     fn sync_cached_scroll_offsets(&mut self) {
@@ -1371,6 +2127,16 @@ impl SettingsView {
         if dy_wifi.abs() > 1e-4 {
             offset_layout(&mut self.wifi_list_layout, 0.0, dy_wifi);
             self.laid_out_wifi_scroll = self.wifi_list_scroll;
+        }
+        let dy_sidebar = -(self.sidebar_scroll - self.laid_out_sidebar_scroll);
+        if dy_sidebar.abs() > 1e-4 {
+            offset_layout(&mut self.sidebar_nav_layout, 0.0, dy_sidebar);
+            self.laid_out_sidebar_scroll = self.sidebar_scroll;
+        }
+        let dy_modal = -(self.modal_scroll - self.laid_out_modal_scroll);
+        if dy_modal.abs() > 1e-4 {
+            offset_layout(&mut self.modal_body_layout, 0.0, dy_modal);
+            self.laid_out_modal_scroll = self.modal_scroll;
         }
     }
 
@@ -1429,6 +2195,12 @@ impl SettingsView {
     ) {
         self.chrome_layout.paint(renderer, text);
 
+        if let Some(clip) = self.sidebar_nav_rect {
+            renderer.set_clip(Some(clip));
+            self.sidebar_nav_layout.paint(renderer, text);
+            renderer.set_clip(None);
+        }
+
         renderer.set_clip(Some(self.content_rect));
         self.content_layout.paint(renderer, text);
         renderer.set_clip(None);
@@ -1468,11 +2240,51 @@ impl SettingsView {
 
         if self.modal.is_some() {
             self.modal_layout.paint(renderer, text);
+            if let Some(clip) = self.modal_body_rect {
+                renderer.set_clip(Some(clip));
+                self.modal_body_layout.paint(renderer, text);
+                if self.modal_max_scroll > 0.0 {
+                    let s =
+                        if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+                    let pad = 4.0 * s;
+                    let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+                    let total_h = (clip.height + self.modal_max_scroll).max(1.0);
+                    let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+                    let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+                    let frac = (self.modal_scroll / self.modal_max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+                    let thumb_w = 4.0 * s;
+                    let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
+                    let thumb_rect =
+                        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+                    renderer.draw_rounded_rect(
+                        thumb_rect,
+                        rounded_style(
+                            fade_rgba(config.theme.muted, 0.55),
+                            thumb_rect.width * 0.5,
+                            0.0,
+                            Rgba::new(0, 0, 0, 0),
+                        ),
+                    );
+                }
+                renderer.set_clip(None);
+            }
         }
     }
 
     fn hover_target_at(&self, phys_x: f32, phys_y: f32) -> Option<HoverTarget> {
         if self.modal.is_some() {
+            if let Some(clip) = self.modal_body_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.modal_body_layout.hit_test(phys_x, phys_y) {
+                        return self
+                            .modal_body_hits
+                            .get(&id)
+                            .cloned()
+                            .map(HoverTarget::Action);
+                    }
+                }
+            }
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             if id == HIT_MODAL_BACKDROP || id == HIT_MODAL_CARD {
                 return None;
@@ -1505,6 +2317,17 @@ impl SettingsView {
                 return Some(HoverTarget::Slider(slider));
             }
             return self.content_hits.get(&id).cloned().map(HoverTarget::Action);
+        }
+        if let Some(clip) = self.sidebar_nav_rect {
+            if rect_contains(clip, phys_x, phys_y) {
+                if let Some(id) = self.sidebar_nav_layout.hit_test(phys_x, phys_y) {
+                    return self
+                        .sidebar_nav_hits
+                        .get(&id)
+                        .cloned()
+                        .map(HoverTarget::Action);
+                }
+            }
         }
         let id = self.chrome_layout.hit_test(phys_x, phys_y)?;
         let action = self.chrome_hits.get(&id)?;
@@ -1706,15 +2529,19 @@ mod tests {
         let hit_id = view
             .chrome_hits
             .iter()
+            .chain(view.sidebar_nav_hits.iter())
             .chain(view.content_hits.iter())
             .chain(view.wifi_list_hits.iter())
+            .chain(view.modal_body_hits.iter())
             .find_map(|(id, act)| (act == target).then_some(*id))?;
         let hr = view
             .chrome_layout
             .hit_rects
             .iter()
+            .chain(view.sidebar_nav_layout.hit_rects.iter())
             .chain(view.content_layout.hit_rects.iter())
             .chain(view.wifi_list_layout.hit_rects.iter())
+            .chain(view.modal_body_layout.hit_rects.iter())
             .find(|hr| hr.id == hit_id)?;
         Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
     }
@@ -2362,22 +3189,18 @@ mod tests {
             1.0,
         );
 
-        let mut chrome_hits = HashMap::new();
-        let chrome_tree = chrome::build_chrome_tree(
-            &config,
-            &status,
+        let mut nav_hits = HashMap::new();
+        let nav_tree = chrome::build_sidebar_nav_tree(
+            &config.theme,
             view.active_page(),
             None,
             SIDEBAR_WIDTH_LOGICAL,
-            HEADER_HEIGHT_LOGICAL,
-            920.0,
-            640.0,
             1.0,
             1.0,
-            &mut chrome_hits,
+            &mut nav_hits,
         );
         let mut labels = Vec::new();
-        collect_texts(&chrome_tree, &mut labels);
+        collect_texts(&nav_tree, &mut labels);
         assert!(labels.iter().any(|t| t == "SYSTEM"), "missing SYSTEM section label: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "HARDWARE"),
@@ -2408,6 +3231,7 @@ mod tests {
             labels.iter().any(|t| t == "Keyboard & Shortcuts"),
             "missing Keyboard & Shortcuts nav pill: {labels:?}"
         );
+        assert!(labels.iter().any(|t| t == "Printers"), "missing Printers nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Notifications"),
             "missing Notifications nav pill: {labels:?}"
@@ -2425,6 +3249,9 @@ mod tests {
             "missing Users & About nav pill: {labels:?}"
         );
 
+        let nav_rect = view.sidebar_nav_rect.expect("missing sidebar_nav_rect");
+        let nav_center = (nav_rect.x + nav_rect.width * 0.5, nav_rect.y + nav_rect.height * 0.5);
+
         for page in [
             SettingsPage::Wifi,
             SettingsPage::Bluetooth,
@@ -2433,6 +3260,7 @@ mod tests {
             SettingsPage::Displays,
             SettingsPage::MouseTouchpad,
             SettingsPage::Keyboard,
+            SettingsPage::Printers,
             SettingsPage::Notifications,
             SettingsPage::DefaultApps,
             SettingsPage::DateTime,
@@ -2444,14 +3272,114 @@ mod tests {
             SettingsPage::TilingGaps,
         ] {
             let target = SettingsAction::SelectPage(page);
-            let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
-            assert!(
-                (0.0..640.0).contains(&cy),
-                "nav pill {page:?} overflows 640px height: cy={cy}"
-            );
-            assert_eq!(view.hit_test(cx, cy), Some(target));
+            loop {
+                let (cx, cy) = hit_center(&view, &target)
+                    .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
+                if cy < 640.0 {
+                    assert!(
+                        (nav_rect.y..640.0).contains(&cy),
+                        "nav pill {page:?} outside visible sidebar slot: cy={cy}"
+                    );
+                    assert_eq!(view.hit_test(cx, cy), Some(target));
+                    break;
+                }
+                assert!(
+                    view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)),
+                    "failed to scroll sidebar down to reach {page:?} (cy={cy})"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_reach_all_pages_at_min_height() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+        assert!(view.sidebar_max_scroll > 0.0, "sidebar must overflow at 720x480");
+
+        let nav_rect = view.sidebar_nav_rect.expect("missing sidebar_nav_rect");
+        let nav_center = (nav_rect.x + nav_rect.width * 0.5, nav_rect.y + nav_rect.height * 0.5);
+
+        for page in [SettingsPage::Printers, SettingsPage::TilingGaps] {
+            let target = SettingsAction::SelectPage(page);
+            loop {
+                let (cx, cy) = hit_center(&view, &target)
+                    .unwrap_or_else(|| panic!("missing sidebar hit rect for {page:?}"));
+                if (nav_rect.y..480.0).contains(&cy) {
+                    assert_eq!(view.hit_test(cx, cy), Some(target));
+                    break;
+                }
+                let delta = if cy >= 480.0 { 15.0 } else { -15.0 };
+                assert!(
+                    view.scroll_axis_smooth(delta, 1.0, Some(nav_center)),
+                    "failed to scroll sidebar to reach {page:?} (cy={cy})"
+                );
+            }
+        }
+
+        // Scroll to the very bottom and confirm boundary returns false without scrolling content.
+        while view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)) {}
+        assert!(!view.scroll_axis_smooth(15.0, 1.0, Some(nav_center)));
+        assert_eq!(view.scroll_offset, 0.0);
+        assert_eq!(view.scroll_target, 0.0);
+    }
+
+    #[test]
+    fn select_printers_page_sets_active_page_and_title() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+
+        let target = SettingsAction::SelectPage(SettingsPage::Printers);
+        let (cx, cy) = hit_center(&view, &target).expect("missing Printers sidebar hit rect");
+        assert_eq!(view.hit_test(cx, cy), Some(target));
+
+        view.set_active_page(SettingsPage::Printers);
+        assert_eq!(view.active_page(), SettingsPage::Printers);
+        assert_eq!(SettingsPage::Printers.title(), "Printers");
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
     }
 
     #[test]
@@ -2888,6 +3816,7 @@ mod tests {
                     volume_pct: 75,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
                 AudioDevice {
                     id: 11,
@@ -2897,6 +3826,7 @@ mod tests {
                     volume_pct: 100,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
             ],
             sources: vec![AudioDevice {
@@ -2907,6 +3837,7 @@ mod tests {
                 volume_pct: 80,
                 muted: true,
                 channels: 1,
+                ..Default::default()
             }],
             streams: vec![AudioDevice {
                 id: 30,
@@ -2916,7 +3847,9 @@ mod tests {
                 volume_pct: 60,
                 muted: false,
                 channels: 2,
+                ..Default::default()
             }],
+            ..Default::default()
         };
 
         view.layout(
@@ -5118,5 +6051,554 @@ mod tests {
             &wifi_relaid.wifi_list_layout,
             "18-AP wifi_list_layout after outer + inner scroll",
         );
+    }
+
+    #[test]
+    fn add_printer_modal_cycles_focus_with_tab_and_shift_tab() {
+        use xkbcommon::xkb::keysyms;
+
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        let no_mods = KeyModifiers::default();
+        let shift_mods = KeyModifiers { shift: true, ..Default::default() };
+
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_a, "a", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_b, "b", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_c, "c", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::PpdSearch, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_d, "d", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        // Shift+Tab via KEY_ISO_Left_Tab and KEY_Tab+shift reverses the cycle.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", shift_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::PpdSearch, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
+        ));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        match view.modal() {
+            Some(SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                ppd_search,
+                name_auto_filled,
+                ..
+            }) => {
+                assert_eq!(uri.text(), "a");
+                assert_eq!(name.text(), "b");
+                assert_eq!(location.text(), "c");
+                assert_eq!(ppd_search.text(), "d");
+                assert!(!*name_auto_filled);
+            }
+            other => panic!("expected AddPrinter modal, got {other:?}"),
+        }
+
+        // Enter emits SubmitAddPrinter without closing; Escape closes and resets modal_scroll.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitAddPrinter)
+        );
+        assert!(view.modal().is_some());
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_select_discovered_autofills_and_validates() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+
+        // Invalid URI fails and populates error + invalidates layout.
+        view.layout_valid = true;
+        let err = view
+            .take_add_printer_submission()
+            .expect_err("empty URI should fail");
+        assert!(err.contains("ipp://"));
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::AddPrinter { error: Some(_), .. })));
+
+        view.set_modal_error(Some("Custom error".into()));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { error: Some(e), .. }) if e == "Custom error"
+        ));
+
+        // Selecting a discovered printer fills fields, clears error and selected_ppd, focuses Name.
+        view.select_add_printer_ppd(Some("drv:///sample.drv/old.ppd".into()));
+        view.select_discovered_printer(
+            "ipp://192.168.1.50/ipp/print",
+            "Brother HL-L2350DW",
+            "Home Office",
+        );
+        match view.modal() {
+            Some(SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                selected_ppd,
+                focused,
+                error,
+                name_auto_filled,
+                ..
+            }) => {
+                assert_eq!(uri.text(), "ipp://192.168.1.50/ipp/print");
+                assert_eq!(name.text(), "Brother_HL-L2350DW");
+                assert_eq!(location.text(), "Home Office");
+                assert!(selected_ppd.is_none());
+                assert_eq!(*focused, AddPrinterField::Name);
+                assert!(error.is_none());
+                assert!(*name_auto_filled);
+            }
+            other => panic!("expected AddPrinter modal, got {other:?}"),
+        }
+
+        // Invalid queue name fails validation and keeps modal open.
+        if let Some(SettingsModal::AddPrinter { name, .. }) = &mut view.modal {
+            name.set_text("bad name/1");
+        }
+        view.layout_valid = true;
+        assert!(view.take_add_printer_submission().is_err());
+        assert!(!view.layout_valid);
+        assert!(view.modal().is_some());
+
+        // Valid queue name succeeds with default "everywhere" PPD and closes modal.
+        if let Some(SettingsModal::AddPrinter { name, .. }) = &mut view.modal {
+            name.set_text("Office_Brother");
+        }
+        let res = view
+            .take_add_printer_submission()
+            .expect("valid submission should succeed");
+        assert_eq!(
+            res,
+            (
+                "Office_Brother".to_string(),
+                "ipp://192.168.1.50/ipp/print".to_string(),
+                "everywhere".to_string(),
+                "Brother HL-L2350DW".to_string(),
+                "Home Office".to_string(),
+            )
+        );
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_non_ipp_requires_ppd_and_accepts_selected_ppd() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        view.select_discovered_printer(
+            "socket://192.168.1.50:9100",
+            "Legacy JetDirect",
+            "Basement",
+        );
+
+        view.layout_valid = true;
+        let err = view
+            .take_add_printer_submission()
+            .expect_err("non-IPP URI without PPD must fail");
+        assert!(err.contains("driver/PPD"));
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::AddPrinter { error: Some(_), .. })));
+
+        view.select_add_printer_ppd(Some("drv:///sample.drv/generic.ppd".into()));
+        let res = view
+            .take_add_printer_submission()
+            .expect("non-IPP URI with selected PPD should succeed");
+        assert_eq!(
+            res,
+            (
+                "Legacy_JetDirect".to_string(),
+                "socket://192.168.1.50:9100".to_string(),
+                "drv:///sample.drv/generic.ppd".to_string(),
+                "Legacy JetDirect".to_string(),
+                "Basement".to_string(),
+            )
+        );
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_ipp_defaults_to_everywhere_or_uses_override() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        view.select_discovered_printer("ipp://192.168.1.50/ipp/print", "Office IPP", "Study");
+        let default_res = view
+            .take_add_printer_submission()
+            .expect("IPP URI without explicit PPD defaults to everywhere");
+        assert_eq!(default_res.2, "everywhere");
+
+        view.open_add_printer_modal();
+        view.select_discovered_printer("ipp://192.168.1.50/ipp/print", "Office IPP", "Study");
+        view.select_add_printer_ppd(Some("drv:///sample.drv/custom.ppd".into()));
+        let override_res = view
+            .take_add_printer_submission()
+            .expect("IPP URI with explicit PPD uses override");
+        assert_eq!(override_res.2, "drv:///sample.drv/custom.ppd");
+    }
+
+    #[test]
+    fn add_printer_modal_body_scrolls_at_min_height() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.printers.discovered = (0..12)
+            .map(|i| crate::printers::DiscoveredDevice {
+                uri: format!("ipp://192.168.1.{}/ipp/print", 10 + i),
+                info: format!("Printer {i:02}"),
+                make_and_model: format!("Model {i:02}"),
+                location: format!("Room {i:02}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Printers);
+        view.open_add_printer_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+
+        let body_clip = view.modal_body_rect.expect("missing modal_body_rect");
+        assert!(
+            view.modal_max_scroll > 0.0,
+            "12 discovered printers at 720x480 must overflow modal body, got {}",
+            view.modal_max_scroll
+        );
+        assert!(view.scroll_by(32.0));
+        assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
+
+        // Scroll to the bottom so the bottom-most PpdSearch field moves into the visible clip and is hit-testable.
+        let (_, cy_before) =
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
+                .expect("missing PpdSearch field hit rect");
+        let remaining = view.modal_max_scroll - view.modal_scroll;
+        if remaining > 0.0 {
+            assert!(view.scroll_by(remaining));
+        }
+        let (ppd_cx, ppd_cy) =
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
+                .expect("missing PpdSearch field hit rect after scroll");
+        assert!(ppd_cy < cy_before || remaining <= 0.0);
+        assert!(rect_contains(body_clip, ppd_cx, ppd_cy));
+        assert_eq!(
+            view.hit_test(ppd_cx, ppd_cy),
+            Some(SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
+        );
+    }
+
+    #[test]
+    fn printer_options_modal_selects_and_diffs_changed_options() {
+        use {std::collections::BTreeMap, xkbcommon::xkb::keysyms};
+
+        let mut loaded = BTreeMap::new();
+        loaded.insert(
+            "Office_Laser".to_string(),
+            crate::printers::PrinterOptions {
+                printer_name: "Office_Laser".into(),
+                media_supported: vec!["iso_a4_210x297mm".into(), "na_letter_8.5x11in".into()],
+                media_default: Some("iso_a4_210x297mm".into()),
+                sides_supported: vec!["one-sided".into(), "two-sided-long-edge".into()],
+                sides_default: Some("one-sided".into()),
+                color_mode_supported: vec!["color".into(), "monochrome".into()],
+                color_mode_default: Some("color".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut view = SettingsView::new();
+        view.open_printer_options_modal("Office_Laser".into());
+        view.set_modal_error(Some("Previous save failed".into()));
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterOptions { error: Some(_), .. })));
+
+        // Selecting an option clears error and records pending value.
+        view.select_printer_option("media".into(), "iso_a4_210x297mm".into()); // unchanged
+        view.select_printer_option("sides".into(), "two-sided-long-edge".into()); // changed
+        view.select_printer_option("print-color-mode".into(), "monochrome".into()); // changed
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterOptions { error: None, .. })));
+
+        // Enter emits SubmitPrinterOptions without closing modal.
+        let no_mods = KeyModifiers::default();
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterOptions)
+        );
+        assert!(view.modal().is_some());
+
+        let (name, changes) = view
+            .take_printer_options_submission(&loaded)
+            .expect("changed options should be submitted");
+        assert_eq!(name, "Office_Laser");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.get("sides"), Some(&Some("two-sided-long-edge".to_string())));
+        assert_eq!(changes.get("print-color-mode"), Some(&Some("monochrome".to_string())));
+        assert!(!changes.contains_key("media"));
+        assert!(view.modal().is_none());
+
+        // Submitting only unchanged options returns None and closes the modal.
+        view.open_printer_options_modal("Office_Laser".into());
+        view.select_printer_option("media".into(), "iso_a4_210x297mm".into());
+        assert_eq!(view.take_printer_options_submission(&loaded), None);
+        assert!(view.modal().is_none());
+
+        // Escape closes Printing Options modal.
+        view.open_printer_options_modal("Office_Laser".into());
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn printer_options_modal_scrolls_at_min_height() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.printers.loaded_options.insert(
+            "Office_Laser".to_string(),
+            crate::printers::PrinterOptions {
+                printer_name: "Office_Laser".into(),
+                media_supported: (0..25)
+                    .map(|i| format!("custom_size_{i:02}_100x200mm"))
+                    .collect(),
+                media_default: Some("custom_size_00_100x200mm".into()),
+                sides_supported: vec![
+                    "one-sided".into(),
+                    "two-sided-long-edge".into(),
+                    "two-sided-short-edge".into(),
+                ],
+                sides_default: Some("one-sided".into()),
+                color_mode_supported: vec!["color".into(), "monochrome".into(), "auto".into()],
+                color_mode_default: Some("color".into()),
+                orientation_supported: vec!["3".into(), "4".into(), "5".into(), "6".into()],
+                orientation_default: Some("3".into()),
+                quality_supported: vec!["3".into(), "4".into(), "5".into()],
+                quality_default: Some("4".into()),
+                resolution_supported: vec!["300dpi".into(), "600dpi".into(), "1200dpi".into()],
+                resolution_default: Some("600dpi".into()),
+            },
+        );
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Printers);
+        view.open_printer_options_modal("Office_Laser".into());
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+
+        assert!(view.modal_body_rect.is_some());
+        assert!(
+            view.modal_max_scroll > 0.0,
+            "25 media sizes + 6 option groups at 720x480 must overflow modal body, got {}",
+            view.modal_max_scroll
+        );
+        assert!(view.scroll_by(32.0));
+        assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn printer_details_modal_cycles_focus_toggles_shared_and_validates_uri() {
+        use xkbcommon::xkb::keysyms;
+
+        let printer = crate::printers::PrinterInfo {
+            name: "Office_Laser".into(),
+            info: "Front Desk".into(),
+            location: "Room 101".into(),
+            device_uri: "ipp://192.168.1.50/ipp/print".into(),
+            is_shared: false,
+            ..Default::default()
+        };
+
+        let mut view = SettingsView::new();
+        view.open_printer_details_modal(&printer);
+        let no_mods = KeyModifiers::default();
+        let shift_mods = KeyModifiers { shift: true, ..Default::default() };
+
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails {
+                focused: PrinterDetailsField::Info,
+                shared: false,
+                selected_ppd: None,
+                ..
+            })
+        ));
+
+        // Tab cycles Info -> Location -> DeviceUri -> PpdSearch -> Info.
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Location, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::DeviceUri, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::PpdSearch, .. })
+        ));
+        view.handle_key(keysyms::KEY_a, "a", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Info, .. })
+        ));
+
+        // Shift+Tab cycles Info -> PpdSearch -> DeviceUri -> Location -> Info.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", shift_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::PpdSearch, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::DeviceUri, .. })
+        ));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Location, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Info, .. })
+        ));
+
+        // Toggle shared and select/clear PPD.
+        view.toggle_printer_details_shared();
+        view.select_printer_details_ppd(Some("drv:///sample.drv/generic.ppd".into()));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails {
+                shared: true,
+                selected_ppd: Some(ref p),
+                ..
+            }) if p == "drv:///sample.drv/generic.ppd"
+        ));
+
+        // Invalid URI fails validation, sets error, invalidates layout, keeps modal open.
+        view.focus_printer_details_field(PrinterDetailsField::DeviceUri);
+        if let Some(SettingsModal::PrinterDetails { device_uri, info, location, .. }) =
+            &mut view.modal
+        {
+            device_uri.set_text("not-a-uri");
+            info.set_text("  Updated Info  ");
+            location.set_text("  Room 202  ");
+        }
+        view.layout_valid = true;
+        assert!(view.take_printer_details_submission().is_err());
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterDetails { error: Some(_), .. })));
+
+        // Typing clears error; Enter emits SubmitPrinterDetails without closing modal.
+        view.handle_key(keysyms::KEY_x, "x", no_mods);
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterDetails { error: None, .. })));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterDetails)
+        );
+        assert!(view.modal().is_some());
+
+        // Valid URI succeeds, trims info/location/device_uri, and closes modal.
+        if let Some(SettingsModal::PrinterDetails { device_uri, ppd_search, .. }) = &mut view.modal
+        {
+            assert_eq!(ppd_search.text(), "a");
+            device_uri.set_text("  socket://192.168.1.99:9100  ");
+        }
+        let submitted = view
+            .take_printer_details_submission()
+            .expect("valid Printer Details submission should succeed");
+        assert_eq!(
+            submitted,
+            (
+                "Office_Laser".to_string(),
+                "Updated Info".to_string(),
+                "Room 202".to_string(),
+                "socket://192.168.1.99:9100".to_string(),
+                true,
+                Some("drv:///sample.drv/generic.ppd".to_string()),
+            )
+        );
+        assert!(view.modal().is_none());
+
+        // Escape closes Printer Details modal.
+        view.open_printer_details_modal(&printer);
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
     }
 }

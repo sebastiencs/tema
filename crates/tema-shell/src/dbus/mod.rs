@@ -22,8 +22,12 @@ use crate::{
     bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
     network::{NetworkCommand, WifiState},
-    notifications::{NotificationCommand, NotificationPolicy, NotificationState},
+    notifications::{
+        InternalNotificationSpec, NotificationCommand, NotificationPolicy, NotificationState,
+    },
     polkit::{PolkitCommand, PolkitState},
+    printers::{PrinterCommand, PrintersState},
+    storage::{StorageCommand, StorageOpFeedback, StorageState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
@@ -33,12 +37,34 @@ mod mpris;
 mod network;
 mod notifications;
 mod polkit;
+mod printers;
+mod storage;
 mod system;
 mod tray;
 
 pub use polkit::{
     PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
 };
+
+/// Battery info for a UPower peripheral gaming input device.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeripheralBattery {
+    pub model: String,
+    pub percentage: u8,
+}
+
+/// Lightweight `Clone + Send` handle for waking the shell's `poll()` loop via the D-Bus wakeup pipe.
+#[derive(Clone, Default)]
+pub struct DbusWakeupHandle {
+    write_fd: Option<std::sync::Weak<OwnedFd>>,
+}
+
+impl DbusWakeupHandle {
+    pub fn wake(&self) {
+        let fd = self.write_fd.as_ref().and_then(std::sync::Weak::upgrade);
+        notify_wakeup(fd.as_deref());
+    }
+}
 
 /// Combined snapshot of D-Bus-backed shell state published to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,6 +79,9 @@ pub struct DbusSnapshot {
     pub datetime: DateTimeState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
+    pub storage: StorageState,
+    pub gaming_batteries: Vec<PeripheralBattery>,
+    pub printers: PrintersState,
 }
 
 enum RuntimeCommand {
@@ -63,6 +92,8 @@ enum RuntimeCommand {
     System(SystemCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
+    Storage(StorageCommand),
+    Printers(PrinterCommand),
     Shutdown,
 }
 
@@ -77,7 +108,10 @@ enum LoopEvent {
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
+    BtProps(Option<Result<zbus::Message, zbus::Error>>),
+    UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
+    Storage(Option<storage::StorageLoopEvent>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -97,12 +131,18 @@ impl DbusMode {
     pub fn owns_daemon_services(self) -> bool {
         matches!(self, Self::Daemon)
     }
+
+    /// Returns `true` when this mode runs the printers backend (`SettingsClient` only).
+    pub fn supports_printers(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
 }
 
 /// Shared single-thread `zbus` async D-Bus runtime with a non-blocking `poll()` wakeup pipe.
 pub struct DbusRuntime {
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_read_fd: Option<OwnedFd>,
+    wakeup_write_fd: Option<std::sync::Weak<OwnedFd>>,
     wakeup_closed: AtomicBool,
     cmd_tx: async_channel::Sender<RuntimeCommand>,
     pending_pairing_replies: bluetooth::PendingPairingReplies,
@@ -139,6 +179,7 @@ impl DbusRuntime {
                 (None, None)
             }
         };
+        let wakeup_write_weak = wakeup_write_fd.as_ref().map(Arc::downgrade);
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let pending_pairing_replies = bluetooth::PendingPairingReplies::new();
         let replies_bg = pending_pairing_replies.clone();
@@ -165,6 +206,7 @@ impl DbusRuntime {
         Self {
             snapshot,
             wakeup_read_fd,
+            wakeup_write_fd: wakeup_write_weak,
             wakeup_closed,
             cmd_tx,
             pending_pairing_replies,
@@ -178,6 +220,11 @@ impl DbusRuntime {
             return None;
         }
         self.wakeup_read_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Return a lightweight handle for waking the `poll()` loop from background threads.
+    pub fn wakeup_handle(&self) -> DbusWakeupHandle {
+        DbusWakeupHandle { write_fd: self.wakeup_write_fd.clone() }
     }
 
     /// Drain any pending wakeup bytes, returning `true` if at least one byte was read.
@@ -233,6 +280,44 @@ impl DbusRuntime {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(cmd));
     }
 
+    /// Synchronously post or replace an internal shell notification toast, waking the UI loop.
+    pub fn push_internal_notification(
+        &self,
+        spec: InternalNotificationSpec,
+        session_locked: bool,
+    ) -> Option<u32> {
+        let id = {
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.notifications
+                .push_internal(spec, session_locked, Instant::now())
+        };
+        if id.is_some() {
+            self.wakeup_handle().wake();
+        }
+        id
+    }
+
+    /// Synchronously dismiss an internal shell notification toast by `id`, waking the UI loop.
+    pub fn dismiss_internal_notification(&self, id: u32) -> bool {
+        let removed = {
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !snap.notifications.is_internal(id) {
+                return false;
+            }
+            snap.notifications.dismiss(id)
+        };
+        if removed {
+            self.wakeup_handle().wake();
+        }
+        removed
+    }
+
     /// Queue a Polkit authentication command for the active Polkit request.
     pub fn send_polkit(&self, cmd: PolkitCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Polkit(cmd));
@@ -256,6 +341,16 @@ impl DbusRuntime {
             return;
         }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
+    }
+
+    /// Queue a UDisks2 removable storage command for execution on a background worker thread.
+    pub fn send_storage(&self, cmd: StorageCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Storage(cmd));
+    }
+
+    /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
+    pub fn send_printer(&self, cmd: PrinterCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Printers(cmd));
     }
 }
 
@@ -409,6 +504,18 @@ async fn run_dbus_loop(
         Some(conn) => bluetooth::setup_bluetooth_streams(conn).await,
         None => (None, None),
     };
+    let mut bt_props_stream = match system_conn.as_ref() {
+        Some(conn) => bluetooth::setup_bluetooth_props_stream(conn).await,
+        None => None,
+    };
+    let mut upower_devices_stream = if daemon {
+        match system_conn.as_ref() {
+            Some(conn) => system::setup_upower_devices_stream(conn).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut ppd_stream = match system_conn.as_ref() {
         Some(conn) => {
             system::setup_power_profiles(conn, &snapshot, wakeup_write_fd.as_deref()).await
@@ -479,6 +586,48 @@ async fn run_dbus_loop(
         _ => None,
     };
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    if daemon {
+        system::refresh_gaming_batteries(
+            system_conn.as_ref(),
+            &snapshot,
+            wakeup_write_fd.as_deref(),
+        )
+        .await;
+    }
+
+    let (storage_tx, mut storage_rx) = if daemon {
+        if let Some(sys) = system_conn.as_ref() {
+            let (tx, rx) = async_channel::unbounded::<storage::StorageLoopEvent>();
+            match storage::refresh_storage(sys).await {
+                Ok((drives, volumes)) => {
+                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                        snap.storage.drives = drives;
+                        snap.storage.volumes = volumes;
+                        snap.storage.initial_sync_done = true;
+                        true
+                    });
+                }
+                Err(err) => {
+                    log::debug!("udisks2 initial refresh failed: {err}");
+                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                        if !snap.storage.initial_sync_done {
+                            snap.storage.initial_sync_done = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }
+            storage::spawn_storage_watcher(sys.clone(), tx.clone());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let mut storage_feedback_seq: u64 = 0;
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -567,6 +716,27 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Storage(storage_cmd) => {
+                    dispatch_storage_command(
+                        daemon,
+                        system_conn.as_ref(),
+                        storage_tx.as_ref(),
+                        &snapshot,
+                        storage_cmd,
+                    );
+                }
+                RuntimeCommand::Printers(printer_cmd) => {
+                    if !mode.supports_printers() {
+                        log::debug!("ignoring printer command in daemon mode");
+                    } else {
+                        printers::spawn_printer_command(
+                            system_conn.clone(),
+                            Arc::clone(&snapshot),
+                            wakeup_write_fd.clone(),
+                            printer_cmd,
+                        );
+                    }
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -627,11 +797,35 @@ async fn run_dbus_loop(
                                                         next_opt(&mut bt_removed_stream).await,
                                                     )
                                                 },
-                                                async {
-                                                    LoopEvent::PowerProfiles(
-                                                        next_opt(&mut ppd_stream).await,
-                                                    )
-                                                },
+                                                future::or(
+                                                    async {
+                                                        LoopEvent::BtProps(
+                                                            next_opt(&mut bt_props_stream).await,
+                                                        )
+                                                    },
+                                                    future::or(
+                                                        async {
+                                                            LoopEvent::UpowerDevices(
+                                                                next_opt(
+                                                                    &mut upower_devices_stream,
+                                                                )
+                                                                .await,
+                                                            )
+                                                        },
+                                                        future::or(
+                                                            async {
+                                                                LoopEvent::PowerProfiles(
+                                                                    next_opt(&mut ppd_stream).await,
+                                                                )
+                                                            },
+                                                            async {
+                                                                LoopEvent::Storage(
+                                                                    recv_opt(&storage_rx).await,
+                                                                )
+                                                            },
+                                                        ),
+                                                    ),
+                                                ),
                                             ),
                                         ),
                                     ),
@@ -744,6 +938,27 @@ async fn run_dbus_loop(
                     bt_cmd,
                 )
                 .await;
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
+                dispatch_storage_command(
+                    daemon,
+                    system_conn.as_ref(),
+                    storage_tx.as_ref(),
+                    &snapshot,
+                    storage_cmd,
+                );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Printers(printer_cmd))) => {
+                if !mode.supports_printers() {
+                    log::debug!("ignoring printer command in daemon mode");
+                } else {
+                    printers::spawn_printer_command(
+                        system_conn.clone(),
+                        Arc::clone(&snapshot),
+                        wakeup_write_fd.clone(),
+                        printer_cmd,
+                    );
+                }
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
                 polkit::handle_polkit_helper_result(
@@ -943,6 +1158,44 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::BtProps(None) => {
+                bt_props_stream = None;
+            }
+            LoopEvent::BtProps(Some(Err(err))) => {
+                log::debug!("bluez properties stream error: {err}");
+            }
+            LoopEvent::BtProps(Some(Ok(msg))) => {
+                if bluetooth::should_refresh_bluetooth_for_props_msg(&msg) {
+                    bluetooth::refresh_bluetooth(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                    )
+                    .await;
+                    if daemon {
+                        system::refresh_gaming_batteries(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            LoopEvent::UpowerDevices(None) => {
+                upower_devices_stream = None;
+            }
+            LoopEvent::UpowerDevices(Some(Err(err))) => {
+                log::debug!("upower devices stream error: {err}");
+            }
+            LoopEvent::UpowerDevices(Some(Ok(_))) => {
+                system::refresh_gaming_batteries(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                )
+                .await;
+            }
             LoopEvent::PowerProfiles(None) => {
                 ppd_stream = None;
             }
@@ -953,6 +1206,52 @@ async fn run_dbus_loop(
                     wakeup_write_fd.as_deref(),
                 )
                 .await;
+            }
+            LoopEvent::Storage(None) => {
+                storage_rx = None;
+            }
+            LoopEvent::Storage(Some(storage::StorageLoopEvent::ObjectsChanged)) => {
+                if let Some(sys) = system_conn.as_ref() {
+                    match storage::refresh_storage(sys).await {
+                        Ok((drives, volumes)) => {
+                            update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                                if snap.storage.drives != drives || snap.storage.volumes != volumes
+                                {
+                                    snap.storage.drives = drives;
+                                    snap.storage.volumes = volumes;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            log::debug!("udisks2 refresh failed: {err}");
+                        }
+                    }
+                }
+            }
+            LoopEvent::Storage(Some(storage::StorageLoopEvent::OpFinished(kind))) => {
+                let refreshed = match system_conn.as_ref() {
+                    Some(sys) => match storage::refresh_storage(sys).await {
+                        Ok(res) => Some(res),
+                        Err(err) => {
+                            log::debug!("udisks2 post-op refresh failed: {err}");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                storage_feedback_seq += 1;
+                let seq = storage_feedback_seq;
+                update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                    if let Some((drives, volumes)) = refreshed {
+                        snap.storage.drives = drives;
+                        snap.storage.volumes = volumes;
+                    }
+                    snap.storage.push_feedback(StorageOpFeedback { seq, kind });
+                    true
+                });
             }
         }
     }
@@ -972,6 +1271,30 @@ async fn run_dbus_loop(
     if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
         polkit::unregister_polkit_agent(conn, session_id).await;
     }
+}
+
+fn dispatch_storage_command(
+    daemon: bool,
+    system_conn: Option<&Connection>,
+    storage_tx: Option<&async_channel::Sender<storage::StorageLoopEvent>>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    cmd: StorageCommand,
+) {
+    if !daemon {
+        log::debug!("ignoring storage command in settings-client mode");
+        return;
+    }
+    let (Some(sys), Some(tx)) = (system_conn, storage_tx) else {
+        return;
+    };
+    let (drives, volumes) = snapshot
+        .lock()
+        .map(|s| (s.storage.drives.clone(), s.storage.volumes.clone()))
+        .unwrap_or_else(|poisoned| {
+            let guard = poisoned.into_inner();
+            (guard.storage.drives.clone(), guard.storage.volumes.clone())
+        });
+    storage::spawn_storage_command(sys.clone(), cmd, drives, volumes, tx.clone());
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -1068,6 +1391,12 @@ mod tests {
         assert!(snap.bluetooth.devices.is_empty());
         assert_eq!(snap.bluetooth.last_error, None);
         assert_eq!(snap.bluetooth.pending_pairing, None);
+        assert_eq!(snap.storage, StorageState::default());
+        assert!(!snap.storage.initial_sync_done);
+        assert!(snap.storage.drives.is_empty());
+        assert!(snap.storage.volumes.is_empty());
+        assert!(snap.storage.recent_feedback.is_empty());
+        assert!(snap.gaming_batteries.is_empty());
     }
 
     #[test]
@@ -1196,6 +1525,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1214,6 +1544,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1234,6 +1565,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
@@ -1311,6 +1643,30 @@ mod tests {
     }
 
     #[test]
+    fn dbus_snapshot_default_printers_is_uninitialized() {
+        let snap = DbusSnapshot::default();
+        assert_eq!(snap.printers, PrintersState::default());
+        assert_eq!(
+            snap.printers.service_status,
+            crate::printers::PrintersServiceStatus::Uninitialized
+        );
+        assert_eq!(snap.printers.cups_pk_helper_available, None);
+        assert!(snap.printers.printers.is_empty());
+        assert!(snap.printers.jobs.is_empty());
+        assert!(!snap.printers.discovering);
+        assert!(!snap.printers.ppds_loading);
+        assert!(!snap.printers.busy);
+        assert_eq!(snap.printers.last_error, None);
+        assert_eq!(snap.printers.last_notice, None);
+    }
+
+    #[test]
+    fn dbus_mode_supports_printers_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_printers());
+        assert!(!DbusMode::Daemon.supports_printers());
+    }
+
+    #[test]
     fn bluetooth_pending_pairing_respond_and_cancel_update_snapshot() {
         use crate::bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt};
 
@@ -1320,6 +1676,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: None,
+            wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(true),
             cmd_tx,
             pending_pairing_replies: replies.clone(),
@@ -1369,5 +1726,77 @@ mod tests {
         replies.cancel_all(&snapshot, None);
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
         assert!(matches!(rx3.try_recv(), Ok(bluetooth::PairingReply::Rejected)));
+    }
+
+    #[test]
+    fn internal_notifications_push_dismiss_and_wakeup() {
+        use crate::notifications::Urgency;
+
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::clone(&snapshot),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx: async_channel::unbounded().0,
+            pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            thread: None,
+        };
+
+        let make_spec =
+            |replaces_id, summary: &str, suppress_when_locked| InternalNotificationSpec {
+                replaces_id,
+                app_name: "tema-shell".to_string(),
+                summary: summary.to_string(),
+                body: String::new(),
+                urgency: Urgency::Normal,
+                resident: false,
+                actions: vec![],
+                expire_timeout_ms: -1,
+                suppress_when_locked,
+            };
+
+        // Suppressed toast does not wake UI.
+        assert_eq!(
+            runtime_stub.push_internal_notification(make_spec(0, "Locked", true), true),
+            None
+        );
+        assert!(!runtime_stub.drain_wakeup());
+
+        // Posting internal toast returns ID and signals wakeup pipe.
+        let id = runtime_stub
+            .push_internal_notification(make_spec(0, "Mounted", true), false)
+            .expect("internal toast should post");
+        assert!(runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.snapshot().notifications.active.len(), 1);
+
+        // External notification cannot be dismissed via dismiss_internal_notification.
+        let ext_id = snapshot.lock().unwrap().notifications.push_or_replace(
+            0,
+            "ext".to_string(),
+            "External".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            Instant::now(),
+        );
+        assert!(!runtime_stub.dismiss_internal_notification(ext_id));
+        assert!(!runtime_stub.drain_wakeup());
+
+        // Dismissing internal toast removes it and wakes UI.
+        assert!(runtime_stub.dismiss_internal_notification(id));
+        assert!(runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.snapshot().notifications.active.len(), 1);
+        assert_eq!(runtime_stub.snapshot().notifications.active[0].id, ext_id);
+
+        // Dropping the Arc write end causes EOF on read end despite Weak in DbusRuntime.
+        drop(write_arc);
+        assert!(!runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.wakeup_fd(), None);
     }
 }

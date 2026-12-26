@@ -738,6 +738,8 @@ impl Udev {
         for output_id in state.output_ids_for_backend(backend) {
             self.remove_output_node(output_id, state, dispatcher);
         }
+        let _ =
+            crate::output_management::restore_disabled_output_if_none_enabled(state, dispatcher);
         state.release_closing_snapshots_for_drm(drm_id);
 
         if let Some(global_name) = state.backend_syncobj_globals.remove(&drm_id) {
@@ -1223,6 +1225,7 @@ impl Udev {
 /// Windows and workspaces moved to the outputs that remain: relayout, clamp the
 /// pointers, republish the heads and paint.
 pub(crate) fn publish_outputs_unplugged(state: &mut State, dispatcher: &mut Dispatcher) {
+    let _ = crate::output_management::restore_disabled_output_if_none_enabled(state, dispatcher);
     crate::output_management::publish_layout_after_disable(state, dispatcher);
     dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
     sync_color_control_globals(state, dispatcher);

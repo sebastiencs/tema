@@ -10,7 +10,7 @@ use std::{
 use zbus::{
     fdo::{InterfacesAddedStream, InterfacesRemovedStream, ObjectManagerProxy, PropertiesProxy},
     names::InterfaceName,
-    Connection, ObjectPath, Variant,
+    Connection, MatchRule, ObjectPath, OwnedVariant, Variant,
 };
 
 use {
@@ -508,6 +508,46 @@ pub(super) async fn setup_bluetooth_streams(
     (added, removed)
 }
 
+pub(super) async fn setup_bluetooth_props_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = match MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BLUEZ_DEST)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .build()
+    {
+        Ok(rule) => rule,
+        Err(err) => {
+            log::debug!("bluez PropertiesChanged match rule failed: {err}");
+            return None;
+        }
+    };
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) fn should_refresh_bluetooth_for_props_msg(msg: &zbus::Message) -> bool {
+    let Ok((iface, changed, _invalidated)) =
+        msg.body()
+            .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+    else {
+        return false;
+    };
+    if iface == BLUEZ_DEVICE_IFACE {
+        return ["Connected", "Paired", "Trusted", "Alias", "Name", "Icon"]
+            .iter()
+            .any(|key| changed.contains_key(*key));
+    }
+    if iface == BLUEZ_BATTERY_IFACE {
+        return changed.contains_key("Percentage");
+    }
+    if iface == BLUEZ_ADAPTER_IFACE {
+        return changed.contains_key("Powered") || changed.contains_key("Discovering");
+    }
+    false
+}
+
 pub(super) async fn refresh_bluetooth(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -720,5 +760,72 @@ async fn call_bt_device_method(
             log::warn!("invalid BlueZ device object path {path:?}: {err}");
             Some(format!("Invalid device path: {err}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props_changed_msg(iface: &str, changed: HashMap<&str, Variant<'_>>) -> zbus::Message {
+        zbus::Message::signal(
+            "/org/bluez/hci0/dev_11_22_33_44_55_66",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .build(&(iface, changed, Vec::<&str>::new()))
+        .expect("build signal")
+    }
+
+    #[test]
+    fn should_refresh_bluetooth_filters_rssi_and_accepts_relevant_props() {
+        let rssi_only = props_changed_msg(
+            BLUEZ_DEVICE_IFACE,
+            HashMap::from([("RSSI", Variant::from(-52_i16))]),
+        );
+        assert!(!should_refresh_bluetooth_for_props_msg(&rssi_only));
+
+        for key in ["Connected", "Paired", "Trusted", "Alias", "Name", "Icon"] {
+            let msg =
+                props_changed_msg(BLUEZ_DEVICE_IFACE, HashMap::from([(key, Variant::from(true))]));
+            assert!(
+                should_refresh_bluetooth_for_props_msg(&msg),
+                "expected Device1.{key} to trigger refresh"
+            );
+        }
+
+        let bat_pct = props_changed_msg(
+            BLUEZ_BATTERY_IFACE,
+            HashMap::from([("Percentage", Variant::from(85_u8))]),
+        );
+        assert!(should_refresh_bluetooth_for_props_msg(&bat_pct));
+
+        let bat_other =
+            props_changed_msg(BLUEZ_BATTERY_IFACE, HashMap::from([("Other", Variant::from(1_u8))]));
+        assert!(!should_refresh_bluetooth_for_props_msg(&bat_other));
+
+        let adapter_powered = props_changed_msg(
+            BLUEZ_ADAPTER_IFACE,
+            HashMap::from([("Powered", Variant::from(true))]),
+        );
+        assert!(should_refresh_bluetooth_for_props_msg(&adapter_powered));
+
+        let adapter_disc = props_changed_msg(
+            BLUEZ_ADAPTER_IFACE,
+            HashMap::from([("Discovering", Variant::from(false))]),
+        );
+        assert!(should_refresh_bluetooth_for_props_msg(&adapter_disc));
+
+        let adapter_other = props_changed_msg(
+            BLUEZ_ADAPTER_IFACE,
+            HashMap::from([("Alias", Variant::from("hci0"))]),
+        );
+        assert!(!should_refresh_bluetooth_for_props_msg(&adapter_other));
+
+        let unrelated = props_changed_msg(
+            "org.example.Other",
+            HashMap::from([("Connected", Variant::from(true))]),
+        );
+        assert!(!should_refresh_bluetooth_for_props_msg(&unrelated));
     }
 }

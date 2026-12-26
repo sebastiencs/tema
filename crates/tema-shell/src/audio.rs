@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io::Cursor,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -14,6 +14,7 @@ use std::{
 use pipewire::{
     context::ContextRc,
     core::CoreRc,
+    device::{Device, DeviceListener},
     keys,
     main_loop::MainLoopRc,
     metadata::{Metadata, MetadataListener},
@@ -43,7 +44,7 @@ enum AudioNodeKind {
     Stream,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioDevice {
     pub id: u32,
     pub name: String,
@@ -52,11 +53,25 @@ pub struct AudioDevice {
     pub volume_pct: u8, // 0..=150
     pub muted: bool,
     pub channels: usize, // tracked from channelVolumes, defaults to 2
+    pub device_id: Option<u32>,
+    pub device_bus: Option<String>,
+    pub vendor_id: Option<String>,
+    pub product_id: Option<String>,
+}
+
+impl AudioDevice {
+    /// Whether this audio node belongs to a USB device (`device.bus == "usb"`).
+    pub fn is_usb(&self) -> bool {
+        self.device_bus
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("usb"))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioState {
     pub available: bool,
+    pub initial_sync_done: bool,
     pub default_sink_name: Option<String>,
     pub default_source_name: Option<String>,
     pub sinks: Vec<AudioDevice>,
@@ -206,12 +221,34 @@ impl Drop for AliveGuard {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PipeWireDeviceMeta {
+    bus: Option<String>,
+    vendor_id: Option<String>,
+    product_id: Option<String>,
+}
+
+fn normalize_usb_hex_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.len() > 4 || !stripped.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    Some(format!("{lower:0>4}"))
+}
+
 struct ThreadAudioState {
     state: AudioState,
     active_sink: Option<String>,
     configured_sink: Option<String>,
     active_source: Option<String>,
     configured_source: Option<String>,
+    device_meta: HashMap<u32, PipeWireDeviceMeta>,
     shared: Arc<Mutex<AudioState>>,
     wakeup_write: Option<OwnedFd>,
 }
@@ -224,6 +261,7 @@ impl ThreadAudioState {
             configured_sink: None,
             active_source: None,
             configured_source: None,
+            device_meta: HashMap::new(),
             shared,
             wakeup_write,
         }
@@ -282,10 +320,66 @@ impl ThreadAudioState {
         if let Some(existing) = list.iter_mut().find(|d| d.id == dev.id) {
             existing.name = dev.name;
             existing.description = dev.description;
+            existing.device_id = dev.device_id;
+            existing.device_bus = dev.device_bus;
+            existing.vendor_id = dev.vendor_id;
+            existing.product_id = dev.product_id;
         } else {
             list.push(dev);
         }
         self.publish();
+    }
+
+    fn upsert_device_meta(&mut self, device_id: u32, meta: PipeWireDeviceMeta) {
+        self.device_meta.insert(device_id, meta.clone());
+        let mut changed = false;
+        for dev in self
+            .state
+            .sinks
+            .iter_mut()
+            .chain(self.state.sources.iter_mut())
+        {
+            if dev.device_id != Some(device_id) {
+                continue;
+            }
+            if meta.bus.is_some() && dev.device_bus != meta.bus {
+                dev.device_bus = meta.bus.clone();
+                changed = true;
+            }
+            if meta.vendor_id.is_some() && dev.vendor_id != meta.vendor_id {
+                dev.vendor_id = meta.vendor_id.clone();
+                changed = true;
+            }
+            if meta.product_id.is_some() && dev.product_id != meta.product_id {
+                dev.product_id = meta.product_id.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn remove_device_meta(&mut self, device_id: u32) {
+        self.device_meta.remove(&device_id);
+    }
+
+    fn apply_device_meta_to_node(&self, dev: &mut AudioDevice) {
+        let Some(device_id) = dev.device_id else {
+            return;
+        };
+        let Some(meta) = self.device_meta.get(&device_id) else {
+            return;
+        };
+        if dev.device_bus.is_none() {
+            dev.device_bus = meta.bus.clone();
+        }
+        if dev.vendor_id.is_none() {
+            dev.vendor_id = meta.vendor_id.clone();
+        }
+        if dev.product_id.is_none() {
+            dev.product_id = meta.product_id.clone();
+        }
     }
 
     fn update_device_props(
@@ -379,10 +473,15 @@ impl ThreadAudioState {
 }
 
 // Field declaration order matters: Rust drops fields top-to-bottom, so `_listener`
-// must precede the proxy (`node` / `metadata`) to unhook before `pw_proxy` is destroyed.
+// must precede the proxy (`node` / `device` / `metadata`) to unhook before `pw_proxy` is destroyed.
 struct BoundNode {
     _listener: NodeListener,
     node: Node,
+}
+
+struct BoundDevice {
+    _listener: DeviceListener,
+    _device: Device,
 }
 
 struct BoundMetadata {
@@ -654,13 +753,27 @@ fn run_pipewire_thread(
     thread_state.borrow().publish();
 
     let nodes: Rc<RefCell<HashMap<u32, BoundNode>>> = Rc::new(RefCell::new(HashMap::new()));
+    let devices: Rc<RefCell<HashMap<u32, BoundDevice>>> = Rc::new(RefCell::new(HashMap::new()));
     let default_metadata: Rc<RefCell<Option<BoundMetadata>>> = Rc::new(RefCell::new(None));
+    let sync_seq: Rc<Cell<Option<pipewire::spa::utils::result::AsyncSeq>>> =
+        Rc::new(Cell::new(None));
 
     let _core_listener = {
         let ml = mainloop.clone();
         let ts = Rc::clone(&thread_state);
+        let ts_done = Rc::clone(&thread_state);
+        let sync_seq_done = Rc::clone(&sync_seq);
         let alive_err = Arc::clone(&alive);
         core.add_listener_local()
+            .done(move |id, seq| {
+                if id == pipewire::core::PW_ID_CORE && sync_seq_done.get() == Some(seq) {
+                    let mut st = ts_done.borrow_mut();
+                    if !st.state.initial_sync_done {
+                        st.state.initial_sync_done = true;
+                        st.publish();
+                    }
+                }
+            })
             .error(move |id, _seq, res, message| {
                 if id == 0 {
                     log::warn!("PipeWire core fatal error ({res}): {message}");
@@ -677,9 +790,13 @@ fn run_pipewire_thread(
     };
 
     let _registry_listener = {
+        let core_weak = core.downgrade();
+        let sync_seq_reg = Rc::clone(&sync_seq);
         let registry_weak = registry.downgrade();
         let nodes_add = Rc::clone(&nodes);
         let nodes_remove = Rc::clone(&nodes);
+        let devices_add = Rc::clone(&devices);
+        let devices_remove = Rc::clone(&devices);
         let meta_add = Rc::clone(&default_metadata);
         let meta_remove = Rc::clone(&default_metadata);
         let ts_add = Rc::clone(&thread_state);
@@ -696,6 +813,44 @@ fn run_pipewire_thread(
                 };
 
                 match global.type_ {
+                    ObjectType::Device => {
+                        if props.get("media.class") != Some("Audio/Device") {
+                            return;
+                        }
+                        let Ok(device) = reg.bind::<Device, _>(global) else {
+                            return;
+                        };
+                        let device_id = global.id;
+                        let ts_dev = Rc::clone(&ts_add);
+                        let listener = device
+                            .add_listener_local()
+                            .info(move |info| {
+                                if let Some(p) = info.props() {
+                                    let meta = PipeWireDeviceMeta {
+                                        bus: p.get("device.bus").map(str::to_string),
+                                        vendor_id: p
+                                            .get("device.vendor.id")
+                                            .and_then(normalize_usb_hex_id),
+                                        product_id: p
+                                            .get("device.product.id")
+                                            .and_then(normalize_usb_hex_id),
+                                    };
+                                    ts_dev.borrow_mut().upsert_device_meta(device_id, meta);
+                                }
+                            })
+                            .register();
+                        devices_add.borrow_mut().insert(
+                            device_id,
+                            BoundDevice { _listener: listener, _device: device },
+                        );
+                        if !ts_add.borrow().state.initial_sync_done {
+                            if let Some(c) = core_weak.upgrade() {
+                                if let Ok(seq) = c.sync(0) {
+                                    sync_seq_reg.set(Some(seq));
+                                }
+                            }
+                        }
+                    }
                     ObjectType::Node => {
                         let Some(media_class) = props.get("media.class") else {
                             return;
@@ -731,6 +886,14 @@ fn run_pipewire_thread(
                                 .to_string()
                         };
 
+                        let device_id = props.get("device.id").and_then(|s| s.parse::<u32>().ok());
+                        let device_bus = props.get("device.bus").map(str::to_string);
+                        let vendor_id =
+                            props.get("device.vendor.id").and_then(normalize_usb_hex_id);
+                        let product_id = props
+                            .get("device.product.id")
+                            .and_then(normalize_usb_hex_id);
+
                         let node: Node = match reg.bind(global) {
                             Ok(n) => n,
                             Err(err) => {
@@ -739,18 +902,24 @@ fn run_pipewire_thread(
                             }
                         };
 
-                        ts_add.borrow_mut().upsert_device(
-                            kind,
-                            AudioDevice {
-                                id: global.id,
-                                name,
-                                description,
-                                is_sink,
-                                volume_pct: 100,
-                                muted: false,
-                                channels: 2,
-                            },
-                        );
+                        let mut dev = AudioDevice {
+                            id: global.id,
+                            name,
+                            description,
+                            is_sink,
+                            volume_pct: 100,
+                            muted: false,
+                            channels: 2,
+                            device_id,
+                            device_bus,
+                            vendor_id,
+                            product_id,
+                        };
+                        {
+                            let mut st = ts_add.borrow_mut();
+                            st.apply_device_meta_to_node(&mut dev);
+                            st.upsert_device(kind, dev);
+                        }
 
                         let node_id = global.id;
                         let ts_param = Rc::clone(&ts_add);
@@ -816,6 +985,9 @@ fn run_pipewire_thread(
                 }
             })
             .global_remove(move |id| {
+                if devices_remove.borrow_mut().remove(&id).is_some() {
+                    ts_remove.borrow_mut().remove_device_meta(id);
+                }
                 if nodes_remove.borrow_mut().remove(&id).is_some() {
                     ts_remove.borrow_mut().remove_device(id);
                 }
@@ -827,6 +999,10 @@ fn run_pipewire_thread(
             })
             .register()
     };
+
+    if let Ok(seq) = core.sync(0) {
+        sync_seq.set(Some(seq));
+    }
 
     let _cmd_receiver = {
         let ml = mainloop.clone();
@@ -984,6 +1160,7 @@ mod tests {
             volume_pct: 50,
             muted: false,
             channels: 2,
+            ..Default::default()
         };
         let sink2 = AudioDevice {
             id: 20,
@@ -993,15 +1170,14 @@ mod tests {
             volume_pct: 80,
             muted: true,
             channels: 2,
+            ..Default::default()
         };
 
         let mut state = AudioState {
             available: true,
             default_sink_name: Some("alsa_output.usb-2".into()),
-            default_source_name: None,
             sinks: vec![sink1.clone(), sink2.clone()],
-            sources: Vec::new(),
-            streams: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(state.default_sink(), Some(&sink2));
 
@@ -1098,6 +1274,7 @@ mod tests {
                 volume_pct: 50,
                 muted: false,
                 channels: 2,
+                ..Default::default()
             },
         );
 
@@ -1157,6 +1334,7 @@ mod tests {
             volume_pct: 100,
             muted: false,
             channels: 1,
+            ..Default::default()
         };
         let src2 = AudioDevice {
             id: 101,
@@ -1166,6 +1344,7 @@ mod tests {
             volume_pct: 80,
             muted: false,
             channels: 2,
+            ..Default::default()
         };
         ts.upsert_device(AudioNodeKind::Source, src1.clone());
         ts.upsert_device(AudioNodeKind::Source, src2.clone());
@@ -1196,6 +1375,7 @@ mod tests {
                 volume_pct: 100,
                 muted: false,
                 channels: 2,
+                ..Default::default()
             },
         );
         assert_eq!(shared.lock().unwrap().streams.len(), 1);
@@ -1226,5 +1406,130 @@ mod tests {
 
         ts.state.sources.clear();
         assert_eq!(ts.state.default_source(), None);
+    }
+
+    #[test]
+    fn device_meta_propagates_to_nodes_regardless_of_arrival_order() {
+        let shared = Arc::new(Mutex::new(AudioState::default()));
+        let mut ts = ThreadAudioState::new(Arc::clone(&shared), None);
+
+        // Device-before-Node: metadata arrives before the sink node.
+        ts.upsert_device_meta(
+            42,
+            PipeWireDeviceMeta {
+                bus: Some("usb".into()),
+                vendor_id: Some("1234".into()),
+                product_id: Some("abcd".into()),
+            },
+        );
+        let mut sink = AudioDevice {
+            id: 10,
+            name: "alsa_output.usb-headset".into(),
+            description: "USB Headset".into(),
+            is_sink: true,
+            volume_pct: 100,
+            muted: false,
+            channels: 2,
+            device_id: Some(42),
+            ..Default::default()
+        };
+        ts.apply_device_meta_to_node(&mut sink);
+        ts.upsert_device(AudioNodeKind::Sink, sink);
+
+        {
+            let snap = shared.lock().unwrap();
+            assert_eq!(snap.sinks.len(), 1);
+            let s = &snap.sinks[0];
+            assert!(s.is_usb());
+            assert_eq!(s.device_id, Some(42));
+            assert_eq!(s.device_bus.as_deref(), Some("usb"));
+            assert_eq!(s.vendor_id.as_deref(), Some("1234"));
+            assert_eq!(s.product_id.as_deref(), Some("abcd"));
+        }
+
+        // Node-before-Device: source node arrives before its Device object.
+        let mut src = AudioDevice {
+            id: 20,
+            name: "alsa_input.usb-mic".into(),
+            description: "USB Mic".into(),
+            is_sink: false,
+            volume_pct: 100,
+            muted: false,
+            channels: 1,
+            device_id: Some(99),
+            ..Default::default()
+        };
+        ts.apply_device_meta_to_node(&mut src);
+        assert!(!src.is_usb());
+        ts.upsert_device(AudioNodeKind::Source, src);
+
+        ts.upsert_device_meta(
+            99,
+            PipeWireDeviceMeta {
+                bus: Some("USB".into()),
+                vendor_id: Some("046d".into()),
+                product_id: Some("0a8f".into()),
+            },
+        );
+
+        {
+            let snap = shared.lock().unwrap();
+            assert_eq!(snap.sources.len(), 1);
+            let s = &snap.sources[0];
+            assert!(s.is_usb());
+            assert_eq!(s.device_bus.as_deref(), Some("USB"));
+            assert_eq!(s.vendor_id.as_deref(), Some("046d"));
+            assert_eq!(s.product_id.as_deref(), Some("0a8f"));
+        }
+
+        // Re-upserting existing node refreshes metadata fields.
+        ts.upsert_device(
+            AudioNodeKind::Sink,
+            AudioDevice {
+                id: 10,
+                name: "alsa_output.pci".into(),
+                description: "Built-in".into(),
+                is_sink: true,
+                volume_pct: 100,
+                muted: false,
+                channels: 2,
+                device_id: Some(7),
+                device_bus: Some("pci".into()),
+                vendor_id: None,
+                product_id: None,
+            },
+        );
+        {
+            let snap = shared.lock().unwrap();
+            let s = &snap.sinks[0];
+            assert!(!s.is_usb());
+            assert_eq!(s.device_id, Some(7));
+            assert_eq!(s.device_bus.as_deref(), Some("pci"));
+            assert_eq!(s.vendor_id, None);
+            assert_eq!(s.product_id, None);
+        }
+
+        // remove_device_meta drops stored metadata for future nodes.
+        ts.remove_device_meta(42);
+        let mut future = AudioDevice { id: 30, device_id: Some(42), ..Default::default() };
+        ts.apply_device_meta_to_node(&mut future);
+        assert_eq!(future.device_bus, None);
+    }
+
+    #[test]
+    fn normalize_usb_hex_id_handles_prefixes_case_and_invalid() {
+        assert_eq!(normalize_usb_hex_id("0x046D"), Some("046d".into()));
+        assert_eq!(normalize_usb_hex_id("0X1A"), Some("001a".into()));
+        assert_eq!(normalize_usb_hex_id("  ab1  "), Some("0ab1".into()));
+        assert_eq!(normalize_usb_hex_id("ffff"), Some("ffff".into()));
+        assert_eq!(normalize_usb_hex_id("0"), Some("0000".into()));
+
+        assert_eq!(normalize_usb_hex_id(""), None);
+        assert_eq!(normalize_usb_hex_id("   "), None);
+        assert_eq!(normalize_usb_hex_id("0x"), None);
+        assert_eq!(normalize_usb_hex_id("12345"), None);
+        assert_eq!(normalize_usb_hex_id("0x12345"), None);
+        assert_eq!(normalize_usb_hex_id("zzzz"), None);
+        assert_eq!(normalize_usb_hex_id("12g4"), None);
     }
 }
