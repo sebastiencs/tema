@@ -12242,7 +12242,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         gpu.as_mut(),
     );
 
-    for output in initial_outputs {
+    for output in client.outputs().to_vec() {
         let mut bar = map_bar_for_output(
             &mut client,
             &config,
