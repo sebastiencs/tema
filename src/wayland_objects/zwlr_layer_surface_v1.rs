@@ -838,10 +838,13 @@ impl Resolved<ZwlrLayerSurfaceV1Id> {
         dispatcher: &mut ClientDispatcher,
         placement: Option<LayerPlacement>,
     ) {
-        let (requested_output_id, surface_id) = {
+        let (requested_output_id, surface_id, already_closed) = {
             let layer = self.rref(state);
-            (layer.requested_output_id, layer.surface)
+            (layer.requested_output_id, layer.surface, layer.closed)
         };
+        if already_closed {
+            return;
+        }
         let requested_output_missing = requested_output_id.is_some()
             && requested_output_id
                 .is_some_and(|output_id| state.output_bounds(output_id).is_none());
@@ -1915,6 +1918,54 @@ mod tests {
         );
 
         assert_eq!(layer_surface.resolved_output_id(&state), None);
+    }
+
+    #[test]
+    fn relayout_after_missing_output_closes_surface_once_without_looping() {
+        let mut state = state_for_tests();
+        let mut client = crate::clients::Client::new_for_tests(ClientId::from_raw(9));
+        let surface_id = WlSurfaceId::from(10u32);
+        let (surface_resolved, _) = client.insert_object(
+            &mut state,
+            crate::wayland_objects::wl_surface::WlSurface::new(surface_id, client.client_id(), 6),
+        );
+        let missing_output = OutputId::from_parts(99, 0);
+        let layer_id = ZwlrLayerSurfaceV1Id::from(11u32);
+        let (layer_resolved, _) = client.insert_object(
+            &mut state,
+            ZwlrLayerSurfaceV1::new(
+                layer_id,
+                fake_layer_manager(2),
+                5,
+                surface_resolved,
+                Some(missing_output),
+                LayerShellLayer::Top,
+                "panel".to_string(),
+            ),
+        );
+        state.layer_surface_objects.insert(layer_resolved);
+
+        // First relayout closes the layer surface and schedules one follow-up reconcile.
+        let mut dispatcher1 = crate::runner::Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher1);
+            relayout_client_layer_surfaces(&mut client, &mut state, &mut cd);
+        }
+        assert!(layer_resolved.rref(&state).closed);
+        assert!(state.pending_layout.layer_shell);
+
+        // Second relayout (simulating the follow-up ReconcileLayout before the client destroys
+        // the closed resource) must NOT schedule another reconcile, preventing an infinite loop.
+        state.pending_layout = Default::default();
+        let mut dispatcher2 = crate::runner::Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher2);
+            relayout_client_layer_surfaces(&mut client, &mut state, &mut cd);
+        }
+        assert!(!state.pending_layout.layer_shell);
+        assert!(!dispatcher2.test_has_queued_action::<crate::clients::ClientManagerAction>(|a| {
+            matches!(a, crate::clients::ClientManagerAction::ReconcileLayout)
+        }));
     }
 
     #[test]
