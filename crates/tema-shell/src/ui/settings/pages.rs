@@ -22,10 +22,10 @@ use super::{
         section_header_row, segmented_pills, setting_header, slider_block, text_node,
         theme_swatch_card, toggle_switch,
     },
-    CompositorUiData, DesktopUiData, HoverTarget, SettingsAction, SettingsPage, SettingsSlider,
-    BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX, FIRST_CONTENT_HIT_ID, GAP_MAX,
-    LAUNCHER_MAX_RESULTS_MAX, LAUNCHER_MAX_RESULTS_MIN, SWITCHER_CARD_WIDTH_MAX,
-    SWITCHER_CARD_WIDTH_MIN, TERMINAL_PRESETS,
+    CompositorUiData, DesktopUiData, DropdownId, DropdownRegistry, HoverTarget, SettingsAction,
+    SettingsPage, SettingsSlider, BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX,
+    FIRST_CONTENT_HIT_ID, GAP_MAX, LAUNCHER_MAX_RESULTS_MAX, LAUNCHER_MAX_RESULTS_MIN,
+    SWITCHER_CARD_WIDTH_MAX, SWITCHER_CARD_WIDTH_MIN, TERMINAL_PRESETS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -43,8 +43,23 @@ pub(super) fn build_page_content(
     border_w: f32,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
+    let mut dropdowns = HashMap::new();
     build_page_content_with_options(
-        page, config, compositor, dbus, audio, about, desktop, hovered, s, border_w, None, 0, None,
+        page,
+        config,
+        compositor,
+        dbus,
+        audio,
+        about,
+        desktop,
+        hovered,
+        s,
+        border_w,
+        None,
+        0,
+        None,
+        None,
+        &mut dropdowns,
         hits,
     )
 }
@@ -64,8 +79,11 @@ pub(super) fn build_page_content_with_options(
     wifi_list_height_px: Option<f32>,
     spinner_frame: u8,
     confirming_remove_printer: Option<&str>,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
+    let _ = (open_dropdown, dropdowns);
     let theme = &config.theme;
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 

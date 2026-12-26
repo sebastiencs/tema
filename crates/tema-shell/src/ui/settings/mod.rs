@@ -74,7 +74,11 @@ const HIT_MODAL_CARD: HitId = HitId(91);
 const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
 const HIT_SIDEBAR_NAV_SLOT: HitId = HitId(96);
 const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
+pub(super) const HIT_DROPDOWN_BACKDROP: HitId = HitId(92);
+pub(super) const HIT_DROPDOWN_CARD: HitId = HitId(93);
+pub(super) const HIT_DROPDOWN_LIST_SLOT: HitId = HitId(94);
 const FIRST_MODAL_HIT_ID: u64 = 5000;
+pub(super) const FIRST_DROPDOWN_HIT_ID: u64 = 6000;
 const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
 const FIRST_SIDEBAR_NAV_HIT_ID: u64 = 8000;
 const FIRST_MODAL_BODY_HIT_ID: u64 = 9000;
@@ -459,7 +463,36 @@ pub enum SettingsAction {
     SetDevicesAutoSwitchUsbAudio(bool),
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
+    ToggleDropdown(DropdownId),
+    CloseDropdown,
 }
+
+/// Identifier for a floating dropdown popover menu in [`SettingsView`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DropdownId {
+    DisplayResolution,
+    DisplayRefreshRate,
+    DefaultApp(DefaultAppCategory),
+    Timezone,
+    KeyboardLayout,
+    KeyboardVariant,
+    SoundOutput,
+    SoundInput,
+    NotificationPosition,
+    NotificationLowTimeout,
+    NotificationNormalTimeout,
+    LauncherTerminal,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DropdownOption {
+    pub label: String,
+    pub subtitle: Option<String>,
+    pub selected: bool,
+    pub action: SettingsAction,
+}
+
+pub(super) type DropdownRegistry = HashMap<DropdownId, Vec<DropdownOption>>;
 
 /// Focusable text input fields in the Add Printer modal.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -535,6 +568,15 @@ pub struct SettingsView {
     modal_scroll: f32,
     modal_max_scroll: f32,
     laid_out_modal_scroll: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdown_layout: LayoutOutput,
+    dropdown_hits: HashMap<HitId, SettingsAction>,
+    dropdown_list_rect: Option<RectF>,
+    dropdown_list_layout: LayoutOutput,
+    dropdown_list_hits: HashMap<HitId, SettingsAction>,
+    dropdown_scroll: f32,
+    dropdown_max_scroll: f32,
+    laid_out_dropdown_scroll: f32,
     confirming_remove_printer: Option<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
@@ -590,6 +632,15 @@ impl SettingsView {
             modal_scroll: 0.0,
             modal_max_scroll: 0.0,
             laid_out_modal_scroll: 0.0,
+            open_dropdown: None,
+            dropdown_layout: LayoutOutput::default(),
+            dropdown_hits: HashMap::new(),
+            dropdown_list_rect: None,
+            dropdown_list_layout: LayoutOutput::default(),
+            dropdown_list_hits: HashMap::new(),
+            dropdown_scroll: 0.0,
+            dropdown_max_scroll: 0.0,
+            laid_out_dropdown_scroll: 0.0,
             confirming_remove_printer: None,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
@@ -604,8 +655,41 @@ impl SettingsView {
         self.modal.as_ref()
     }
 
+    /// Return the currently open dropdown popover ID, if any.
+    pub fn open_dropdown_id(&self) -> Option<DropdownId> {
+        self.open_dropdown
+    }
+
+    /// Toggle a dropdown popover by `id`, returning `true` if it is now open.
+    pub fn toggle_dropdown(&mut self, id: DropdownId) -> bool {
+        self.scroll_target = self.scroll_offset;
+        self.hovered = None;
+        self.dropdown_scroll = 0.0;
+        self.layout_valid = false;
+        if self.open_dropdown == Some(id) {
+            self.open_dropdown = None;
+            false
+        } else {
+            self.open_dropdown = Some(id);
+            true
+        }
+    }
+
+    /// Close any open dropdown popover, returning `true` if one was open.
+    pub fn close_dropdown(&mut self) -> bool {
+        if self.open_dropdown.take().is_some() {
+            self.hovered = None;
+            self.dropdown_scroll = 0.0;
+            self.layout_valid = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Open the inline Wi-Fi passphrase modal for `ssid`.
     pub fn open_wifi_password_modal(&mut self, ssid: String) {
+        self.close_dropdown();
         self.modal = Some(SettingsModal::WifiPassword {
             ssid,
             input: TextInput::new(128),
@@ -619,6 +703,7 @@ impl SettingsView {
 
     /// Open the live keyboard shortcut capture modal for `old_combo`.
     pub fn open_shortcut_capture_modal(&mut self, old_combo: String, action_label: String) {
+        self.close_dropdown();
         self.modal = Some(SettingsModal::ShortcutCapture {
             old_combo,
             action_label,
@@ -632,6 +717,7 @@ impl SettingsView {
 
     /// Open the inline modal to add a per-application notification rule.
     pub fn open_add_notification_app_modal(&mut self) {
+        self.close_dropdown();
         self.modal =
             Some(SettingsModal::AddNotificationApp { input: TextInput::new(128), error: None });
         self.modal_scroll = 0.0;
@@ -649,6 +735,7 @@ impl SettingsView {
 
     /// Open the inline modal to set a custom notification sound file path.
     pub fn open_notification_sound_file_modal(&mut self, current: Option<&str>) {
+        self.close_dropdown();
         let mut input = TextInput::new(512);
         if let Some(path) = current {
             input.set_text(path);
@@ -669,6 +756,7 @@ impl SettingsView {
 
     /// Open the Add Printer modal with discovery, manual URI inputs, and PPD driver picker.
     pub fn open_add_printer_modal(&mut self) {
+        self.close_dropdown();
         self.modal = Some(SettingsModal::AddPrinter {
             uri: TextInput::new(256),
             name: TextInput::new(64),
@@ -793,6 +881,7 @@ impl SettingsView {
 
     /// Open the Printing Options modal for `printer_name`.
     pub fn open_printer_options_modal(&mut self, printer_name: String) {
+        self.close_dropdown();
         self.modal = Some(SettingsModal::PrinterOptions {
             printer_name,
             pending: BTreeMap::new(),
@@ -855,6 +944,7 @@ impl SettingsView {
 
     /// Open the Printer Details modal pre-filled from `printer`.
     pub fn open_printer_details_modal(&mut self, printer: &crate::printers::PrinterInfo) {
+        self.close_dropdown();
         let mut info = TextInput::new(128);
         info.set_text(&printer.info);
         let mut location = TextInput::new(128);
@@ -998,6 +1088,7 @@ impl SettingsView {
                 false
             }
             (Some(p), _) => {
+                self.close_dropdown();
                 self.modal = Some(SettingsModal::BluetoothPairing {
                     prompt: p.clone(),
                     input: TextInput::new(32),
@@ -1027,6 +1118,13 @@ impl SettingsView {
         utf8: &str,
         modifiers: KeyModifiers,
     ) -> SettingsKeyOutcome {
+        if self.modal.is_none()
+            && self.open_dropdown.is_some()
+            && keysym == xkbcommon::xkb::keysyms::KEY_Escape
+        {
+            self.close_dropdown();
+            return SettingsKeyOutcome::Redraw;
+        }
         let Some(modal) = &mut self.modal else {
             return SettingsKeyOutcome::Unhandled;
         };
@@ -1310,6 +1408,7 @@ impl SettingsView {
 
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
     pub fn set_active_page(&mut self, page: SettingsPage) {
+        self.close_dropdown();
         self.active_page = page;
         self.scroll_offset = 0.0;
         self.scroll_target = 0.0;
@@ -1340,6 +1439,9 @@ impl SettingsView {
                 self.sync_cached_scroll_offsets();
             }
             return true;
+        }
+        if self.open_dropdown.is_some() {
+            self.close_dropdown();
         }
         let next = (self.scroll_offset + delta_phys_px).clamp(0.0, self.max_scroll);
         self.scroll_target = next;
@@ -1395,6 +1497,25 @@ impl SettingsView {
             if self.layout_valid {
                 self.sync_cached_scroll_offsets();
             }
+            return true;
+        }
+
+        if self.open_dropdown.is_some() {
+            if let (Some((px, py)), Some(clip)) = (pointer_phys, self.dropdown_list_rect) {
+                if rect_contains(clip, px, py) {
+                    let next =
+                        (self.dropdown_scroll + delta_phys).clamp(0.0, self.dropdown_max_scroll);
+                    let changed = (next - self.dropdown_scroll).abs() >= 1e-3;
+                    if changed {
+                        self.dropdown_scroll = next;
+                        if self.layout_valid {
+                            self.sync_cached_scroll_offsets();
+                        }
+                    }
+                    return changed;
+                }
+            }
+            self.close_dropdown();
             return true;
         }
 
@@ -1530,7 +1651,7 @@ impl SettingsView {
     /// if `(phys_x, phys_y)` hits its right-edge track strip.
     /// Clicking the thumb preserves the grab offset; clicking the track jumps the thumb there.
     pub fn begin_scrollbar_drag(&mut self, phys_x: f32, phys_y: f32) -> bool {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.open_dropdown.is_some() {
             return false;
         }
         if let (Some(clip), Some((hit_rect, thumb_rect, _, _))) =
@@ -1648,6 +1769,17 @@ impl SettingsView {
             let id = self.modal_layout.hit_test(phys_x, phys_y)?;
             return self.modal_hits.get(&id).cloned();
         }
+        if self.open_dropdown.is_some() {
+            if let Some(clip) = self.dropdown_list_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.dropdown_list_layout.hit_test(phys_x, phys_y) {
+                        return self.dropdown_list_hits.get(&id).cloned();
+                    }
+                }
+            }
+            let id = self.dropdown_layout.hit_test(phys_x, phys_y)?;
+            return self.dropdown_hits.get(&id).cloned();
+        }
         if let Some(clip) = self.wifi_list_visible_clip() {
             if rect_contains(clip, phys_x, phys_y) {
                 let id = self.wifi_list_layout.hit_test(phys_x, phys_y)?;
@@ -1675,7 +1807,7 @@ impl SettingsView {
     /// Identify which slider track contains `(phys_x, phys_y)` inside the visible content pane
     /// and compute its corresponding value action.
     pub fn slider_at(&self, phys_x: f32, phys_y: f32) -> Option<(SettingsSlider, SettingsAction)> {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.open_dropdown.is_some() {
             return None;
         }
         if !rect_contains(self.content_rect, phys_x, phys_y) {
@@ -1735,6 +1867,12 @@ impl SettingsView {
         self.modal_body_layout = LayoutOutput::default();
         self.modal_body_hits.clear();
         self.modal_max_scroll = 0.0;
+        self.dropdown_layout = LayoutOutput::default();
+        self.dropdown_hits.clear();
+        self.dropdown_list_rect = None;
+        self.dropdown_list_layout = LayoutOutput::default();
+        self.dropdown_list_hits.clear();
+        self.dropdown_max_scroll = 0.0;
         self.wifi_list_rect = None;
         self.wifi_list_max_scroll = 0.0;
         self.wifi_list_content_height = 0.0;
@@ -1832,6 +1970,7 @@ impl SettingsView {
             None
         };
 
+        let mut dropdown_registry: DropdownRegistry = HashMap::new();
         let content_children = pages::build_page_content_with_options(
             self.active_page,
             config,
@@ -1846,6 +1985,8 @@ impl SettingsView {
             wifi_list_height_px,
             self.spinner_frame,
             self.confirming_remove_printer.as_deref(),
+            self.open_dropdown,
+            &mut dropdown_registry,
             &mut self.content_hits,
         );
         let content_column = UiNode {
@@ -1925,6 +2066,105 @@ impl SettingsView {
             }
         }
         self.content_layout = content_layout;
+
+        if self.modal.is_none() {
+            if let Some(open_id) = self.open_dropdown {
+                let trigger_rect = self.content_layout.hit_rects.iter().find_map(|hr| {
+                    matches!(
+                        self.content_hits.get(&hr.id),
+                        Some(SettingsAction::ToggleDropdown(id)) if *id == open_id
+                    )
+                    .then_some(hr.rect)
+                });
+                let options = dropdown_registry.remove(&open_id);
+                match (trigger_rect, options) {
+                    (Some(trigger_rect), Some(options)) if !options.is_empty() => {
+                        let menu_w = trigger_rect
+                            .width
+                            .max(220.0 * s)
+                            .min(360.0 * s)
+                            .min((w - 24.0 * s).max(160.0 * s));
+                        let menu_x = (trigger_rect.x + trigger_rect.width - menu_w)
+                            .clamp(12.0 * s, (w - menu_w - 12.0 * s).max(12.0 * s));
+                        let desired_h = (options
+                            .iter()
+                            .map(|o| if o.subtitle.is_some() { 44.0 * s } else { 34.0 * s })
+                            .sum::<f32>()
+                            + 12.0 * s
+                            + 2.0 * border_w)
+                            .min(280.0 * s);
+                        let avail_below =
+                            (h - (trigger_rect.y + trigger_rect.height + 6.0 * s) - 12.0 * s)
+                                .max(0.0);
+                        let avail_above = (trigger_rect.y - 6.0 * s - 12.0 * s).max(0.0);
+                        let place_below =
+                            avail_below >= desired_h.min(160.0 * s) || avail_below >= avail_above;
+                        let (menu_y, menu_h) = if place_below {
+                            let mh = desired_h.min(avail_below).max(44.0 * s);
+                            let my = (trigger_rect.y + trigger_rect.height + 6.0 * s)
+                                .min((h - mh - 12.0 * s).max(12.0 * s));
+                            (my, mh)
+                        } else {
+                            let mh = desired_h.min(avail_above).max(44.0 * s);
+                            let my = (trigger_rect.y - 6.0 * s - mh).max(12.0 * s);
+                            (my, mh)
+                        };
+
+                        let dropdown_root = widgets::build_dropdown_popover_shell(
+                            &config.theme,
+                            menu_x,
+                            menu_y,
+                            menu_w,
+                            menu_h,
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.dropdown_hits,
+                        );
+                        self.dropdown_layout = compute_layout(&dropdown_root, w, h, text);
+                        if let Some(pos) = self
+                            .dropdown_layout
+                            .hit_rects
+                            .iter()
+                            .position(|hr| hr.id == HIT_DROPDOWN_LIST_SLOT)
+                        {
+                            let list_rect = self.dropdown_layout.hit_rects.remove(pos).rect;
+                            let list_node = widgets::build_dropdown_option_rows(
+                                &config.theme,
+                                &options,
+                                list_rect.width.max(1.0),
+                                self.hovered.as_ref(),
+                                s,
+                                border_w,
+                                &mut self.dropdown_list_hits,
+                            );
+                            let mut list_layout = compute_layout(
+                                &list_node,
+                                list_rect.width.max(1.0),
+                                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                                text,
+                            );
+                            let natural_h = measure_layout_bottom(&list_layout);
+                            self.dropdown_max_scroll = (natural_h - list_rect.height).max(0.0);
+                            self.dropdown_scroll =
+                                self.dropdown_scroll.clamp(0.0, self.dropdown_max_scroll);
+                            offset_layout(
+                                &mut list_layout,
+                                list_rect.x,
+                                list_rect.y - self.dropdown_scroll,
+                            );
+                            self.dropdown_list_rect = Some(list_rect);
+                            self.dropdown_list_layout = list_layout;
+                        }
+                    }
+                    _ => {
+                        self.open_dropdown = None;
+                        self.dropdown_scroll = 0.0;
+                    }
+                }
+            }
+        }
 
         if let Some(modal) = &self.modal {
             let (modal_root, pending_modal_body): (UiNode, Option<UiNode>) = match modal {
@@ -2119,6 +2359,7 @@ impl SettingsView {
         self.laid_out_wifi_scroll = self.wifi_list_scroll;
         self.laid_out_sidebar_scroll = self.sidebar_scroll;
         self.laid_out_modal_scroll = self.modal_scroll;
+        self.laid_out_dropdown_scroll = self.dropdown_scroll;
     }
 
     fn sync_cached_scroll_offsets(&mut self) {
@@ -2148,6 +2389,13 @@ impl SettingsView {
         if dy_modal.abs() > 1e-4 {
             offset_layout(&mut self.modal_body_layout, 0.0, dy_modal);
             self.laid_out_modal_scroll = self.modal_scroll;
+        }
+        if self.open_dropdown.is_some() {
+            let dy_dropdown = -(self.dropdown_scroll - self.laid_out_dropdown_scroll);
+            if dy_dropdown.abs() > 1e-4 {
+                offset_layout(&mut self.dropdown_list_layout, 0.0, dy_dropdown);
+                self.laid_out_dropdown_scroll = self.dropdown_scroll;
+            }
         }
     }
 
@@ -2280,6 +2528,37 @@ impl SettingsView {
                 }
                 renderer.set_clip(None);
             }
+        } else if self.open_dropdown.is_some() {
+            self.dropdown_layout.paint(renderer, text);
+            if let Some(clip) = self.dropdown_list_rect {
+                renderer.set_clip(Some(clip));
+                self.dropdown_list_layout.paint(renderer, text);
+                if self.dropdown_max_scroll > 0.0 {
+                    let s =
+                        if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+                    let pad = 4.0 * s;
+                    let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+                    let total_h = (clip.height + self.dropdown_max_scroll).max(1.0);
+                    let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+                    let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+                    let frac = (self.dropdown_scroll / self.dropdown_max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+                    let thumb_w = 4.0 * s;
+                    let thumb_x = clip.x + clip.width - thumb_w - 2.0 * s;
+                    let thumb_rect =
+                        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+                    renderer.draw_rounded_rect(
+                        thumb_rect,
+                        rounded_style(
+                            fade_rgba(config.theme.muted, 0.55),
+                            thumb_rect.width * 0.5,
+                            0.0,
+                            Rgba::new(0, 0, 0, 0),
+                        ),
+                    );
+                }
+                renderer.set_clip(None);
+            }
         }
     }
 
@@ -2301,6 +2580,20 @@ impl SettingsView {
                 return None;
             }
             return self.modal_hits.get(&id).cloned().map(HoverTarget::Action);
+        }
+        if self.open_dropdown.is_some() {
+            if let Some(clip) = self.dropdown_list_rect {
+                if rect_contains(clip, phys_x, phys_y) {
+                    if let Some(id) = self.dropdown_list_layout.hit_test(phys_x, phys_y) {
+                        return self
+                            .dropdown_list_hits
+                            .get(&id)
+                            .cloned()
+                            .map(HoverTarget::Action);
+                    }
+                }
+            }
+            return None;
         }
         if let Some((hit_rect, _, _, _)) = self.scrollbar_geometry() {
             if rect_contains(hit_rect, phys_x, phys_y) {
@@ -2544,6 +2837,8 @@ mod tests {
             .chain(view.content_hits.iter())
             .chain(view.wifi_list_hits.iter())
             .chain(view.modal_body_hits.iter())
+            .chain(view.dropdown_list_hits.iter())
+            .chain(view.dropdown_hits.iter())
             .find_map(|(id, act)| (act == target).then_some(*id))?;
         let hr = view
             .chrome_layout
@@ -2553,6 +2848,8 @@ mod tests {
             .chain(view.content_layout.hit_rects.iter())
             .chain(view.wifi_list_layout.hit_rects.iter())
             .chain(view.modal_body_layout.hit_rects.iter())
+            .chain(view.dropdown_list_layout.hit_rects.iter())
+            .chain(view.dropdown_layout.hit_rects.iter())
             .find(|hr| hr.id == hit_id)?;
         Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
     }
@@ -6742,5 +7039,126 @@ mod tests {
                 .any(|t| t == "Edit shell { devices { rule { ... } } } in config.kdl"),
             "missing empty-state hint: {empty_labels:?}"
         );
+    }
+
+    #[test]
+    fn dropdown_popover_toggles_selects_option_and_dismisses_on_escape_or_outside_click() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.open_dropdown_id(), None);
+
+        // Toggle open & closed.
+        assert!(view.toggle_dropdown(DropdownId::Timezone));
+        assert_eq!(view.open_dropdown_id(), Some(DropdownId::Timezone));
+        assert!(!view.toggle_dropdown(DropdownId::Timezone));
+        assert_eq!(view.open_dropdown_id(), None);
+
+        // Opening another dropdown replaces any open state; Escape dismisses and requests redraw.
+        assert!(view.toggle_dropdown(DropdownId::DisplayResolution));
+        assert_eq!(view.open_dropdown_id(), Some(DropdownId::DisplayResolution));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Unhandled
+        );
+
+        // Switching pages closes an open dropdown.
+        assert!(view.toggle_dropdown(DropdownId::SoundOutput));
+        assert_eq!(view.open_dropdown_id(), Some(DropdownId::SoundOutput));
+        view.set_active_page(SettingsPage::Sound);
+        assert_eq!(view.open_dropdown_id(), None);
+
+        // Opening a modal closes an open dropdown.
+        assert!(view.toggle_dropdown(DropdownId::LauncherTerminal));
+        assert_eq!(view.open_dropdown_id(), Some(DropdownId::LauncherTerminal));
+        view.open_add_notification_app_modal();
+        assert_eq!(view.open_dropdown_id(), None);
+        view.close_modal();
+
+        // Popover shell + option rows lay out, hit-test options, swallow card padding,
+        // and return CloseDropdown on outside backdrop click.
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+        let options = vec![
+            DropdownOption {
+                label: "1920x1080".to_string(),
+                subtitle: None,
+                selected: true,
+                action: SettingsAction::SetOutputMode(
+                    "DP-1".to_string(),
+                    "1920x1080@60".to_string(),
+                ),
+            },
+            DropdownOption {
+                label: "2560x1440".to_string(),
+                subtitle: Some("Recommended".to_string()),
+                selected: false,
+                action: SettingsAction::SetOutputMode(
+                    "DP-1".to_string(),
+                    "2560x1440@60".to_string(),
+                ),
+            },
+        ];
+        let mut hits = HashMap::new();
+        let shell = widgets::build_dropdown_popover_shell(
+            &config.theme,
+            300.0,
+            200.0,
+            240.0,
+            120.0,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut hits,
+        );
+        let shell_layout = compute_layout(&shell, 920.0, 640.0, &mut text);
+        let slot_hr = shell_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_DROPDOWN_LIST_SLOT)
+            .expect("missing HIT_DROPDOWN_LIST_SLOT");
+        let mut list_hits = HashMap::new();
+        let rows = widgets::build_dropdown_option_rows(
+            &config.theme,
+            &options,
+            slot_hr.rect.width,
+            None,
+            1.0,
+            1.0,
+            &mut list_hits,
+        );
+        let mut list_layout = compute_layout(&rows, slot_hr.rect.width, 1024.0, &mut text);
+        offset_layout(&mut list_layout, slot_hr.rect.x, slot_hr.rect.y);
+
+        // Backdrop outside the card returns CloseDropdown.
+        let outside_id = shell_layout
+            .hit_test(40.0, 40.0)
+            .expect("outside backdrop hit");
+        assert_eq!(hits.get(&outside_id), Some(&SettingsAction::CloseDropdown));
+
+        // Card padding inside (300..540, 200..320) hits HIT_DROPDOWN_CARD (not CloseDropdown).
+        let card_pad_id = shell_layout
+            .hit_test(302.0, 202.0)
+            .expect("card padding hit");
+        assert_eq!(card_pad_id, HIT_DROPDOWN_CARD);
+        assert_eq!(hits.get(&card_pad_id), None);
+
+        // Option rows map to their expected actions.
+        let opt2_id = list_layout
+            .hit_test(slot_hr.rect.x + 20.0, slot_hr.rect.y + 42.0)
+            .expect("option 2 hit");
+        assert_eq!(
+            list_hits.get(&opt2_id),
+            Some(&SettingsAction::SetOutputMode("DP-1".to_string(), "2560x1440@60".to_string()))
+        );
+
+        // close_dropdown returns true when open and false when already closed.
+        assert!(view.toggle_dropdown(DropdownId::KeyboardLayout));
+        assert!(view.close_dropdown());
+        assert!(!view.close_dropdown());
     }
 }

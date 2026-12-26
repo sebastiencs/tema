@@ -766,7 +766,9 @@ fn apply_shell_action(
         | SettingsAction::SelectPrinterDetailsPpd(_)
         | SettingsAction::SubmitPrinterDetails
         | SettingsAction::SelectAddPrinterPpd(_)
-        | SettingsAction::LoadPrinterPpds => return false,
+        | SettingsAction::LoadPrinterPpds
+        | SettingsAction::ToggleDropdown(_)
+        | SettingsAction::CloseDropdown => return false,
     };
 
     let edit_res = if unified {
@@ -1247,7 +1249,9 @@ fn apply_compositor_action(
         | SettingsAction::SetDevicesNotifyUsbAudio(_)
         | SettingsAction::SetDevicesAutoSwitchUsbAudio(_)
         | SettingsAction::SetDevicesNotifyMtp(_)
-        | SettingsAction::SetDevicesNotifyGamepads(_) => return false,
+        | SettingsAction::SetDevicesNotifyGamepads(_)
+        | SettingsAction::ToggleDropdown(_)
+        | SettingsAction::CloseDropdown => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -2481,6 +2485,26 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 window.layout_dirty = true;
                             }
                         } else if let Some(action) = window.view.hit_test(phys_x, phys_y) {
+                            match action {
+                                SettingsAction::ToggleDropdown(id) => {
+                                    window.view.toggle_dropdown(id);
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                    continue;
+                                }
+                                SettingsAction::CloseDropdown => {
+                                    if window.view.close_dropdown() {
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if window.view.close_dropdown() {
+                                window.dirty = true;
+                                window.layout_dirty = true;
+                            }
                             match action {
                                 SettingsAction::SelectPage(page) => {
                                     window.view.set_active_page(page);
