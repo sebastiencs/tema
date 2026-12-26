@@ -11,8 +11,8 @@ use crate::{
     ui::{
         layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
         monitor_app::{
-            alloc_hit, bounded_text_node, build_pill_button, fixed_cell, mono_text_node,
-            rounded_style, text_node, uniform_padding, zero_rgba, MonitorAppAction,
+            alloc_hit, bounded_text_node, build_pill_button, build_search_box, fixed_cell,
+            mono_text_node, rounded_style, text_node, uniform_padding, zero_rgba, MonitorAppAction,
             COL_HEADER_HEIGHT_LOGICAL, TABLE_COL_GAP, TABLE_ROW_PAD_X,
         },
         text_input::TextInput,
@@ -134,52 +134,17 @@ pub(crate) fn build_services_toolbar(
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, MonitorAppAction>,
 ) -> UiNode {
-    let search_hit = alloc_hit(next_hit_id, hits, MonitorAppAction::FocusSearch);
-    let search_hovered = matches!(hovered_action, Some(MonitorAppAction::FocusSearch));
-    let (search_text, search_color) = if search_focused {
-        let (before, after) = search.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    } else if !search.is_empty() {
-        (search.text().to_string(), theme.text)
-    } else {
-        ("Search unit or description... (Ctrl+F)".to_string(), theme.muted)
-    };
-    let search_border =
-        if search_focused || search_hovered { theme.highlight } else { theme.accent };
-    let search_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            min_size: Size {
-                width: LengthPercentageAuto::length(160.0 * s),
-                height: LengthPercentageAuto::auto(),
-            },
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::auto(),
-                height: Dimension::length(30.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(10.0 * s),
-                right: LengthPercentage::length(10.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            8.0 * s,
-            border_w,
-            search_border,
-        )),
-        hit_id: Some(search_hit),
-        content: UiContent::Container(vec![text_node(search_text, 12.0 * s, false, search_color)]),
-    };
+    let search_box = build_search_box(
+        search,
+        search_focused,
+        hovered_action,
+        "Search unit or description... (Ctrl+F)",
+        theme,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
 
     let mut children = vec![search_box, text_node("Scope:", 11.0 * s, false, theme.muted)];
     for scope in ServiceScopeFilter::ALL {
@@ -1041,5 +1006,102 @@ mod tests {
             vec![sample_unit("other.service", "Other", "active", "running", ServiceScope::User)],
         );
         assert_eq!(view.services.selected, None);
+    }
+
+    #[test]
+    fn services_search_box_renders_caret_bar_and_recessed_fill() {
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        let mut text = TextEngine::new();
+        let mut search = TextInput::new(64);
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 100;
+
+        let toolbar_unfocused = build_services_toolbar(
+            &ServicesTabState::default(),
+            &search,
+            false,
+            None,
+            &theme,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let layout_unfocused = compute_layout(&toolbar_unfocused, 900.0, 40.0, &mut text);
+        assert!(!layout_unfocused.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. }
+                if (style.radius - 0.75).abs() < 1e-3
+                    && style.border_width == 0.0
+                    && style.fill == theme.highlight
+        )));
+
+        search.set_text("ssh");
+        search.handle_key(
+            keysyms::KEY_Left,
+            "",
+            KeyModifiers { ctrl: false, alt: false, shift: false, logo: false },
+        );
+        hits.clear();
+        next_hit_id = 100;
+        let toolbar_focused = build_services_toolbar(
+            &ServicesTabState::default(),
+            &search,
+            true,
+            None,
+            &theme,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let UiContent::Container(toolbar_children) = &toolbar_focused.content else {
+            panic!("expected toolbar container");
+        };
+        let UiContent::Container(search_children) = &toolbar_children[0].content else {
+            panic!("expected search box container");
+        };
+        assert_eq!(search_children.len(), 3);
+        assert!(matches!(
+            &search_children[0].content,
+            UiContent::Text(spec) if spec.text == "ss"
+        ));
+        assert!(matches!(
+            search_children[1].background,
+            UiBackground::RoundedRect(style) if style.fill == theme.highlight
+        ));
+        assert!(matches!(
+            &search_children[2].content,
+            UiContent::Text(spec) if spec.text == "h"
+        ));
+
+        let layout_focused = compute_layout(&toolbar_focused, 900.0, 40.0, &mut text);
+        assert!(layout_focused.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. }
+                if style.border_color == theme.highlight
+                    && (style.border_width - 1.5).abs() < 1e-3
+                    && style.fill.a == 245
+        )));
+        assert!(layout_focused.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { rect, style }
+                if rect.width > 0.0
+                    && rect.width <= 3.0
+                    && rect.height >= 12.0
+                    && style.fill == theme.highlight
+                    && style.border_width == 0.0
+                    && (style.radius - 0.75).abs() < 1e-3
+        )));
+
+        // MonitorAppView cursor queries work on Services tab too.
+        let mut view = MonitorAppView::new();
+        view.set_tab(MonitorTab::Services);
+        view.layout(&mut text, &MonitorSnapshot::default(), &theme, 980, 680, 1.0);
+        let (sx, sy) = view
+            .chrome_hit_center_for_test(&MonitorAppAction::FocusSearch)
+            .expect("services search box hit");
+        assert!(view.is_over_search_box(sx, sy));
+        assert!(!view.is_over_interactive(sx, sy));
     }
 }
