@@ -40,6 +40,7 @@ mod network;
 mod notifications;
 mod polkit;
 mod printers;
+pub mod sharing;
 mod storage;
 mod system;
 mod tray;
@@ -49,6 +50,9 @@ pub use {
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
+    },
+    sharing::{
+        SharingCategory, SharingCommand, SharingServiceEntry, SharingState, SharingUnitScope,
     },
 };
 
@@ -90,6 +94,7 @@ pub struct DbusSnapshot {
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
     pub locale: LocaleState,
+    pub sharing: SharingState,
 }
 
 enum RuntimeCommand {
@@ -104,6 +109,7 @@ enum RuntimeCommand {
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
+    Sharing(SharingCommand),
     Shutdown,
 }
 
@@ -154,6 +160,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy locale & IME backend (`SettingsClient` only).
     pub fn supports_locale(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy systemd screen & file sharing backend (`SettingsClient` only).
+    pub fn supports_sharing(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -381,6 +392,11 @@ impl DbusRuntime {
     /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
     pub fn send_locale(&self, cmd: LocaleCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
+    }
+
+    /// Queue a lazy systemd screen or file sharing command (handled in `SettingsClient` mode).
+    pub fn send_sharing(&self, cmd: SharingCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Sharing(cmd));
     }
 }
 
@@ -791,6 +807,15 @@ async fn run_dbus_loop(
                         locale_cmd,
                     );
                 }
+                RuntimeCommand::Sharing(sharing_cmd) => {
+                    dispatch_sharing_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        sharing_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -1032,6 +1057,15 @@ async fn run_dbus_loop(
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     locale_cmd,
+                );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Sharing(sharing_cmd))) => {
+                dispatch_sharing_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    sharing_cmd,
                 );
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
@@ -1390,6 +1424,25 @@ fn dispatch_locale_command(
         log::debug!("ignoring locale command in daemon mode");
     } else {
         locale::spawn_locale_command(
+            system_conn.cloned(),
+            Arc::clone(snapshot),
+            wakeup_write_fd.cloned(),
+            cmd,
+        );
+    }
+}
+
+fn dispatch_sharing_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: SharingCommand,
+) {
+    if !mode.supports_sharing() {
+        log::debug!("ignoring sharing command in daemon mode");
+    } else {
+        sharing::spawn_sharing_command(
             system_conn.cloned(),
             Arc::clone(snapshot),
             wakeup_write_fd.cloned(),
@@ -1963,6 +2016,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_locale());
         assert!(!DbusMode::Daemon.supports_locale());
         assert_eq!(DbusSnapshot::default().locale, LocaleState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_sharing_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_sharing());
+        assert!(!DbusMode::Daemon.supports_sharing());
+        assert_eq!(DbusSnapshot::default().sharing, SharingState::default());
     }
 
     #[test]
