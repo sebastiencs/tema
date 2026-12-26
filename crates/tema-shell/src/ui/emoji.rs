@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, Size, Style,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
@@ -42,6 +42,8 @@ const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 
 const HIT_BODY_SLOT: HitId = HitId(u64::MAX - 2);
+const HIT_SEARCH_BOX: HitId = HitId(u64::MAX - 5);
+const HIT_CLEAR_SEARCH: HitId = HitId(u64::MAX - 6);
 const BODY_UNBOUNDED_HEIGHT_LOGICAL: f32 = 16384.0;
 
 const GLYPH_SEARCH: &str = "\u{f0349}";
@@ -85,6 +87,13 @@ pub struct EmojiView {
     cell_hit_ids: Vec<(usize, HitId)>,
     hovered_action: Option<EmojiUiAction>,
     pending_scroll_to_selected: bool,
+    scrollbar_drag_grab_y: Option<f32>,
+    scrollbar_hovered: bool,
+    search_box_rect: Option<RectF>,
+    clear_search_rect: Option<RectF>,
+    search_hovered: bool,
+    clear_search_hovered: bool,
+    caret_visible: bool,
 }
 
 impl Default for EmojiView {
@@ -112,6 +121,13 @@ impl EmojiView {
             cell_hit_ids: Vec::new(),
             hovered_action: None,
             pending_scroll_to_selected: false,
+            scrollbar_drag_grab_y: None,
+            scrollbar_hovered: false,
+            search_box_rect: None,
+            clear_search_rect: None,
+            search_hovered: false,
+            clear_search_hovered: false,
+            caret_visible: true,
         }
     }
 
@@ -130,6 +146,13 @@ impl EmojiView {
         self.cell_hit_ids.clear();
         self.hovered_action = None;
         self.pending_scroll_to_selected = false;
+        self.scrollbar_drag_grab_y = None;
+        self.scrollbar_hovered = false;
+        self.search_box_rect = None;
+        self.clear_search_rect = None;
+        self.search_hovered = false;
+        self.clear_search_hovered = false;
+        self.caret_visible = true;
     }
 
     pub fn skin_tone(&self) -> SkinTone {
@@ -289,23 +312,165 @@ impl EmojiView {
         true
     }
 
-    /// Update pointer hover target at physical `(x, y)`, returning `true` if hovered control changed.
-    pub fn set_hover(&mut self, x: f32, y: f32) -> bool {
-        let next = self.hit_test(x, y, false);
-        if self.hovered_action == next {
+    /// Set whether the search input caret bar is currently visible (for blink timer ticks).
+    pub fn set_caret_visible(&mut self, visible: bool) -> bool {
+        if self.caret_visible == visible {
             return false;
         }
-        self.hovered_action = next;
+        self.caret_visible = visible;
         true
+    }
+
+    /// Return `true` if the search input caret bar is currently visible.
+    pub fn caret_visible(&self) -> bool {
+        self.caret_visible
+    }
+
+    /// Clear the active search query, refresh results, and reset scroll/selection state.
+    pub fn clear_search(
+        &mut self,
+        dataset: &EmojiDataset,
+        frecency: &EmojiFrecencyStore,
+        now_unix_secs: u64,
+    ) -> bool {
+        if self.search.is_empty() {
+            return false;
+        }
+        self.search.clear();
+        self.refresh_results(dataset, frecency, now_unix_secs);
+        self.selected_idx = 0;
+        self.scroll_y = 0.0;
+        self.pending_scroll_to_selected = false;
+        self.caret_visible = true;
+        self.clear_search_rect = None;
+        self.clear_search_hovered = false;
+        true
+    }
+
+    fn scrollbar_geometry(&self) -> Option<(RectF, RectF, f32, f32)> {
+        if self.max_scroll <= 0.0 {
+            return None;
+        }
+        let clip = self.body_rect?;
+        let s = self.last_scale.max(0.5);
+        let pad = 4.0 * s;
+        let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+        let total_h = (clip.height + self.max_scroll).max(1.0);
+        let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+        let frac = (self.scroll_y / self.max_scroll).clamp(0.0, 1.0);
+        let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+        let active = self.scrollbar_drag_grab_y.is_some() || self.scrollbar_hovered;
+        let thumb_w = if active { 6.0 * s } else { 3.5 * s };
+        let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
+        let hit_w = 12.0 * s;
+        let hit_rect = RectF {
+            x: clip.x + clip.width - hit_w,
+            y: clip.y,
+            width: hit_w,
+            height: clip.height,
+        };
+        let thumb_rect = RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+        Some((hit_rect, thumb_rect, pad, track_h))
+    }
+
+    /// Return `true` if physical `(phys_x, phys_y)` falls within the right-edge scrollbar hit strip.
+    pub fn is_over_scrollbar(&self, phys_x: f32, phys_y: f32) -> bool {
+        self.scrollbar_geometry()
+            .is_some_and(|(hit_rect, _, _, _)| rect_contains(hit_rect, phys_x, phys_y))
+    }
+
+    /// Return `true` if physical `(phys_x, phys_y)` is over the search input box (excluding the clear button).
+    pub fn is_over_search_box(&self, phys_x: f32, phys_y: f32) -> bool {
+        self.search_box_rect
+            .is_some_and(|r| rect_contains(r, phys_x, phys_y))
+            && !self.is_over_clear_search(phys_x, phys_y)
+    }
+
+    /// Return `true` if physical `(phys_x, phys_y)` is over the `×` clear-search button.
+    pub fn is_over_clear_search(&self, phys_x: f32, phys_y: f32) -> bool {
+        self.clear_search_rect
+            .is_some_and(|r| rect_contains(r, phys_x, phys_y))
+    }
+
+    /// Begin dragging the scrollbar if `(phys_x, phys_y)` hits its right-edge track strip.
+    pub fn begin_scrollbar_drag(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        let Some((hit_rect, thumb_rect, _, _)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        if !rect_contains(hit_rect, phys_x, phys_y) {
+            return false;
+        }
+        if phys_y >= thumb_rect.y && phys_y <= thumb_rect.y + thumb_rect.height {
+            self.scrollbar_drag_grab_y = Some(phys_y - thumb_rect.y);
+        } else {
+            self.scrollbar_drag_grab_y = Some(thumb_rect.height * 0.5);
+            self.drag_scrollbar_to(phys_y);
+        }
+        true
+    }
+
+    /// Update scroll position while dragging the scrollbar thumb.
+    pub fn drag_scrollbar_to(&mut self, phys_y: f32) -> bool {
+        let Some(grab_y) = self.scrollbar_drag_grab_y else {
+            return false;
+        };
+        let Some((_, thumb_rect, pad, track_h)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        let Some(clip) = self.body_rect else {
+            return false;
+        };
+        let travel = (track_h - thumb_rect.height).max(1.0);
+        let track_top = clip.y + pad;
+        let frac = ((phys_y - grab_y - track_top) / travel).clamp(0.0, 1.0);
+        let prev = self.scroll_y;
+        let next = frac * self.max_scroll;
+        self.scroll_y = next;
+        (next - prev).abs() >= 1e-3
+    }
+
+    /// Finish an active scrollbar drag, returning `true` if a drag was active.
+    pub fn end_scrollbar_drag(&mut self) -> bool {
+        self.scrollbar_drag_grab_y.take().is_some()
+    }
+
+    /// Return `true` while the user is actively dragging the scrollbar thumb.
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.scrollbar_drag_grab_y.is_some()
+    }
+
+    /// Update pointer hover target at physical `(x, y)`, returning `true` if hovered control changed.
+    pub fn set_hover(&mut self, x: f32, y: f32) -> bool {
+        let next_action = self.hit_test(x, y, false);
+        let next_scrollbar = self.is_over_scrollbar(x, y);
+        let next_clear_search = self.is_over_clear_search(x, y);
+        let next_search = self.is_over_search_box(x, y);
+        let changed = self.hovered_action != next_action
+            || self.scrollbar_hovered != next_scrollbar
+            || self.clear_search_hovered != next_clear_search
+            || self.search_hovered != next_search;
+        self.hovered_action = next_action;
+        self.scrollbar_hovered = next_scrollbar;
+        self.clear_search_hovered = next_clear_search;
+        self.search_hovered = next_search;
+        changed
     }
 
     /// Clear pointer hover state, returning `true` if a target was previously hovered.
     pub fn clear_hover(&mut self) -> bool {
-        self.hovered_action.take().is_some()
+        let action_was = self.hovered_action.take().is_some();
+        let scrollbar_was = std::mem::replace(&mut self.scrollbar_hovered, false);
+        let search_was = std::mem::replace(&mut self.search_hovered, false);
+        let clear_was = std::mem::replace(&mut self.clear_search_hovered, false);
+        action_was || scrollbar_was || search_was || clear_was
     }
 
     /// Hit-test interactive targets at physical `(x, y)`.
     pub fn hit_test(&self, x: f32, y: f32, shift_held: bool) -> Option<EmojiUiAction> {
+        if self.is_over_scrollbar(x, y) {
+            return None;
+        }
         let id = self
             .body_rect
             .filter(|clip| rect_contains(*clip, x, y))
@@ -333,6 +498,8 @@ impl EmojiView {
         self.hit_map.clear();
         self.body_layout = LayoutOutput::default();
         self.body_rect = None;
+        self.search_box_rect = None;
+        self.clear_search_rect = None;
         self.cell_hit_ids.clear();
         self.max_scroll = 0.0;
         self.clamp_selected_idx();
@@ -350,6 +517,9 @@ impl EmojiView {
             &self.search,
             self.skin_tone,
             &self.hovered_action,
+            self.search_hovered,
+            self.clear_search_hovered,
+            self.caret_visible,
             inner_w,
             s,
             border_w,
@@ -412,6 +582,18 @@ impl EmojiView {
         };
 
         self.layout = compute_layout(&root, w, h, text);
+        self.search_box_rect = self
+            .layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_SEARCH_BOX)
+            .map(|idx| self.layout.hit_rects.remove(idx).rect);
+        self.clear_search_rect = self
+            .layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_CLEAR_SEARCH)
+            .map(|idx| self.layout.hit_rects.remove(idx).rect);
         let extracted_body_rect = self
             .layout
             .hit_rects
@@ -484,6 +666,11 @@ impl EmojiView {
             self.body_layout = body_out;
             self.body_rect = Some(rect);
         }
+
+        if self.max_scroll <= 0.0 {
+            self.scrollbar_drag_grab_y = None;
+            self.scrollbar_hovered = false;
+        }
     }
 
     fn preview_entry(&self, dataset: &EmojiDataset) -> Option<EmojiEntry> {
@@ -516,25 +703,17 @@ impl EmojiView {
         renderer.set_clip(Some(clip));
         self.body_layout.paint(renderer, text);
 
-        let s = self.last_scale.max(0.5);
-        if self.max_scroll > 0.0 {
-            let pad = 4.0 * s;
-            let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
-            let total_h = (clip.height + self.max_scroll).max(1.0);
-            let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
-            let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
-            let frac = (self.scroll_y / self.max_scroll).clamp(0.0, 1.0);
-            let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
-            let thumb_w = 3.5 * s;
-            let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
+        if let Some((_, thumb_rect, _, _)) = self.scrollbar_geometry() {
+            let thumb_color = if self.scrollbar_drag_grab_y.is_some() {
+                theme.highlight
+            } else if self.scrollbar_hovered {
+                fade_rgba(theme.highlight, 0.9)
+            } else {
+                fade_rgba(theme.highlight, 0.65)
+            };
             renderer.draw_rounded_rect(
-                RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h },
-                rounded_style(
-                    fade_rgba(theme.highlight, 0.7),
-                    thumb_w * 0.5,
-                    0.0,
-                    Rgba::new(0, 0, 0, 0),
-                ),
+                thumb_rect,
+                rounded_style(thumb_color, thumb_rect.width * 0.5, 0.0, Rgba::new(0, 0, 0, 0)),
             );
         }
 
@@ -581,12 +760,24 @@ fn skin_tone_swatch_color(tone: SkinTone) -> Rgba {
     }
 }
 
+fn recessed_input_fill(bg: Rgba) -> Rgba {
+    Rgba::new(
+        (f32::from(bg.r) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.g) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.b) * 0.72).round().clamp(0.0, 255.0) as u8,
+        245,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_header(
     theme: &ThemeConfig,
     search: &TextInput,
     active_tone: SkinTone,
     hovered_action: &Option<EmojiUiAction>,
+    search_hovered: bool,
+    clear_search_hovered: bool,
+    caret_visible: bool,
     inner_w: f32,
     s: f32,
     border_w: f32,
@@ -603,39 +794,128 @@ fn build_header(
     let box_pad_x = 9.0 * s;
     let icon_gap_x = 6.0 * s;
     let icon_size = 14.0 * s;
+    let input_border_w = (1.5 * s).max(1.5);
+    let caret_w = (1.5 * s).max(1.5);
+    let clear_btn_dim = 18.0 * s;
+    let clear_reserve = if search.is_empty() { 0.0 } else { clear_btn_dim + icon_gap_x };
     let icon_w = text
         .shape_line(GLYPH_SEARCH, &theme.font, icon_size, false, None)
         .width;
     let search_box_w = (inner_w - 2.0 * outer_pad_x - swatches_w - header_gap).max(80.0 * s);
-    let avail_text_w =
-        (search_box_w - 2.0 * box_pad_x - 2.0 * border_w - icon_w - icon_gap_x).max(40.0 * s);
+    let avail_text_w = (search_box_w
+        - 2.0 * box_pad_x
+        - 2.0 * input_border_w
+        - icon_w
+        - icon_gap_x
+        - caret_w
+        - 2.0 * s
+        - clear_reserve)
+        .max(40.0 * s);
 
     let input_font_size = 12.5 * s;
-    let (display_text, display_color) = if search.is_empty() {
-        (
-            truncate_single_line_to_width(
-                "Search emoji & symbols...",
-                &theme.font,
-                input_font_size,
-                false,
-                avail_text_w,
-                text,
-            ),
-            theme.muted,
-        )
-    } else {
-        let (before, after) = search.split_at_cursor();
-        (
-            fit_input_with_cursor(before, after, &theme.font, input_font_size, avail_text_w, text),
-            theme.text,
-        )
+    let caret_bar = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(caret_w),
+                height: Dimension::length(14.5 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            if caret_visible { theme.highlight } else { Rgba::new(0, 0, 0, 0) },
+            0.75 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
     };
 
-    let search_border = if search.is_empty() {
-        fade_rgba(theme.accent, 0.55)
+    let mut text_children = Vec::with_capacity(3);
+    if search.is_empty() {
+        let placeholder = truncate_single_line_to_width(
+            "Search emoji & symbols...",
+            &theme.font,
+            input_font_size,
+            false,
+            avail_text_w,
+            text,
+        );
+        let mut placeholder_node =
+            text_node(placeholder, theme, input_font_size, false, theme.muted);
+        placeholder_node.style.margin = taffy::Rect {
+            left: LengthPercentageAuto::length(2.0 * s),
+            right: LengthPercentageAuto::ZERO,
+            top: LengthPercentageAuto::ZERO,
+            bottom: LengthPercentageAuto::ZERO,
+        };
+        text_children.push(caret_bar);
+        text_children.push(placeholder_node);
     } else {
-        fade_rgba(theme.highlight, 0.65)
+        let (before, after) = search.split_at_cursor();
+        let (vis_before, vis_after) =
+            fit_input_with_cursor(before, after, &theme.font, input_font_size, avail_text_w, text);
+        if !vis_before.is_empty() {
+            text_children.push(text_node(vis_before, theme, input_font_size, false, theme.text));
+        }
+        text_children.push(caret_bar);
+        if !vis_after.is_empty() {
+            text_children.push(text_node(vis_after, theme, input_font_size, false, theme.text));
+        }
+    }
+
+    let search_border = if search_hovered || !search.is_empty() {
+        theme.highlight
+    } else {
+        fade_rgba(theme.highlight, 0.8)
     };
+
+    let mut input_children = vec![
+        icon_node(GLYPH_SEARCH, theme, icon_size, theme.highlight),
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(text_children),
+        },
+    ];
+    if !search.is_empty() {
+        let (clear_fill, clear_fg) = if clear_search_hovered {
+            (fade_rgba(theme.accent, 0.75), theme.text)
+        } else {
+            (fade_rgba(theme.surface, 0.7), theme.secondary_text)
+        };
+        input_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::CENTER,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(clear_btn_dim),
+                    height: Dimension::length(clear_btn_dim),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                clear_fill,
+                9.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: Some(HIT_CLEAR_SEARCH),
+            content: UiContent::Container(vec![text_node("×", theme, 12.0 * s, false, clear_fg)]),
+        });
+    }
 
     let input_box = UiNode {
         style: Style {
@@ -656,7 +936,7 @@ fn build_header(
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
-            border: uniform_rect(border_w),
+            border: uniform_rect(input_border_w),
             gap: Size {
                 width: LengthPercentage::length(icon_gap_x),
                 height: LengthPercentage::ZERO,
@@ -664,34 +944,13 @@ fn build_header(
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
+            recessed_input_fill(theme.background),
             8.0 * s,
-            border_w,
+            input_border_w,
             search_border,
         )),
-        hit_id: None,
-        content: UiContent::Container(vec![
-            icon_node(GLYPH_SEARCH, theme, icon_size, theme.highlight),
-            UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(vec![text_node(
-                    display_text,
-                    theme,
-                    input_font_size,
-                    false,
-                    display_color,
-                )]),
-            },
-        ]),
+        hit_id: Some(HIT_SEARCH_BOX),
+        content: UiContent::Container(input_children),
     };
 
     let swatch_nodes: Vec<UiNode> = SkinTone::ALL
@@ -1388,33 +1647,34 @@ fn fit_input_with_cursor(
     font_size_px: f32,
     max_width: f32,
     text: &mut TextEngine,
-) -> String {
-    let full = format!("{before}│{after}");
-    if max_width <= 0.0
-        || text
-            .shape_line(&full, font, font_size_px, false, None)
+) -> (String, String) {
+    let before_w = if before.is_empty() {
+        0.0
+    } else {
+        text.shape_line(before, font, font_size_px, false, None)
             .width
-            <= max_width
-    {
-        return full;
+    };
+    let after_w = if after.is_empty() {
+        0.0
+    } else {
+        text.shape_line(after, font, font_size_px, false, None)
+            .width
+    };
+    if max_width <= 0.0 || before_w + after_w <= max_width {
+        return (before.to_string(), after.to_string());
     }
 
     let before_chars: Vec<char> = before.chars().collect();
     let after_chars: Vec<char> = after.chars().collect();
 
     let mut before_start = 0_usize;
-    let before_only = format!("{before}│");
-    if text
-        .shape_line(&before_only, font, font_size_px, false, None)
-        .width
-        > max_width
-    {
+    if before_w > max_width {
         let mut lo = 0_usize;
         let mut hi = before_chars.len();
         while lo < hi {
             let mid = (lo + hi) / 2;
             let tail: String = before_chars[mid..].iter().collect();
-            let candidate = if mid > 0 { format!("…{tail}│") } else { format!("{tail}│") };
+            let candidate = if mid > 0 { format!("…{tail}") } else { tail };
             if text
                 .shape_line(&candidate, font, font_size_px, false, None)
                 .width
@@ -1429,26 +1689,25 @@ fn fit_input_with_cursor(
     }
 
     let visible_before: String = before_chars[before_start..].iter().collect();
-    let prefix = if before_start > 0 {
-        format!("…{visible_before}│")
+    let prefix = if before_start > 0 { format!("…{visible_before}") } else { visible_before };
+    let prefix_w = if prefix.is_empty() {
+        0.0
     } else {
-        format!("{visible_before}│")
+        text.shape_line(&prefix, font, font_size_px, false, None)
+            .width
     };
+    let remaining_w = (max_width - prefix_w).max(0.0);
 
     let mut lo = 0_usize;
     let mut hi = after_chars.len();
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         let tail: String = after_chars[..mid].iter().collect();
-        let candidate = if mid < after_chars.len() {
-            format!("{prefix}{tail}…")
-        } else {
-            format!("{prefix}{tail}")
-        };
+        let candidate = if mid < after_chars.len() { format!("{tail}…") } else { tail };
         if text
             .shape_line(&candidate, font, font_size_px, false, None)
             .width
-            <= max_width
+            <= remaining_w
         {
             lo = mid;
         } else {
@@ -1457,11 +1716,9 @@ fn fit_input_with_cursor(
     }
 
     let visible_after: String = after_chars[..lo].iter().collect();
-    if lo < after_chars.len() {
-        format!("{prefix}{visible_after}…")
-    } else {
-        format!("{prefix}{visible_after}")
-    }
+    let suffix = if lo < after_chars.len() { format!("{visible_after}…") } else { visible_after };
+
+    (prefix, suffix)
 }
 
 #[cfg(test)]
@@ -1805,5 +2062,106 @@ mod tests {
             });
             assert!(found, "missing circular swatch draw op for {tone:?}");
         }
+    }
+
+    #[test]
+    fn scrollbar_drag_and_track_jump_work() {
+        let ds = EmojiDataset::global();
+        let frecency = EmojiFrecencyStore::default();
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let mut view = EmojiView::new();
+        view.refresh_results(ds, &frecency, 1_000);
+        view.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+
+        let (hit_rect, thumb_rect, _, _) = view
+            .scrollbar_geometry()
+            .expect("all emojis list should scroll");
+        let strip_cx = hit_rect.x + hit_rect.width * 0.5;
+        let strip_cy = hit_rect.y + hit_rect.height * 0.5;
+        assert!(view.is_over_scrollbar(strip_cx, strip_cy));
+        assert!(!view.is_over_scrollbar(hit_rect.x - 5.0, strip_cy));
+        assert_eq!(view.hit_test(strip_cx, strip_cy, false), None);
+
+        assert!(view.set_hover(strip_cx, strip_cy));
+        assert!(view.scrollbar_hovered);
+
+        let (tx, ty) = rect_center(thumb_rect);
+        assert!(view.begin_scrollbar_drag(tx, ty));
+        assert!(view.is_dragging_scrollbar());
+        assert!(view.drag_scrollbar_to(hit_rect.y + hit_rect.height));
+        assert!(view.scroll_y() > 0.0);
+        assert!((view.scroll_y() - view.max_scroll).abs() < 1.0);
+        assert!(view.end_scrollbar_drag());
+        assert!(!view.is_dragging_scrollbar());
+
+        // Re-layout at scrolled-to-bottom position, then click track near top to jump back.
+        view.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+        let (hit_rect_bottom, _, _, _) = view.scrollbar_geometry().unwrap();
+        assert!(view.begin_scrollbar_drag(
+            hit_rect_bottom.x + hit_rect_bottom.width * 0.5,
+            hit_rect_bottom.y + 2.0,
+        ));
+        assert!(view.scroll_y() < 20.0);
+        assert!(view.end_scrollbar_drag());
+    }
+
+    #[test]
+    fn search_box_hover_clear_button_and_caret_visibility_work() {
+        let ds = EmojiDataset::global();
+        let frecency = EmojiFrecencyStore::default();
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let mut view = EmojiView::new();
+        view.refresh_results(ds, &frecency, 1_000);
+        let initial_count = view.results().len();
+        view.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+
+        let sb = view.search_box_rect.expect("search box rect");
+        assert!(view.clear_search_rect.is_none());
+        let (sx, sy) = rect_center(sb);
+        assert!(view.is_over_search_box(sx, sy));
+        assert!(!view.is_over_clear_search(sx, sy));
+        assert!(view.set_hover(sx, sy));
+        assert!(view.search_hovered);
+        assert!(!view.clear_search_hovered);
+        assert!(!view.clear_search(ds, &frecency, 1_000));
+
+        for (sym, ch) in [
+            (0x0072, "r"),
+            (0x006f, "o"),
+            (0x0063, "c"),
+            (0x006b, "k"),
+            (0x0065, "e"),
+            (0x0074, "t"),
+        ] {
+            view.handle_key(sym, ch, NO_MODS, ds, &frecency, 1_000);
+        }
+        assert!(view.results().len() < initial_count);
+
+        view.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+        let cb = view.clear_search_rect.expect("clear search button rect");
+        let (cx, cy) = rect_center(cb);
+        assert!(view.is_over_clear_search(cx, cy));
+        assert!(!view.is_over_search_box(cx, cy));
+        assert!(view.is_over_search_box(sb.x + 28.0, sb.y + sb.height * 0.5));
+        assert!(view.set_hover(cx, cy));
+        assert!(view.clear_search_hovered);
+        assert!(!view.search_hovered);
+
+        assert!(view.clear_search(ds, &frecency, 1_000));
+        assert_eq!(view.search_query(), "");
+        assert_eq!(view.results().len(), initial_count);
+        assert!(view.clear_search_rect.is_none());
+        assert!(!view.clear_search_hovered);
+        assert!(view.caret_visible());
+
+        assert!(view.caret_visible());
+        assert!(!view.set_caret_visible(true));
+        assert!(view.set_caret_visible(false));
+        assert!(!view.caret_visible());
+        assert!(!view.set_caret_visible(false));
+        assert!(view.set_caret_visible(true));
+        assert!(view.caret_visible());
     }
 }

@@ -748,6 +748,8 @@ pub mod wp_cursor_shape_device_v1 {
     pub const SHAPE_DEFAULT: u32 = 1;
     pub const SHAPE_POINTER: u32 = 4;
     pub const SHAPE_CROSSHAIR: u32 = 8;
+    pub const SHAPE_TEXT: u32 = 9;
+    pub const SHAPE_GRABBING: u32 = 17;
 
     pub mod req {
         pub const DESTROY: u16 = 0;
@@ -2146,6 +2148,8 @@ mod tests {
         // wp_cursor_shape_device_v1::set_shape & SHAPE_POINTER == 4
         assert_eq!(wp_cursor_shape_device_v1::SHAPE_DEFAULT, 1);
         assert_eq!(wp_cursor_shape_device_v1::SHAPE_POINTER, 4);
+        assert_eq!(wp_cursor_shape_device_v1::SHAPE_TEXT, 9);
+        assert_eq!(wp_cursor_shape_device_v1::SHAPE_GRABBING, 17);
         let cs_msg =
             wp_cursor_shape_device_v1::set_shape(17, 555, wp_cursor_shape_device_v1::SHAPE_POINTER);
         let word1 = u32::from_ne_bytes(cs_msg.bytes[4..8].try_into().unwrap());
