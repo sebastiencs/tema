@@ -992,16 +992,20 @@ fn sync_osd_on_config_reload(
     Ok(())
 }
 
+const POPUP_CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
 struct ClipboardSurface {
     host: OverlaySurfaceHost,
     output_id: Option<u32>,
     view: ClipboardView,
+    caret_blink_next: Instant,
 }
 
 struct EmojiSurface {
     host: OverlaySurfaceHost,
     output_id: Option<u32>,
     view: EmojiView,
+    caret_blink_next: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -4835,6 +4839,34 @@ fn close_clipboard_popup(
     }
 }
 
+fn update_overlay_cursor_shape(
+    host: &mut OverlaySurfaceHost,
+    client: &mut WaylandClient,
+    shape: u32,
+) {
+    if let Some(serial) = host.pointer_enter_serial {
+        if host.last_cursor_shape != Some(shape) {
+            client.set_cursor_shape(serial, shape);
+            host.last_cursor_shape = Some(shape);
+        }
+    }
+}
+
+fn clipboard_cursor_shape(view: &ClipboardView, phys_x: f32, phys_y: f32) -> u32 {
+    if view.is_dragging_scrollbar() {
+        wp_cursor_shape_device_v1::SHAPE_GRABBING
+    } else if view.is_over_scrollbar(phys_x, phys_y)
+        || view.is_over_clear_search(phys_x, phys_y)
+        || view.hit_test(phys_x, phys_y).is_some()
+    {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else if view.is_over_search_box(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_clipboard_popup(
     client: &mut WaylandClient,
@@ -5095,6 +5127,7 @@ fn open_clipboard_popup(
         host: OverlaySurfaceHost::new(ids, initial_scale_120),
         output_id,
         view: ClipboardView::new(),
+        caret_blink_next: Instant::now() + POPUP_CARET_BLINK_INTERVAL,
     });
 
     log::info!(
@@ -5323,6 +5356,8 @@ fn handle_clipboard_key_dispatch(
         ClipboardKeyOutcome::None => Ok(()),
         ClipboardKeyOutcome::Redraw => {
             if let Some(popup) = clipboard_popup.as_mut() {
+                popup.view.set_caret_visible(true);
+                popup.caret_blink_next = Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                 if let Some((w, h)) = popup.host.configured {
                     present_clipboard_popup(
                         client,
@@ -5338,30 +5373,36 @@ fn handle_clipboard_key_dispatch(
             }
             Ok(())
         }
-        ClipboardKeyOutcome::Action(action) => handle_clipboard_ui_action(
-            action,
-            clipboard_popup,
-            clipboard_history,
-            clipboard_history_path,
-            data_control_device_id,
-            active_own_source_id,
-            active_own_selection,
-            key_repeat,
-            backdrop,
-            polkit_modal,
-            pinentry_modal,
-            anr_modal,
-            luks_modal,
-            control_center,
-            tray_menu_popup,
-            launcher_popup,
-            audio_popup,
-            emoji_popup,
-            calendar_popup,
-            client,
-            gpu,
-            config,
-        ),
+        ClipboardKeyOutcome::Action(action) => {
+            if let Some(popup) = clipboard_popup.as_mut() {
+                popup.view.set_caret_visible(true);
+                popup.caret_blink_next = Instant::now() + POPUP_CARET_BLINK_INTERVAL;
+            }
+            handle_clipboard_ui_action(
+                action,
+                clipboard_popup,
+                clipboard_history,
+                clipboard_history_path,
+                data_control_device_id,
+                active_own_source_id,
+                active_own_selection,
+                key_repeat,
+                backdrop,
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                emoji_popup,
+                calendar_popup,
+                client,
+                gpu,
+                config,
+            )
+        }
     }
 }
 
@@ -5436,6 +5477,21 @@ fn present_emoji_popup(
         },
     )?;
     Ok(())
+}
+
+fn emoji_cursor_shape(view: &EmojiView, phys_x: f32, phys_y: f32, shift_held: bool) -> u32 {
+    if view.is_dragging_scrollbar() {
+        wp_cursor_shape_device_v1::SHAPE_GRABBING
+    } else if view.is_over_scrollbar(phys_x, phys_y)
+        || view.is_over_clear_search(phys_x, phys_y)
+        || view.hit_test(phys_x, phys_y, shift_held).is_some()
+    {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else if view.is_over_search_box(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5667,6 +5723,7 @@ fn open_emoji_popup(
         host: OverlaySurfaceHost::new(ids, initial_scale_120),
         output_id,
         view,
+        caret_blink_next: Instant::now() + POPUP_CARET_BLINK_INTERVAL,
     });
 
     log::info!("opened emoji popup output={output_id:?} {EMOJI_LOGICAL_W}x{EMOJI_LOGICAL_H}");
@@ -5844,36 +5901,44 @@ fn handle_emoji_key_dispatch(
         EmojiKeyOutcome::None => Ok(()),
         EmojiKeyOutcome::Redraw => {
             if let Some(popup) = emoji_popup.as_mut() {
+                popup.view.set_caret_visible(true);
+                popup.caret_blink_next = Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                 if let Some((w, h)) = popup.host.configured {
                     present_emoji_popup(client, gpu, popup, config, None, w, h)?;
                 }
             }
             Ok(())
         }
-        EmojiKeyOutcome::Action(action) => handle_emoji_ui_action(
-            action,
-            emoji_popup,
-            emoji_frecency,
-            emoji_frecency_path,
-            data_control_device_id,
-            active_own_source_id,
-            active_own_selection,
-            key_repeat,
-            backdrop,
-            polkit_modal,
-            pinentry_modal,
-            anr_modal,
-            luks_modal,
-            control_center,
-            tray_menu_popup,
-            launcher_popup,
-            audio_popup,
-            clipboard_popup,
-            calendar_popup,
-            client,
-            gpu,
-            config,
-        ),
+        EmojiKeyOutcome::Action(action) => {
+            if let Some(popup) = emoji_popup.as_mut() {
+                popup.view.set_caret_visible(true);
+                popup.caret_blink_next = Instant::now() + POPUP_CARET_BLINK_INTERVAL;
+            }
+            handle_emoji_ui_action(
+                action,
+                emoji_popup,
+                emoji_frecency,
+                emoji_frecency_path,
+                data_control_device_id,
+                active_own_source_id,
+                active_own_selection,
+                key_repeat,
+                backdrop,
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                clipboard_popup,
+                calendar_popup,
+                client,
+                gpu,
+                config,
+            )
+        }
     }
 }
 
@@ -15749,6 +15814,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
             }
         }
+        if let Some(p) = clipboard_popup.as_ref() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+        }
+        if let Some(p) = emoji_popup.as_ref() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+        }
         if let Some(deadline) = osd.next_deadline() {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
@@ -16396,6 +16467,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &config,
                 )?;
             }
+            if let Some(popup) = clipboard_popup.as_mut() {
+                if now >= popup.caret_blink_next {
+                    let next = !popup.view.caret_visible();
+                    popup.view.set_caret_visible(next);
+                    popup.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
+                    if let Some((w, h)) = popup.host.configured {
+                        present_clipboard_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            popup,
+                            &clipboard_history,
+                            &config,
+                            None,
+                            w,
+                            h,
+                        )?;
+                    }
+                }
+            }
         } else if emoji_popup.is_some() {
             if let Some((keysym, utf8, modifiers)) = key_repeat.poll_due(now) {
                 handle_emoji_key_dispatch(
@@ -16424,6 +16514,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     gpu.as_mut(),
                     &config,
                 )?;
+            }
+            if let Some(popup) = emoji_popup.as_mut() {
+                if now >= popup.caret_blink_next {
+                    let next = !popup.view.caret_visible();
+                    popup.view.set_caret_visible(next);
+                    popup.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
+                    if let Some((w, h)) = popup.host.configured {
+                        present_emoji_popup(&mut client, gpu.as_mut(), popup, &config, None, w, h)?;
+                    }
+                }
             }
         } else if key_repeat.active.is_some() {
             key_repeat.clear();
@@ -20048,12 +20148,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let scale = popup.host.effective_scale();
                         let phys_x = (x as f32) * scale;
                         let phys_y = (y as f32) * scale;
-                        let hit = popup.view.hit_test(phys_x, phys_y);
-                        let shape = if hit.is_some() {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
+                        let shape = clipboard_cursor_shape(&popup.view, phys_x, phys_y);
                         client.set_cursor_shape(serial, shape);
                         popup.host.last_cursor_shape = Some(shape);
                         if popup.view.set_hover(phys_x, phys_y) {
@@ -20079,15 +20174,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let scale = popup.host.effective_scale();
                         let phys_x = (x as f32) * scale;
                         let phys_y = (y as f32) * scale;
-                        let hit =
-                            popup
-                                .view
-                                .hit_test(phys_x, phys_y, client.keyboard_modifiers().shift);
-                        let shape = if hit.is_some() {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
+                        let shape = emoji_cursor_shape(
+                            &popup.view,
+                            phys_x,
+                            phys_y,
+                            client.keyboard_modifiers().shift,
+                        );
                         client.set_cursor_shape(serial, shape);
                         popup.host.last_cursor_shape = Some(shape);
                         if popup.view.set_hover(phys_x, phys_y) {
@@ -20483,7 +20575,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         popup.host.pointer_enter_serial = None;
                         popup.host.last_cursor_shape = None;
                         popup.host.pointer_pos = None;
-                        if popup.view.clear_hover() {
+                        let ended_drag = popup.view.end_scrollbar_drag();
+                        let cleared_hover = popup.view.clear_hover();
+                        if ended_drag || cleared_hover {
                             if let Some((w, h)) = popup.host.configured {
                                 present_clipboard_popup(
                                     &mut client,
@@ -20504,7 +20598,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         popup.host.pointer_enter_serial = None;
                         popup.host.last_cursor_shape = None;
                         popup.host.pointer_pos = None;
-                        if popup.view.clear_hover() {
+                        let ended_drag = popup.view.end_scrollbar_drag();
+                        let cleared_hover = popup.view.clear_hover();
+                        if ended_drag || cleared_hover {
                             if let Some((w, h)) = popup.host.configured {
                                 present_emoji_popup(
                                     &mut client,
@@ -21158,30 +21254,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let scale = popup.host.effective_scale();
                         let phys_x = (x as f32) * scale;
                         let phys_y = (y as f32) * scale;
-                        let hit = popup.view.hit_test(phys_x, phys_y);
-                        if let Some(serial) = popup.host.pointer_enter_serial {
-                            let shape = if hit.is_some() {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if popup.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                popup.host.last_cursor_shape = Some(shape);
+                        if popup.view.is_dragging_scrollbar() {
+                            update_overlay_cursor_shape(
+                                &mut popup.host,
+                                &mut client,
+                                wp_cursor_shape_device_v1::SHAPE_GRABBING,
+                            );
+                            if popup.view.drag_scrollbar_to(phys_y) {
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_clipboard_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &clipboard_history,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
-                        }
-                        if popup.view.set_hover(phys_x, phys_y) {
-                            if let Some((w, h)) = popup.host.configured {
-                                present_clipboard_popup(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    popup,
-                                    &clipboard_history,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                )?;
+                        } else {
+                            let shape = clipboard_cursor_shape(&popup.view, phys_x, phys_y);
+                            update_overlay_cursor_shape(&mut popup.host, &mut client, shape);
+                            if popup.view.set_hover(phys_x, phys_y) {
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_clipboard_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &clipboard_history,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
                         }
                     } else if let Some(popup) = emoji_popup
@@ -21192,32 +21300,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let scale = popup.host.effective_scale();
                         let phys_x = (x as f32) * scale;
                         let phys_y = (y as f32) * scale;
-                        let hit =
-                            popup
-                                .view
-                                .hit_test(phys_x, phys_y, client.keyboard_modifiers().shift);
-                        if let Some(serial) = popup.host.pointer_enter_serial {
-                            let shape = if hit.is_some() {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if popup.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                popup.host.last_cursor_shape = Some(shape);
+                        if popup.view.is_dragging_scrollbar() {
+                            update_overlay_cursor_shape(
+                                &mut popup.host,
+                                &mut client,
+                                wp_cursor_shape_device_v1::SHAPE_GRABBING,
+                            );
+                            if popup.view.drag_scrollbar_to(phys_y) {
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_emoji_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
-                        }
-                        if popup.view.set_hover(phys_x, phys_y) {
-                            if let Some((w, h)) = popup.host.configured {
-                                present_emoji_popup(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    popup,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                )?;
+                        } else {
+                            let shape = emoji_cursor_shape(
+                                &popup.view,
+                                phys_x,
+                                phys_y,
+                                client.keyboard_modifiers().shift,
+                            );
+                            update_overlay_cursor_shape(&mut popup.host, &mut client, shape);
+                            if popup.view.set_hover(phys_x, phys_y) {
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_emoji_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
                         }
                     } else if let Some(ov) = screenshot_overlay
@@ -21366,6 +21487,66 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                             if ap.host.pointer_enter_serial.is_none() {
                                 ap.host.pointer_pos = None;
+                            }
+                        }
+                        if let Some(popup) = clipboard_popup.as_mut() {
+                            if popup.view.end_scrollbar_drag() {
+                                if let Some((x, y)) = popup.host.pointer_pos {
+                                    let scale = popup.host.effective_scale();
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    popup.view.set_hover(phys_x, phys_y);
+                                    let shape = clipboard_cursor_shape(&popup.view, phys_x, phys_y);
+                                    update_overlay_cursor_shape(
+                                        &mut popup.host,
+                                        &mut client,
+                                        shape,
+                                    );
+                                }
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_clipboard_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &clipboard_history,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
+                        if let Some(popup) = emoji_popup.as_mut() {
+                            if popup.view.end_scrollbar_drag() {
+                                if let Some((x, y)) = popup.host.pointer_pos {
+                                    let scale = popup.host.effective_scale();
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    popup.view.set_hover(phys_x, phys_y);
+                                    let shape = emoji_cursor_shape(
+                                        &popup.view,
+                                        phys_x,
+                                        phys_y,
+                                        client.keyboard_modifiers().shift,
+                                    );
+                                    update_overlay_cursor_shape(
+                                        &mut popup.host,
+                                        &mut client,
+                                        shape,
+                                    );
+                                }
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_emoji_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -22606,35 +22787,79 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .filter(|c| c.host.surface_id() == surface_id)
                         {
                             if button == wl_pointer::BTN_LEFT {
-                                let action = popup.host.pointer_pos.and_then(|(x, y)| {
+                                if let Some((x, y)) = popup.host.pointer_pos {
                                     let scale = popup.host.effective_scale();
-                                    popup.view.hit_test((x as f32) * scale, (y as f32) * scale)
-                                });
-                                if let Some(action) = action {
-                                    handle_clipboard_ui_action(
-                                        action,
-                                        &mut clipboard_popup,
-                                        &mut clipboard_history,
-                                        &clipboard_history_path,
-                                        data_control_device_id,
-                                        &mut active_own_source_id,
-                                        &mut active_own_selection,
-                                        &mut key_repeat,
-                                        &mut backdrop,
-                                        &polkit_modal,
-                                        &pinentry_modal,
-                                        &anr_modal,
-                                        &luks_modal,
-                                        &control_center,
-                                        &tray_menu_popup,
-                                        &launcher_popup,
-                                        &audio_popup,
-                                        &emoji_popup,
-                                        &calendar_popup,
-                                        &mut client,
-                                        gpu.as_mut(),
-                                        &config,
-                                    )?;
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    if popup.view.begin_scrollbar_drag(phys_x, phys_y) {
+                                        update_overlay_cursor_shape(
+                                            &mut popup.host,
+                                            &mut client,
+                                            wp_cursor_shape_device_v1::SHAPE_GRABBING,
+                                        );
+                                        if let Some((w, h)) = popup.host.configured {
+                                            present_clipboard_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                popup,
+                                                &clipboard_history,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                            )?;
+                                        }
+                                    } else if popup.view.is_over_clear_search(phys_x, phys_y) {
+                                        popup.view.clear_search();
+                                        popup.caret_blink_next =
+                                            Instant::now() + POPUP_CARET_BLINK_INTERVAL;
+                                        popup.view.set_hover(phys_x, phys_y);
+                                        let shape =
+                                            clipboard_cursor_shape(&popup.view, phys_x, phys_y);
+                                        update_overlay_cursor_shape(
+                                            &mut popup.host,
+                                            &mut client,
+                                            shape,
+                                        );
+                                        if let Some((w, h)) = popup.host.configured {
+                                            present_clipboard_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                popup,
+                                                &clipboard_history,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                            )?;
+                                        }
+                                    } else if let Some(action) = popup.view.hit_test(phys_x, phys_y)
+                                    {
+                                        handle_clipboard_ui_action(
+                                            action,
+                                            &mut clipboard_popup,
+                                            &mut clipboard_history,
+                                            &clipboard_history_path,
+                                            data_control_device_id,
+                                            &mut active_own_source_id,
+                                            &mut active_own_selection,
+                                            &mut key_repeat,
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &pinentry_modal,
+                                            &anr_modal,
+                                            &luks_modal,
+                                            &control_center,
+                                            &tray_menu_popup,
+                                            &launcher_popup,
+                                            &audio_popup,
+                                            &emoji_popup,
+                                            &calendar_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                        )?;
+                                    }
                                 }
                             }
                         } else if let Some(popup) = emoji_popup
@@ -22643,39 +22868,86 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         {
                             if button == wl_pointer::BTN_LEFT {
                                 let shift_held = client.keyboard_modifiers().shift;
-                                let action = popup.host.pointer_pos.and_then(|(x, y)| {
+                                if let Some((x, y)) = popup.host.pointer_pos {
                                     let scale = popup.host.effective_scale();
-                                    popup.view.hit_test(
-                                        (x as f32) * scale,
-                                        (y as f32) * scale,
-                                        shift_held,
-                                    )
-                                });
-                                if let Some(action) = action {
-                                    handle_emoji_ui_action(
-                                        action,
-                                        &mut emoji_popup,
-                                        &mut emoji_frecency,
-                                        &emoji_frecency_path,
-                                        &mut data_control_device_id,
-                                        &mut active_own_source_id,
-                                        &mut active_own_selection,
-                                        &mut key_repeat,
-                                        &mut backdrop,
-                                        &polkit_modal,
-                                        &pinentry_modal,
-                                        &anr_modal,
-                                        &luks_modal,
-                                        &control_center,
-                                        &tray_menu_popup,
-                                        &launcher_popup,
-                                        &audio_popup,
-                                        &clipboard_popup,
-                                        &calendar_popup,
-                                        &mut client,
-                                        gpu.as_mut(),
-                                        &config,
-                                    )?;
+                                    let phys_x = (x as f32) * scale;
+                                    let phys_y = (y as f32) * scale;
+                                    if popup.view.begin_scrollbar_drag(phys_x, phys_y) {
+                                        update_overlay_cursor_shape(
+                                            &mut popup.host,
+                                            &mut client,
+                                            wp_cursor_shape_device_v1::SHAPE_GRABBING,
+                                        );
+                                        if let Some((w, h)) = popup.host.configured {
+                                            present_emoji_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                popup,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                            )?;
+                                        }
+                                    } else if popup.view.is_over_clear_search(phys_x, phys_y) {
+                                        popup.view.clear_search(
+                                            EmojiDataset::global(),
+                                            &emoji_frecency,
+                                            unix_now_secs(),
+                                        );
+                                        popup.caret_blink_next =
+                                            Instant::now() + POPUP_CARET_BLINK_INTERVAL;
+                                        popup.view.set_hover(phys_x, phys_y);
+                                        let shape = emoji_cursor_shape(
+                                            &popup.view,
+                                            phys_x,
+                                            phys_y,
+                                            shift_held,
+                                        );
+                                        update_overlay_cursor_shape(
+                                            &mut popup.host,
+                                            &mut client,
+                                            shape,
+                                        );
+                                        if let Some((w, h)) = popup.host.configured {
+                                            present_emoji_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                popup,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                            )?;
+                                        }
+                                    } else if let Some(action) =
+                                        popup.view.hit_test(phys_x, phys_y, shift_held)
+                                    {
+                                        handle_emoji_ui_action(
+                                            action,
+                                            &mut emoji_popup,
+                                            &mut emoji_frecency,
+                                            &emoji_frecency_path,
+                                            &mut data_control_device_id,
+                                            &mut active_own_source_id,
+                                            &mut active_own_selection,
+                                            &mut key_repeat,
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &pinentry_modal,
+                                            &anr_modal,
+                                            &luks_modal,
+                                            &control_center,
+                                            &tray_menu_popup,
+                                            &launcher_popup,
+                                            &audio_popup,
+                                            &clipboard_popup,
+                                            &calendar_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                        )?;
+                                    }
                                 }
                             }
                         } else if let Some(monitor) = monitor_popup
@@ -30886,5 +31158,166 @@ mod tests {
             ),
             "recording (42s): /home/user/Videos/Recordings/clip.mp4"
         );
+    }
+
+    fn find_point(w: u32, h: u32, mut pred: impl FnMut(f32, f32) -> bool) -> Option<(f32, f32)> {
+        for y in (2..h).step_by(4) {
+            for x in (2..w).step_by(4) {
+                let fx = x as f32;
+                let fy = y as f32;
+                if pred(fx, fy) {
+                    return Some((fx, fy));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn popup_cursor_shape_priority_matches_spec() {
+        let theme = config::ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let mods = KeyModifiers { shift: false, ctrl: false, alt: false, logo: false };
+
+        // ClipboardView
+        let mut history = ClipboardHistory::new(50, 8 * 1024 * 1024);
+        for i in 0..24 {
+            history.insert(ClipboardPayload::text(format!("alpha clipboard item #{i}")), 1000 + i);
+        }
+        let ids: Vec<u64> = history.filter("").into_iter().map(|e| e.id).collect();
+        let mut cb = ClipboardView::new();
+        cb.handle_key(0x0061, "a", mods, &ids);
+        cb.layout(
+            &mut text,
+            &history,
+            &theme,
+            CLIPBOARD_LOGICAL_W as f32,
+            CLIPBOARD_LOGICAL_H as f32,
+            1.0,
+        );
+
+        let cb_scroll =
+            find_point(CLIPBOARD_LOGICAL_W, CLIPBOARD_LOGICAL_H, |x, y| cb.is_over_scrollbar(x, y))
+                .expect("clipboard scrollbar point");
+        let cb_clear = find_point(CLIPBOARD_LOGICAL_W, CLIPBOARD_LOGICAL_H, |x, y| {
+            cb.is_over_clear_search(x, y)
+        })
+        .expect("clipboard clear-search point");
+        let cb_hit = find_point(CLIPBOARD_LOGICAL_W, CLIPBOARD_LOGICAL_H, |x, y| {
+            !cb.is_over_scrollbar(x, y)
+                && !cb.is_over_clear_search(x, y)
+                && cb.hit_test(x, y).is_some()
+        })
+        .expect("clipboard hit point");
+        let cb_search = find_point(CLIPBOARD_LOGICAL_W, CLIPBOARD_LOGICAL_H, |x, y| {
+            !cb.is_over_scrollbar(x, y)
+                && !cb.is_over_clear_search(x, y)
+                && cb.hit_test(x, y).is_none()
+                && cb.is_over_search_box(x, y)
+        })
+        .expect("clipboard search-box point");
+        let cb_default = find_point(CLIPBOARD_LOGICAL_W, CLIPBOARD_LOGICAL_H, |x, y| {
+            !cb.is_over_scrollbar(x, y)
+                && !cb.is_over_clear_search(x, y)
+                && cb.hit_test(x, y).is_none()
+                && !cb.is_over_search_box(x, y)
+        })
+        .expect("clipboard default point");
+
+        assert_eq!(
+            clipboard_cursor_shape(&cb, cb_scroll.0, cb_scroll.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            clipboard_cursor_shape(&cb, cb_clear.0, cb_clear.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            clipboard_cursor_shape(&cb, cb_hit.0, cb_hit.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            clipboard_cursor_shape(&cb, cb_search.0, cb_search.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            clipboard_cursor_shape(&cb, cb_default.0, cb_default.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+
+        assert!(cb.begin_scrollbar_drag(cb_scroll.0, cb_scroll.1));
+        for pt in [cb_scroll, cb_clear, cb_hit, cb_search, cb_default] {
+            assert_eq!(
+                clipboard_cursor_shape(&cb, pt.0, pt.1),
+                wp_cursor_shape_device_v1::SHAPE_GRABBING
+            );
+        }
+        assert!(cb.end_scrollbar_drag());
+
+        // EmojiView
+        let ds = EmojiDataset::global();
+        let frecency = EmojiFrecencyStore::default();
+        let mut em = EmojiView::new();
+        em.refresh_results(ds, &frecency, 1_000);
+        // Filter by "a" so many results remain (scrollbar stays visible) and clear button renders.
+        em.handle_key(0x0061, "a", mods, ds, &frecency, 1_000);
+        em.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+
+        let em_scroll =
+            find_point(EMOJI_LOGICAL_W, EMOJI_LOGICAL_H, |x, y| em.is_over_scrollbar(x, y))
+                .expect("emoji scrollbar point");
+        let em_clear =
+            find_point(EMOJI_LOGICAL_W, EMOJI_LOGICAL_H, |x, y| em.is_over_clear_search(x, y))
+                .expect("emoji clear-search point");
+        let em_hit = find_point(EMOJI_LOGICAL_W, EMOJI_LOGICAL_H, |x, y| {
+            !em.is_over_scrollbar(x, y)
+                && !em.is_over_clear_search(x, y)
+                && em.hit_test(x, y, false).is_some()
+        })
+        .expect("emoji hit point");
+        let em_search = find_point(EMOJI_LOGICAL_W, EMOJI_LOGICAL_H, |x, y| {
+            !em.is_over_scrollbar(x, y)
+                && !em.is_over_clear_search(x, y)
+                && em.hit_test(x, y, false).is_none()
+                && em.is_over_search_box(x, y)
+        })
+        .expect("emoji search-box point");
+        let em_default = find_point(EMOJI_LOGICAL_W, EMOJI_LOGICAL_H, |x, y| {
+            !em.is_over_scrollbar(x, y)
+                && !em.is_over_clear_search(x, y)
+                && em.hit_test(x, y, false).is_none()
+                && !em.is_over_search_box(x, y)
+        })
+        .expect("emoji default point");
+
+        assert_eq!(
+            emoji_cursor_shape(&em, em_scroll.0, em_scroll.1, false),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            emoji_cursor_shape(&em, em_clear.0, em_clear.1, false),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            emoji_cursor_shape(&em, em_hit.0, em_hit.1, false),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            emoji_cursor_shape(&em, em_search.0, em_search.1, false),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            emoji_cursor_shape(&em, em_default.0, em_default.1, false),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+
+        assert!(em.begin_scrollbar_drag(em_scroll.0, em_scroll.1));
+        for pt in [em_scroll, em_clear, em_hit, em_search, em_default] {
+            assert_eq!(
+                emoji_cursor_shape(&em, pt.0, pt.1, false),
+                wp_cursor_shape_device_v1::SHAPE_GRABBING
+            );
+        }
+        assert!(em.end_scrollbar_drag());
     }
 }
