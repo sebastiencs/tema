@@ -23,7 +23,7 @@ use tema_shell::{
     bluetooth::BluetoothCommand,
     config::{self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig},
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
-    dbus::{DbusRuntime, DbusSnapshot},
+    dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState},
     ipc::TemaIpcClient,
     network::NetworkCommand,
     printers::PrinterCommand,
@@ -41,7 +41,7 @@ use tema_shell::{
     },
     system::SystemCommand,
     ui::{
-        settings::{find_bar_clock_format, output_logical_size, DesktopUiData},
+        settings::{find_bar_clock_format, output_logical_size, DesktopUiData, LocaleCategory},
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
     },
@@ -795,6 +795,9 @@ fn apply_shell_action(
         | SettingsAction::SubmitPrinterDetails
         | SettingsAction::SelectAddPrinterPpd(_)
         | SettingsAction::LoadPrinterPpds
+        | SettingsAction::SetLocaleLang(_)
+        | SettingsAction::SetLocaleCategory { .. }
+        | SettingsAction::LaunchImeConfig(_)
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1304,6 +1307,9 @@ fn apply_compositor_action(
         | SettingsAction::SetDevicesAutoSwitchUsbAudio(_)
         | SettingsAction::SetDevicesNotifyMtp(_)
         | SettingsAction::SetDevicesNotifyGamepads(_)
+        | SettingsAction::SetLocaleLang(_)
+        | SettingsAction::SetLocaleCategory { .. }
+        | SettingsAction::LaunchImeConfig(_)
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2072,6 +2078,89 @@ fn handle_power_action(
     }
 }
 
+fn locale_command_for_action(
+    action: &SettingsAction,
+    current: &LocaleState,
+) -> Option<LocaleCommand> {
+    match action {
+        SettingsAction::SetLocaleLang(lang) => {
+            let trimmed = lang.trim();
+            if trimmed.is_empty() || trimmed == current.lang.trim() {
+                return None;
+            }
+            Some(LocaleCommand::SetLocale {
+                lang: trimmed.to_string(),
+                lc_time: current.lc_time.clone(),
+                lc_numeric: current.lc_numeric.clone(),
+                lc_monetary: current.lc_monetary.clone(),
+                lc_measurement: current.lc_measurement.clone(),
+            })
+        }
+        SettingsAction::SetLocaleCategory { category, value } => {
+            let normalized = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            let mut lc_time = current.lc_time.clone();
+            let mut lc_numeric = current.lc_numeric.clone();
+            let mut lc_monetary = current.lc_monetary.clone();
+            let mut lc_measurement = current.lc_measurement.clone();
+            let slot = match category {
+                LocaleCategory::Time => &mut lc_time,
+                LocaleCategory::Numeric => &mut lc_numeric,
+                LocaleCategory::Monetary => &mut lc_monetary,
+                LocaleCategory::Measurement => &mut lc_measurement,
+            };
+            if slot.as_deref().map(str::trim).filter(|v| !v.is_empty()) == normalized.as_deref() {
+                return None;
+            }
+            *slot = normalized;
+            Some(LocaleCommand::SetLocale {
+                lang: current.lang.clone(),
+                lc_time,
+                lc_numeric,
+                lc_monetary,
+                lc_measurement,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
+    if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
+        window.status = SettingsStatus {
+            message: Some(format!("Unsupported IME configurator: {tool}")),
+            is_error: true,
+        };
+        return;
+    }
+    match Command::new(tool)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            if let Err(err) = thread::Builder::new()
+                .name("tema-ime-config".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                })
+            {
+                log::warn!("failed to spawn tema-ime-config thread: {err}");
+            }
+        }
+        Err(err) => {
+            window.status = SettingsStatus {
+                message: Some(format!("Failed to launch {tool}: {err}")),
+                is_error: true,
+            };
+        }
+    }
+}
+
 fn sync_compositor_from_ipc(compositor: &mut CompositorUiData, tema_ipc: &TemaIpcClient) {
     let connected = tema_ipc.is_connected();
     compositor.ipc_connected = connected;
@@ -2302,6 +2391,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let dbus = DbusRuntime::start_settings_client();
     if opts.initial_page == Some(SettingsPage::Wifi) {
         dbus.send_vpn(VpnCommand::RefreshAll);
+    } else if opts.initial_page == Some(SettingsPage::Locale) {
+        dbus.send_locale(LocaleCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -2727,6 +2818,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
                                     } else if page == SettingsPage::DateTime {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
+                                    } else if page == SettingsPage::Locale {
+                                        dbus.send_locale(LocaleCommand::Refresh);
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.notification_apps =
@@ -2862,6 +2955,21 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         window.dirty = true;
                                         window.layout_dirty = true;
                                     }
+                                }
+                                act @ (SettingsAction::SetLocaleLang(_)
+                                | SettingsAction::SetLocaleCategory { .. }) => {
+                                    if let Some(cmd) =
+                                        locale_command_for_action(&act, &dbus_snap.locale)
+                                    {
+                                        dbus.send_locale(cmd);
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
+                                }
+                                SettingsAction::LaunchImeConfig(tool) => {
+                                    handle_launch_ime_config(&tool, &mut window);
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 SettingsAction::SetDnd(enabled) => {
                                     match send_ctl_request(
@@ -4165,5 +4273,158 @@ mod tests {
             None
         );
         assert_eq!(printer_command_for_action(&SettingsAction::TogglePrinterDetailsShared), None);
+    }
+
+    #[test]
+    fn cli_parses_locale_page_flag() {
+        for flag in ["locale", "language", "region", "Region"] {
+            let parsed =
+                parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
+            assert_eq!(parsed.initial_page, Some(SettingsPage::Locale));
+        }
+    }
+
+    #[test]
+    fn locale_action_builds_expected_command() {
+        let current = LocaleState {
+            initialized: true,
+            available: true,
+            lang: "en_US.UTF-8".into(),
+            lc_time: Some("en_GB.UTF-8".into()),
+            lc_numeric: Some("fr_FR.UTF-8".into()),
+            lc_monetary: Some("de_DE.UTF-8".into()),
+            lc_measurement: None,
+            ..Default::default()
+        };
+
+        // No-op guards
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleLang(" en_US.UTF-8 ".into()),
+                &current
+            ),
+            None
+        );
+        assert_eq!(
+            locale_command_for_action(&SettingsAction::SetLocaleLang("  ".into()), &current),
+            None
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Time,
+                    value: Some(" en_GB.UTF-8 ".into()),
+                },
+                &current
+            ),
+            None
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Measurement,
+                    value: None,
+                },
+                &current
+            ),
+            None
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Measurement,
+                    value: Some("  ".into()),
+                },
+                &current
+            ),
+            None
+        );
+
+        // Changing LANG preserves all LC_* overrides.
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleLang(" ja_JP.UTF-8 ".into()),
+                &current
+            ),
+            Some(LocaleCommand::SetLocale {
+                lang: "ja_JP.UTF-8".into(),
+                lc_time: Some("en_GB.UTF-8".into()),
+                lc_numeric: Some("fr_FR.UTF-8".into()),
+                lc_monetary: Some("de_DE.UTF-8".into()),
+                lc_measurement: None,
+            })
+        );
+
+        // Updating each category preserves LANG and untouched categories.
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory { category: LocaleCategory::Time, value: None },
+                &current
+            ),
+            Some(LocaleCommand::SetLocale {
+                lang: "en_US.UTF-8".into(),
+                lc_time: None,
+                lc_numeric: Some("fr_FR.UTF-8".into()),
+                lc_monetary: Some("de_DE.UTF-8".into()),
+                lc_measurement: None,
+            })
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Numeric,
+                    value: Some("C.UTF-8".into()),
+                },
+                &current
+            ),
+            Some(LocaleCommand::SetLocale {
+                lang: "en_US.UTF-8".into(),
+                lc_time: Some("en_GB.UTF-8".into()),
+                lc_numeric: Some("C.UTF-8".into()),
+                lc_monetary: Some("de_DE.UTF-8".into()),
+                lc_measurement: None,
+            })
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Monetary,
+                    value: Some("  ".into()),
+                },
+                &current
+            ),
+            Some(LocaleCommand::SetLocale {
+                lang: "en_US.UTF-8".into(),
+                lc_time: Some("en_GB.UTF-8".into()),
+                lc_numeric: Some("fr_FR.UTF-8".into()),
+                lc_monetary: None,
+                lc_measurement: None,
+            })
+        );
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::SetLocaleCategory {
+                    category: LocaleCategory::Measurement,
+                    value: Some("en_GB.UTF-8".into()),
+                },
+                &current
+            ),
+            Some(LocaleCommand::SetLocale {
+                lang: "en_US.UTF-8".into(),
+                lc_time: Some("en_GB.UTF-8".into()),
+                lc_numeric: Some("fr_FR.UTF-8".into()),
+                lc_monetary: Some("de_DE.UTF-8".into()),
+                lc_measurement: Some("en_GB.UTF-8".into()),
+            })
+        );
+
+        // Non-locale actions return None.
+        assert_eq!(
+            locale_command_for_action(
+                &SettingsAction::LaunchImeConfig("fcitx5-configtool".into()),
+                &current
+            ),
+            None
+        );
     }
 }
