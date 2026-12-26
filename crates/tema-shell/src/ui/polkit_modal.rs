@@ -40,6 +40,7 @@ pub enum PolkitModalAction {
 pub struct PolkitModalView {
     last_layout: LayoutOutput,
     reveal_password: bool,
+    prompt_placeholder: Option<String>,
     motion: ModalMotion,
 }
 
@@ -55,8 +56,14 @@ impl PolkitModalView {
         Self {
             last_layout: LayoutOutput::default(),
             reveal_password: false,
+            prompt_placeholder: None,
             motion: ModalMotion::new(),
         }
+    }
+
+    /// Set the dynamic prompt placeholder shown when the input field is empty.
+    pub fn set_prompt_placeholder(&mut self, placeholder: Option<String>) {
+        self.prompt_placeholder = placeholder;
     }
 
     /// Start the open animation from `0.0 -> 1.0` with `style` at `now`.
@@ -139,13 +146,32 @@ impl PolkitModalView {
 
         let emblem = build_hero_emblem(theme, s, border_w);
         let hero_head = build_hero_header(theme, request, inner_w, s, border_w);
-        let password_field =
-            build_password_field(theme, password, self.reveal_password, inner_w, s);
+        let password_field = build_password_field(
+            theme,
+            password,
+            self.reveal_password,
+            self.prompt_placeholder.as_deref(),
+            inner_w,
+            s,
+        );
 
         let mut children = vec![emblem, hero_head, password_field];
 
         if let Some(err_msg) = password.error_message() {
             children.push(build_error_banner(theme, err_msg, inner_w, s, border_w));
+        } else if let Some(info) = password
+            .info_message()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            children.push(text_node(
+                info,
+                theme,
+                11.5 * s,
+                false,
+                theme.secondary_text,
+                Some(inner_w),
+            ));
         }
 
         children.push(UiNode {
@@ -459,6 +485,7 @@ fn build_password_field(
     theme: &ThemeConfig,
     password: &PasswordInput,
     reveal_password: bool,
+    prompt_placeholder: Option<&str>,
     inner_w: f32,
     s: f32,
 ) -> UiNode {
@@ -469,38 +496,49 @@ fn build_password_field(
     let (field_text, field_color) = if password.is_submitting() {
         ("Authenticating...".to_string(), theme.secondary_text)
     } else if !password.is_empty() {
-        let txt = if reveal_password {
+        let txt = if reveal_password || password.is_echo_visible() {
             visible_tail(password.as_str(), MAX_REVEALED_TAIL_CHARS)
         } else {
             password.masked_dots()
         };
         (txt, theme.text)
     } else {
-        ("Enter password".to_string(), theme.muted)
+        let placeholder = prompt_placeholder
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("Enter password");
+        (placeholder.to_string(), theme.muted)
     };
 
     let field_border_color =
         if password.error_message().is_some() { theme.danger } else { theme.highlight };
     let field_fill = lerp_rgba(theme.background, Rgba::rgb(0x08, 0x0b, 0x10), 0.35);
 
-    let eye_glyph = if reveal_password { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
-    let eye_btn = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::CENTER,
-            align_items: AlignItems::CENTER,
-            flex_shrink: 0.0,
-            size: Size {
-                width: Dimension::length(26.0 * s),
-                height: Dimension::length(26.0 * s),
+    let show_eye = !password.is_echo_visible();
+    let text_max_w =
+        if show_eye { (inner_w - 52.0 * s).max(20.0) } else { (inner_w - 26.0 * s).max(20.0) };
+    let mut field_children =
+        vec![text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w))];
+    if show_eye {
+        let eye_glyph = if reveal_password { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
+        field_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::CENTER,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(26.0 * s),
+                    height: Dimension::length(26.0 * s),
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: Some(HIT_TOGGLE_REVEAL),
-        content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, theme.muted)]),
-    };
+            background: UiBackground::None,
+            hit_id: Some(HIT_TOGGLE_REVEAL),
+            content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, theme.muted)]),
+        });
+    }
 
     UiNode {
         style: Style {
@@ -540,17 +578,7 @@ fn build_password_field(
             field_border_color,
         )),
         hit_id: None,
-        content: UiContent::Container(vec![
-            text_node(
-                field_text,
-                theme,
-                13.5 * s,
-                false,
-                field_color,
-                Some((inner_w - 52.0 * s).max(20.0)),
-            ),
-            eye_btn,
-        ]),
+        content: UiContent::Container(field_children),
     }
 }
 
@@ -609,7 +637,8 @@ fn build_buttons_row(
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let can_submit = !password.is_submitting() && !password.is_empty();
+    let can_submit =
+        !password.is_submitting() && (!password.is_empty() || password.allow_empty_submit());
     let (submit_fill, submit_border, submit_text) = if can_submit {
         (theme.highlight, theme.highlight, theme.background)
     } else {
@@ -799,5 +828,168 @@ mod tests {
             &mut text,
         );
         assert_eq!(view.last_layout().hit_rects.len(), 3);
+    }
+
+    #[test]
+    fn polkit_modal_renders_info_message_echo_visible_and_allows_empty_submit() {
+        let config = ShellConfig::default();
+        let req = sample_request();
+        let mut pw = PasswordInput::new();
+        let mut text = TextEngine::new();
+        let mut view = PolkitModalView::new();
+
+        // Dynamic prompt placeholder is trimmed; whitespace-only falls back to "Enter password".
+        view.set_prompt_placeholder(Some("  Verification code:  ".to_string()));
+        let field = build_password_field(
+            &config.theme,
+            &pw,
+            false,
+            view.prompt_placeholder.as_deref(),
+            300.0,
+            1.0,
+        );
+        let UiContent::Container(children) = &field.content else {
+            panic!("expected password field container");
+        };
+        assert_eq!(children.len(), 2);
+        let UiContent::Text(spec) = &children[0].content else {
+            panic!("expected field text");
+        };
+        assert_eq!(spec.text, "Verification code:");
+        assert_eq!(children[0].style.max_size.width, LengthPercentageAuto::length(248.0));
+
+        view.set_prompt_placeholder(Some("   ".to_string()));
+        let fallback_field = build_password_field(
+            &config.theme,
+            &pw,
+            false,
+            view.prompt_placeholder.as_deref(),
+            300.0,
+            1.0,
+        );
+        let UiContent::Container(fallback_children) = &fallback_field.content else {
+            panic!("expected password field container");
+        };
+        let UiContent::Text(fallback_spec) = &fallback_children[0].content else {
+            panic!("expected field text");
+        };
+        assert_eq!(fallback_spec.text, "Enter password");
+
+        // Echo-visible hides the eye toggle, widens text max_width, and renders visible_tail(32).
+        pw.set_echo_visible(true);
+        for _ in 0..35 {
+            assert_ne!(pw.handle_key(0x0037, "7", true), crate::ui::PasswordEvent::None);
+        }
+        let echo_field = build_password_field(&config.theme, &pw, false, None, 300.0, 1.0);
+        let UiContent::Container(echo_children) = &echo_field.content else {
+            panic!("expected echo field container");
+        };
+        assert_eq!(echo_children.len(), 1);
+        let UiContent::Text(echo_spec) = &echo_children[0].content else {
+            panic!("expected echo field text");
+        };
+        assert_eq!(echo_spec.text, format!("…{}", "7".repeat(32)));
+        assert_eq!(echo_children[0].style.max_size.width, LengthPercentageAuto::length(274.0));
+
+        pw.clear();
+        pw.set_info_message(Some("Touch your security key".to_string()));
+        pw.set_allow_empty_submit(true);
+        view.set_prompt_placeholder(Some("Press Enter or touch key".to_string()));
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+
+        // Eye toggle is omitted when echo_visible is true -> only Cancel and Submit hit rects.
+        assert_eq!(view.last_layout().hit_rects.len(), 2);
+        assert!(view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .all(|hr| hr.id != HIT_TOGGLE_REVEAL));
+        let cancel_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_CANCEL)
+            .map(|hr| hr.rect)
+            .expect("cancel rect");
+        assert!(cancel_rect.y + cancel_rect.height <= POLKIT_LOGICAL_H as f32);
+
+        // Submit button uses active highlight fill when allow_empty_submit is true,
+        // and dims when submitting is true.
+        let has_active_submit = view.last_layout().draw_ops.iter().any(|op| {
+            matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == config.theme.highlight)
+        });
+        assert!(has_active_submit);
+
+        // Info message is rendered in secondary_text, and error takes precedence over info.
+        let secondary_text_count_with_info = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.secondary_text))
+            .count();
+        pw.set_info_message(None);
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        let secondary_text_count_without_info = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.secondary_text))
+            .count();
+        assert_eq!(secondary_text_count_with_info, secondary_text_count_without_info + 1);
+
+        pw.set_info_message(Some("Touch your security key".to_string()));
+        pw.set_error_message(Some("Token verification failed".to_string()));
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        let secondary_text_count_with_error = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.secondary_text))
+            .count();
+        assert_eq!(secondary_text_count_with_error, secondary_text_count_without_info);
+        assert!(view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.danger)));
+
+        pw.set_submitting(true);
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        let has_active_submit_while_submitting = view.last_layout().draw_ops.iter().any(|op| {
+            matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == config.theme.highlight)
+        });
+        assert!(!has_active_submit_while_submitting);
     }
 }
