@@ -9,14 +9,15 @@ use crate::{
     config::ThemeConfig,
     network::WifiState,
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
-    vpn::{TailscaleBackendState, VpnServicesState},
+    vpn::{TailscaleBackendState, VpnServicesState, WarpConnectionState, WarpMode},
 };
 
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, hairline_divider, icon_badge,
-        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, section_group,
-        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, row_with_control,
+        section_group, section_header_row, segmented_pills, setting_header, status_pill, text_node,
+        toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
@@ -694,6 +695,81 @@ pub(super) fn build_wifi_page(
         cards.push(section_group(
             section_header_row(theme, "Tailscale", None, s),
             grouped_card(theme, ts_rows, s, border_w),
+            s,
+        ));
+    }
+
+    if vpn.warp.installed {
+        let warp = &vpn.warp;
+        let is_active =
+            matches!(warp.state, WarpConnectionState::Connected | WarpConnectionState::Connecting);
+        let subtitle = warp
+            .status_detail
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| warp.state.label());
+        let (pill_fg, pill_fill, pill_border) = match warp.state {
+            WarpConnectionState::Connected => {
+                (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
+            }
+            WarpConnectionState::Connecting => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
+            WarpConnectionState::Disconnected => {
+                (theme.secondary_text, fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.12))
+            }
+            WarpConnectionState::Error => {
+                (theme.danger, fade_rgba(theme.danger, 0.14), fade_rgba(theme.danger, 0.65))
+            }
+        };
+
+        let left_col = icon_leading(
+            icon_badge("\u{f0163}", theme, is_active, s, border_w),
+            growing_column(
+                vec![
+                    text_node("Cloudflare WARP", theme, 13.0 * s, is_active, theme.text),
+                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                ],
+                3.0 * s,
+            ),
+            s,
+        );
+        let status_badge =
+            status_pill(theme, warp.state.label(), pill_fg, pill_fill, pill_border, s, border_w);
+        let toggle_action =
+            if is_active { SettingsAction::WarpDisconnect } else { SettingsAction::WarpConnect };
+        let toggle =
+            toggle_switch(theme, is_active, toggle_action, hovered, s, border_w, next_hit_id, hits);
+        let mode_pills = segmented_pills(
+            theme,
+            &[
+                ("WARP", warp.mode == WarpMode::Warp, SettingsAction::WarpSetMode(WarpMode::Warp)),
+                ("DoH", warp.mode == WarpMode::Doh, SettingsAction::WarpSetMode(WarpMode::Doh)),
+                (
+                    "WARP + DoH",
+                    warp.mode == WarpMode::WarpWithDoh,
+                    SettingsAction::WarpSetMode(WarpMode::WarpWithDoh),
+                ),
+            ],
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
+        let mut warp_rows = vec![
+            card_row(vec![left_col, controls_row(vec![status_badge, toggle], s)], s),
+            card_row(vec![row_with_control(theme, "Mode", None, mode_pills, s)], s),
+        ];
+        if let Some(err) = warp.last_error.as_deref().filter(|v| !v.is_empty()) {
+            warp_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+        }
+
+        cards.push(section_group(
+            section_header_row(theme, "Cloudflare WARP", None, s),
+            grouped_card(theme, warp_rows, s, border_w),
             s,
         ));
     }

@@ -30,6 +30,7 @@ use crate::{
         },
         text_input::{TextInput, TextInputEvent},
     },
+    vpn::WarpMode,
     wayland::xkb::KeyModifiers,
 };
 
@@ -386,6 +387,9 @@ pub enum SettingsAction {
     TailscaleSetRunning(bool),
     TailscaleLogin,
     OpenTailscaleAuthUrl(String),
+    WarpConnect,
+    WarpDisconnect,
+    WarpSetMode(WarpMode),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -7301,5 +7305,192 @@ mod tests {
         assert!(no_url_hits
             .values()
             .any(|a| *a == SettingsAction::TailscaleLogin));
+    }
+
+    #[test]
+    fn wifi_page_warp_card_hidden_when_uninstalled_and_renders_controls() {
+        use crate::vpn::{VpnServicesState, WarpConnectionState, WarpMode, WarpState};
+
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let wifi = WifiState::default();
+
+        // 1. Hidden when warp.installed is false.
+        let mut hidden_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let hidden_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut hidden_hits,
+        );
+        let mut hidden_labels = Vec::new();
+        for node in &hidden_nodes {
+            collect_texts(node, &mut hidden_labels);
+        }
+        assert!(
+            !hidden_labels.iter().any(|t| t == "Cloudflare WARP"),
+            "unexpected Cloudflare WARP card when uninstalled: {hidden_labels:?}"
+        );
+
+        // 2. Connected state: renders status pill, disconnect toggle, and mode segmented pills.
+        let connected_vpn = VpnServicesState {
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Connected,
+                mode: WarpMode::WarpWithDoh,
+                status_detail: None,
+                last_error: None,
+            },
+            ..Default::default()
+        };
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: connected_vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        let mut connected_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let connected_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &connected_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut connected_hits,
+        );
+        let mut connected_labels = Vec::new();
+        for node in &connected_nodes {
+            collect_texts(node, &mut connected_labels);
+        }
+        for expected in ["Cloudflare WARP", "Connected", "Mode", "WARP", "DoH", "WARP + DoH"] {
+            assert!(
+                connected_labels.iter().any(|t| t == expected),
+                "missing connected WARP label {expected:?}: {connected_labels:?}"
+            );
+        }
+        let (disc_x, disc_y) = hit_center(&view, &SettingsAction::WarpDisconnect)
+            .expect("missing WarpDisconnect toggle hit rect");
+        assert_eq!(view.hit_test(disc_x, disc_y), Some(SettingsAction::WarpDisconnect));
+        for mode in [WarpMode::Warp, WarpMode::Doh, WarpMode::WarpWithDoh] {
+            let act = SettingsAction::WarpSetMode(mode);
+            let (mx, my) =
+                hit_center(&view, &act).unwrap_or_else(|| panic!("missing hit rect for {act:?}"));
+            assert_eq!(view.hit_test(mx, my), Some(act));
+        }
+
+        // 3. Error + detail state: renders detail subtitle, error row, and WarpConnect toggle.
+        let error_vpn = VpnServicesState {
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Error,
+                mode: WarpMode::Doh,
+                status_detail: Some("Registration Missing".to_string()),
+                last_error: Some("warp-cli mode failed".to_string()),
+            },
+            ..Default::default()
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: error_vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        let mut error_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let error_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &error_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut error_hits,
+        );
+        let mut error_labels = Vec::new();
+        for node in &error_nodes {
+            collect_texts(node, &mut error_labels);
+        }
+        for expected in ["Cloudflare WARP", "Error", "Registration Missing", "warp-cli mode failed"]
+        {
+            assert!(
+                error_labels.iter().any(|t| t == expected),
+                "missing error WARP label {expected:?}: {error_labels:?}"
+            );
+        }
+        let (conn_x, conn_y) = hit_center(&view, &SettingsAction::WarpConnect)
+            .expect("missing WarpConnect toggle hit rect");
+        assert_eq!(view.hit_test(conn_x, conn_y), Some(SettingsAction::WarpConnect));
+
+        // 4. Connecting state: toggle emits WarpDisconnect.
+        let connecting_vpn = VpnServicesState {
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Connecting,
+                mode: WarpMode::Warp,
+                status_detail: None,
+                last_error: None,
+            },
+            ..Default::default()
+        };
+        let mut connecting_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let connecting_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &connecting_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut connecting_hits,
+        );
+        let mut connecting_labels = Vec::new();
+        for node in &connecting_nodes {
+            collect_texts(node, &mut connecting_labels);
+        }
+        assert!(connecting_labels.iter().any(|t| t == "Connecting"));
+        assert!(connecting_hits
+            .values()
+            .any(|a| *a == SettingsAction::WarpDisconnect));
     }
 }

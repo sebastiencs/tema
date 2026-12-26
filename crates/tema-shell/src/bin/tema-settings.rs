@@ -719,6 +719,9 @@ fn apply_shell_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::WarpConnect
+        | SettingsAction::WarpDisconnect
+        | SettingsAction::WarpSetMode(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1183,6 +1186,9 @@ fn apply_compositor_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::WarpConnect
+        | SettingsAction::WarpDisconnect
+        | SettingsAction::WarpSetMode(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1676,6 +1682,15 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                     };
                 }
             }
+        }
+        SettingsAction::WarpConnect => {
+            dbus.send_vpn(VpnCommand::WarpConnect);
+        }
+        SettingsAction::WarpDisconnect => {
+            dbus.send_vpn(VpnCommand::WarpDisconnect);
+        }
+        SettingsAction::WarpSetMode(mode) => {
+            dbus.send_vpn(VpnCommand::WarpSetMode(mode));
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -2623,6 +2638,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::TailscaleSetRunning(_)
                                 | SettingsAction::TailscaleLogin
                                 | SettingsAction::OpenTailscaleAuthUrl(_)
+                                | SettingsAction::WarpConnect
+                                | SettingsAction::WarpDisconnect
+                                | SettingsAction::WarpSetMode(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {
