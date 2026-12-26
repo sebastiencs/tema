@@ -74,6 +74,7 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::Wifi => super::wifi::build_wifi_page(
             theme,
             &dbus.wifi,
+            &dbus.vpn,
             hovered,
             s,
             border_w,

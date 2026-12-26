@@ -4,9 +4,10 @@ use std::{
     io::Write,
     os::fd::BorrowedFd,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -44,6 +45,7 @@ use tema_shell::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
     },
+    vpn::VpnCommand,
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
@@ -714,6 +716,9 @@ fn apply_shell_action(
         | SettingsAction::RequestRemoveVpn(_)
         | SettingsAction::CancelRemoveVpn
         | SettingsAction::ConfirmRemoveVpn(_)
+        | SettingsAction::TailscaleSetRunning(_)
+        | SettingsAction::TailscaleLogin
+        | SettingsAction::OpenTailscaleAuthUrl(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1175,6 +1180,9 @@ fn apply_compositor_action(
         | SettingsAction::RequestRemoveVpn(_)
         | SettingsAction::CancelRemoveVpn
         | SettingsAction::ConfirmRemoveVpn(_)
+        | SettingsAction::TailscaleSetRunning(_)
+        | SettingsAction::TailscaleLogin
+        | SettingsAction::OpenTailscaleAuthUrl(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1636,6 +1644,38 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         SettingsAction::ConfirmRemoveVpn(conn_path) => {
             window.view.set_confirm_remove_vpn(None);
             dbus.send_network(NetworkCommand::DeleteVpn(conn_path));
+        }
+        SettingsAction::TailscaleSetRunning(running) => {
+            dbus.send_vpn(VpnCommand::TailscaleSetRunning(running));
+        }
+        SettingsAction::TailscaleLogin => {
+            dbus.send_vpn(VpnCommand::TailscaleLoginInteractive);
+        }
+        SettingsAction::OpenTailscaleAuthUrl(url) => {
+            match Command::new("xdg-open")
+                .arg(&url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Err(err) = thread::Builder::new()
+                        .name("tema-open-url".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        })
+                    {
+                        log::warn!("failed to spawn tema-open-url thread: {err}");
+                    }
+                }
+                Err(err) => {
+                    window.status = SettingsStatus {
+                        message: Some(format!("Failed to open browser: {err}")),
+                        is_error: true,
+                    };
+                }
+            }
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -2143,6 +2183,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     }
 
     let dbus = DbusRuntime::start_settings_client();
+    if opts.initial_page == Some(SettingsPage::Wifi) {
+        dbus.send_vpn(VpnCommand::RefreshAll);
+    }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
     let audio = AudioBackend::start();
@@ -2536,6 +2579,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     window.view.set_active_page(page);
                                     if page == SettingsPage::Wifi {
                                         dbus.send_network(NetworkCommand::Refresh);
+                                        dbus.send_vpn(VpnCommand::RefreshAll);
                                     } else if page == SettingsPage::Bluetooth {
                                         dbus.send_bluetooth(BluetoothCommand::Refresh);
                                     } else if page == SettingsPage::Printers {
@@ -2576,6 +2620,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::RequestRemoveVpn(_)
                                 | SettingsAction::CancelRemoveVpn
                                 | SettingsAction::ConfirmRemoveVpn(_)
+                                | SettingsAction::TailscaleSetRunning(_)
+                                | SettingsAction::TailscaleLogin
+                                | SettingsAction::OpenTailscaleAuthUrl(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {

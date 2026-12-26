@@ -383,6 +383,9 @@ pub enum SettingsAction {
     RequestRemoveVpn(String),
     CancelRemoveVpn,
     ConfirmRemoveVpn(String),
+    TailscaleSetRunning(bool),
+    TailscaleLogin,
+    OpenTailscaleAuthUrl(String),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -3620,6 +3623,7 @@ mod tests {
         let nodes = wifi::build_wifi_page(
             &config.theme,
             &wifi,
+            &crate::vpn::VpnServicesState::default(),
             None,
             1.0,
             1.0,
@@ -3711,6 +3715,7 @@ mod tests {
         let hidden_nodes = wifi::build_wifi_page(
             &config.theme,
             &hidden_wifi,
+            &crate::vpn::VpnServicesState::default(),
             None,
             1.0,
             1.0,
@@ -3756,6 +3761,7 @@ mod tests {
         let empty_nodes = wifi::build_wifi_page(
             &config.theme,
             &WifiState { available: false, nm_available: true, ..Default::default() },
+            &crate::vpn::VpnServicesState::default(),
             None,
             1.0,
             1.0,
@@ -7084,5 +7090,213 @@ mod tests {
                 .any(|t| t == "Edit shell { devices { rule { ... } } } in config.kdl"),
             "missing empty-state hint: {empty_labels:?}"
         );
+    }
+
+    #[test]
+    fn wifi_page_tailscale_card_hidden_when_unavailable_and_renders_states() {
+        use crate::vpn::{TailscaleBackendState, TailscaleState, VpnServicesState};
+
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let wifi = WifiState::default();
+
+        // 1. Hidden when tailscale.available is false.
+        let mut hidden_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let hidden_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut hidden_hits,
+        );
+        let mut hidden_labels = Vec::new();
+        for node in &hidden_nodes {
+            collect_texts(node, &mut hidden_labels);
+        }
+        assert!(
+            !hidden_labels.iter().any(|t| t == "Tailscale"),
+            "unexpected Tailscale card when unavailable: {hidden_labels:?}"
+        );
+
+        // 2. Running state: shows Connected pill, tailnet/account subtitle, IPs, MagicDNS, and disconnect toggle.
+        let running_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                want_running: true,
+                self_ipv4: Some("100.64.0.12".to_string()),
+                self_ipv6: Some("fd7a:115c:a1e0::12".to_string()),
+                dns_name: Some("workstation.tailnet.ts.net".to_string()),
+                tailnet_name: Some("example.ts.net".to_string()),
+                account_name: Some("alice@example.com".to_string()),
+                ..Default::default()
+            },
+        };
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: running_vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        let mut running_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let running_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &running_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut running_hits,
+        );
+        let mut running_labels = Vec::new();
+        for node in &running_nodes {
+            collect_texts(node, &mut running_labels);
+        }
+        for expected in [
+            "Tailscale",
+            "example.ts.net · alice@example.com",
+            "Connected",
+            "Tailscale IPv4",
+            "100.64.0.12",
+            "Tailscale IPv6",
+            "fd7a:115c:a1e0::12",
+            "MagicDNS",
+            "workstation.tailnet.ts.net",
+        ] {
+            assert!(
+                running_labels.iter().any(|t| t == expected),
+                "missing running label {expected:?}: {running_labels:?}"
+            );
+        }
+        let (toggle_x, toggle_y) = hit_center(&view, &SettingsAction::TailscaleSetRunning(false))
+            .expect("missing TailscaleSetRunning(false) toggle hit rect");
+        assert_eq!(
+            view.hit_test(toggle_x, toggle_y),
+            Some(SettingsAction::TailscaleSetRunning(false))
+        );
+
+        // 3. NeedsLogin + operator_required + auth_url: shows Sign In (OpenTailscaleAuthUrl) & operator hint.
+        let auth_url = "https://login.tailscale.com/a/deadbeef".to_string();
+        let login_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::NeedsLogin,
+                auth_url: Some(auth_url.clone()),
+                operator_required: true,
+                last_error: Some(
+                    "Tailscale operator permission required. Run: sudo tailscale set --operator=$USER"
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: login_vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        let mut login_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let login_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &login_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut login_hits,
+        );
+        let mut login_labels = Vec::new();
+        for node in &login_nodes {
+            collect_texts(node, &mut login_labels);
+        }
+        for expected in ["Needs Login", "Run: sudo tailscale set --operator=$USER", "Sign In"] {
+            assert!(
+                login_labels.iter().any(|t| t == expected),
+                "missing NeedsLogin label {expected:?}: {login_labels:?}"
+            );
+        }
+        let (connect_x, connect_y) = hit_center(&view, &SettingsAction::TailscaleSetRunning(true))
+            .expect("missing TailscaleSetRunning(true) toggle hit rect");
+        assert_eq!(
+            view.hit_test(connect_x, connect_y),
+            Some(SettingsAction::TailscaleSetRunning(true))
+        );
+        let (signin_x, signin_y) =
+            hit_center(&view, &SettingsAction::OpenTailscaleAuthUrl(auth_url.clone()))
+                .expect("missing OpenTailscaleAuthUrl Sign In hit rect");
+        assert_eq!(
+            view.hit_test(signin_x, signin_y),
+            Some(SettingsAction::OpenTailscaleAuthUrl(auth_url))
+        );
+
+        // 4. NeedsLogin without auth_url falls back to TailscaleLogin; non-operator error renders.
+        let login_no_url_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::NeedsLogin,
+                last_error: Some("control plane timeout".to_string()),
+                ..Default::default()
+            },
+        };
+        let mut no_url_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let no_url_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &login_no_url_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut no_url_hits,
+        );
+        let mut no_url_labels = Vec::new();
+        for node in &no_url_nodes {
+            collect_texts(node, &mut no_url_labels);
+        }
+        assert!(no_url_labels.iter().any(|t| t == "control plane timeout"));
+        assert!(no_url_hits
+            .values()
+            .any(|a| *a == SettingsAction::TailscaleLogin));
     }
 }

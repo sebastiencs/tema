@@ -9,6 +9,7 @@ use crate::{
     config::ThemeConfig,
     network::WifiState,
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
+    vpn::{TailscaleBackendState, VpnServicesState},
 };
 
 use super::{
@@ -184,6 +185,7 @@ pub(super) fn build_wifi_ap_list_node(
 pub(super) fn build_wifi_page(
     theme: &ThemeConfig,
     wifi: &WifiState,
+    vpn: &VpnServicesState,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -548,6 +550,150 @@ pub(super) fn build_wifi_page(
         cards.push(section_group(
             section_header_row(theme, "VPN Connections", Some(import_btn), s),
             grouped_card(theme, vpn_rows, s, border_w),
+            s,
+        ));
+    }
+
+    if vpn.tailscale.available {
+        let ts = &vpn.tailscale;
+        let is_running = ts.backend_state == TailscaleBackendState::Running
+            || (ts.backend_state == TailscaleBackendState::Starting && ts.want_running);
+        let subtitle = match (
+            ts.tailnet_name.as_deref().filter(|v| !v.is_empty()),
+            ts.account_name.as_deref().filter(|v| !v.is_empty()),
+        ) {
+            (Some(tailnet), Some(account)) => format!("{tailnet} · {account}"),
+            (Some(tailnet), None) => tailnet.to_string(),
+            (None, Some(account)) => account.to_string(),
+            (None, None) => ts.backend_state.label().to_string(),
+        };
+        let (pill_fg, pill_fill, pill_border) = match ts.backend_state {
+            TailscaleBackendState::Running => {
+                (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
+            }
+            TailscaleBackendState::Starting
+            | TailscaleBackendState::NeedsLogin
+            | TailscaleBackendState::NeedsMachineAuth => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
+            TailscaleBackendState::Stopped
+            | TailscaleBackendState::NoState
+            | TailscaleBackendState::Unknown => {
+                (theme.secondary_text, fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.12))
+            }
+        };
+
+        let left_col = icon_leading(
+            icon_badge("\u{f0484}", theme, is_running, s, border_w),
+            growing_column(
+                vec![
+                    text_node("Tailscale", theme, 13.0 * s, is_running, theme.text),
+                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                ],
+                3.0 * s,
+            ),
+            s,
+        );
+        let status_badge = status_pill(
+            theme,
+            ts.backend_state.label(),
+            pill_fg,
+            pill_fill,
+            pill_border,
+            s,
+            border_w,
+        );
+        let toggle = toggle_switch(
+            theme,
+            is_running,
+            SettingsAction::TailscaleSetRunning(!is_running),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
+        let mut ts_rows =
+            vec![card_row(vec![left_col, controls_row(vec![status_badge, toggle], s)], s)];
+
+        if ts.operator_required {
+            ts_rows.push(card_row(
+                vec![
+                    text_node("Operator permission required", theme, 12.0 * s, true, theme.danger),
+                    mono_text_node(
+                        "Run: sudo tailscale set --operator=$USER",
+                        theme,
+                        11.5 * s,
+                        false,
+                        theme.muted,
+                    ),
+                ],
+                s,
+            ));
+        }
+
+        if ts.backend_state == TailscaleBackendState::NeedsLogin {
+            let sign_in_action = match ts.auth_url.as_deref().filter(|u| !u.is_empty()) {
+                Some(url) => SettingsAction::OpenTailscaleAuthUrl(url.to_string()),
+                None => SettingsAction::TailscaleLogin,
+            };
+            let sign_in_btn = pill_button(
+                theme,
+                "Sign In",
+                true,
+                Some(sign_in_action),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            );
+            ts_rows.push(card_row(
+                vec![
+                    growing_column(
+                        vec![
+                            text_node("Authentication required", theme, 12.5 * s, true, theme.text),
+                            text_node(
+                                "Sign in with your Tailscale account in a browser",
+                                theme,
+                                11.0 * s,
+                                false,
+                                theme.muted,
+                            ),
+                        ],
+                        2.0 * s,
+                    ),
+                    sign_in_btn,
+                ],
+                s,
+            ));
+        }
+
+        if let Some(ipv4) = ts.self_ipv4.as_deref().filter(|v| !v.is_empty()) {
+            ts_rows.push(kv_row(theme, "Tailscale IPv4", ipv4, true, s));
+        }
+        if let Some(ipv6) = ts.self_ipv6.as_deref().filter(|v| !v.is_empty()) {
+            ts_rows.push(kv_row(theme, "Tailscale IPv6", ipv6, true, s));
+        }
+        if let Some(dns) = ts.dns_name.as_deref().filter(|v| !v.is_empty()) {
+            ts_rows.push(kv_row(theme, "MagicDNS", dns, true, s));
+        }
+        if let Some(err) = ts
+            .last_error
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .filter(|err| {
+                !(ts.operator_required && err.contains("sudo tailscale set --operator=$USER"))
+            })
+        {
+            ts_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+        }
+
+        cards.push(section_group(
+            section_header_row(theme, "Tailscale", None, s),
+            grouped_card(theme, ts_rows, s, border_w),
             s,
         ));
     }
