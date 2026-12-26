@@ -5,8 +5,11 @@ use std::{
 
 use zbus::{OwnedVariant, Variant};
 
+use crate::config::{NotificationAppMode, NotificationAppRule};
+
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub const MAX_HISTORY: usize = 50;
+pub const MAX_SEEN_APPS: usize = 64;
 
 pub const CLOSE_REASON_EXPIRED: u32 = 1;
 pub const CLOSE_REASON_DISMISSED: u32 = 2;
@@ -70,6 +73,7 @@ pub struct NotificationPolicy {
     pub timeout_normal_ms: u64,
     pub critical_bypass_dnd: bool,
     pub silence_in_fullscreen: bool,
+    pub app_rules: Vec<NotificationAppRule>,
 }
 
 impl Default for NotificationPolicy {
@@ -81,6 +85,7 @@ impl Default for NotificationPolicy {
             timeout_normal_ms: DEFAULT_TIMEOUT_NORMAL_MS,
             critical_bypass_dnd: true,
             silence_in_fullscreen: false,
+            app_rules: Vec::new(),
         }
     }
 }
@@ -94,7 +99,22 @@ impl From<&crate::config::NotificationsConfig> for NotificationPolicy {
             timeout_normal_ms: u64::from(cfg.timeout_normal_ms),
             critical_bypass_dnd: cfg.critical_bypass_dnd,
             silence_in_fullscreen: cfg.silence_in_fullscreen,
+            app_rules: cfg.app_rules.clone(),
         }
+    }
+}
+
+impl NotificationPolicy {
+    /// Look up the effective per-application rule matching `app_name` case-insensitively.
+    pub fn rule_for_app(&self, app_name: &str) -> Option<&NotificationAppRule> {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.app_rules
+            .iter()
+            .rev()
+            .find(|r| r.app_name.eq_ignore_ascii_case(trimmed))
     }
 }
 
@@ -106,6 +126,7 @@ pub struct NotificationState {
     pub dnd: bool,
     pub policy: NotificationPolicy,
     pub fullscreen_active: bool,
+    pub seen_apps: Vec<String>,
     next_id: u32,
 }
 
@@ -117,15 +138,46 @@ impl Default for NotificationState {
             dnd: false,
             policy: NotificationPolicy::default(),
             fullscreen_active: false,
+            seen_apps: Vec::new(),
             next_id: 1,
         }
     }
 }
 
 impl NotificationState {
-    /// Whether popups of `urgency` are currently allowed to enter/stay in `active`.
-    pub fn should_show_popup(&self, urgency: Urgency) -> bool {
-        policy_allows_popup(&self.policy, self.dnd, self.fullscreen_active, urgency)
+    /// Whether popups from `app_name` of `urgency` are currently allowed to enter/stay in `active`.
+    pub fn should_show_popup(&self, app_name: &str, urgency: Urgency) -> bool {
+        policy_allows_popup(&self.policy, self.dnd, self.fullscreen_active, app_name, urgency)
+    }
+
+    /// Record a non-empty `app_name` in `seen_apps` (case-insensitively deduplicated, bounded by [`MAX_SEEN_APPS`]).
+    pub fn record_seen_app(&mut self, app_name: &str) {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .seen_apps
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(trimmed))
+        {
+            return;
+        }
+        self.seen_apps.push(trimmed.to_string());
+        if self.seen_apps.len() > MAX_SEEN_APPS {
+            self.seen_apps.remove(0);
+        }
+    }
+
+    /// Return all seen application names sorted case-insensitively (tie-breaking on exact string).
+    pub fn sorted_seen_apps(&self) -> Vec<String> {
+        let mut apps = self.seen_apps.clone();
+        apps.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        apps
     }
 
     /// Prune any active toasts no longer allowed by current policy/DND/fullscreen state,
@@ -136,7 +188,7 @@ impl NotificationState {
         let dnd = self.dnd;
         let fullscreen_active = self.fullscreen_active;
         self.active.retain(|n| {
-            if policy_allows_popup(policy, dnd, fullscreen_active, n.urgency) {
+            if policy_allows_popup(policy, dnd, fullscreen_active, &n.app_name, n.urgency) {
                 true
             } else {
                 pruned.push(n.id);
@@ -190,6 +242,8 @@ impl NotificationState {
         expire_timeout_ms: i32,
         now: Instant,
     ) -> u32 {
+        self.record_seen_app(&app_name);
+
         let id = if replaces_id > 0 {
             if self.next_id <= replaces_id {
                 self.next_id = replaces_id.wrapping_add(1).max(1);
@@ -200,6 +254,17 @@ impl NotificationState {
             self.next_id = assigned.wrapping_add(1).max(1);
             assigned
         };
+
+        if self
+            .policy
+            .rule_for_app(&app_name)
+            .is_some_and(|r| r.mode == NotificationAppMode::Blocked)
+        {
+            if replaces_id > 0 {
+                self.active.retain(|n| n.id != id);
+            }
+            return id;
+        }
 
         let (expires_at, timeout_duration) =
             compute_expiry(urgency, expire_timeout_ms, &self.policy, now);
@@ -217,7 +282,7 @@ impl NotificationState {
             timeout_duration,
         };
 
-        if self.should_show_popup(urgency) {
+        if self.should_show_popup(&notif.app_name, urgency) {
             if replaces_id > 0 {
                 if let Some(slot) = self.active.iter_mut().find(|n| n.id == id) {
                     *slot = notif.clone();
@@ -316,14 +381,22 @@ fn policy_allows_popup(
     policy: &NotificationPolicy,
     dnd: bool,
     fullscreen_active: bool,
+    app_name: &str,
     urgency: Urgency,
 ) -> bool {
     if !policy.enabled {
         return false;
     }
+    let rule = policy.rule_for_app(app_name);
+    if rule.is_some_and(|r| {
+        matches!(r.mode, NotificationAppMode::Silent | NotificationAppMode::Blocked)
+    }) {
+        return false;
+    }
     let silenced = dnd || (policy.silence_in_fullscreen && fullscreen_active);
     if silenced {
-        urgency == Urgency::Critical && policy.critical_bypass_dnd
+        (urgency == Urgency::Critical && policy.critical_bypass_dnd)
+            || rule.is_some_and(|r| r.bypass_dnd)
     } else {
         true
     }
@@ -1199,5 +1272,228 @@ mod tests {
         assert_eq!(notif.created_at, t0);
         assert_eq!(notif.expires_at, Some(t0 + Duration::from_millis(7_500)));
         assert_eq!(notif.timeout_duration, Some(Duration::from_millis(7_500)));
+    }
+
+    #[test]
+    fn per_app_rules_silent_blocked_bypass_and_pruning() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        state.set_policy(NotificationPolicy {
+            silence_in_fullscreen: true,
+            app_rules: vec![
+                NotificationAppRule {
+                    app_name: "Slack".into(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: true,
+                },
+                NotificationAppRule {
+                    app_name: "SpamApp".into(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: true,
+                },
+                NotificationAppRule {
+                    app_name: "Calendar".into(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                },
+            ],
+            ..NotificationPolicy::default()
+        });
+
+        // Blocked drops both popup and history, returns valid non-zero ID, and records seen_apps.
+        let blocked_id = state.push_or_replace(
+            0,
+            "spamapp".into(),
+            "Buy now".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(blocked_id >= 1);
+        assert!(state.active.is_empty());
+        assert!(state.history.is_empty());
+
+        // Silent records history only (even if bypass_dnd is true).
+        let silent_id = state.push_or_replace(
+            0,
+            "SLACK".into(),
+            "Ping".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(state.active.is_empty());
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].id, silent_id);
+
+        // Empty/whitespace app_name and push_test are excluded from seen_apps.
+        state.push_or_replace(
+            0,
+            "   ".into(),
+            "Anon".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let test_id = state.push_test(t0);
+        assert!(state.dismiss(test_id));
+
+        // Default + bypass_dnd passes through DND and fullscreen silence, while regular apps are suppressed.
+        state.set_dnd(true);
+        let cal_id = state.push_or_replace(
+            0,
+            "calendar".into(),
+            "Meeting".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let other_id = state.push_or_replace(
+            0,
+            "Firefox".into(),
+            "Download".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![cal_id]);
+        assert!(state.history.iter().any(|n| n.id == other_id));
+
+        state.set_dnd(false);
+        state.set_fullscreen(true);
+        let cal_id2 = state.push_or_replace(
+            0,
+            "Calendar".into(),
+            "Meeting 2".into(),
+            String::new(),
+            Urgency::Low,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let ff_id = state.push_or_replace(
+            0,
+            "Firefox".into(),
+            "Alert".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![cal_id, cal_id2]);
+        assert!(state.history.iter().any(|n| n.id == ff_id));
+
+        // Leaving fullscreen admits Firefox; changing policy to Silent/Blocked prunes active toasts.
+        state.set_fullscreen(false);
+        let ff_active_id = state.push_or_replace(
+            0,
+            "firefox".into(),
+            "Visible".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(
+            state.active.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![cal_id, cal_id2, ff_active_id]
+        );
+
+        let (changed, pruned) = state.set_policy(NotificationPolicy {
+            app_rules: vec![
+                NotificationAppRule {
+                    app_name: "Calendar".into(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                },
+                NotificationAppRule {
+                    app_name: "Firefox".into(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: false,
+                },
+            ],
+            ..NotificationPolicy::default()
+        });
+        assert!(changed);
+        assert_eq!(pruned, vec![cal_id, cal_id2, ff_active_id]);
+        assert!(state.active.is_empty());
+
+        // seen_apps is case-insensitively deduplicated, skips empty/push_test, and sorts case-insensitively.
+        assert_eq!(state.sorted_seen_apps(), vec!["calendar", "Firefox", "SLACK", "spamapp"]);
+
+        // Replacing an active toast with a Blocked app removes it from active without adding history.
+        let mut repl_state = NotificationState::default();
+        let active_id = repl_state.push_or_replace(
+            0,
+            "MyApp".into(),
+            "Initial".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(repl_state.active.len(), 1);
+        repl_state.set_policy(NotificationPolicy {
+            app_rules: vec![NotificationAppRule {
+                app_name: "MyApp".into(),
+                mode: NotificationAppMode::Blocked,
+                bypass_dnd: false,
+            }],
+            ..NotificationPolicy::default()
+        });
+        let returned_id = repl_state.push_or_replace(
+            active_id,
+            "MyApp".into(),
+            "Replaced".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(returned_id, active_id);
+        assert!(repl_state.active.is_empty());
+
+        // seen_apps is capped at MAX_SEEN_APPS, evicting the oldest entry.
+        let mut capped = NotificationState::default();
+        for i in 0..=MAX_SEEN_APPS {
+            capped.record_seen_app(&format!("App{i:02}"));
+        }
+        assert_eq!(capped.seen_apps.len(), MAX_SEEN_APPS);
+        assert!(!capped.seen_apps.iter().any(|a| a == "App00"));
+        assert!(capped.seen_apps.iter().any(|a| a == "App64"));
     }
 }

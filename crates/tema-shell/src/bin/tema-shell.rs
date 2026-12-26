@@ -10014,6 +10014,7 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
     match ctl::send_ctl_request(&sock_path, &req) {
         Ok(CtlReply::Ok) => ExitCode::SUCCESS,
         Ok(CtlReply::Dnd { .. }) => ExitCode::SUCCESS,
+        Ok(CtlReply::NotificationApps { .. }) => ExitCode::SUCCESS,
         Ok(CtlReply::Error { message }) => {
             eprintln!("tema-shell ctl error: {message}");
             ExitCode::FAILURE
@@ -18744,6 +18745,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 CtlRequest::SendTestNotification => {
                     log::info!("ctl send-test-notification requested");
                     dbus.send_notification(NotificationCommand::SendTest);
+                }
+                CtlRequest::ListNotificationApps => {
+                    pending.reply(CtlReply::NotificationApps {
+                        apps: dbus_snap.notifications.sorted_seen_apps(),
+                    });
                 }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");

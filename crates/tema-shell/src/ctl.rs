@@ -45,6 +45,7 @@ pub enum CtlRequest {
         enabled: bool,
     },
     SendTestNotification,
+    ListNotificationApps,
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -59,6 +60,7 @@ pub enum CtlRequest {
 pub enum CtlReply {
     Ok,
     Dnd { enabled: bool },
+    NotificationApps { apps: Vec<String> },
     Error { message: String },
 }
 
@@ -655,5 +657,22 @@ mod tests {
         let decoded: CtlRequest =
             serde_json::from_str(&json).expect("deserialize send-test-notification");
         assert_eq!(decoded, CtlRequest::SendTestNotification);
+    }
+
+    #[test]
+    fn list_notification_apps_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::ListNotificationApps)
+            .expect("serialize list-notification-apps");
+        assert_eq!(json, r#"{"command":"list-notification-apps"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize list-notification-apps");
+        assert_eq!(decoded, CtlRequest::ListNotificationApps);
+
+        let reply = CtlReply::NotificationApps { apps: vec!["Calendar".into(), "Firefox".into()] };
+        let reply_json = serde_json::to_string(&reply).expect("serialize notification-apps reply");
+        assert_eq!(reply_json, r#"{"status":"notification_apps","apps":["Calendar","Firefox"]}"#);
+        let decoded_reply: CtlReply =
+            serde_json::from_str(&reply_json).expect("deserialize notification-apps reply");
+        assert_eq!(decoded_reply, reply);
     }
 }
