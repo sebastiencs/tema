@@ -4531,4 +4531,17 @@ mod tests {
         assert!(perm_errors.is_empty(), "expected no errors, got: {perm_errors:?}");
         assert_eq!(perm_parsed.general.shell_theme_preset, ShellThemePreset::GraphiteIce);
     }
+
+    #[test]
+    fn shell_theme_with_text_rendering_parses_cleanly() {
+        let parsed = parse_config_file(
+            r#"
+            shell {
+                theme preset="tokyo_night" text-rendering="oled"
+            }
+            "#,
+        )
+        .expect("shell theme with text-rendering should parse cleanly");
+        assert_eq!(parsed.general.shell_theme_preset, ShellThemePreset::TokyoNight);
+    }
 }

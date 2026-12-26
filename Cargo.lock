@@ -1845,6 +1845,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "swash",
  "taffy",
  "tema-ipc",
  "thiserror",

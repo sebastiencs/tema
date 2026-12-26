@@ -351,3 +351,14 @@ window-rule app-id="tema-settings" {
 //     device sysname="event7"
 //     device id-path="pci-0000:00:14.0-usb-0:3:1.0"
 // }
+
+// Desktop shell (bar, launcher, notifications, control center, lock, greeter, settings).
+shell {
+    // Theme presets: "clear_navy" (default), "graphite_ice", "tokyo_night".
+    // Text rendering modes (Clearstem dual-polarity glyph coverage + stem darkening):
+    // - "coretext": CoreText-inspired linear-light SkMaskGamma + auto-tapering stem darkening (default).
+    // - "oled":     Perceptual contrast boost (anti-bloom for high-contrast OLED panels) + stem darkening.
+    // - "accurate": Strict IEC 61966-2-1 sRGB linear-light coverage approximation (no stem darkening).
+    // - "stock":    Naive sRGB alpha blending (unmodified glyph coverage, no stem darkening).
+    theme preset="clear_navy" text-rendering="coretext"
+}

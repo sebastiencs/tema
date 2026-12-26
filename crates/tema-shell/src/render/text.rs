@@ -1,9 +1,123 @@
 use std::collections::HashMap;
 
 use cosmic_text::{
-    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
-    SwashImage, Weight,
+    Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FontSystem, Metrics, Shaping, SwashCache,
+    SwashContent, SwashImage, Weight,
 };
+
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn linear_to_srgb(y: f32) -> f32 {
+    let y = y.clamp(0.0, 1.0);
+    if y <= 0.0031308 {
+        y * 12.92
+    } else {
+        1.055 * y.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Rec. 709 relative luminance encoded back to sRGB [0, 1] (matching Clearstem `ref_luma`).
+pub fn foreground_srgb_luma(color: crate::config::Rgba) -> f32 {
+    let r = srgb_to_linear(f32::from(color.r) / 255.0);
+    let g = srgb_to_linear(f32::from(color.g) / 255.0);
+    let b = srgb_to_linear(f32::from(color.b) / 255.0);
+    linear_to_srgb(0.2126 * r + 0.7152 * g + 0.0722 * b)
+}
+
+/// Pure CPU reference matching `TEXT_FRAG_SHADER` coverage shaping for unit tests.
+pub fn shape_glyph_coverage(
+    alpha: f32,
+    fg_luma: f32,
+    mode: crate::config::TextRenderingMode,
+) -> f32 {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let fg_luma = fg_luma.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return 0.0;
+    }
+    if alpha >= 1.0 {
+        return 1.0;
+    }
+    match mode {
+        crate::config::TextRenderingMode::Stock => alpha,
+        crate::config::TextRenderingMode::Oled => {
+            let gamma = 1.45 * (1.0 - fg_luma) + 0.90 * fg_luma;
+            alpha.powf(1.0 / gamma).clamp(0.0, 1.0)
+        }
+        crate::config::TextRenderingMode::CoreText => {
+            let src = fg_luma;
+            let dst = 1.0 - src;
+            let lin_src = src.powf(1.8);
+            let lin_dst = dst.powf(1.8);
+            let srca = alpha + (1.0 - alpha) * (0.25 * lin_dst) * alpha;
+            if (src - dst).abs() < 1.0 / 256.0 {
+                return srca.clamp(0.0, 1.0);
+            }
+            let lin_out = lin_src * srca + (1.0 - srca) * lin_dst;
+            let out = lin_out.powf(1.0 / 1.8);
+            ((out - dst) / (src - dst)).clamp(0.0, 1.0)
+        }
+        crate::config::TextRenderingMode::Accurate => {
+            let src = fg_luma;
+            let dst = 1.0 - src;
+            let lin_src = srgb_to_linear(src);
+            let lin_dst = srgb_to_linear(dst);
+            if (src - dst).abs() < 1.0 / 256.0 {
+                return alpha;
+            }
+            let lin_out = lin_src * alpha + (1.0 - alpha) * lin_dst;
+            let out = linear_to_srgb(lin_out);
+            ((out - dst) / (src - dst)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Clearstem Adobe/FreeType piecewise-linear stem-darkening curve (`500,325, 1000,250, 1667,200, 2333,0`).
+/// Returns the scalar `swash::scale::Render::embolden` strength `(sx + sy) * 0.5` in pixels
+/// (`sy = sx * 2/3`), tapering cleanly to `0.0` at large/Retina pixel sizes (`scaled_stem >= 2333`).
+pub fn clearstem_swash_embolden_strength(ppem: f32, weight_class: f32) -> f32 {
+    if !ppem.is_finite() || ppem < 4.0 {
+        return 0.0;
+    }
+    let w = if weight_class.is_finite() { weight_class.clamp(100.0, 900.0) } else { 400.0 };
+    let stem_per_1000 = if w <= 400.0 {
+        48.0 + (w - 100.0) * 27.0 / 300.0
+    } else if w <= 700.0 {
+        75.0 + (w - 400.0) * 26.0 / 300.0
+    } else {
+        101.0 + (w - 700.0) * 17.0 / 200.0
+    };
+    let scaled_stem = stem_per_1000 * ppem;
+    let y_mpx = if scaled_stem < 500.0 {
+        325.0
+    } else if scaled_stem < 1000.0 {
+        325.0 + (250.0 - 325.0) * (scaled_stem - 500.0) / 500.0
+    } else if scaled_stem < 1667.0 {
+        250.0 + (200.0 - 250.0) * (scaled_stem - 1000.0) / 667.0
+    } else if scaled_stem < 2333.0 {
+        200.0 + (0.0 - 200.0) * (scaled_stem - 1667.0) / 666.0
+    } else {
+        0.0
+    };
+    if y_mpx <= 0.0 {
+        return 0.0;
+    }
+    let sx = (y_mpx / 1000.0).min(1.0);
+    let sy = sx * (2.0 / 3.0);
+    let strength = 0.5 * (sx + sy);
+    if strength <= 1e-4 {
+        0.0
+    } else {
+        strength
+    }
+}
 
 const ATLAS_GUTTER_PX: u32 = 1;
 const DEFAULT_ATLAS_WIDTH: u32 = 1024;
@@ -431,6 +545,8 @@ struct ShapeCacheKey {
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    scale_context: swash::scale::ScaleContext,
+    text_rendering: crate::config::TextRenderingMode,
     atlas: GlyphAtlas,
     resolved_families: HashMap<String, String>,
     shape_cache: HashMap<ShapeCacheKey, ShapedText>,
@@ -463,11 +579,92 @@ impl TextEngine {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            scale_context: swash::scale::ScaleContext::new(),
+            text_rendering: crate::config::TextRenderingMode::default(),
             atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
             resolved_families: HashMap::new(),
             shape_cache: HashMap::new(),
             shape_cache_generation: 0,
         }
+    }
+
+    pub fn set_text_rendering(&mut self, mode: crate::config::TextRenderingMode) {
+        let darkening_changed =
+            self.text_rendering.uses_stem_darkening() != mode.uses_stem_darkening();
+        self.text_rendering = mode;
+        if darkening_changed {
+            self.atlas.reset();
+            self.shape_cache.clear();
+            self.shape_cache_generation = self.atlas.generation();
+        }
+    }
+
+    pub fn text_rendering(&self) -> crate::config::TextRenderingMode {
+        self.text_rendering
+    }
+
+    fn rasterize_glyph(&mut self, cache_key: CacheKey) -> Option<SwashImage> {
+        if !self.text_rendering.uses_stem_darkening() {
+            return self
+                .swash_cache
+                .get_image(&mut self.font_system, cache_key)
+                .clone();
+        }
+
+        let font_size = f32::from_bits(cache_key.font_size_bits);
+        let strength =
+            clearstem_swash_embolden_strength(font_size, f32::from(cache_key.font_weight.0));
+        let font = self
+            .font_system
+            .get_font(cache_key.font_id, cache_key.font_weight)?;
+        let font_ref = font.as_swash();
+
+        let mut scaler = self
+            .scale_context
+            .builder(font_ref)
+            .size(font_size)
+            .hint(false);
+        if let Some(var) = font_ref
+            .variations()
+            .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+        {
+            scaler = scaler.normalized_coords(font_ref.variations().normalized_coords([(
+                swash::Tag::from_be_bytes(*b"wght"),
+                f32::from(cache_key.font_weight.0).clamp(var.min_value(), var.max_value()),
+            )]));
+        }
+        let mut scaler = scaler.build();
+
+        let offset = if cache_key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+            swash::zeno::Vector::new(
+                cache_key.x_bin.as_float().round(),
+                cache_key.y_bin.as_float().round(),
+            )
+        } else {
+            swash::zeno::Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float())
+        };
+        let transform = if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
+            Some(swash::zeno::Transform::skew(
+                swash::zeno::Angle::from_degrees(14.0),
+                swash::zeno::Angle::from_degrees(0.0),
+            ))
+        } else {
+            None
+        };
+
+        let mut render = swash::scale::Render::new(&[
+            swash::scale::Source::ColorOutline(0),
+            swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+            swash::scale::Source::Outline,
+        ]);
+        render
+            .format(swash::zeno::Format::Alpha)
+            .offset(offset)
+            .transform(transform);
+        if strength > 0.0 {
+            render.embolden(strength);
+        }
+        render.render(&mut scaler, cache_key.glyph_id)
     }
 
     fn resolve_family(&mut self, font_family: &str) -> String {
@@ -548,14 +745,12 @@ impl TextEngine {
                     let physical = glyph.physical((0.0, 0.0), 1.0);
                     let entry = if let Some(cached) = self.atlas.get(&physical.cache_key) {
                         Some(cached)
-                    } else if let Some(image) = self
-                        .swash_cache
-                        .get_image(&mut self.font_system, physical.cache_key)
-                    {
+                    } else if let Some(image) = self.rasterize_glyph(physical.cache_key) {
                         if image.placement.width == 0 || image.placement.height == 0 {
                             None
                         } else {
-                            let inserted = self.atlas.insert_swash_image(physical.cache_key, image);
+                            let inserted =
+                                self.atlas.insert_swash_image(physical.cache_key, &image);
                             if self.atlas.generation() != pass_gen {
                                 reset_occurred = true;
                             }
@@ -838,5 +1033,109 @@ mod tests {
         assert_eq!(reshapen.height, first.height);
         assert_eq!(reshapen.quads, first.quads);
         assert!(engine.atlas_mut().take_dirty().is_some());
+    }
+
+    #[test]
+    fn clearstem_coverage_parity_50pct_all_four_modes() {
+        use crate::config::TextRenderingMode;
+
+        let alpha = 128.0 / 255.0;
+        let bow = |mode| {
+            let shaped = shape_glyph_coverage(alpha, 0.0, mode);
+            (255.0 * (1.0 - shaped)).round() as i32
+        };
+        let wob = |mode| {
+            let shaped = shape_glyph_coverage(alpha, 1.0, mode);
+            (255.0 * shaped).round() as i32
+        };
+
+        assert!((bow(TextRenderingMode::Stock) - 128).abs() <= 1);
+        assert!((wob(TextRenderingMode::Stock) - 128).abs() <= 1);
+
+        assert!((bow(TextRenderingMode::Accurate) - 188).abs() <= 1);
+        assert!((wob(TextRenderingMode::Accurate) - 188).abs() <= 1);
+
+        assert!((bow(TextRenderingMode::CoreText) - 161).abs() <= 1);
+        assert!((173..=174).contains(&wob(TextRenderingMode::CoreText)));
+
+        assert!((bow(TextRenderingMode::Oled) - 97).abs() <= 1);
+        assert!((wob(TextRenderingMode::Oled) - 118).abs() <= 1);
+    }
+
+    #[test]
+    fn clearstem_coverage_endpoints_and_midgray_continuity() {
+        use crate::config::TextRenderingMode;
+
+        for mode in [
+            TextRenderingMode::CoreText,
+            TextRenderingMode::Oled,
+            TextRenderingMode::Accurate,
+            TextRenderingMode::Stock,
+        ] {
+            for luma in [0.0, 0.5, 1.0] {
+                assert_eq!(shape_glyph_coverage(0.0, luma, mode), 0.0);
+                assert_eq!(shape_glyph_coverage(1.0, luma, mode), 1.0);
+                let mid = shape_glyph_coverage(0.5, luma, mode);
+                assert!(mid.is_finite());
+                assert!((0.0..=1.0).contains(&mid));
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_srgb_luma_matches_rec709() {
+        use crate::config::Rgba;
+
+        let black = foreground_srgb_luma(Rgba::rgb(0, 0, 0));
+        let white = foreground_srgb_luma(Rgba::rgb(255, 255, 255));
+        let red = foreground_srgb_luma(Rgba::rgb(255, 0, 0));
+        let green = foreground_srgb_luma(Rgba::rgb(0, 255, 0));
+        let blue = foreground_srgb_luma(Rgba::rgb(0, 0, 255));
+
+        assert!((black - 0.0).abs() < 1e-6);
+        assert!((white - 1.0).abs() < 1e-6);
+        assert!(green > red && red > blue);
+    }
+
+    #[test]
+    fn clearstem_swash_embolden_strength_tapers_to_zero_at_retina_sizes() {
+        let regular_12 = clearstem_swash_embolden_strength(12.0, 400.0);
+        let regular_16 = clearstem_swash_embolden_strength(16.0, 400.0);
+        let bold_12 = clearstem_swash_embolden_strength(12.0, 700.0);
+
+        assert!(regular_12 > 0.0);
+        assert!(regular_16 > 0.0);
+        assert!(regular_12 >= regular_16);
+        assert!(bold_12 > 0.0 && bold_12 < regular_12);
+
+        // 75.0 * 32.0 = 2400.0 >= 2333.0 -> tapers to exact 0.0
+        assert_eq!(clearstem_swash_embolden_strength(32.0, 400.0), 0.0);
+        assert_eq!(clearstem_swash_embolden_strength(3.5, 400.0), 0.0);
+        assert_eq!(clearstem_swash_embolden_strength(f32::NAN, 400.0), 0.0);
+    }
+
+    #[test]
+    fn text_engine_set_text_rendering_resets_atlas_only_when_darkening_toggles() {
+        use crate::config::TextRenderingMode;
+
+        let mut engine = TextEngine::new();
+        assert_eq!(engine.text_rendering(), TextRenderingMode::CoreText);
+        assert_eq!(engine.atlas().generation(), 1);
+
+        let shaped = engine.shape_line("Clearstem", "sans-serif", 16.0, false, None);
+        assert!(!shaped.quads.is_empty());
+        assert!(!engine.shape_cache.is_empty());
+
+        // CoreText -> Oled keeps stem darkening active: no atlas reset or shape cache clear.
+        engine.set_text_rendering(TextRenderingMode::Oled);
+        assert_eq!(engine.text_rendering(), TextRenderingMode::Oled);
+        assert_eq!(engine.atlas().generation(), 1);
+        assert!(!engine.shape_cache.is_empty());
+
+        // Oled -> Stock disables stem darkening: atlas resets and shape cache clears.
+        engine.set_text_rendering(TextRenderingMode::Stock);
+        assert_eq!(engine.text_rendering(), TextRenderingMode::Stock);
+        assert_eq!(engine.atlas().generation(), 2);
+        assert!(engine.shape_cache.is_empty());
     }
 }

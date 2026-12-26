@@ -26,6 +26,37 @@ pub enum ThemePreset {
     TokyoNight,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TextRenderingMode {
+    /// CoreText-inspired linear-light SkMaskGamma (gamma = 1.8, contrast = 0.25).
+    /// Balanced across LCD, HiDPI, and OLED displays.
+    #[default]
+    CoreText,
+    /// Perceptual contrast enhancement: alpha^(1/1.45) dark-on-light,
+    /// alpha^(1/0.90) light-on-dark anti-bloom for high-contrast OLED panels.
+    Oled,
+    /// Strict IEC 61966-2-1 sRGB linear-light coverage approximation (contrast = 0.0).
+    Accurate,
+    /// Naive sRGB alpha blending (unmodified glyph coverage).
+    Stock,
+}
+
+impl TextRenderingMode {
+    pub fn as_shader_mode(self) -> i32 {
+        match self {
+            Self::Stock => 0,
+            Self::CoreText => 1,
+            Self::Oled => 2,
+            Self::Accurate => 3,
+        }
+    }
+
+    /// `true` for modes that pair coverage blending with Clearstem auto-tapering stem darkening.
+    pub fn uses_stem_darkening(self) -> bool {
+        matches!(self, Self::CoreText | Self::Oled)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rgba {
     pub r: u8,
@@ -113,6 +144,7 @@ impl Default for BarConfig {
 pub struct ThemeConfig {
     pub preset: ThemePreset,
     pub font: String,
+    pub text_rendering: TextRenderingMode,
     pub background: Rgba,
     pub surface: Rgba,
     pub accent: Rgba,
@@ -127,10 +159,12 @@ pub struct ThemeConfig {
 impl ThemeConfig {
     pub fn from_preset(preset: ThemePreset) -> Self {
         let font = "JetBrainsMono Nerd Font".to_string();
+        let text_rendering = TextRenderingMode::default();
         match preset {
             ThemePreset::ClearNavy => Self {
                 preset,
                 font,
+                text_rendering,
                 background: Rgba::rgb(0x14, 0x19, 0x23),
                 surface: Rgba::rgb(0x1D, 0x25, 0x34),
                 accent: Rgba::rgb(0x2E, 0x3E, 0x59),
@@ -144,6 +178,7 @@ impl ThemeConfig {
             ThemePreset::GraphiteIce => Self {
                 preset,
                 font,
+                text_rendering,
                 background: Rgba::rgb(0x18, 0x1A, 0x1F),
                 surface: Rgba::rgb(0x22, 0x26, 0x2E),
                 accent: Rgba::rgb(0x35, 0x3D, 0x4B),
@@ -157,6 +192,7 @@ impl ThemeConfig {
             ThemePreset::TokyoNight => Self {
                 preset,
                 font,
+                text_rendering,
                 background: Rgba::rgb(0x1A, 0x1B, 0x26),
                 surface: Rgba::rgb(0x24, 0x28, 0x3B),
                 accent: Rgba::rgb(0x3B, 0x42, 0x61),
@@ -1474,6 +1510,7 @@ fn parse_pill_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError
 fn parse_theme_node(node: &KdlNode, theme: &mut ThemeConfig) -> Result<(), ConfigError> {
     let mut preset_override = None;
     let mut font_override = None;
+    let mut text_rendering_override = None;
 
     for entry in node.entries() {
         let Some(prop) = entry.name() else {
@@ -1495,6 +1532,24 @@ fn parse_theme_node(node: &KdlNode, theme: &mut ThemeConfig) -> Result<(), Confi
             "font" => {
                 font_override = Some(expect_string("theme.font", entry.value())?.to_string());
             }
+            "text_rendering" => {
+                let s = expect_string("theme.text-rendering", entry.value())?;
+                let mode = match normalize_key(s).as_str() {
+                    "coretext" => TextRenderingMode::CoreText,
+                    "oled" | "balanced" => TextRenderingMode::Oled,
+                    "accurate" => TextRenderingMode::Accurate,
+                    "stock" => TextRenderingMode::Stock,
+                    _ => {
+                        return Err(invalid(
+                            "theme.text-rendering",
+                            format!(
+                                "unknown text-rendering mode `{s}`; expected \"coretext\", \"oled\", \"accurate\", or \"stock\""
+                            ),
+                        ));
+                    }
+                };
+                text_rendering_override = Some(mode);
+            }
             other => {
                 return Err(invalid(
                     format!("theme.{other}"),
@@ -1506,11 +1561,16 @@ fn parse_theme_node(node: &KdlNode, theme: &mut ThemeConfig) -> Result<(), Confi
 
     if let Some(preset) = preset_override {
         let prev_font = theme.font.clone();
+        let prev_text_rendering = theme.text_rendering;
         *theme = ThemeConfig::from_preset(preset);
         theme.font = prev_font;
+        theme.text_rendering = prev_text_rendering;
     }
     if let Some(font) = font_override {
         theme.font = font;
+    }
+    if let Some(mode) = text_rendering_override {
+        theme.text_rendering = mode;
     }
 
     if let Some(children) = node.children() {
@@ -3635,6 +3695,93 @@ mod tests {
                 r#"shell { devices { rule unknown-prop=#true { on "plug"; category "usb"; run "/usr/bin/true" } } }"#
             ),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.unknown_prop"
+        ));
+    }
+
+    #[test]
+    fn theme_text_rendering_defaults_to_coretext() {
+        let cfg = ShellConfig::default();
+        assert_eq!(cfg.theme.text_rendering, TextRenderingMode::CoreText);
+        assert_eq!(
+            ThemeConfig::from_preset(ThemePreset::ClearNavy).text_rendering,
+            TextRenderingMode::CoreText
+        );
+        assert_eq!(
+            ThemeConfig::from_preset(ThemePreset::GraphiteIce).text_rendering,
+            TextRenderingMode::CoreText
+        );
+        assert_eq!(
+            ThemeConfig::from_preset(ThemePreset::TokyoNight).text_rendering,
+            TextRenderingMode::CoreText
+        );
+        assert_eq!(TextRenderingMode::Stock.as_shader_mode(), 0);
+        assert_eq!(TextRenderingMode::CoreText.as_shader_mode(), 1);
+        assert_eq!(TextRenderingMode::Oled.as_shader_mode(), 2);
+        assert_eq!(TextRenderingMode::Accurate.as_shader_mode(), 3);
+        assert!(TextRenderingMode::CoreText.uses_stem_darkening());
+        assert!(TextRenderingMode::Oled.uses_stem_darkening());
+        assert!(!TextRenderingMode::Accurate.uses_stem_darkening());
+        assert!(!TextRenderingMode::Stock.uses_stem_darkening());
+    }
+
+    #[test]
+    fn parse_theme_text_rendering_all_modes_and_balanced_alias() {
+        assert_eq!(
+            parse_kdl(r#"theme text-rendering="coretext""#)
+                .unwrap()
+                .theme
+                .text_rendering,
+            TextRenderingMode::CoreText
+        );
+        assert_eq!(
+            parse_kdl(r#"theme text-rendering="oled""#)
+                .unwrap()
+                .theme
+                .text_rendering,
+            TextRenderingMode::Oled
+        );
+        assert_eq!(
+            parse_kdl(r#"theme text-rendering="balanced""#)
+                .unwrap()
+                .theme
+                .text_rendering,
+            TextRenderingMode::Oled
+        );
+        assert_eq!(
+            parse_kdl(r#"theme text-rendering="accurate""#)
+                .unwrap()
+                .theme
+                .text_rendering,
+            TextRenderingMode::Accurate
+        );
+        assert_eq!(
+            parse_kdl(r#"theme text-rendering="stock""#)
+                .unwrap()
+                .theme
+                .text_rendering,
+            TextRenderingMode::Stock
+        );
+    }
+
+    #[test]
+    fn parse_theme_text_rendering_preserved_across_preset_overlay() {
+        let kdl = r#"
+            shell {
+                theme text-rendering="oled"
+                theme preset="tokyo_night"
+            }
+        "#;
+        let (cfg, _) = parse_unified_kdl(kdl).expect("valid unified KDL");
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.theme.text_rendering, TextRenderingMode::Oled);
+    }
+
+    #[test]
+    fn parse_theme_text_rendering_rejects_unknown_mode() {
+        let err = parse_kdl(r#"theme text-rendering="subpixel""#).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref field, .. } if field == "theme.text-rendering"
         ));
     }
 }
