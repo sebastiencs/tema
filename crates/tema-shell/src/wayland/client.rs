@@ -1449,6 +1449,10 @@ impl WaylandClient {
         self.last_pointer_button_serial
     }
 
+    pub fn keyboard_modifiers(&self) -> KeyModifiers {
+        self.xkb.modifiers()
+    }
+
     pub fn has_data_control(&self) -> bool {
         self.data_control_manager_id.is_some() && self.seat_id.is_some()
     }

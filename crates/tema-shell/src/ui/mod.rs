@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod color_picker_overlay;
 pub mod config_error_banner;
 pub mod control_center;
+pub mod emoji;
 pub mod launcher;
 pub mod layout;
 pub mod luks_modal;
@@ -53,6 +54,7 @@ pub use {
         ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
         CC_LOGICAL_H, CC_LOGICAL_W, SLIDER_SETTLE_HOLD,
     },
+    emoji::{EmojiKeyOutcome, EmojiUiAction, EmojiView, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W},
     launcher::{
         launcher_logical_size, LauncherIconCache, LauncherUiAction, LauncherView,
         LAUNCHER_PALETTE_H, LAUNCHER_PALETTE_W, PALETTE_MAX_VISIBLE_ROWS,
