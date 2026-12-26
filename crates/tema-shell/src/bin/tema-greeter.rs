@@ -5,12 +5,8 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::PathBuf,
     process::{Command, ExitCode},
-    ptr,
     rc::Rc,
-    sync::{
-        atomic::{compiler_fence, Ordering},
-        mpsc::{self, TryRecvError},
-    },
+    sync::mpsc::TryRecvError,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,7 +23,7 @@ use {
 
 use tema_shell::{
     config::{self, Rgba, ShellConfig, WallpaperMode},
-    greetd,
+    greetd::{self, GreetdEvent, GreetdSession},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
         SwapchainError, TextEngine,
@@ -48,6 +44,7 @@ use tema_shell::{
 
 const MAX_ANIM_DT_SECS: f32 = 0.05;
 const XKB_KEY_TAB: u32 = 0xff09;
+const XKB_KEY_ESCAPE: u32 = 0xff1b;
 const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 
 const HIT_USER: HitId = HitId(1);
@@ -158,29 +155,6 @@ fn drain_wakeup_pipe(read_fd: BorrowedFd<'_>) {
         }
         break;
     }
-}
-
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
-fn zeroize_string(s: &mut String) {
-    // SAFETY: `as_bytes_mut` exposes valid initialized bytes of `s`;
-    // writing zeros preserves valid UTF-8 before `clear()`.
-    unsafe {
-        for b in s.as_bytes_mut() {
-            ptr::write_volatile(b, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-    s.clear();
 }
 
 fn format_local_time(fmt_nul: &[u8]) -> String {
@@ -574,6 +548,7 @@ fn build_greeter_card_tree(
     username: &str,
     session_name: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
     clock_time: &str,
     clock_date: &str,
     phys_w: f32,
@@ -592,9 +567,9 @@ fn build_greeter_card_tree(
     let (pw_text, pw_color) = if password.is_submitting() {
         ("Authenticating...".to_string(), theme.secondary_text)
     } else if !password.is_empty() {
-        (password.masked_dots(), theme.text)
+        (password.display_text(), theme.text)
     } else {
-        ("Enter password".to_string(), theme.muted)
+        (prompt_placeholder.unwrap_or("Enter password").to_string(), theme.muted)
     };
 
     let pw_border_color = if password.error_message().is_some() {
@@ -732,6 +707,25 @@ fn build_greeter_card_tree(
                 color: theme.danger,
             }),
         });
+    } else if let Some(info_msg) = password.info_message() {
+        card_children.push(UiNode {
+            style: Style {
+                max_size: Size {
+                    width: LengthPercentageAuto::length(inner_w),
+                    height: LengthPercentageAuto::auto(),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: info_msg.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 13.0 * scale,
+                bold: false,
+                color: theme.secondary_text,
+            }),
+        });
     }
 
     let power_row = UiNode {
@@ -824,6 +818,7 @@ fn build_greeter_card_tree(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn present_greeter_surface(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -832,6 +827,7 @@ fn present_greeter_surface(
     username: &str,
     session_name: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
 ) -> Result<(), String> {
     let Some((logical_w, logical_h)) = surface.configured else {
         return Ok(());
@@ -872,6 +868,7 @@ fn present_greeter_surface(
             username,
             session_name,
             password,
+            prompt_placeholder,
             &clock_time,
             &clock_date,
             phys_w as f32,
@@ -925,6 +922,7 @@ fn present_greeter_surface(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn redraw_configured_surfaces(
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -933,6 +931,7 @@ fn redraw_configured_surfaces(
     username: &str,
     session_name: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
 ) -> Result<(), String> {
     for surface in surfaces.iter_mut() {
         if surface.configured.is_some() {
@@ -945,6 +944,7 @@ fn redraw_configured_surfaces(
                 username,
                 session_name,
                 password,
+                prompt_placeholder,
             )?;
         }
     }
@@ -1009,7 +1009,9 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
     }
 
     let mut password = PasswordInput::new();
-    let mut auth_rx: Option<mpsc::Receiver<Result<(), String>>> = None;
+    let mut auth_session: Option<GreetdSession> = None;
+    let mut awaiting_prompt = false;
+    let mut prompt_placeholder: Option<String> = None;
     let mut last_anim_tick = Instant::now();
     let mut last_clock_minute = format_local_time(b"%H:%M\0");
 
@@ -1103,6 +1105,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                             username,
                             session_name,
                             &password,
+                            prompt_placeholder.as_deref(),
                         ) {
                             break 'main_loop Err(err);
                         }
@@ -1133,6 +1136,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                                 username,
                                 session_name,
                                 &password,
+                                prompt_placeholder.as_deref(),
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1179,6 +1183,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                                 username,
                                 session_name,
                                 &password,
+                                prompt_placeholder.as_deref(),
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1233,32 +1238,28 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                             });
                         let mut changed = false;
                         match hit {
-                            Some(HIT_USER) if !password.is_submitting() => {
+                            Some(HIT_USER) if auth_session.is_none() => {
                                 selected_user = (selected_user + 1) % users.len();
                                 changed = true;
                             }
-                            Some(HIT_SESSION) if !password.is_submitting() => {
+                            Some(HIT_SESSION) if auth_session.is_none() => {
                                 selected_session = (selected_session + 1) % sessions.len();
                                 changed = true;
                             }
-                            Some(HIT_REBOOT) => {
+                            Some(HIT_REBOOT) if auth_session.is_none() => {
                                 if let Err(err) = spawn_power_action("reboot") {
                                     log::error!("{err}");
-                                    if !password.is_submitting() {
-                                        password.trigger_error(err);
-                                        last_anim_tick = Instant::now();
-                                        changed = true;
-                                    }
+                                    password.trigger_error(err);
+                                    last_anim_tick = Instant::now();
+                                    changed = true;
                                 }
                             }
-                            Some(HIT_POWEROFF) => {
+                            Some(HIT_POWEROFF) if auth_session.is_none() => {
                                 if let Err(err) = spawn_power_action("poweroff") {
                                     log::error!("{err}");
-                                    if !password.is_submitting() {
-                                        password.trigger_error(err);
-                                        last_anim_tick = Instant::now();
-                                        changed = true;
-                                    }
+                                    password.trigger_error(err);
+                                    last_anim_tick = Instant::now();
+                                    changed = true;
                                 }
                             }
                             _ => {}
@@ -1274,6 +1275,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                                 username,
                                 session_name,
                                 &password,
+                                prompt_placeholder.as_deref(),
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1284,7 +1286,33 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                     if !pressed {
                         continue;
                     }
-                    if keysym == XKB_KEY_TAB && !password.is_submitting() {
+                    if keysym == XKB_KEY_ESCAPE && auth_session.is_some() {
+                        if let Some(session) = auth_session.take() {
+                            session.cancel();
+                        }
+                        awaiting_prompt = false;
+                        prompt_placeholder = None;
+                        password.clear();
+                        password.set_submitting(false);
+                        password.set_echo_visible(false);
+                        password.set_allow_empty_submit(false);
+                        password.set_info_message(None);
+                        password.set_error_message(None);
+                        let username = &users[selected_user];
+                        let session_name = &sessions[selected_session].name;
+                        if let Err(err) = redraw_configured_surfaces(
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut surfaces,
+                            &config,
+                            username,
+                            session_name,
+                            &password,
+                            prompt_placeholder.as_deref(),
+                        ) {
+                            break 'main_loop Err(err);
+                        }
+                    } else if keysym == XKB_KEY_TAB && auth_session.is_none() {
                         selected_session = (selected_session + 1) % sessions.len();
                         let username = &users[selected_user];
                         let session_name = &sessions[selected_session].name;
@@ -1296,10 +1324,11 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                             username,
                             session_name,
                             &password,
+                            prompt_placeholder.as_deref(),
                         ) {
                             break 'main_loop Err(err);
                         }
-                    } else if keysym == XKB_KEY_ISO_LEFT_TAB && !password.is_submitting() {
+                    } else if keysym == XKB_KEY_ISO_LEFT_TAB && auth_session.is_none() {
                         selected_user = (selected_user + 1) % users.len();
                         let username = &users[selected_user];
                         let session_name = &sessions[selected_session].name;
@@ -1311,6 +1340,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                             username,
                             session_name,
                             &password,
+                            prompt_placeholder.as_deref(),
                         ) {
                             break 'main_loop Err(err);
                         }
@@ -1327,36 +1357,35 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                                     username,
                                     session_name,
                                     &password,
+                                    prompt_placeholder.as_deref(),
                                 ) {
                                     break 'main_loop Err(err);
                                 }
                             }
                             PasswordEvent::Submit => {
-                                let mut pw = password.take_password();
-                                if let Some(sock) = greetd::socket_path_from_env() {
+                                if let Some(session) =
+                                    auth_session.as_ref().filter(|_| awaiting_prompt)
+                                {
+                                    let pw = password.take_password();
+                                    let _ = session.respond(Some(pw));
+                                    awaiting_prompt = false;
+                                    prompt_placeholder = None;
+                                } else if let Some(sock) = greetd::socket_path_from_env() {
+                                    let pw = password.take_password();
                                     let username = users[selected_user].clone();
                                     let cmd = sessions[selected_session].cmd.clone();
                                     let wakeup = wakeup_write.try_clone().ok();
-                                    let (tx, rx) = mpsc::channel();
-                                    auth_rx = Some(rx);
-                                    std::thread::spawn(move || {
-                                        let result = greetd::authenticate_and_start(
-                                            &sock,
-                                            &username,
-                                            &pw,
-                                            cmd,
-                                            Vec::new(),
-                                        );
-                                        zeroize_string(&mut pw);
-                                        drop(pw);
-                                        let _ = tx.send(result);
-                                        if let Some(fd) = wakeup {
-                                            write_wakeup_byte(&fd);
-                                        }
-                                    });
+                                    awaiting_prompt = false;
+                                    prompt_placeholder = None;
+                                    auth_session = Some(GreetdSession::start(
+                                        sock,
+                                        username,
+                                        Some(pw),
+                                        cmd,
+                                        Vec::new(),
+                                        wakeup,
+                                    ));
                                 } else {
-                                    zeroize_string(&mut pw);
-                                    drop(pw);
                                     password.trigger_error("GREETD_SOCK is not set");
                                     last_anim_tick = Instant::now();
                                 }
@@ -1370,6 +1399,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                                     username,
                                     session_name,
                                     &password,
+                                    prompt_placeholder.as_deref(),
                                 ) {
                                     break 'main_loop Err(err);
                                 }
@@ -1403,54 +1433,72 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
             }
         }
 
-        if let Some(rx) = auth_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(Ok(())) => {
+        let mut auth_redraw = false;
+        let mut auth_failure: Option<String> = None;
+        while let Some(session) = auth_session.as_ref() {
+            match session.try_recv() {
+                Ok(GreetdEvent::Info(msg)) => {
+                    password.set_error_message(None);
+                    password.set_info_message(Some(msg));
+                    auth_redraw = true;
+                }
+                Ok(GreetdEvent::Error(msg)) => {
+                    password.set_error_message(Some(msg));
+                    auth_redraw = true;
+                }
+                Ok(GreetdEvent::Prompt { secret, message }) => {
+                    awaiting_prompt = true;
+                    prompt_placeholder = (!message.trim().is_empty()).then_some(message);
+                    password.set_submitting(false);
+                    password.set_echo_visible(!secret);
+                    password.set_allow_empty_submit(true);
+                    auth_redraw = true;
+                }
+                Ok(GreetdEvent::Started) => {
                     log::info!("greetd session started cleanly; exiting greeter");
                     break 'main_loop Ok(());
                 }
-                Ok(Err(msg)) => {
-                    auth_rx = None;
-                    let msg = if msg.trim().is_empty() {
+                Ok(GreetdEvent::Failed(msg)) => {
+                    let normalized = if msg.trim().is_empty() {
                         "Authentication failed".to_string()
                     } else {
                         msg
                     };
-                    password.trigger_error(msg);
-                    last_anim_tick = Instant::now();
-                    let username = &users[selected_user];
-                    let session_name = &sessions[selected_session].name;
-                    if let Err(err) = redraw_configured_surfaces(
-                        &mut client,
-                        gpu.as_mut(),
-                        &mut surfaces,
-                        &config,
-                        username,
-                        session_name,
-                        &password,
-                    ) {
-                        break 'main_loop Err(err);
-                    }
+                    auth_failure = Some(normalized);
+                    break;
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    auth_rx = None;
-                    password.trigger_error("Authentication failed");
-                    last_anim_tick = Instant::now();
-                    let username = &users[selected_user];
-                    let session_name = &sessions[selected_session].name;
-                    if let Err(err) = redraw_configured_surfaces(
-                        &mut client,
-                        gpu.as_mut(),
-                        &mut surfaces,
-                        &config,
-                        username,
-                        session_name,
-                        &password,
-                    ) {
-                        break 'main_loop Err(err);
-                    }
+                    auth_failure = Some("Authentication failed".to_string());
+                    break;
                 }
+            }
+        }
+        if let Some(msg) = auth_failure {
+            auth_session = None;
+            awaiting_prompt = false;
+            prompt_placeholder = None;
+            password.set_info_message(None);
+            password.set_echo_visible(false);
+            password.set_allow_empty_submit(false);
+            password.trigger_error(msg);
+            last_anim_tick = Instant::now();
+            auth_redraw = true;
+        }
+        if auth_redraw {
+            let username = &users[selected_user];
+            let session_name = &sessions[selected_session].name;
+            if let Err(err) = redraw_configured_surfaces(
+                &mut client,
+                gpu.as_mut(),
+                &mut surfaces,
+                &config,
+                username,
+                session_name,
+                &password,
+                prompt_placeholder.as_deref(),
+            ) {
+                break 'main_loop Err(err);
             }
         }
 
@@ -1492,6 +1540,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                 username,
                 session_name,
                 &password,
+                prompt_placeholder.as_deref(),
             ) {
                 break 'main_loop Err(err);
             }
@@ -1518,6 +1567,7 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
                         username,
                         session_name,
                         &password,
+                        prompt_placeholder.as_deref(),
                     ) {
                         break 'main_loop Err(err);
                     }
@@ -1599,6 +1649,7 @@ mod tests {
             "alice",
             "Tema Wayland",
             &pw,
+            None,
             "09:42",
             "Monday, May 04",
             1920.0,
@@ -1629,6 +1680,7 @@ mod tests {
             "alice",
             "Tema Wayland",
             &pw,
+            None,
             "09:42",
             "Monday, May 04",
             1920.0,
