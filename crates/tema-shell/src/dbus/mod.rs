@@ -35,6 +35,7 @@ use crate::{
 
 mod bluetooth;
 pub mod fprintd;
+pub mod fwupd;
 pub mod locale;
 mod mpris;
 mod network;
@@ -49,6 +50,7 @@ mod vpn;
 
 pub use {
     fprintd::{FingerprintCommand, FingerprintEnrollPhase, FingerprintState},
+    fwupd::{FirmwareCommand, FirmwareDevice, FirmwareRelease, FirmwareState},
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
     permissions::{
         AppPermissionEntry, PermissionCategory, PermissionCommand, PermissionDecision,
@@ -99,6 +101,7 @@ pub struct DbusSnapshot {
     pub locale: LocaleState,
     pub fingerprint: FingerprintState,
     pub permissions: PermissionsState,
+    pub firmware: FirmwareState,
 }
 
 enum RuntimeCommand {
@@ -115,6 +118,7 @@ enum RuntimeCommand {
     Locale(LocaleCommand),
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
+    Firmware(FirmwareCommand),
     Shutdown,
 }
 
@@ -132,6 +136,7 @@ enum LoopEvent {
     BtProps(Option<Result<zbus::Message, zbus::Error>>),
     UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
+    Fwupd(Option<zbus::fdo::PropertiesChanged>),
     Storage(Option<storage::StorageLoopEvent>),
     FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
     PermissionChanged(Option<Result<zbus::Message, zbus::Error>>),
@@ -177,6 +182,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy portal permission store client (`SettingsClient` only).
     pub fn supports_permissions(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy fwupd firmware updates backend (`SettingsClient` only).
+    pub fn supports_firmware(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -414,6 +424,11 @@ impl DbusRuntime {
     /// Queue a lazy portal permission store command (handled in `SettingsClient` mode).
     pub fn send_permission(&self, cmd: PermissionCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Permissions(cmd));
+    }
+
+    /// Queue a lazy firmware update command (handled in `SettingsClient` mode).
+    pub fn send_firmware(&self, cmd: FirmwareCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Firmware(cmd));
     }
 }
 
@@ -696,6 +711,7 @@ async fn run_dbus_loop(
     let mut storage_feedback_seq: u64 = 0;
     let mut fprint_actor = fprintd::FprintSettingsActor::new();
     let mut permission_stream: Option<zbus::MessageStream> = None;
+    let mut fwupd_stream: Option<PropertiesChangedStream> = None;
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -848,6 +864,17 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Firmware(fw_cmd) => {
+                    dispatch_firmware_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &mut fwupd_stream,
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        fw_cmd,
+                    )
+                    .await;
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -933,11 +960,20 @@ async fn run_dbus_loop(
                                                                 )
                                                             },
                                                             future::or(
-                                                                async {
-                                                                    LoopEvent::Storage(
-                                                                        recv_opt(&storage_rx).await,
-                                                                    )
-                                                                },
+                                                                future::or(
+                                                                    async {
+                                                                        LoopEvent::Fwupd(
+                                                                            next_opt(&mut fwupd_stream)
+                                                                                .await,
+                                                                        )
+                                                                    },
+                                                                    async {
+                                                                        LoopEvent::Storage(
+                                                                            recv_opt(&storage_rx)
+                                                                                .await,
+                                                                        )
+                                                                    },
+                                                                ),
                                                                 future::or(
                                                                     async {
                                                                         LoopEvent::FprintEnroll(
@@ -1153,6 +1189,17 @@ async fn run_dbus_loop(
             }
             LoopEvent::PermissionChanged(Some(Ok(msg))) => {
                 permissions::apply_changed_signal(msg, &snapshot, wakeup_write_fd.as_deref());
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Firmware(fw_cmd))) => {
+                dispatch_firmware_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &mut fwupd_stream,
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    fw_cmd,
+                )
+                .await;
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
                 polkit::handle_polkit_helper_event(
@@ -1404,6 +1451,21 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::Fwupd(None) => {
+                fwupd_stream = None;
+            }
+            LoopEvent::Fwupd(Some(signal)) => {
+                if let Ok(args) = signal.args() {
+                    if args.interface_name == fwupd::FWUPD_IFACE_NAME {
+                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                            fwupd::apply_fwupd_properties(
+                                &mut snap.firmware,
+                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
+                            )
+                        });
+                    }
+                }
+            }
             LoopEvent::Storage(None) => {
                 storage_rx = None;
             }
@@ -1571,6 +1633,31 @@ async fn handle_permission_runtime_command(
         *permission_stream = permissions::setup_changed_stream(conn).await;
     }
     permissions::handle_command(conn, snapshot, wakeup_write_fd, cmd).await;
+}
+
+async fn dispatch_firmware_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    fwupd_stream: &mut Option<PropertiesChangedStream>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: FirmwareCommand,
+) {
+    if !mode.supports_firmware() {
+        log::debug!("ignoring firmware command in daemon mode");
+        return;
+    }
+    if fwupd_stream.is_none() {
+        if let Some(conn) = system_conn {
+            *fwupd_stream = fwupd::setup_fwupd_stream(conn).await;
+        }
+    }
+    fwupd::spawn_fwupd_command(
+        system_conn.cloned(),
+        Arc::clone(snapshot),
+        wakeup_write_fd.cloned(),
+        cmd,
+    );
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -2153,6 +2240,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_permissions());
         assert!(!DbusMode::Daemon.supports_permissions());
         assert_eq!(DbusSnapshot::default().permissions, PermissionsState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_firmware_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_firmware());
+        assert!(!DbusMode::Daemon.supports_firmware());
+        assert_eq!(DbusSnapshot::default().firmware, FirmwareState::default());
     }
 
     #[test]

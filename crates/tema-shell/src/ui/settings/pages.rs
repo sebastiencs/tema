@@ -765,6 +765,18 @@ pub(super) fn build_page_content_with_options(
             ) {
                 sections.push(fp_section);
             }
+            if let Some(fw_node) = super::firmware::build_firmware_section(
+                &dbus.firmware,
+                spinner_frame,
+                theme,
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            ) {
+                sections.push(fw_node);
+            }
             sections
         }
     }

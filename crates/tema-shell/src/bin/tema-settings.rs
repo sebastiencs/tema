@@ -28,7 +28,7 @@ use tema_shell::{
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{
-        DbusRuntime, DbusSnapshot, FingerprintCommand, LocaleCommand, LocaleState,
+        DbusRuntime, DbusSnapshot, FingerprintCommand, FirmwareCommand, LocaleCommand, LocaleState,
         PermissionCommand,
     },
     ipc::TemaIpcClient,
@@ -829,6 +829,9 @@ fn apply_shell_action(
         | SettingsAction::SetPortalCameraDenied(_)
         | SettingsAction::RevokeScreencastTokens
         | SettingsAction::RefreshPermissions
+        | SettingsAction::RefreshFirmwareMetadata
+        | SettingsAction::InstallFirmwareUpdates
+        | SettingsAction::InstallFirmwareDevice(_)
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1356,6 +1359,9 @@ fn apply_compositor_action(
         | SettingsAction::SetPortalCameraDenied(_)
         | SettingsAction::RevokeScreencastTokens
         | SettingsAction::RefreshPermissions
+        | SettingsAction::RefreshFirmwareMetadata
+        | SettingsAction::InstallFirmwareUpdates
+        | SettingsAction::InstallFirmwareDevice(_)
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2327,6 +2333,19 @@ fn permission_command_for_action(action: &SettingsAction) -> Option<PermissionCo
     }
 }
 
+fn firmware_action_to_command(action: &SettingsAction) -> Option<FirmwareCommand> {
+    match action {
+        SettingsAction::RefreshFirmwareMetadata => Some(FirmwareCommand::RefreshMetadata),
+        SettingsAction::InstallFirmwareUpdates => {
+            Some(FirmwareCommand::InstallUpdates { device_id: None })
+        }
+        SettingsAction::InstallFirmwareDevice(device_id) => {
+            Some(FirmwareCommand::InstallUpdates { device_id: Some(device_id.clone()) })
+        }
+        _ => None,
+    }
+}
+
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -2594,6 +2613,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_locale(LocaleCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::UsersAbout) {
         dbus.send_fingerprint(FingerprintCommand::Refresh);
+        dbus.send_firmware(FirmwareCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::Privacy) {
         dbus.send_permission(PermissionCommand::Refresh);
     }
@@ -2677,7 +2697,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 && (dbus_snap.printers.busy
                     || dbus_snap.printers.discovering
                     || dbus_snap.printers.ppds_loading
-                    || dbus_snap.printers.options_loading_for.is_some()));
+                    || dbus_snap.printers.options_loading_for.is_some()))
+            || (window.view.active_page() == SettingsPage::UsersAbout && dbus_snap.firmware.busy);
         let timeout_ms: u16 = if scanning_active {
             90
         } else {
@@ -3047,10 +3068,15 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::Locale {
                                         dbus.send_locale(LocaleCommand::Refresh);
-                                    } else if page == SettingsPage::UsersAbout
-                                        && prev != SettingsPage::UsersAbout
-                                    {
-                                        dbus.send_fingerprint(FingerprintCommand::Refresh);
+                                    } else if page == SettingsPage::UsersAbout {
+                                        if prev != SettingsPage::UsersAbout {
+                                            dbus.send_fingerprint(FingerprintCommand::Refresh);
+                                        }
+                                        if !dbus_snap.firmware.initialized
+                                            && !dbus_snap.firmware.busy
+                                        {
+                                            dbus.send_firmware(FirmwareCommand::Refresh);
+                                        }
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.notification_apps =
@@ -3227,6 +3253,15 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::RevokeScreencastTokens) => {
                                     if let Some(cmd) = permission_command_for_action(&act) {
                                         dbus.send_permission(cmd);
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
+                                }
+                                act @ (SettingsAction::RefreshFirmwareMetadata
+                                | SettingsAction::InstallFirmwareUpdates
+                                | SettingsAction::InstallFirmwareDevice(_)) => {
+                                    if let Some(cmd) = firmware_action_to_command(&act) {
+                                        dbus.send_firmware(cmd);
                                         window.dirty = true;
                                         window.layout_dirty = true;
                                     }
@@ -4794,6 +4829,26 @@ mod tests {
                 &SettingsAction::LaunchImeConfig("fcitx5-configtool".into()),
                 &current
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn firmware_action_maps_to_expected_command() {
+        assert_eq!(
+            firmware_action_to_command(&SettingsAction::RefreshFirmwareMetadata),
+            Some(FirmwareCommand::RefreshMetadata)
+        );
+        assert_eq!(
+            firmware_action_to_command(&SettingsAction::InstallFirmwareUpdates),
+            Some(FirmwareCommand::InstallUpdates { device_id: None })
+        );
+        assert_eq!(
+            firmware_action_to_command(&SettingsAction::InstallFirmwareDevice("bios-1".into())),
+            Some(FirmwareCommand::InstallUpdates { device_id: Some("bios-1".into()) })
+        );
+        assert_eq!(
+            firmware_action_to_command(&SettingsAction::SelectPage(SettingsPage::UsersAbout)),
             None
         );
     }

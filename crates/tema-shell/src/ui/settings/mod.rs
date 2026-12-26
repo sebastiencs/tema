@@ -44,6 +44,7 @@ mod datetime;
 mod desktop;
 mod displays;
 mod fingerprint;
+mod firmware;
 mod input;
 mod keyboard;
 mod locale;
@@ -591,6 +592,9 @@ pub enum SettingsAction {
     SetPortalCameraDenied(bool),
     RevokeScreencastTokens,
     RefreshPermissions,
+    RefreshFirmwareMetadata,
+    InstallFirmwareUpdates,
+    InstallFirmwareDevice(String),
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }
