@@ -10460,7 +10460,7 @@ fn open_calendar_popup(
             logical_w,
         );
 
-    let mut view = CalendarPopupView::new(calendar::local_today(), config.calendar);
+    let mut view = CalendarPopupView::new(calendar::local_today(), config.calendar.clone());
     view.set_weather_config(config.weather.clone());
     view.set_weather(Arc::clone(weather_snap));
     view.start_open(config.animations.style, now);
@@ -11234,7 +11234,7 @@ fn reload_config(
                 }
             }
             if let Some(cal) = calendar_popup.as_mut() {
-                cal.view.set_config(config.calendar);
+                cal.view.set_config(config.calendar.clone());
                 let new_w = calendar_popup_logical_width(config.calendar.show_week_numbers);
                 let new_h = calendar_popup_logical_height(config.weather.enabled);
                 let (bar_pos, top_margin, bottom_margin, _anchor, right_margin, left_margin) =

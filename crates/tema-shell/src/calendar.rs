@@ -45,7 +45,7 @@ pub fn days_in_month(year: i32, month: u8) -> u8 {
 }
 
 /// Howard Hinnant's branch-free Gregorian `days_from_civil` (1970-01-01 == 0).
-fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -57,7 +57,7 @@ fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 }
 
 /// Howard Hinnant's inverse `civil_from_days` (0 == 1970-01-01).
-fn civil_from_days(days: i64) -> CalendarDate {
+pub fn civil_from_days(days: i64) -> CalendarDate {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

@@ -1,4 +1,5 @@
 pub mod about;
+pub mod agenda;
 pub mod audio;
 pub mod autostart;
 pub mod battery;

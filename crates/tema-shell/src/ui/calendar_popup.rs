@@ -261,7 +261,7 @@ impl CalendarPopupView {
         let mut next_hit_id = 1_u64;
 
         let header = self.build_header(theme, &mut next_hit_id, s, border_w);
-        let weekday_row = build_weekday_row(theme, self.config, s);
+        let weekday_row = build_weekday_row(theme, &self.config, s);
         let day_grid = self.build_day_grid(theme, &mut next_hit_id, s, border_w);
 
         let mut children = vec![header, weekday_row, day_grid];
@@ -930,7 +930,7 @@ fn build_today_button(
     }
 }
 
-fn build_weekday_row(theme: &ThemeConfig, config: CalendarConfig, s: f32) -> UiNode {
+fn build_weekday_row(theme: &ThemeConfig, config: &CalendarConfig, s: f32) -> UiNode {
     let headers = weekday_headers(config.week_start);
     let mut children = Vec::with_capacity(if config.show_week_numbers { 8 } else { 7 });
     if config.show_week_numbers {
@@ -1297,7 +1297,11 @@ mod tests {
         assert!(!view.clear_hover());
 
         // With week numbers + Sunday start at 2.0x scale.
-        view.set_config(CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true });
+        view.set_config(CalendarConfig {
+            week_start: WeekStart::Sunday,
+            show_week_numbers: true,
+            ..CalendarConfig::default()
+        });
         let w2 = calendar_popup_logical_width(true) as f32 * 2.0;
         let h2 = CALENDAR_POPUP_LOGICAL_H as f32 * 2.0;
         {
@@ -1513,7 +1517,11 @@ mod tests {
         }
 
         // Fahrenheit + week numbers at 2.0x scale.
-        view.set_config(CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true });
+        view.set_config(CalendarConfig {
+            week_start: WeekStart::Sunday,
+            show_week_numbers: true,
+            ..CalendarConfig::default()
+        });
         view.set_weather_config(WeatherConfig {
             enabled: true,
             temperature_unit: TemperatureUnit::Fahrenheit,

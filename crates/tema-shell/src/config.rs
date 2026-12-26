@@ -536,10 +536,11 @@ pub enum WeekStart {
     Sunday,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CalendarConfig {
     pub week_start: WeekStart,
     pub show_week_numbers: bool,
+    pub ics_paths: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2731,6 +2732,13 @@ fn apply_calendar_setting(
     match key {
         "week_start" => calendar.week_start = parse_week_start(field, value)?,
         "show_week_numbers" => calendar.show_week_numbers = expect_bool(field, value)?,
+        "ics_path" if !is_property => {
+            let path = expect_string(field, value)?;
+            if path.trim().is_empty() {
+                return Err(invalid(field, "ics-path cannot be empty"));
+            }
+            calendar.ics_paths.push(path.to_string());
+        }
         other => {
             let kind = if is_property { "property" } else { "child node" };
             return Err(invalid(field, format!("unknown {kind} `{other}`")));
@@ -4498,7 +4506,14 @@ mod tests {
     #[test]
     fn calendar_defaults_and_kdl_parsing() {
         let def = ShellConfig::default().calendar;
-        assert_eq!(def, CalendarConfig { week_start: WeekStart::Monday, show_week_numbers: false });
+        assert_eq!(
+            def,
+            CalendarConfig {
+                week_start: WeekStart::Monday,
+                show_week_numbers: false,
+                ics_paths: Vec::new(),
+            }
+        );
 
         let block_kdl = r#"
             shell {
@@ -4512,7 +4527,11 @@ mod tests {
         assert!(saw_shell);
         assert_eq!(
             block_cfg.calendar,
-            CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true }
+            CalendarConfig {
+                week_start: WeekStart::Sunday,
+                show_week_numbers: true,
+                ics_paths: Vec::new(),
+            }
         );
 
         let inline_kdl = r#"
@@ -4521,7 +4540,11 @@ mod tests {
         let inline_cfg = parse_kdl(inline_kdl).expect("valid inline calendar");
         assert_eq!(
             inline_cfg.calendar,
-            CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true }
+            CalendarConfig {
+                week_start: WeekStart::Sunday,
+                show_week_numbers: true,
+                ics_paths: Vec::new(),
+            }
         );
 
         let reset_kdl = r#"
@@ -4533,7 +4556,11 @@ mod tests {
         let reset_cfg = parse_kdl(reset_kdl).expect("valid monday block");
         assert_eq!(
             reset_cfg.calendar,
-            CalendarConfig { week_start: WeekStart::Monday, show_week_numbers: false }
+            CalendarConfig {
+                week_start: WeekStart::Monday,
+                show_week_numbers: false,
+                ics_paths: Vec::new(),
+            }
         );
 
         assert!(matches!(
@@ -4551,6 +4578,45 @@ mod tests {
         assert!(matches!(
             parse_kdl(r#"calendar "bad""#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar"
+        ));
+    }
+
+    #[test]
+    fn calendar_ics_paths_kdl_parsing() {
+        let kdl = r#"
+            shell {
+                calendar {
+                    week-start "monday"
+                    ics-path "~/.local/share/calendars/personal.ics"
+                    ics-path "/var/lib/calendars/work"
+                }
+            }
+        "#;
+        let (cfg, saw_shell) = parse_unified_kdl(kdl).expect("valid calendar ics-path config");
+        assert!(saw_shell);
+        assert_eq!(
+            cfg.calendar.ics_paths,
+            vec![
+                "~/.local/share/calendars/personal.ics".to_string(),
+                "/var/lib/calendars/work".to_string(),
+            ]
+        );
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path "" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path "   " }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path #true }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar ics-path="/tmp/work.ics""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
         ));
     }
 
