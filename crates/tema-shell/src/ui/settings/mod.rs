@@ -43,6 +43,7 @@ mod chrome;
 mod datetime;
 mod desktop;
 mod displays;
+mod firmware;
 mod input;
 mod keyboard;
 mod locale;
@@ -568,8 +569,14 @@ pub enum SettingsAction {
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
     SetLocaleLang(String),
-    SetLocaleCategory { category: LocaleCategory, value: Option<String> },
+    SetLocaleCategory {
+        category: LocaleCategory,
+        value: Option<String>,
+    },
     LaunchImeConfig(String),
+    RefreshFirmwareMetadata,
+    InstallFirmwareUpdates,
+    InstallFirmwareDevice(String),
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }

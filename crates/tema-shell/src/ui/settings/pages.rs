@@ -728,15 +728,30 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
-        SettingsPage::UsersAbout => super::about::build_about_page(
-            theme,
-            about,
-            hovered,
-            s,
-            border_w,
-            &mut next_hit_id,
-            hits,
-        ),
+        SettingsPage::UsersAbout => {
+            let mut nodes = super::about::build_about_page(
+                theme,
+                about,
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            if let Some(fw_node) = super::firmware::build_firmware_section(
+                &dbus.firmware,
+                spinner_frame,
+                theme,
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            ) {
+                nodes.push(fw_node);
+            }
+            nodes
+        }
     }
 }
 
