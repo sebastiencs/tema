@@ -707,6 +707,13 @@ fn apply_shell_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
+        | SettingsAction::OpenImportVpnModal
+        | SettingsAction::SetImportVpnKind(_)
+        | SettingsAction::SubmitImportVpn
+        | SettingsAction::SetVpnAutoconnect { .. }
+        | SettingsAction::RequestRemoveVpn(_)
+        | SettingsAction::CancelRemoveVpn
+        | SettingsAction::ConfirmRemoveVpn(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1161,6 +1168,13 @@ fn apply_compositor_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
+        | SettingsAction::OpenImportVpnModal
+        | SettingsAction::SetImportVpnKind(_)
+        | SettingsAction::SubmitImportVpn
+        | SettingsAction::SetVpnAutoconnect { .. }
+        | SettingsAction::RequestRemoveVpn(_)
+        | SettingsAction::CancelRemoveVpn
+        | SettingsAction::ConfirmRemoveVpn(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1586,6 +1600,42 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         SettingsAction::DisconnectVpn(path) => {
             dbus.send_network(NetworkCommand::DisconnectVpn(path));
+        }
+        SettingsAction::OpenImportVpnModal => {
+            window.dragging_slider = None;
+            window.view.open_import_vpn_modal();
+        }
+        SettingsAction::SetImportVpnKind(kind) => {
+            window.view.set_import_vpn_kind(kind);
+        }
+        SettingsAction::SubmitImportVpn => {
+            if let Some((path, kind)) = window.view.import_vpn_submission() {
+                if path.is_empty() {
+                    window
+                        .view
+                        .set_modal_error(Some("Enter a VPN configuration file path".into()));
+                } else if !Path::new(&path).is_file() {
+                    window
+                        .view
+                        .set_modal_error(Some("Configuration file does not exist".into()));
+                } else {
+                    window.view.close_modal();
+                    dbus.send_network(NetworkCommand::ImportVpn { path, kind });
+                }
+            }
+        }
+        SettingsAction::SetVpnAutoconnect { uuid, autoconnect } => {
+            dbus.send_network(NetworkCommand::SetVpnAutoconnect { uuid, autoconnect });
+        }
+        SettingsAction::RequestRemoveVpn(conn_path) => {
+            window.view.set_confirm_remove_vpn(Some(conn_path));
+        }
+        SettingsAction::CancelRemoveVpn => {
+            window.view.set_confirm_remove_vpn(None);
+        }
+        SettingsAction::ConfirmRemoveVpn(conn_path) => {
+            window.view.set_confirm_remove_vpn(None);
+            dbus.send_network(NetworkCommand::DeleteVpn(conn_path));
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -2519,6 +2569,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::ForgetWifi(_)
                                 | SettingsAction::ConnectVpn(_)
                                 | SettingsAction::DisconnectVpn(_)
+                                | SettingsAction::OpenImportVpnModal
+                                | SettingsAction::SetImportVpnKind(_)
+                                | SettingsAction::SubmitImportVpn
+                                | SettingsAction::SetVpnAutoconnect { .. }
+                                | SettingsAction::RequestRemoveVpn(_)
+                                | SettingsAction::CancelRemoveVpn
+                                | SettingsAction::ConfirmRemoveVpn(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {

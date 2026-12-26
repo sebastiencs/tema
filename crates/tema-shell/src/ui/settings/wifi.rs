@@ -189,6 +189,7 @@ pub(super) fn build_wifi_page(
     border_w: f32,
     wifi_list_height_px: Option<f32>,
     spinner_frame: u8,
+    confirm_remove_vpn: Option<&str>,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -408,62 +409,144 @@ pub(super) fn build_wifi_page(
         ));
     }
 
-    if !wifi.vpns.is_empty() {
+    if wifi.nm_available || !wifi.vpns.is_empty() {
         let mut vpn_rows = Vec::new();
-        for vpn in &wifi.vpns {
-            let subtitle = if vpn.active { "Connected" } else { "Disconnected" };
-            let left_col = icon_leading(
-                icon_badge("\u{f132}", theme, vpn.active, s, border_w),
-                growing_column(
-                    vec![
-                        text_node(&vpn.name, theme, 13.0 * s, vpn.active, theme.text),
-                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                    ],
-                    3.0 * s,
-                ),
+        if wifi.vpns.is_empty() {
+            vpn_rows.push(card_row(
+                vec![text_node(
+                    "No VPN profiles configured. Click \"+ Import\" to add a WireGuard (.conf) or OpenVPN (.ovpn) file.",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
                 s,
-            );
+            ));
+        } else {
+            for vpn in &wifi.vpns {
+                let vpn_type = if vpn.vpn_type.is_empty() { "VPN" } else { vpn.vpn_type.as_str() };
+                let subtitle = if vpn.active {
+                    match vpn.ipv4.as_deref().filter(|ip| !ip.is_empty()) {
+                        Some(ip) => format!("{vpn_type} · Connected ({ip})"),
+                        None => format!("{vpn_type} · Connected"),
+                    }
+                } else {
+                    format!("{vpn_type} · Disconnected")
+                };
+                let left_col = icon_leading(
+                    icon_badge("\u{f132}", theme, vpn.active, s, border_w),
+                    growing_column(
+                        vec![
+                            text_node(&vpn.name, theme, 13.0 * s, vpn.active, theme.text),
+                            text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                        ],
+                        3.0 * s,
+                    ),
+                    s,
+                );
 
-            let mut controls = Vec::new();
-            if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
-                controls.push(status_pill(
-                    theme,
-                    "Connected",
-                    theme.highlight,
-                    fade_rgba(theme.highlight, 0.18),
-                    theme.highlight,
-                    s,
-                    border_w,
-                ));
+                let mut controls = Vec::new();
+                if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
+                    controls.push(status_pill(
+                        theme,
+                        "Connected",
+                        theme.highlight,
+                        fade_rgba(theme.highlight, 0.18),
+                        theme.highlight,
+                        s,
+                        border_w,
+                    ));
+                    controls.push(pill_button(
+                        theme,
+                        "Disconnect",
+                        false,
+                        Some(SettingsAction::DisconnectVpn(active_path.clone())),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    ));
+                } else {
+                    controls.push(pill_button(
+                        theme,
+                        "Connect",
+                        false,
+                        Some(SettingsAction::ConnectVpn(vpn.connection_path.clone())),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    ));
+                }
+
+                let auto_action =
+                    (!vpn.uuid.is_empty()).then(|| SettingsAction::SetVpnAutoconnect {
+                        uuid: vpn.uuid.clone(),
+                        autoconnect: !vpn.autoconnect,
+                    });
                 controls.push(pill_button(
                     theme,
-                    "Disconnect",
-                    false,
-                    Some(SettingsAction::DisconnectVpn(active_path.clone())),
+                    "Auto",
+                    vpn.autoconnect,
+                    auto_action,
                     hovered,
                     s,
                     border_w,
                     next_hit_id,
                     hits,
                 ));
-            } else {
-                controls.push(pill_button(
-                    theme,
-                    "Connect",
-                    false,
-                    Some(SettingsAction::ConnectVpn(vpn.connection_path.clone())),
-                    hovered,
-                    s,
-                    border_w,
-                    next_hit_id,
-                    hits,
-                ));
+
+                if confirm_remove_vpn == Some(vpn.connection_path.as_str()) {
+                    controls.push(ghost_button(
+                        theme,
+                        "Confirm",
+                        true,
+                        Some(SettingsAction::ConfirmRemoveVpn(vpn.connection_path.clone())),
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    ));
+                    controls.push(ghost_button(
+                        theme,
+                        "Cancel",
+                        false,
+                        Some(SettingsAction::CancelRemoveVpn),
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    ));
+                } else {
+                    controls.push(ghost_button(
+                        theme,
+                        "Remove",
+                        true,
+                        Some(SettingsAction::RequestRemoveVpn(vpn.connection_path.clone())),
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    ));
+                }
+
+                vpn_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
             }
-
-            vpn_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
         }
+        let import_btn = ghost_button(
+            theme,
+            "+ Import",
+            false,
+            Some(SettingsAction::OpenImportVpnModal),
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        );
         cards.push(section_group(
-            section_header_row(theme, "VPN Connections", None, s),
+            section_header_row(theme, "VPN Connections", Some(import_btn), s),
             grouped_card(theme, vpn_rows, s, border_w),
             s,
         ));

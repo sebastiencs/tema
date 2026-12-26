@@ -15,6 +15,7 @@ use crate::{
         Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
+    network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
     settings::{
         default_apps::{DefaultAppCategory, DefaultAppsState},
@@ -198,6 +199,11 @@ pub enum SettingsModal {
         input: TextInput,
         error: Option<String>,
     },
+    ImportVpn {
+        input: TextInput,
+        kind: VpnImportKind,
+        error: Option<String>,
+    },
     AddPrinter {
         uri: TextInput,
         name: TextInput,
@@ -370,6 +376,13 @@ pub enum SettingsAction {
     ForgetWifi(String),
     ConnectVpn(String),
     DisconnectVpn(String),
+    OpenImportVpnModal,
+    SetImportVpnKind(VpnImportKind),
+    SubmitImportVpn,
+    SetVpnAutoconnect { uuid: String, autoconnect: bool },
+    RequestRemoveVpn(String),
+    CancelRemoveVpn,
+    ConfirmRemoveVpn(String),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -536,6 +549,7 @@ pub struct SettingsView {
     modal_max_scroll: f32,
     laid_out_modal_scroll: f32,
     confirming_remove_printer: Option<String>,
+    confirm_remove_vpn: Option<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -591,6 +605,7 @@ impl SettingsView {
             modal_max_scroll: 0.0,
             laid_out_modal_scroll: 0.0,
             confirming_remove_printer: None,
+            confirm_remove_vpn: None,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -663,6 +678,37 @@ impl SettingsView {
     pub fn notification_sound_file_input(&self) -> Option<&str> {
         match &self.modal {
             Some(SettingsModal::SetNotificationSoundFile { input, .. }) => Some(input.text()),
+            _ => None,
+        }
+    }
+
+    /// Open the inline modal to import a NetworkManager VPN profile (`.conf` or `.ovpn`).
+    pub fn open_import_vpn_modal(&mut self) {
+        self.modal = Some(SettingsModal::ImportVpn {
+            input: TextInput::new(512),
+            kind: VpnImportKind::WireGuard,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Select the VPN import profile kind inside the Import VPN modal.
+    pub fn set_import_vpn_kind(&mut self, kind: VpnImportKind) {
+        if let Some(SettingsModal::ImportVpn { kind: slot, error, .. }) = &mut self.modal {
+            *slot = kind;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Return `(path, kind)` when the Import VPN modal is open.
+    pub fn import_vpn_submission(&self) -> Option<(String, VpnImportKind)> {
+        match &self.modal {
+            Some(SettingsModal::ImportVpn { input, kind, .. }) => {
+                Some((input.text().trim().to_string(), *kind))
+            }
             _ => None,
         }
     }
@@ -966,6 +1012,7 @@ impl SettingsView {
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
             | Some(SettingsModal::AddNotificationApp { error: slot, .. })
             | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. })
+            | Some(SettingsModal::ImportVpn { error: slot, .. })
             | Some(SettingsModal::AddPrinter { error: slot, .. })
             | Some(SettingsModal::PrinterOptions { error: slot, .. })
             | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
@@ -1171,6 +1218,24 @@ impl SettingsView {
                 }
                 SettingsKeyOutcome::Redraw
             }
+            SettingsModal::ImportVpn { input, kind, error } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitImportVpn);
+                }
+                if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                    if let Some(detected) = VpnImportKind::from_path(input.text()) {
+                        *kind = detected;
+                    }
+                }
+                SettingsKeyOutcome::Redraw
+            }
             SettingsModal::AddPrinter {
                 uri,
                 name,
@@ -1308,6 +1373,13 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
+    /// Set or clear the VPN connection path awaiting inline two-step remove confirmation.
+    pub fn set_confirm_remove_vpn(&mut self, conn_path: Option<String>) {
+        self.confirm_remove_vpn = conn_path;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
     pub fn set_active_page(&mut self, page: SettingsPage) {
         self.active_page = page;
@@ -1317,6 +1389,7 @@ impl SettingsView {
         self.wifi_list_scroll = 0.0;
         self.wifi_list_drag_grab_y = None;
         self.confirming_remove_printer = None;
+        self.confirm_remove_vpn = None;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -1846,6 +1919,7 @@ impl SettingsView {
             wifi_list_height_px,
             self.spinner_frame,
             self.confirming_remove_printer.as_deref(),
+            self.confirm_remove_vpn.as_deref(),
             &mut self.content_hits,
         );
         let content_column = UiNode {
@@ -2076,6 +2150,21 @@ impl SettingsView {
                     widgets::build_notification_sound_file_modal(
                         &config.theme,
                         input,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
+                SettingsModal::ImportVpn { input, kind, error } => (
+                    widgets::build_import_vpn_modal(
+                        &config.theme,
+                        input,
+                        *kind,
                         error.as_deref(),
                         self.hovered.as_ref(),
                         w,
@@ -3536,6 +3625,7 @@ mod tests {
             1.0,
             None,
             0,
+            None,
             &mut next_hit_id,
             &mut direct_hits,
         );
@@ -3556,8 +3646,11 @@ mod tests {
             "enp3s0",
             "11:22:33:44:55:66",
             "VPN Connections",
+            "+ Import",
             "Work VPN",
+            "OpenVPN · Connected (10.8.0.2/24)",
             "Home WireGuard",
+            "WireGuard · Disconnected",
         ] {
             assert!(labels.iter().any(|t| t == expected), "missing label {expected:?}: {labels:?}");
         }
@@ -3580,10 +3673,19 @@ mod tests {
         );
 
         for target in [
+            SettingsAction::OpenImportVpnModal,
             SettingsAction::DisconnectVpn(
                 "/org/freedesktop/NetworkManager/ActiveConnection/99".to_string(),
             ),
+            SettingsAction::SetVpnAutoconnect { uuid: "uuid-work".to_string(), autoconnect: false },
+            SettingsAction::RequestRemoveVpn(
+                "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+            ),
             SettingsAction::ConnectVpn("/org/freedesktop/NetworkManager/Settings/11".to_string()),
+            SettingsAction::SetVpnAutoconnect { uuid: "uuid-home".to_string(), autoconnect: true },
+            SettingsAction::RequestRemoveVpn(
+                "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+            ),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
@@ -3591,6 +3693,240 @@ mod tests {
             assert!(cy >= 0.0 && cy < 900.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn wifi_page_vpn_import_modal_autoconnect_and_two_step_remove() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let no_mods = KeyModifiers { ctrl: false, alt: false, shift: false, logo: false };
+
+        // 1. When nm_available is false and vpns is empty, VPN Connections is hidden.
+        let hidden_wifi = WifiState { available: false, nm_available: false, ..Default::default() };
+        let mut dummy_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let hidden_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &hidden_wifi,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut dummy_hits,
+        );
+        let mut hidden_labels = Vec::new();
+        for node in &hidden_nodes {
+            collect_texts(node, &mut hidden_labels);
+        }
+        assert!(
+            !hidden_labels.iter().any(|t| t == "VPN Connections"),
+            "unexpected VPN Connections when NM unavailable: {hidden_labels:?}"
+        );
+
+        // 2. When nm_available is true and available is false, empty VPN Connections card renders.
+        let empty_nm_wifi =
+            WifiState { available: false, nm_available: true, ..Default::default() };
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { wifi: empty_nm_wifi, ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let (import_x, import_y) = hit_center(&view, &SettingsAction::OpenImportVpnModal)
+            .expect("missing + Import button when nm_available = true");
+        assert_eq!(view.hit_test(import_x, import_y), Some(SettingsAction::OpenImportVpnModal));
+
+        let mut empty_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let empty_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &WifiState { available: false, nm_available: true, ..Default::default() },
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            &mut next_hit_id,
+            &mut empty_hits,
+        );
+        let mut empty_labels = Vec::new();
+        for node in &empty_nodes {
+            collect_texts(node, &mut empty_labels);
+        }
+        assert!(empty_labels.iter().any(|t| t == "VPN Connections"));
+        assert!(empty_labels.iter().any(|t| t == "+ Import"));
+        assert!(empty_labels
+            .iter()
+            .any(|t| t.contains("No VPN profiles configured")));
+
+        // 3. Populated VPNs: type/IP subtitle, Auto pill, and inline two-step Remove confirmation.
+        let conn_wg = "/org/freedesktop/NetworkManager/Settings/21".to_string();
+        let conn_ovpn = "/org/freedesktop/NetworkManager/Settings/22".to_string();
+        let wifi = WifiState {
+            available: false,
+            nm_available: true,
+            vpns: vec![
+                crate::network::VpnConnection {
+                    name: "Corp WG".to_string(),
+                    uuid: "uuid-corp".to_string(),
+                    active: true,
+                    connection_path: conn_wg.clone(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/5".to_string(),
+                    ),
+                    vpn_type: "WireGuard".to_string(),
+                    autoconnect: true,
+                    ipv4: Some("10.20.0.2/24".to_string()),
+                },
+                crate::network::VpnConnection {
+                    name: "Lab OpenVPN".to_string(),
+                    uuid: "uuid-lab".to_string(),
+                    active: false,
+                    connection_path: conn_ovpn.clone(),
+                    active_path: None,
+                    vpn_type: "OpenVPN".to_string(),
+                    autoconnect: false,
+                    ipv4: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let dbus = DbusSnapshot { wifi, ..Default::default() };
+
+        view.set_confirm_remove_vpn(Some(conn_wg.clone()));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        for expected in [
+            SettingsAction::SetVpnAutoconnect { uuid: "uuid-corp".to_string(), autoconnect: false },
+            SettingsAction::ConfirmRemoveVpn(conn_wg.clone()),
+            SettingsAction::CancelRemoveVpn,
+            SettingsAction::SetVpnAutoconnect { uuid: "uuid-lab".to_string(), autoconnect: true },
+            SettingsAction::RequestRemoveVpn(conn_ovpn.clone()),
+        ] {
+            let (cx, cy) = hit_center(&view, &expected)
+                .unwrap_or_else(|| panic!("missing hit rect for {expected:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(expected));
+        }
+        assert!(
+            hit_center(&view, &SettingsAction::RequestRemoveVpn(conn_wg.clone())).is_none(),
+            "RequestRemoveVpn should be replaced by Confirm/Cancel while confirming"
+        );
+
+        // Switching pages clears confirm_remove_vpn.
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::RequestRemoveVpn(conn_wg)).is_some());
+        assert!(hit_center(&view, &SettingsAction::CancelRemoveVpn).is_none());
+
+        // 4. Import VPN modal: auto-detect .ovpn, submit on Enter, segmented pills, Escape close.
+        view.open_import_vpn_modal();
+        assert_eq!(view.import_vpn_submission(), Some((String::new(), VpnImportKind::WireGuard)));
+
+        for ch in "/tmp/office.ovpn".chars() {
+            let mut s = [0u8; 4];
+            let s = ch.encode_utf8(&mut s);
+            assert_eq!(view.handle_key(ch as u32, s, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert_eq!(
+            view.import_vpn_submission(),
+            Some(("/tmp/office.ovpn".to_string(), VpnImportKind::OpenVpn))
+        );
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitImportVpn)
+        );
+
+        view.set_modal_error(Some("Configuration file does not exist".into()));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        for modal_target in [
+            SettingsAction::SetImportVpnKind(VpnImportKind::WireGuard),
+            SettingsAction::SetImportVpnKind(VpnImportKind::OpenVpn),
+            SettingsAction::SubmitImportVpn,
+        ] {
+            let hit_id = view
+                .modal_hits
+                .iter()
+                .find_map(|(id, act)| {
+                    (*id != HIT_MODAL_BACKDROP && *act == modal_target).then_some(*id)
+                })
+                .unwrap_or_else(|| panic!("missing modal hit for {modal_target:?}"));
+            let rect = view
+                .modal_layout
+                .hit_rects
+                .iter()
+                .find(|hr| hr.id == hit_id)
+                .unwrap_or_else(|| panic!("missing modal rect for {modal_target:?}"))
+                .rect;
+            assert_eq!(
+                view.hit_test(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                Some(modal_target)
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        view.set_import_vpn_kind(VpnImportKind::WireGuard);
+        assert_eq!(
+            view.import_vpn_submission(),
+            Some(("/tmp/office.ovpn".to_string(), VpnImportKind::WireGuard))
+        );
+
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(view.modal().is_none());
+        assert_eq!(view.import_vpn_submission(), None);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use taffy::{
 use crate::{
     bluetooth::{format_passkey, BluetoothPairingKind, BluetoothPairingPrompt},
     config::{Rgba, ThemeConfig, ThemePreset},
+    network::VpnImportKind,
     render::RoundedRectStyle,
     ui::{
         layout::{fade_rgba, HitId, TextSpec, UiBackground, UiContent, UiNode},
@@ -2098,6 +2099,187 @@ pub(super) fn build_notification_sound_file_modal(
             s,
         ),
         input_box,
+    ];
+    if let Some(err) = error {
+        card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
+    }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(420.0 * s),
+                height: Dimension::auto(),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_import_vpn_modal(
+    theme: &ThemeConfig,
+    input: &TextInput,
+    kind: VpnImportKind,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_hit_id = FIRST_MODAL_HIT_ID;
+
+    let (display_text, text_color) = if input.is_empty() {
+        ("/path/to/profile.conf or .ovpn".to_string(), theme.muted)
+    } else {
+        let (before, after) = input.split_at_cursor();
+        (format!("{before}|{after}"), theme.text)
+    };
+
+    let input_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            theme.highlight,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            display_text,
+            theme,
+            12.5 * s,
+            false,
+            text_color,
+        )]),
+    };
+
+    let kind_pills = segmented_pills(
+        theme,
+        &[
+            (
+                "WireGuard (.conf)",
+                kind == VpnImportKind::WireGuard,
+                SettingsAction::SetImportVpnKind(VpnImportKind::WireGuard),
+            ),
+            (
+                "OpenVPN (.ovpn)",
+                kind == VpnImportKind::OpenVpn,
+                SettingsAction::SetImportVpnKind(VpnImportKind::OpenVpn),
+            ),
+        ],
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let import_btn = pill_button(
+        theme,
+        "Import",
+        true,
+        Some(SettingsAction::SubmitImportVpn),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![cancel_btn, import_btn]),
+    };
+
+    let mut card_children = vec![
+        setting_header(
+            theme,
+            "Import VPN Profile",
+            Some("Enter the path to a WireGuard (.conf) or OpenVPN (.ovpn) file"),
+            s,
+        ),
+        input_box,
+        kind_pills,
     ];
     if let Some(err) = error {
         card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
