@@ -2956,6 +2956,53 @@ fn update_idle_pointer_cursor(
     request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
 }
 
+/// Apply or clear the compositor ANR busy cursor for `seat` based on whether its
+/// current pointer focus belongs to an unresponsive window.
+pub(crate) fn sync_anr_pointer_cursor(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    if state.seats[seat].pointer_interactive_grab.is_some() || state.session_lock.input_gated() {
+        return;
+    }
+
+    let hovering_unresponsive = state.seats[seat]
+        .pointer_focus
+        .is_some_and(|focus| crate::anr::is_surface_unresponsive(state, focus.target.surface));
+
+    if hovering_unresponsive {
+        let previous_cursor_owner = visible_cursor_owner_client(state, seat);
+        let changed =
+            state.seats[seat].set_compositor_named_cursor(crate::anr::ANR_BUSY_CURSOR_ICONS);
+        if changed {
+            if let Some(prev) = previous_cursor_owner {
+                dispatch_client_action(dispatcher, prev, ClientAction::RefreshSurfaceOutputs);
+            }
+            request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+        }
+        return;
+    }
+
+    let showing_anr_cursor = matches!(
+        state.seats[seat].visible_cursor_source(),
+        Some(CursorSourceRef::Named { owner_client_id: None, name, .. })
+            if crate::anr::ANR_BUSY_CURSOR_ICONS.contains(&name)
+    );
+    if showing_anr_cursor {
+        if state.seats[seat].pointer_focus.is_none() {
+            if let Some(icons) = decoration_hover_cursor_icon_names(state, seat) {
+                state.seats[seat].set_compositor_named_cursor(icons);
+            } else {
+                state.seats[seat].reset_default_cursor();
+            }
+        } else {
+            state.seats[seat].reset_default_cursor();
+        }
+        request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+    }
+}
+
 pub(crate) fn refresh_pointer_focus(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -2975,6 +3022,7 @@ pub(crate) fn refresh_pointer_focus_at(
 ) {
     crate::input::refresh_pointer_focus_at(state, dispatcher, seat, time, send_motion);
     update_idle_pointer_cursor(state, dispatcher, seat);
+    sync_anr_pointer_cursor(state, dispatcher, seat);
 }
 
 fn send_relative_pointer_motion(
@@ -10908,6 +10956,153 @@ mod xdg_seat_tests {
             state.seats.seat0.pointer_focus.map(|focus| focus.target),
             Some(SurfaceFocus::new(left))
         );
+    }
+
+    #[test]
+    fn anr_unresponsive_window_overrides_pointer_cursor_to_wait_and_restores_on_leave_and_pong() {
+        use crate::object::WaylandObject;
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let cursor_image = |name: &str| {
+            crate::cursor::CursorImage::new(
+                name.to_string(),
+                16,
+                16,
+                1,
+                1,
+                16,
+                vec![0xff; 16 * 16 * 4],
+            )
+        };
+        state
+            .seats
+            .seat0
+            .test_cache_cursor_icon("default", cursor_image("default"));
+        state
+            .seats
+            .seat0
+            .test_cache_cursor_icon("wait", cursor_image("wait"));
+        assert!(state.seats.seat0.test_install_default_cursor());
+
+        let (wl_surface_object_id, xdg_surface_object_id) = insert_xdg_surface(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            WlSurfaceId::from(350),
+            XdgSurfaceId::from(360),
+        );
+        let _toplevel_object_id = assign_toplevel_role(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            xdg_surface_object_id,
+            XdgSurfaceId::from(360),
+            XdgToplevelId::from(370),
+        );
+        {
+            let surface = state
+                .objects
+                .get_mut(wl_surface_object_id)
+                .downcast_mut::<WlSurface>()
+                .unwrap();
+            surface.test_map(ObjectId::from(906usize), 10, 10, 100, 80);
+        }
+        ensure_test_root_geometry(&mut state, wl_surface_object_id);
+        let root_surface = root(&state, wl_surface_object_id);
+        let window = state.window_for_root(root_surface).unwrap();
+
+        // Mark window unresponsive via ping + timeout.
+        let t0 = std::time::Instant::now();
+        crate::anr::ping_window(&mut state, window, t0, &mut dispatcher);
+        let mut serial = None;
+        dispatcher.test_matching_actions_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| {
+                if let ClientAction::SendWmBasePing { serial: s, .. } = action {
+                    serial = Some(*s);
+                }
+            },
+        );
+        let serial = serial.expect("ping serial");
+        crate::anr::on_timer_fired(
+            &mut state,
+            t0 + std::time::Duration::from_millis(5000),
+            &mut dispatcher,
+        );
+        assert!(crate::anr::is_window_unresponsive(&state, window));
+
+        // 1. Hovering the unresponsive window overrides the cursor to "wait".
+        state.seats.seat0.set_pointer_position((50.0, 50.0));
+        super::refresh_pointer_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            10,
+            true,
+        );
+        assert_eq!(state.seats.seat0.pointer_focus.map(|f| f.target.surface), Some(root_surface));
+        assert_named_cursor_matches_any(&state.seats.seat0, &["wait"]);
+
+        // Client cursor requests are ignored while hovering the unresponsive window.
+        let pointer_id = WlPointerId::from(40);
+        let (pointer_resolved, _) = client.insert_object(&mut state, WlPointer::new(pointer_id, 9));
+        state.seats.seat0.register_pointer(pointer_resolved);
+        let enter_serial = state
+            .seats
+            .seat0
+            .last_pointer_enter
+            .expect("pointer enter serial")
+            .serial;
+        let cursor_wl_id = WlSurfaceId::from(351);
+        let _cursor_wl_oid = insert_surface(&mut state, &mut client, cursor_wl_id);
+        {
+            let mut set_cursor = RawEvent::new(pointer_id.into(), 0, 4);
+            set_cursor.uint(enter_serial);
+            set_cursor.id(cursor_wl_id);
+            set_cursor.int(0);
+            set_cursor.int(0);
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            WlPointer::on(
+                pointer_resolved,
+                &mut client,
+                &mut state,
+                raw_request_from_event(set_cursor),
+                &mut cd,
+            )
+            .unwrap();
+        }
+        assert_named_cursor_matches_any(&state.seats.seat0, &["wait"]);
+
+        // 2. Leaving onto empty desktop restores the "default" cursor.
+        state.seats.seat0.set_pointer_position((500.0, 500.0));
+        super::refresh_pointer_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            20,
+            true,
+        );
+        assert!(state.seats.seat0.pointer_focus.is_none());
+        assert_named_cursor_matches_any(&state.seats.seat0, &["default"]);
+
+        // Move back onto the unresponsive window -> "wait" again.
+        state.seats.seat0.set_pointer_position((50.0, 50.0));
+        super::refresh_pointer_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            true,
+        );
+        assert_named_cursor_matches_any(&state.seats.seat0, &["wait"]);
+
+        // 3. Clearing ANR via pong while still hovering restores the "default" cursor.
+        crate::anr::on_wayland_pong(&mut state, client.client_id(), serial, &mut dispatcher);
+        assert!(!crate::anr::is_window_unresponsive(&state, window));
+        assert_named_cursor_matches_any(&state.seats.seat0, &["default"]);
     }
 }
 

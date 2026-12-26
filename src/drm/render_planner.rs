@@ -719,6 +719,7 @@ pub(super) fn scene_change_damage(
             || current.state.color_description_id != previous.color_description_id
             || current.state.render_intent != previous.render_intent
             || current.state.representation != previous.representation
+            || current.state.anr_dim != previous.anr_dim
         {
             base_damage.add_rect_capped(previous.bounds, MAX_DAMAGE_RECTS);
             base_damage.add_rect_capped(current.state.bounds, MAX_DAMAGE_RECTS);
@@ -805,6 +806,7 @@ mod tests {
                 color_description_id: 0,
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
             },
             mask,
             texture: crate::render::inert_texture(),
@@ -931,6 +933,19 @@ mod tests {
             bounds,
         );
         current.damage = DamageRegion::new();
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
+        assert!(damage.intersects_rect(bounds));
+        assert!(!covers_output(&damage));
+    }
+
+    #[test]
+    fn anr_dim_only_change_damages_the_item_bounds() {
+        let bounds = RectI::new(10, 10, 40, 30).unwrap();
+        let previous = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
+        let mut current = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
+        current.damage = DamageRegion::new();
+        current.state.anr_dim = true;
         let damage =
             scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));

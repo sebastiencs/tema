@@ -8,7 +8,7 @@ use std::{
 use crate::{
     anr_timer::AnrTimerAction,
     clients::{ClientAction, ClientId, ClientManagerAction, ProcessInfo, Resolved},
-    protocol_generated::XdgWmBaseId,
+    protocol_generated::{WlSurfaceId, XdgWmBaseId},
     runner::Dispatcher,
     state::State,
     window::WindowId,
@@ -51,6 +51,42 @@ impl AnrState {
     fn earliest_deadline(&self) -> Option<Instant> {
         self.pending.values().map(|ping| ping.deadline).min()
     }
+}
+
+pub(crate) const ANR_BUSY_CURSOR_ICONS: &[&str] = &["wait", "watch", "clock"];
+
+/// Linear-light 3×3 matrix combining ~24% dimming (`0.76`) and ~55% Rec. 709
+/// desaturation (`sat = 0.45`, luma weights `0.2126, 0.7152, 0.0722`).
+pub(crate) const ANR_DIM_DESAT_MATRIX: [[f64; 3]; 3] = [
+    [0.76 * (0.45 + 0.55 * 0.2126), 0.76 * (0.55 * 0.7152), 0.76 * (0.55 * 0.0722)],
+    [0.76 * (0.55 * 0.2126), 0.76 * (0.45 + 0.55 * 0.7152), 0.76 * (0.55 * 0.0722)],
+    [0.76 * (0.55 * 0.2126), 0.76 * (0.55 * 0.7152), 0.76 * (0.45 + 0.55 * 0.0722)],
+];
+
+pub(crate) fn is_window_unresponsive(state: &State, window: WindowId) -> bool {
+    state.anr.unresponsive.contains_key(&window)
+}
+
+pub(crate) fn is_surface_unresponsive(state: &State, surface: Resolved<WlSurfaceId>) -> bool {
+    let root = state.root_surface_for_surface(surface).unwrap_or(surface);
+    state
+        .window_for_root(root)
+        .is_some_and(|window| is_window_unresponsive(state, window))
+}
+
+fn sync_anr_pointer_cursors(state: &mut State, dispatcher: &mut Dispatcher) {
+    for seat in state.seats.ids() {
+        crate::seat::sync_anr_pointer_cursor(state, dispatcher, seat);
+    }
+}
+
+fn request_all_outputs_redraw(state: &mut State, dispatcher: &mut Dispatcher) {
+    let outputs: Vec<crate::state::OutputId> = state
+        .outputs
+        .iter()
+        .filter_map(|(output_id, output)| output.enabled.then_some(output_id))
+        .collect();
+    crate::drm::request_outputs(state, outputs, dispatcher);
 }
 
 fn sync_timer(state: &State, dispatcher: &mut Dispatcher) {
@@ -143,6 +179,8 @@ fn finish_pong(
     }
     if unresponsive_changed {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
+        request_all_outputs_redraw(state, dispatcher);
     }
 }
 
@@ -235,6 +273,8 @@ pub(crate) fn on_timer_fired(state: &mut State, now: Instant, dispatcher: &mut D
 
     if moved_any {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
+        request_all_outputs_redraw(state, dispatcher);
     }
     sync_timer(state, dispatcher);
 }
@@ -262,6 +302,8 @@ pub(crate) fn wait_window(
     }
     if unresponsive_removed {
         crate::ipc::mark_dirty(state, dispatcher);
+        sync_anr_pointer_cursors(state, dispatcher);
+        request_all_outputs_redraw(state, dispatcher);
     }
 }
 
@@ -305,9 +347,13 @@ pub(crate) fn kill_window(
         dispatcher.dispatch(ClientManagerAction::Close { id: client_id });
     }
     let pending_changed = state.anr.pending.contains_key(&window);
-    remove_window(state, window);
+    let unresponsive_removed = remove_window(state, window);
     if pending_changed {
         sync_timer(state, dispatcher);
+    }
+    if unresponsive_removed {
+        sync_anr_pointer_cursors(state, dispatcher);
+        request_all_outputs_redraw(state, dispatcher);
     }
     crate::ipc::mark_dirty(state, dispatcher);
     true
@@ -735,5 +781,34 @@ mod tests {
         assert!(!has_unresponsive(&state));
         assert!(state.ipc_dirty);
         assert!(!kill_window(&mut state, WindowId::for_tests(9999), &mut kill_dispatcher));
+    }
+
+    #[test]
+    fn anr_dim_desat_matrix_preserves_neutral_gray_luminance_at_76_percent() {
+        let apply = |rgb: [f64; 3]| -> [f64; 3] {
+            [
+                ANR_DIM_DESAT_MATRIX[0][0] * rgb[0]
+                    + ANR_DIM_DESAT_MATRIX[0][1] * rgb[1]
+                    + ANR_DIM_DESAT_MATRIX[0][2] * rgb[2],
+                ANR_DIM_DESAT_MATRIX[1][0] * rgb[0]
+                    + ANR_DIM_DESAT_MATRIX[1][1] * rgb[1]
+                    + ANR_DIM_DESAT_MATRIX[1][2] * rgb[2],
+                ANR_DIM_DESAT_MATRIX[2][0] * rgb[0]
+                    + ANR_DIM_DESAT_MATRIX[2][1] * rgb[1]
+                    + ANR_DIM_DESAT_MATRIX[2][2] * rgb[2],
+            ]
+        };
+
+        let white = apply([1.0, 1.0, 1.0]);
+        for channel in white {
+            assert!((channel - 0.76).abs() < 1e-12, "expected 0.76, got {channel}");
+        }
+
+        let red = apply([1.0, 0.0, 0.0]);
+        assert!(red[0] > red[1]);
+        assert!((red[1] - red[2]).abs() < 1e-12);
+        assert!(red[1] > 0.0, "expected partial desaturation to lift green/blue");
+        let chroma = red[0] - red[1];
+        assert!((chroma - 0.76 * 0.45).abs() < 1e-12, "expected chroma 0.76 * 0.45, got {chroma}");
     }
 }

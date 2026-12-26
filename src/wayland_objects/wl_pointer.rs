@@ -192,6 +192,12 @@ impl WaylandObject for WlPointer {
                 if !state.seats[seat].pointer_cursor_request_allowed(client.client_id(), serial) {
                     return Ok(());
                 }
+                if state.seats[seat]
+                    .pointer_focus
+                    .is_some_and(|f| crate::anr::is_surface_unresponsive(state, f.target.surface))
+                {
+                    return Ok(());
+                }
                 let previous_cursor_owner = state.seats[seat].cursor_owner_client_id();
                 let cursor_changed = match surface {
                     None => state.seats[seat].clear_cursor(),
