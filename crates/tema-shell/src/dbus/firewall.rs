@@ -192,15 +192,25 @@ async fn get_zone_config_path(
     reply.body().deserialize::<OwnedObjectPath>()
 }
 
-async fn call_ignorable_method<B: serde::ser::Serialize + zbus::zvariant::DynamicType>(
+async fn call_ignorable_method<
+    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+>(
     conn: &zbus::Connection,
     path: &str,
     iface: &str,
     method: &str,
     body: &B,
 ) -> Result<(), zbus::Error> {
-    match conn
-        .call_method(Some(FIREWALLD_DEST), path, Some(iface), method, body)
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
+        .destination(FIREWALLD_DEST)
+        .path(path)
+        .interface(iface)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    match proxy
+        .call_with_flags::<_, _, R>(method, zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH, body)
         .await
     {
         Ok(_) => Ok(()),
@@ -385,13 +395,13 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
         FirewallCommand::Refresh => Ok(()),
         FirewallCommand::SetPanicMode(enable) => {
             let method = if enable { "enablePanicMode" } else { "disablePanicMode" };
-            call_ignorable_method(conn, FIREWALLD_PATH, FIREWALLD_IFACE, method, &())
+            call_ignorable_method::<_, ()>(conn, FIREWALLD_PATH, FIREWALLD_IFACE, method, &())
                 .await
                 .map_err(|err| format_dbus_error(&err))
         }
         FirewallCommand::SetServiceAllowed { zone, service, allowed } => {
             if allowed {
-                call_ignorable_method(
+                call_ignorable_method::<_, String>(
                     conn,
                     FIREWALLD_PATH,
                     FIREWALLD_ZONE_IFACE,
@@ -401,7 +411,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
                 .await
                 .map_err(|err| format_dbus_error(&err))?;
             } else {
-                call_ignorable_method(
+                call_ignorable_method::<_, String>(
                     conn,
                     FIREWALLD_PATH,
                     FIREWALLD_ZONE_IFACE,
@@ -416,7 +426,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
                 .await
                 .map_err(|err| format_dbus_error(&err))?;
             let config_method = if allowed { "addService" } else { "removeService" };
-            call_ignorable_method(
+            call_ignorable_method::<_, ()>(
                 conn,
                 zone_path.as_str(),
                 FIREWALLD_CONFIG_ZONE_IFACE,
@@ -429,7 +439,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
         FirewallCommand::AddPort { zone, port, protocol } => {
             let valid_port = validate_firewall_port(&port)?;
             let proto = protocol.as_str();
-            call_ignorable_method(
+            call_ignorable_method::<_, String>(
                 conn,
                 FIREWALLD_PATH,
                 FIREWALLD_ZONE_IFACE,
@@ -442,7 +452,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
             let zone_path = get_zone_config_path(conn, &zone)
                 .await
                 .map_err(|err| format_dbus_error(&err))?;
-            call_ignorable_method(
+            call_ignorable_method::<_, ()>(
                 conn,
                 zone_path.as_str(),
                 FIREWALLD_CONFIG_ZONE_IFACE,
@@ -455,7 +465,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
         FirewallCommand::RemovePort { zone, port, protocol } => {
             let valid_port = validate_firewall_port(&port)?;
             let proto = protocol.as_str();
-            call_ignorable_method(
+            call_ignorable_method::<_, String>(
                 conn,
                 FIREWALLD_PATH,
                 FIREWALLD_ZONE_IFACE,
@@ -468,7 +478,7 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
             let zone_path = get_zone_config_path(conn, &zone)
                 .await
                 .map_err(|err| format_dbus_error(&err))?;
-            call_ignorable_method(
+            call_ignorable_method::<_, ()>(
                 conn,
                 zone_path.as_str(),
                 FIREWALLD_CONFIG_ZONE_IFACE,
@@ -694,5 +704,185 @@ mod tests {
         assert!(is_ignorable_firewall_error(&already));
         assert!(is_ignorable_firewall_error(&not_enabled));
         assert!(!is_ignorable_firewall_error(&denied));
+    }
+
+    #[test]
+    fn call_ignorable_method_sets_allow_interactive_auth_and_handles_unit_and_string_replies() {
+        use {
+            std::{collections::VecDeque, io, os::fd::BorrowedFd},
+            zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf},
+        };
+
+        #[derive(Debug)]
+        struct MockReadHalf {
+            rx: async_channel::Receiver<Vec<u8>>,
+            pending: VecDeque<u8>,
+        }
+
+        #[zbus::export::async_trait::async_trait]
+        impl ReadHalf for MockReadHalf {
+            async fn recvmsg(&mut self, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+                if self.pending.is_empty() {
+                    let bytes = self
+                        .rx
+                        .recv()
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))?;
+                    self.pending.extend(bytes);
+                }
+                let n = buf.len().min(self.pending.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.pending.pop_front().unwrap();
+                }
+                Ok((n, Vec::new()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct MockWriteHalf {
+            tx: async_channel::Sender<zbus::Message>,
+        }
+
+        #[zbus::export::async_trait::async_trait]
+        impl WriteHalf for MockWriteHalf {
+            async fn send_message(&mut self, msg: &zbus::Message) -> zbus::Result<()> {
+                self.tx.send(msg.clone()).await.map_err(|e| {
+                    zbus::Error::InputOutput(io::Error::new(io::ErrorKind::BrokenPipe, e).into())
+                })
+            }
+
+            async fn sendmsg(
+                &mut self,
+                _buffer: &[u8],
+                _fds: &[BorrowedFd<'_>],
+            ) -> io::Result<usize> {
+                unreachable!("send_message is overridden")
+            }
+
+            async fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+
+            async fn close(&mut self) -> io::Result<()> {
+                self.tx.close();
+                Ok(())
+            }
+        }
+
+        struct MockSocket {
+            read: MockReadHalf,
+            write: MockWriteHalf,
+        }
+
+        impl Socket for MockSocket {
+            type ReadHalf = MockReadHalf;
+            type WriteHalf = MockWriteHalf;
+
+            fn split(self) -> Split<Self::ReadHalf, Self::WriteHalf> {
+                Split::new(self.read, self.write)
+            }
+        }
+
+        zbus::block_on(async {
+            let (client_out_tx, server_in_rx) = async_channel::unbounded::<zbus::Message>();
+            let (server_out_tx, client_in_rx) = async_channel::unbounded::<Vec<u8>>();
+            let socket = MockSocket {
+                read: MockReadHalf { rx: client_in_rx, pending: VecDeque::new() },
+                write: MockWriteHalf { tx: client_out_tx },
+            };
+            let guid = zbus::Guid::from_static_str("0123456789abcdef0123456789abcdef").unwrap();
+
+            let client = zbus::connection::Builder::authenticated_socket(socket, guid)
+                .build()
+                .await
+                .expect("client build");
+
+            let client_fut = async {
+                call_ignorable_method::<_, ()>(
+                    &client,
+                    FIREWALLD_PATH,
+                    FIREWALLD_IFACE,
+                    "enablePanicMode",
+                    &(),
+                )
+                .await?;
+                call_ignorable_method::<_, String>(
+                    &client,
+                    FIREWALLD_PATH,
+                    FIREWALLD_ZONE_IFACE,
+                    "addService",
+                    &("public", "ssh", 0i32),
+                )
+                .await?;
+                call_ignorable_method::<_, String>(
+                    &client,
+                    FIREWALLD_PATH,
+                    FIREWALLD_ZONE_IFACE,
+                    "addService",
+                    &("public", "ssh", 0i32),
+                )
+                .await?;
+                let denied = call_ignorable_method::<_, ()>(
+                    &client,
+                    FIREWALLD_PATH,
+                    FIREWALLD_IFACE,
+                    "disablePanicMode",
+                    &(),
+                )
+                .await;
+                assert!(denied.is_err());
+                Ok::<(), zbus::Error>(())
+            };
+
+            let server_fut = async {
+                let mut seen_methods = Vec::new();
+                for idx in 0..4 {
+                    let msg = server_in_rx.recv().await.expect("incoming dbus call");
+                    let header = msg.header();
+                    assert_eq!(header.message_type(), zbus::message::Type::MethodCall);
+                    assert!(
+                        header
+                            .primary()
+                            .flags()
+                            .contains(zbus::message::Flags::ALLOW_INTERACTIVE_AUTH),
+                        "ALLOW_INTERACTIVE_AUTH must be set on mutating firewalld calls",
+                    );
+                    assert_ne!(
+                        header.interface().map(|i| i.as_str()),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "proxy must not query Properties.GetAll",
+                    );
+                    let member = header.member().expect("member name").as_str().to_string();
+                    seen_methods.push(member);
+
+                    let reply = match idx {
+                        0 => zbus::Message::method_return(&header).build(&())?,
+                        1 => zbus::Message::method_return(&header).build(&"public")?,
+                        2 => {
+                            zbus::Message::error(&header, "org.fedoraproject.FirewallD1.Exception")
+                                .build(&"ALREADY_ENABLED: 'ssh' already in 'public'")?
+                        }
+                        3 => {
+                            zbus::Message::error(&header, "org.fedoraproject.FirewallD1.Exception")
+                                .build(&"ACCESS_DENIED: Polkit authorization failed")?
+                        }
+                        _ => unreachable!(),
+                    };
+                    server_out_tx
+                        .send(reply.data().to_vec())
+                        .await
+                        .expect("send reply");
+                }
+                assert_eq!(
+                    seen_methods,
+                    vec!["enablePanicMode", "addService", "addService", "disablePanicMode"]
+                );
+                Ok::<(), zbus::Error>(())
+            };
+
+            futures_lite::future::try_zip(client_fut, server_fut)
+                .await
+                .expect("client and server firewall calls");
+        });
     }
 }
