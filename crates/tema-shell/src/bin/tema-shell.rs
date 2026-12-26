@@ -11055,6 +11055,16 @@ fn sync_storage_events(
     *known_storage_volumes = current_volumes;
 
     let mut outcome = LuksFeedbackOutcome::None;
+    if let Some((obj, _, _)) = luks_modal_target {
+        let still_locked = dbus_snap
+            .storage
+            .volumes
+            .iter()
+            .any(|v| v.object_path == obj && v.kind == VolumeKind::Encrypted && v.locked);
+        if !still_locked {
+            outcome = LuksFeedbackOutcome::Close;
+        }
+    }
     for fb in &dbus_snap.storage.recent_feedback {
         if fb.seq <= *last_storage_feedback_seq {
             continue;
@@ -11152,7 +11162,9 @@ fn sync_storage_events(
                 );
             }
             StorageFeedbackKind::Error { target_name, message } => {
-                if luks_modal_target.is_some_and(|(_, _, submitting)| submitting) {
+                if !matches!(outcome, LuksFeedbackOutcome::Close)
+                    && luks_modal_target.is_some_and(|(_, _, submitting)| submitting)
+                {
                     outcome = LuksFeedbackOutcome::Error(message.clone());
                 } else {
                     pushed_toast |= push_storage_toast(
@@ -11896,6 +11908,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
         if ipc_changed {
+            if tema_ipc.state().session_locked && luks_modal.is_some() {
+                close_luks_modal(
+                    &mut luks_modal,
+                    &mut backdrop,
+                    &polkit_modal,
+                    &pinentry_modal,
+                    &anr_modal,
+                    &control_center,
+                    &tray_menu_popup,
+                    &launcher_popup,
+                    &audio_popup,
+                    &mut client,
+                );
+            }
             sync_window_switcher(
                 &mut switcher_popup,
                 tema_ipc.state(),
@@ -20542,13 +20568,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 .collect();
             internal_toast_actions.retain_active(&active_ids);
             let luks_feedback = {
-                let luks_modal_target = luks_modal.as_ref().map(|m| {
-                    (
-                        m.request.object_path.as_str(),
-                        m.request.drive_path.as_str(),
-                        m.password.is_submitting(),
-                    )
-                });
+                let luks_modal_target =
+                    luks_modal
+                        .as_ref()
+                        .filter(|m| !m.view.is_closing())
+                        .map(|m| {
+                            (
+                                m.request.object_path.as_str(),
+                                m.request.drive_path.as_str(),
+                                m.password.is_submitting(),
+                            )
+                        });
                 sync_storage_events(
                     &dbus,
                     &mut dbus_snap,
