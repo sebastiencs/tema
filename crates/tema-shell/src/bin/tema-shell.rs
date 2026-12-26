@@ -323,7 +323,29 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<GpuState> {
+struct WallpaperGpu {
+    gbm: Rc<GbmAllocator>,
+    drm_device: libc::dev_t,
+    wallpaper: WallpaperRenderer,
+    renderer: GlesRenderer,
+}
+
+impl WallpaperGpu {
+    fn into_gpu_state(self) -> GpuState {
+        GpuState {
+            _gbm: self.gbm,
+            drm_device: self.drm_device,
+            wallpaper: self.wallpaper,
+            renderer: self.renderer,
+            text: TextEngine::new(),
+        }
+    }
+}
+
+fn init_wallpaper_gpu(
+    client: &WaylandClient,
+    wallpaper_mode: &WallpaperMode,
+) -> Option<WallpaperGpu> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -362,13 +384,7 @@ fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<Gp
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState {
-        _gbm: gbm,
-        drm_device: dev,
-        wallpaper,
-        renderer,
-        text: TextEngine::new(),
-    })
+    Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer })
 }
 
 struct BarSurface {
@@ -4773,10 +4789,10 @@ fn present_bar(
     Ok(())
 }
 
-fn present_wallpaper(
+fn present_wallpaper_parts(
     client: &mut WaylandClient,
-    gpu: Option<&mut GpuState>,
     wp: &mut WallpaperSurface,
+    gpu_parts: Option<(&GbmAllocator, &mut GlesRenderer, &mut WallpaperRenderer)>,
     config: &ShellConfig,
     serial: Option<u32>,
     logical_w: u32,
@@ -4785,14 +4801,14 @@ fn present_wallpaper(
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
 
-    if let Some(gpu) = gpu {
+    if let Some((gbm, renderer, wallpaper)) = gpu_parts {
         let (_scale, phys_w, phys_h) =
             compute_surface_size(&wp.ids, wp.scale_120, logical_w, logical_h);
 
         let Some(slot_idx) = acquire_gpu_slot(
             client,
-            gpu.gbm(),
-            &gpu.renderer,
+            gbm,
+            renderer,
             wp.ids.surface_id,
             &mut wp.swapchain,
             &mut wp.swapchain_generation,
@@ -4808,10 +4824,9 @@ fn present_wallpaper(
             .as_ref()
             .expect("render target initialized");
 
-        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
-        gpu.wallpaper
-            .draw(&mut gpu.renderer, phys_w as f32, phys_h as f32);
-        gpu.renderer.end_frame();
+        renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        wallpaper.draw(renderer, phys_w as f32, phys_h as f32);
+        renderer.end_frame();
 
         let wl_buffer_id = wp.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&wp.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
@@ -4830,6 +4845,26 @@ fn present_wallpaper(
     }
 
     Ok(())
+}
+
+fn present_wallpaper(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    wp: &mut WallpaperSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    present_wallpaper_parts(
+        client,
+        wp,
+        gpu.map(|g| (&*g._gbm, &mut g.renderer, &mut g.wallpaper)),
+        config,
+        serial,
+        logical_w,
+        logical_h,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11953,6 +11988,129 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             ShellConfig::default()
         }
     };
+
+    let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
+    let mut wallpapers = Vec::new();
+    let initial_outputs = client.outputs().to_vec();
+    for output in &initial_outputs {
+        log::info!(
+            "output ready: id={} name={:?} {}x{} scale={}",
+            output.wl_output_id,
+            output.name,
+            output.width,
+            output.height,
+            output.scale
+        );
+        wallpapers.push(map_wallpaper_for_output(
+            &mut client,
+            output.wl_output_id,
+            output.name.as_deref(),
+        )?);
+    }
+    client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
+
+    let mut wallpaper_gpu = init_wallpaper_gpu(&client, &config.wallpaper);
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut pending_startup_events: Vec<ShellEvent> = Vec::new();
+    while RUNNING.load(Ordering::SeqCst)
+        && !wallpapers.is_empty()
+        && wallpapers.iter().any(|w| w.configured.is_none())
+    {
+        client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let wl_events = if client.has_pending_write() {
+            PollFlags::POLLIN | PollFlags::POLLOUT
+        } else {
+            PollFlags::POLLIN
+        };
+        let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+        let mut pollfds = [PollFd::new(wl_fd, wl_events)];
+        let timeout_ms = (rem.as_millis().max(1)).min(u16::MAX as u128) as u16;
+        let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::ZERO);
+        match poll(&mut pollfds, poll_timeout) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(format!("poll failed: {e}")),
+        }
+        for event in client
+            .dispatch_pending()
+            .map_err(|e| format!("Wayland dispatch: {e}"))?
+        {
+            match event {
+                ShellEvent::FractionalScale { surface_id, scale_120 } => {
+                    if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        log::info!(
+                            "fractional scale: surface={surface_id} scale_120={scale_120} ({:.2}x)",
+                            scale_120 as f64 / 120.0
+                        );
+                        wp.scale_120 = scale_120;
+                        if let Some((w, h)) = wp.configured {
+                            let gpu_parts = wallpaper_gpu
+                                .as_mut()
+                                .map(|g| (&*g.gbm, &mut g.renderer, &mut g.wallpaper));
+                            present_wallpaper_parts(
+                                &mut client,
+                                wp,
+                                gpu_parts,
+                                &config,
+                                None,
+                                w,
+                                h,
+                            )?;
+                            client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
+                        }
+                    } else {
+                        pending_startup_events
+                            .push(ShellEvent::FractionalScale { surface_id, scale_120 });
+                    }
+                }
+                ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
+                    if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        log::info!(
+                            "layer configured: surface={surface_id} serial={serial} {width}x{height}"
+                        );
+                        wp.configured = Some((width, height));
+                        let gpu_parts = wallpaper_gpu
+                            .as_mut()
+                            .map(|g| (&*g.gbm, &mut g.renderer, &mut g.wallpaper));
+                        present_wallpaper_parts(
+                            &mut client,
+                            wp,
+                            gpu_parts,
+                            &config,
+                            Some(serial),
+                            width,
+                            height,
+                        )?;
+                        client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
+                    } else {
+                        pending_startup_events.push(ShellEvent::LayerConfigured {
+                            surface_id,
+                            serial,
+                            width,
+                            height,
+                        });
+                    }
+                }
+                other => pending_startup_events.push(other),
+            }
+        }
+    }
+
+    let mut gpu = wallpaper_gpu.map(WallpaperGpu::into_gpu_state);
+
     let mut watcher =
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
     let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
@@ -12000,8 +12158,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let (gio_err_tx, gio_err_rx) = std::sync::mpsc::channel::<String>();
     let gio_wakeup = dbus.wakeup_handle();
 
-    let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
-    let mut gpu = init_gpu(&client, &config.wallpaper);
     let mut tema_ipc = TemaIpcClient::connect_default();
     let mut known_physical_outputs = physical_output_names(&tema_ipc.state().outputs);
     let boot_now = Instant::now();
@@ -12013,7 +12169,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut next_media_progress_at: Option<Instant> = None;
     let mut next_media_refresh_at: Option<Instant> = None;
 
-    let mut wallpapers = Vec::new();
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
     let mut monitor_popup: Option<MonitorSurface> = None;
@@ -12070,21 +12225,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         gpu.as_mut(),
     );
 
-    let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
-        log::info!(
-            "output ready: id={} name={:?} {}x{} scale={}",
-            output.wl_output_id,
-            output.name,
-            output.width,
-            output.height,
-            output.scale
-        );
-        wallpapers.push(map_wallpaper_for_output(
-            &mut client,
-            output.wl_output_id,
-            output.name.as_deref(),
-        )?);
         let mut bar = map_bar_for_output(
             &mut client,
             &config,
@@ -12274,6 +12415,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             if let Some(deadline) = key_repeat.next_deadline() {
                 timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
             }
+        }
+        if !pending_startup_events.is_empty() {
+            timeout_ms = 0;
         }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
@@ -12747,9 +12891,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
-        let events = client
-            .dispatch_pending()
-            .map_err(|e| format!("Wayland dispatch: {e}"))?;
+        let mut events = std::mem::take(&mut pending_startup_events);
+        events.extend(
+            client
+                .dispatch_pending()
+                .map_err(|e| format!("Wayland dispatch: {e}"))?,
+        );
         for event in events {
             match event {
                 ShellEvent::OutputReady(info) => {
