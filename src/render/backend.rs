@@ -255,6 +255,8 @@ pub struct RendererCapabilities {
     /// Formats that can be rendered into an output buffer.
     pub render_formats: Vec<FormatSupport>,
     pub explicit_sync: bool,
+    /// Maximum 2D render target / texture dimension in pixels (`0` if unknown).
+    pub max_render_target_size: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

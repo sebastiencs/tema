@@ -331,6 +331,7 @@ fn outputs(state: &State) -> Vec<proto::Output> {
                 })
                 .collect(),
             mirror_of: output.mirror_of.clone(),
+            supersample: output.supersample_ipc_label(),
         })
         .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1024,6 +1025,30 @@ mod tests {
                     preferred: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn output_supersample_ipc_snapshot_populates_label() {
+        let mut state = state_for_tests();
+        let output_id = insert_named_output(&mut state, "DP-1");
+        let snapshot_off = build(&state);
+        assert_eq!(snapshot_off.outputs[0].supersample, None);
+
+        {
+            let stored = state.outputs.try_get_mut(output_id).unwrap();
+            stored.current_mode =
+                crate::state::OutputMode { width: 3840, height: 2160, refresh_millihz: 60_000 };
+            stored.active_supersample = Some(crate::state::ActiveSupersample {
+                mode: crate::state::ActiveSupersampleMode::HwKms,
+                render_width: 5120,
+                render_height: 2880,
+            });
+        }
+        let snapshot_on = build(&state);
+        assert_eq!(
+            snapshot_on.outputs[0].supersample.as_deref(),
+            Some("hw-kms (5120x2880 -> 3840x2160)")
         );
     }
 }

@@ -3805,6 +3805,7 @@ mod tests {
                     powered: true,
                     modes: Vec::new(),
                     mirror_of: None,
+                    supersample: None,
                 },
                 tema_shell::tema_ipc::Output {
                     name: "HDMI-A-1".to_string(),
@@ -3822,6 +3823,7 @@ mod tests {
                     powered: true,
                     modes: Vec::new(),
                     mirror_of: None,
+                    supersample: None,
                 },
             ],
             ipc_connected: false,

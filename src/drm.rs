@@ -722,6 +722,9 @@ pub struct DrmOutput {
     staged_mode: Option<PreparedOutputMode>,
     /// Last mode a `test` prepared; reused by a later test or apply of the same mode.
     tested_mode: Option<PreparedOutputMode>,
+    /// Last rejected `(mode, fourcc, (fb_w, fb_h))` `TEST_ONLY` probe for `hw-kms`
+    /// supersampling, cleared when mode/fourcc/target changes or a probe succeeds.
+    hw_kms_rejected_probe: Option<(Mode, DrmFourcc, (u32, u32))>,
     /// Previous live mode preserved across re-staging until its replacement modeset commits or rolls back.
     retired_mode: Option<RetiredOutputMode>,
     /// Previous mode's scanout buffers kept alive while a `NONBLOCK` modeset flip is in flight.
@@ -2249,6 +2252,13 @@ impl DrmOutput {
             .expect("framebuffer dimensions must be non-negative")
     }
 
+    /// Physical CRTC mode bounds, at the origin. Distinct from [`Self::output_bounds`]
+    /// when `hw-kms` primary-plane supersampling renders into a larger framebuffer.
+    pub(super) fn crtc_bounds(&self) -> RectI {
+        let (w, h) = self.drm_mode.size();
+        RectI::new(0, 0, i32::from(w), i32::from(h)).unwrap_or_else(|| self.output_bounds())
+    }
+
     fn begin_render(&mut self) -> bool {
         self.pipeline.begin_render()
     }
@@ -3181,6 +3191,7 @@ struct RestoreModesetTarget<'a> {
     mode_blob_id: u64,
     fb: FbId,
     size: (u16, u16),
+    fb_size: (u32, u32),
     max_bpc: Option<ScanoutMaxBpc>,
 }
 
@@ -3190,6 +3201,7 @@ fn append_modeset_request(
     mode_blob_id: u64,
     fb: FbId,
     (width, height): (u16, u16),
+    (fb_width, fb_height): (u32, u32),
     max_bpc: Option<ScanoutMaxBpc>,
 ) {
     let (plane, _) = in_use.primary_plane();
@@ -3207,7 +3219,12 @@ fn append_modeset_request(
     append_primary_plane_geometry(
         changes,
         plane.commit_props(),
-        primary_plane_geometry(u64::from(width), u64::from(height)),
+        primary_plane_geometry_scaled(
+            u64::from(fb_width),
+            u64::from(fb_height),
+            u64::from(width),
+            u64::from(height),
+        ),
     );
     if let Some(property) = plane.in_fence_fd {
         changes.set(plane.handle, property, -1i64);
@@ -3295,6 +3312,7 @@ fn build_multi_crtc_restore_request(
             target.mode_blob_id,
             target.fb,
             target.size,
+            target.fb_size,
             target.max_bpc,
         );
     }
@@ -3653,20 +3671,24 @@ impl Drm {
             return HdrSetOutcome::Rejected;
         };
         if already_ten_bit {
-            let (fb, mode_size, max_bpc, existing_mode_blob_id, connector_handler) = {
+            let (fb, mode_size, fb_size, max_bpc, existing_mode_blob_id, connector_handler) = {
                 let output = self.outputs.get(&drm_crtc_id).unwrap();
-                let (fb, mode_size, max_bpc, existing_mode_blob_id) =
+                let (fb, mode_size, fb_size, max_bpc, existing_mode_blob_id) =
                     if let Some(staged) = output.staged_mode.as_ref() {
+                        let buf = &staged.buffers[0];
                         (
-                            staged.buffers[0].drm_fb.id(),
+                            buf.drm_fb.id(),
                             staged.drm_mode.size(),
+                            (buf.width.max(0) as u32, buf.height.max(0) as u32),
                             staged.scanout_max_bpc,
                             Some(staged.mode_blob_id),
                         )
                     } else {
+                        let buf = output.render_buffer();
                         (
-                            output.render_buffer().drm_fb.id(),
+                            buf.drm_fb.id(),
                             output.drm_mode.size(),
+                            (buf.width.max(0) as u32, buf.height.max(0) as u32),
                             output.scanout_max_bpc,
                             output
                                 .pending_modeset
@@ -3675,7 +3697,14 @@ impl Drm {
                                 .or(output.in_use.crtc.owned_mode_blob_id),
                         )
                     };
-                (fb, mode_size, max_bpc, existing_mode_blob_id, output.in_use.connector.handler)
+                (
+                    fb,
+                    mode_size,
+                    fb_size,
+                    max_bpc,
+                    existing_mode_blob_id,
+                    output.in_use.connector.handler,
+                )
             };
             let mut temp_mode_blob_guard = None;
             let mode_blob_id = match existing_mode_blob_id {
@@ -3727,7 +3756,7 @@ impl Drm {
             let hdr_blob_guard = PropertyBlobGuard::new(self.fd.clone(), hdr_blob_id);
             let mut changes = {
                 let output = self.outputs.get(&drm_crtc_id).unwrap();
-                Self::modeset_request(output, mode_blob_id, fb, mode_size, max_bpc)
+                Self::modeset_request(output, mode_blob_id, fb, mode_size, fb_size, max_bpc)
             };
             changes.set(connector_handler, hdr_props.colorspace, hdr_props.bt2020_rgb);
             changes.set(connector_handler, hdr_props.metadata, hdr_blob_id);
@@ -3753,28 +3782,68 @@ impl Drm {
                 }
             }
         } else {
-            let fourcc = {
+            let (fourcc, active_fb_size) = {
                 let output = self.outputs.get(&drm_crtc_id).unwrap();
                 let ten_bit_allowed = output
                     .in_use
                     .connector
                     .max_bpc
                     .is_none_or(|r| r.includes(10));
-                preferred_scanout_fourcc(ten_bit_allowed, |fourcc| {
+                let fourcc = preferred_scanout_fourcc(ten_bit_allowed, |fourcc| {
                     renderer_render_modifiers(self.renderer.as_ref(), fourcc)
                         .zip(output.in_use.primary_plane_modifiers(fourcc))
                         .is_some_and(|(rm, pm)| !intersect_scanout_modifiers(rm, pm).is_empty())
-                })
+                });
+                let buf = output
+                    .staged_mode
+                    .as_ref()
+                    .map(|m| &m.buffers[0])
+                    .unwrap_or_else(|| output.render_buffer());
+                (fourcc, (buf.width.max(0) as u32, buf.height.max(0) as u32))
             };
             if !is_ten_bit_scanout_fourcc(fourcc) {
                 self.note_hdr_rejected(drm_crtc_id, "no 10-bit scanout format available");
                 return HdrSetOutcome::Rejected;
             }
-            match self.prepare_output_mode_with_fourcc(drm_crtc_id, drm_mode, fourcc, Some(&bytes))
-            {
+            let (crtc_w, crtc_h) = drm_mode.size();
+            let crtc_fb_size = (u32::from(crtc_w), u32::from(crtc_h));
+            match self.prepare_output_mode_with_fourcc(
+                drm_crtc_id,
+                drm_mode,
+                fourcc,
+                Some(&bytes),
+                active_fb_size,
+            ) {
                 Err(PrepareModeError::PermissionDenied(err)) => {
                     log::debug!("HDR 10-bit reallocation deferred: {err}");
                     HdrSetOutcome::Deferred
+                }
+                Err(PrepareModeError::Other(_)) if active_fb_size != crtc_fb_size => {
+                    match self.prepare_output_mode_with_fourcc(
+                        drm_crtc_id,
+                        drm_mode,
+                        fourcc,
+                        Some(&bytes),
+                        crtc_fb_size,
+                    ) {
+                        Err(PrepareModeError::PermissionDenied(err)) => {
+                            log::debug!("HDR 10-bit reallocation deferred: {err}");
+                            HdrSetOutcome::Deferred
+                        }
+                        Err(PrepareModeError::Other(err)) => {
+                            self.note_hdr_rejected(drm_crtc_id, &err);
+                            HdrSetOutcome::Rejected
+                        }
+                        Ok(prepared) => {
+                            self.outputs
+                                .get_mut(&drm_crtc_id)
+                                .unwrap()
+                                .hw_kms_rejected_probe = Some((drm_mode, fourcc, active_fb_size));
+                            self.stage_output_mode(drm_crtc_id, prepared);
+                            self.outputs.get_mut(&drm_crtc_id).unwrap().desired_hdr = Some(bytes);
+                            HdrSetOutcome::Accepted
+                        }
+                    }
                 }
                 Err(PrepareModeError::Other(err)) => {
                     self.note_hdr_rejected(drm_crtc_id, &err);
@@ -4206,6 +4275,10 @@ impl Drm {
         self.fd.clone()
     }
 
+    pub(crate) fn max_fb_size(&self) -> (u32, u32) {
+        (self.resources.resources.max_width, self.resources.resources.max_height)
+    }
+
     fn desktop_claimed_resources(&self) -> (BTreeSet<CrtcId>, BTreeSet<PlaneId>) {
         let mut crtcs = BTreeSet::new();
         let mut planes = BTreeSet::new();
@@ -4413,8 +4486,17 @@ impl Drm {
             self.fd.destroy_blob_u64(mode_blob_id);
             return Err(format!("missing DRM output for CRTC {drm_crtc_id}"));
         };
+        let (buf_w, buf_h) = {
+            let buf = output.render_buffer();
+            (buf.width.max(0) as u32, buf.height.max(0) as u32)
+        };
         output.pending_modeset = Some(PendingModeset {
-            geometry: primary_plane_geometry(u64::from(w), u64::from(h)),
+            geometry: primary_plane_geometry_scaled(
+                u64::from(buf_w),
+                u64::from(buf_h),
+                u64::from(w),
+                u64::from(h),
+            ),
             crtc: Some(PendingCrtc { mode_blob_id }),
         });
         output.pipeline.set_force_full_redraw(true);
@@ -4757,11 +4839,13 @@ impl Drm {
         }
 
         fn target_for(output: &DrmOutput, mode_blob_id: u64) -> RestoreModesetTarget<'_> {
+            let buf = output.render_buffer();
             RestoreModesetTarget {
                 in_use: &output.in_use,
                 mode_blob_id,
-                fb: output.render_buffer().drm_fb.id(),
+                fb: buf.drm_fb.id(),
                 size: output.drm_mode.size(),
+                fb_size: (buf.width.max(0) as u32, buf.height.max(0) as u32),
                 max_bpc: output.scanout_max_bpc,
             }
         }
@@ -4946,8 +5030,15 @@ impl Drm {
                 .map(|dmabuf| dmabuf.format.drm)
                 .ok_or_else(|| "render buffer has no dmabuf".to_string())?
         };
-        self.prepare_output_mode_with_fourcc(drm_crtc_id, mode, fourcc, None)
-            .map_err(PrepareModeError::into_string)
+        let (w, h) = mode.size();
+        self.prepare_output_mode_with_fourcc(
+            drm_crtc_id,
+            mode,
+            fourcc,
+            None,
+            (u32::from(w), u32::from(h)),
+        )
+        .map_err(PrepareModeError::into_string)
     }
 
     fn prepare_output_mode_with_fourcc(
@@ -4956,6 +5047,7 @@ impl Drm {
         mode: Mode,
         fourcc: DrmFourcc,
         hdr_test_metadata: Option<&[u8; 32]>,
+        fb_size: (u32, u32),
     ) -> Result<PreparedOutputMode, PrepareModeError> {
         let configured_mode = OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| PrepareModeError::Other("mode is not usable".to_string()))?;
@@ -4981,7 +5073,9 @@ impl Drm {
         let reused = match cached {
             Some(cached)
                 if same_drm_mode(&cached.drm_mode, &mode)
-                    && cached.buffers[0].bo.dmabuf().map(|d| d.format.drm) == Some(fourcc) =>
+                    && cached.buffers[0].bo.dmabuf().map(|d| d.format.drm) == Some(fourcc)
+                    && (cached.buffers[0].width, cached.buffers[0].height)
+                        == (fb_size.0 as i32, fb_size.1 as i32) =>
             {
                 Some(cached)
             }
@@ -5005,7 +5099,7 @@ impl Drm {
                         self.renderer.as_mut(),
                         &self.gbm,
                         &output.in_use,
-                        &mode,
+                        fb_size,
                         fourcc,
                         false,
                     )
@@ -5015,7 +5109,7 @@ impl Drm {
                         self.renderer.as_mut(),
                         &self.gbm,
                         &output.in_use,
-                        &mode,
+                        fb_size,
                         fourcc,
                         false,
                     )
@@ -5038,6 +5132,7 @@ impl Drm {
             mode_blob_id,
             buffers[0].drm_fb.id(),
             (width, height),
+            fb_size,
             max_bpc,
         );
         let hdr_blob_guard = if let Some(bytes) = hdr_test_metadata {
@@ -5083,7 +5178,12 @@ impl Drm {
             configured_mode,
             buffers,
             mode_blob_id,
-            geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
+            geometry: primary_plane_geometry_scaled(
+                u64::from(fb_size.0),
+                u64::from(fb_size.1),
+                u64::from(width),
+                u64::from(height),
+            ),
             scanout_max_bpc: max_bpc,
         })
     }
@@ -5189,9 +5289,19 @@ impl Drm {
             ) else {
                 return false;
             };
+            let failed_mode = output.drm_mode;
+            let (crtc_w, crtc_h) = failed_mode.size();
             let failed_buffers = output
                 .pipeline
                 .restore_buffers(retired.buffers, retired.displayed_buffer_index);
+            let failed_fb_size =
+                (failed_buffers[0].width.max(0) as u32, failed_buffers[0].height.max(0) as u32);
+            if failed_fb_size != (u32::from(crtc_w), u32::from(crtc_h)) {
+                if let Some(failed_fourcc) = failed_buffers[0].bo.dmabuf().map(|d| d.format.drm) {
+                    output.hw_kms_rejected_probe =
+                        Some((failed_mode, failed_fourcc, failed_fb_size));
+                }
+            }
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
@@ -5245,11 +5355,13 @@ impl Drm {
                 self.fd.destroy_blob_u64(mode_blob_id);
                 return Err(OutputRestoreError::Refresh("missing DRM output".into()));
             };
+            let buf = output.render_buffer();
             Self::modeset_request(
                 output,
                 mode_blob_id,
-                output.render_buffer().drm_fb.id(),
+                buf.drm_fb.id(),
                 output.drm_mode.size(),
+                (buf.width.max(0) as u32, buf.height.max(0) as u32),
                 output.scanout_max_bpc,
             )
         };
@@ -5285,6 +5397,10 @@ impl Drm {
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
             };
             let (width, height) = output.drm_mode.size();
+            let (buf_w, buf_h) = {
+                let buf = output.render_buffer();
+                (buf.width.max(0) as u32, buf.height.max(0) as u32)
+            };
             let previous_blob = output
                 .pending_modeset
                 .and_then(|pending| pending.crtc)
@@ -5299,7 +5415,12 @@ impl Drm {
                 &output.in_use.crtc.color,
             );
             output.pending_modeset = Some(PendingModeset {
-                geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
+                geometry: primary_plane_geometry_scaled(
+                    u64::from(buf_w),
+                    u64::from(buf_h),
+                    u64::from(width),
+                    u64::from(height),
+                ),
                 crtc: Some(PendingCrtc { mode_blob_id }),
             });
             output.crtc_powered = true;
@@ -5452,6 +5573,7 @@ impl Drm {
         mode_blob_id: u64,
         fb: FbId,
         (width, height): (u16, u16),
+        fb_size: (u32, u32),
         max_bpc: Option<ScanoutMaxBpc>,
     ) -> AtomicReq {
         let mut changes = AtomicReq::new();
@@ -5461,6 +5583,7 @@ impl Drm {
             mode_blob_id,
             fb,
             (width, height),
+            fb_size,
             max_bpc,
         );
         changes
@@ -5621,7 +5744,7 @@ impl Drm {
         }
         let x = request.plane_x;
         let y = request.plane_y;
-        let framebuffer = self.output(drm_crtc_id)?.output_bounds();
+        let framebuffer = self.output(drm_crtc_id)?.crtc_bounds();
         let bounds = RectI::new(x, y, request.pixel_width, request.pixel_height)?;
         if classify_cursor_output_visibility(bounds, framebuffer)
             != CursorOutputVisibility::FullyVisible
@@ -6420,11 +6543,11 @@ impl Drm {
                     renderer,
                     gbm,
                     &in_use,
-                    &drm_mode,
                     mode_blob_id,
                     attempt_fourcc,
                     hdisplay,
                     vdisplay,
+                    (u32::from(hdisplay), u32::from(vdisplay)),
                     bytes.as_ref(),
                 ) {
                     Ok(result) => {
@@ -6506,6 +6629,7 @@ impl Drm {
             drm_mode,
             staged_mode: None,
             tested_mode: None,
+            hw_kms_rejected_probe: None,
             retired_mode: None,
             retiring_mode_buffers: None,
             pending_modeset: Some(PendingModeset {
@@ -6545,21 +6669,26 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
-        mode: &Mode,
         mode_blob_id: Option<u64>,
         fourcc: DrmFourcc,
         hdisplay: u16,
         vdisplay: u16,
+        fb_size: (u32, u32),
         hdr_metadata: Option<&[u8; 32]>,
     ) -> Result<ProgrammedScanout, String> {
         let (primary_plane, _) = in_use.primary_plane();
         let buffers: [_; 2] = [
-            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, fb_size, fourcc, false)
                 .map_err(|error| format!("render buffer #0: {error}"))?,
-            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, fb_size, fourcc, false)
                 .map_err(|error| format!("render buffer #1: {error}"))?,
         ];
-        let geometry = primary_plane_geometry(u64::from(hdisplay), u64::from(vdisplay));
+        let geometry = primary_plane_geometry_scaled(
+            u64::from(fb_size.0),
+            u64::from(fb_size.1),
+            u64::from(hdisplay),
+            u64::from(vdisplay),
+        );
         let max_bpc = scanout_max_bpc(in_use, fourcc);
         let hdr_blob = match hdr_metadata {
             Some(bytes) => {
@@ -6680,7 +6809,7 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
-        mode: &Mode,
+        fb_size: (u32, u32),
         fourcc: DrmFourcc,
         is_cursor: bool,
     ) -> std::io::Result<RenderBuffer> {
@@ -6700,7 +6829,9 @@ impl Drm {
             flags |= UseFlags::LINEAR;
         }
 
-        let Some(bo) = gbm.try_create_scanout_bo(mode, fourcc, flags, &modifiers) else {
+        let Some(bo) =
+            gbm.try_create_scanout_bo_with_size(fb_size.0, fb_size.1, fourcc, flags, &modifiers)
+        else {
             return Err(std::io::Error::other(format!(
                 "GBM could not allocate a {fourcc:?} scanout buffer"
             )));
@@ -8638,6 +8769,342 @@ impl Model for DrmOutputModel {
     }
 }
 
+fn resolve_hw_kms_target_size(
+    mode_policy: crate::config::SupersampleMode,
+    candidate: Option<(i32, i32)>,
+    drm_max: (u32, u32),
+    gpu_max: u32,
+) -> Option<(u32, u32)> {
+    if mode_policy != crate::config::SupersampleMode::Auto {
+        return None;
+    }
+    let (w, h) = candidate?;
+    if w <= 0 || h <= 0 || gpu_max == 0 {
+        return None;
+    }
+    let w = w as u32;
+    let h = h as u32;
+    let max_w = drm_max.0.min(gpu_max);
+    let max_h = drm_max.1.min(gpu_max);
+    (w <= max_w && h <= max_h).then_some((w, h))
+}
+
+fn scale_damage_rect_to_crtc(
+    rect: RectI,
+    buf_size: (i32, i32),
+    crtc_size: (i32, i32),
+) -> Option<RectI> {
+    let (buf_w, buf_h) = buf_size;
+    let (crtc_w, crtc_h) = crtc_size;
+    if buf_w <= 0 || buf_h <= 0 || crtc_w <= 0 || crtc_h <= 0 {
+        return None;
+    }
+    let x1 = rect.x.max(0);
+    let y1 = rect.y.max(0);
+    let x2 = rect.x.saturating_add(rect.width).min(buf_w);
+    let y2 = rect.y.saturating_add(rect.height).min(buf_h);
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    let cx1 =
+        ((i64::from(x1) * i64::from(crtc_w)) / i64::from(buf_w)).clamp(0, i64::from(crtc_w)) as i32;
+    let cx2 = ((i64::from(x2) * i64::from(crtc_w) + i64::from(buf_w) - 1) / i64::from(buf_w))
+        .clamp(0, i64::from(crtc_w)) as i32;
+    let cy1 =
+        ((i64::from(y1) * i64::from(crtc_h)) / i64::from(buf_h)).clamp(0, i64::from(crtc_h)) as i32;
+    let cy2 = ((i64::from(y2) * i64::from(crtc_h) + i64::from(buf_h) - 1) / i64::from(buf_h))
+        .clamp(0, i64::from(crtc_h)) as i32;
+    RectI::new(cx1, cy1, cx2 - cx1, cy2 - cy1).filter(|r| !r.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rgba_box(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    if src_stride < src_w.saturating_mul(4) || dst_stride < dst_w.saturating_mul(4) {
+        return;
+    }
+    let Some(min_src_len) = src_h
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(src_stride))
+        .and_then(|base| base.checked_add(src_w.saturating_mul(4)))
+    else {
+        return;
+    };
+    let Some(min_dst_len) = dst_h
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(dst_stride))
+        .and_then(|base| base.checked_add(dst_w.saturating_mul(4)))
+    else {
+        return;
+    };
+    if src.len() < min_src_len || dst.len() < min_dst_len {
+        return;
+    }
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let dst_row = &mut dst[dy * dst_stride..dy * dst_stride + dst_w * 4];
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let src_row = &src[sy * src_stride..sy * src_stride + src_w * 4];
+                for sx in sx0..sx1 {
+                    let p = &src_row[sx * 4..sx * 4 + 4];
+                    sum[0] += u32::from(p[0]);
+                    sum[1] += u32::from(p[1]);
+                    sum[2] += u32::from(p[2]);
+                    sum[3] += u32::from(p[3]);
+                    count += 1;
+                }
+            }
+            let half = count / 2;
+            let out = &mut dst_row[dx * 4..dx * 4 + 4];
+            out[0] = ((sum[0] + half) / count) as u8;
+            out[1] = ((sum[1] + half) / count) as u8;
+            out[2] = ((sum[2] + half) / count) as u8;
+            out[3] = ((sum[3] + half) / count) as u8;
+        }
+    }
+}
+
+fn should_inhibit_overlays(
+    capture_pending: bool,
+    has_active_mirrors: bool,
+    pending_modeset: bool,
+    protected: bool,
+    live_workspace_transition: bool,
+    supersample_active: bool,
+) -> bool {
+    capture_pending
+        || has_active_mirrors
+        || pending_modeset
+        || protected
+        || live_workspace_transition
+        || supersample_active
+}
+
+fn reconcile_output_supersample(
+    state: &mut crate::state::State,
+    drm_id: DrmId,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    let (output_name, is_mirror, candidate, policy) = {
+        let Some(output) = state.outputs.try_get(output_id) else {
+            return;
+        };
+        let is_mirror = output.mirror_of.is_some();
+        let candidate = if is_mirror { None } else { output.supersample_candidate_size() };
+        (
+            output.name.clone(),
+            is_mirror,
+            candidate,
+            state.config.output_supersample_2x(&output.name),
+        )
+    };
+    if !is_mirror && policy == crate::config::SupersampleMode::Gpu {
+        static LOGGED_GPU_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
+        LOGGED_GPU_UNAVAILABLE.call_once(|| {
+            log::info!(
+                "supersample-2x \"gpu\" requested on output {output_name}, but gpu-2pass is not yet implemented; using native fractional scaling"
+            );
+        });
+    }
+
+    {
+        let drm = state.drm.get_mut(drm_id);
+        let drm_max = drm.max_fb_size();
+        let gpu_max = drm.renderer.capabilities().max_render_target_size;
+        let desired = resolve_hw_kms_target_size(policy, candidate, drm_max, gpu_max);
+        let Some((drm_mode, crtc_size, cur_size, fourcc, desired_hdr, rejected_matches)) =
+            drm.output(drm_crtc_id).map(|output| {
+                let drm_mode = output.drm_mode;
+                let (crtc_w, crtc_h) = drm_mode.size();
+                let crtc_size = (u32::from(crtc_w), u32::from(crtc_h));
+                let cur_buf = output.render_buffer();
+                let cur_size = (cur_buf.width.max(0) as u32, cur_buf.height.max(0) as u32);
+                let fourcc = cur_buf
+                    .bo
+                    .dmabuf()
+                    .map(|d| d.format.drm)
+                    .unwrap_or(DrmFourcc::Xrgb8888);
+                let rejected_matches = desired.is_some_and(|d| {
+                    output.hw_kms_rejected_probe.is_some_and(|(m, f, s)| {
+                        same_drm_mode(&m, &drm_mode) && f == fourcc && s == d
+                    })
+                });
+                (drm_mode, crtc_size, cur_size, fourcc, output.desired_hdr, rejected_matches)
+            })
+        else {
+            return;
+        };
+
+        if !rejected_matches {
+            if let Some(output) = drm.output_mut(drm_crtc_id) {
+                output.hw_kms_rejected_probe = None;
+            }
+        }
+
+        let target = desired.unwrap_or(crtc_size);
+        if target != cur_size && !rejected_matches {
+            match drm.prepare_output_mode_with_fourcc(
+                drm_crtc_id,
+                drm_mode,
+                fourcc,
+                desired_hdr.as_ref(),
+                target,
+            ) {
+                Ok(prepared) => {
+                    if let Some(output) = drm.output_mut(drm_crtc_id) {
+                        output.hw_kms_rejected_probe = None;
+                    }
+                    drm.stage_output_mode(drm_crtc_id, prepared);
+                    drm.install_staged_mode(drm_crtc_id);
+                }
+                Err(PrepareModeError::PermissionDenied(err)) => {
+                    log::debug!("hw-kms supersample probe deferred on {output_name}: {err}");
+                }
+                Err(PrepareModeError::Other(err)) => {
+                    if let Some(d) = desired {
+                        if let Some(output) = drm.output_mut(drm_crtc_id) {
+                            let already_logged =
+                                output.hw_kms_rejected_probe.is_some_and(|(m, f, s)| {
+                                    same_drm_mode(&m, &drm_mode) && f == fourcc && s == d
+                                });
+                            output.hw_kms_rejected_probe = Some((drm_mode, fourcc, d));
+                            if !already_logged {
+                                log::warn!(
+                                    "hw-kms 2x supersampling ({}x{} -> {}x{}) rejected by KMS on {output_name}: {err}; falling back to native fractional scaling",
+                                    d.0,
+                                    d.1,
+                                    crtc_size.0,
+                                    crtc_size.1
+                                );
+                            }
+                        }
+                        if cur_size != crtc_size {
+                            match drm.prepare_output_mode_with_fourcc(
+                                drm_crtc_id,
+                                drm_mode,
+                                fourcc,
+                                desired_hdr.as_ref(),
+                                crtc_size,
+                            ) {
+                                Ok(native_prepared) => {
+                                    drm.stage_output_mode(drm_crtc_id, native_prepared);
+                                    drm.install_staged_mode(drm_crtc_id);
+                                }
+                                Err(native_err) => {
+                                    log::warn!(
+                                        "failed to restore native CRTC buffers on {output_name}: {}",
+                                        native_err.into_string()
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        log::warn!(
+                            "failed to revert from hw-kms supersampling to native {}x{} on {output_name}: {err}",
+                            crtc_size.0,
+                            crtc_size.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let actual = {
+        let drm = state.drm.get(drm_id);
+        let Some(output) = drm.output(drm_crtc_id) else {
+            return;
+        };
+        let cur_buf = output.render_buffer();
+        let cur_buf_w = cur_buf.width.max(0) as u32;
+        let cur_buf_h = cur_buf.height.max(0) as u32;
+        let (crtc_w_u16, crtc_h_u16) = output.drm_mode.size();
+        let crtc_w = u32::from(crtc_w_u16);
+        let crtc_h = u32::from(crtc_h_u16);
+        if (cur_buf_w, cur_buf_h) != (crtc_w, crtc_h) {
+            Some(crate::state::ActiveSupersample {
+                mode: crate::state::ActiveSupersampleMode::HwKms,
+                render_width: cur_buf_w as i32,
+                render_height: cur_buf_h as i32,
+            })
+        } else {
+            None
+        }
+    };
+    if state.set_output_active_supersample(output_id, actual) {
+        dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+    }
+}
+
+fn read_output_capture_rect_with(
+    mut readback: impl FnMut(RectI, usize, &mut [u8]) -> bool,
+    buf_size: (i32, i32),
+    crtc_size: (i32, i32),
+    rect: crate::capture::CapturePixelRect,
+    stride: usize,
+    cursor_mode: crate::capture::CaptureCursor,
+    cursor: Option<&crate::capture::CaptureCursorImage>,
+) -> (Vec<u8>, bool) {
+    let len = stride.saturating_mul(rect.height.max(0) as usize);
+    let mut bytes = vec![0u8; len];
+    let read_ok = match RectI::new(rect.x, rect.y, rect.width, rect.height) {
+        Some(dst_rect) => {
+            if buf_size != crtc_size {
+                if let Some(src_rect) = scale_damage_rect_to_crtc(dst_rect, crtc_size, buf_size) {
+                    let src_stride = (src_rect.width as usize).saturating_mul(4);
+                    let mut src_bytes =
+                        vec![0u8; src_stride.saturating_mul(src_rect.height as usize)];
+                    if readback(src_rect, src_stride, &mut src_bytes) {
+                        downsample_rgba_box(
+                            &src_bytes,
+                            src_stride,
+                            src_rect.width as usize,
+                            src_rect.height as usize,
+                            &mut bytes,
+                            stride,
+                            dst_rect.width as usize,
+                            dst_rect.height as usize,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                readback(dst_rect, stride, &mut bytes)
+            }
+        }
+        None => false,
+    };
+    if read_ok && cursor_mode == crate::capture::CaptureCursor::Painted {
+        if let Some(cursor) = cursor {
+            crate::capture::blend_cursor_into_copy(&mut bytes, stride, rect, cursor);
+        }
+    }
+    (bytes, read_ok)
+}
+
 fn read_output_capture_copies(
     drm: &mut Drm,
     drm_crtc_id: u32,
@@ -8648,29 +9115,23 @@ fn read_output_capture_copies(
     let Some(output) = outputs.get(&drm_crtc_id) else {
         return Vec::new();
     };
-    let target = output.pipeline.render_buffer().target();
+    let crtc_bounds = output.crtc_bounds();
+    let crtc_size = (crtc_bounds.width, crtc_bounds.height);
+    let render_buf = output.pipeline.render_buffer();
+    let buf_size = (render_buf.width, render_buf.height);
+    let target = render_buf.target();
     specs
         .into_iter()
         .map(|spec| {
-            let len = spec.stride.saturating_mul(spec.rect.height.max(0) as usize);
-            let mut bytes = vec![0u8; len];
-            let read_ok =
-                match RectI::new(spec.rect.x, spec.rect.y, spec.rect.width, spec.rect.height) {
-                    Some(rect) => renderer
-                        .readback(target, rect, spec.stride, &mut bytes)
-                        .is_ok(),
-                    None => false,
-                };
-            if read_ok && spec.cursor == crate::capture::CaptureCursor::Painted {
-                if let Some(cursor) = cursor {
-                    crate::capture::blend_cursor_into_copy(
-                        &mut bytes,
-                        spec.stride,
-                        spec.rect,
-                        cursor,
-                    );
-                }
-            }
+            let (bytes, read_ok) = read_output_capture_rect_with(
+                |rect, stride, dst| renderer.readback(target, rect, stride, dst).is_ok(),
+                buf_size,
+                crtc_size,
+                spec.rect,
+                spec.stride,
+                spec.cursor,
+                cursor,
+            );
             crate::capture::RenderedOutputCopy {
                 job_id: spec.job_id,
                 bytes,
@@ -8710,8 +9171,9 @@ fn copy_output_capture_dmabufs(
     let renderer: &mut dyn Renderer = &mut **renderer;
     let source = match outputs.get_mut(&drm_crtc_id) {
         Some(output) => {
+            let crtc = output.crtc_bounds();
+            let size = (crtc.width, crtc.height);
             let buffer = output.pipeline.render_buffer_mut();
-            let size = (buffer.width, buffer.height);
             render_buffer_capture_source(&mut *renderer, buffer).map(|texture| (texture, size))
         }
         None => Err(crate::render::RendererError::RenderFailed),
@@ -9137,6 +9599,7 @@ fn mirror_texture_element(
 fn build_mirror_frame_recipe(
     renderer: &mut dyn Renderer,
     source: Option<(Rc<dyn Texture>, (i32, i32))>,
+    src_crtc_size: (i32, i32),
     dst_width: i32,
     dst_height: i32,
     cursor_overlay: Option<&crate::capture::CaptureCursorImage>,
@@ -9147,7 +9610,11 @@ fn build_mirror_frame_recipe(
     if src_w <= 0 || src_h <= 0 || dst_width <= 0 || dst_height <= 0 {
         return OutputFrameRecipe::default();
     }
-    let (letterbox_rect, scale) = compute_mirror_letterbox(src_w, src_h, dst_width, dst_height);
+    let (letterbox_rect, _scale) = compute_mirror_letterbox(src_w, src_h, dst_width, dst_height);
+    let (src_crtc_w, src_crtc_h) =
+        if src_crtc_size.0 > 0 && src_crtc_size.1 > 0 { src_crtc_size } else { (src_w, src_h) };
+    let cursor_scale_x = f64::from(letterbox_rect.width) / f64::from(src_crtc_w);
+    let cursor_scale_y = f64::from(letterbox_rect.height) / f64::from(src_crtc_h);
     let full_damage = RectI::new(0, 0, dst_width, dst_height)
         .map(DamageRegion::from_rect)
         .unwrap_or_default();
@@ -9171,10 +9638,12 @@ fn build_mirror_frame_recipe(
             }) {
                 Ok(cursor_tex) => {
                     let place = pixels.place;
-                    let cx = letterbox_rect.x + (place.x as f64 * scale).round() as i32;
-                    let cy = letterbox_rect.y + (place.y as f64 * scale).round() as i32;
-                    let cw = (place.width as f64 * scale).round().max(1.0) as i32;
-                    let ch = (place.height as f64 * scale).round().max(1.0) as i32;
+                    let cx =
+                        letterbox_rect.x + (f64::from(place.x) * cursor_scale_x).round() as i32;
+                    let cy =
+                        letterbox_rect.y + (f64::from(place.y) * cursor_scale_y).round() as i32;
+                    let cw = (f64::from(place.width) * cursor_scale_x).round().max(1.0) as i32;
+                    let ch = (f64::from(place.height) * cursor_scale_y).round().max(1.0) as i32;
                     elements.push(mirror_texture_element(
                         cursor_tex,
                         cx,
@@ -9214,14 +9683,28 @@ fn service_drm_output_capture(
             (output.current_mode.width, output.current_mode.height, output.scale, output.transform)
         })
         .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
+    let buf_size = drm
+        .output(drm_crtc_id)
+        .map(|output| {
+            let buf = output.render_buffer();
+            (buf.width, buf.height)
+        })
+        .unwrap_or((mode_width, mode_height));
     let frame_damage: Vec<_> = damage
         .rects()
         .iter()
-        .map(|rect| crate::capture::CapturePixelRect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
+        .filter_map(|rect| {
+            let mapped = if buf_size != (mode_width, mode_height) {
+                scale_damage_rect_to_crtc(*rect, buf_size, (mode_width, mode_height))?
+            } else {
+                *rect
+            };
+            Some(crate::capture::CapturePixelRect {
+                x: mapped.x,
+                y: mapped.y,
+                width: mapped.width,
+                height: mapped.height,
+            })
         })
         .collect();
     let specs = crate::capture::output_copy_specs(capture, objects, output_id);
@@ -9330,24 +9813,30 @@ impl DrmOutputModel {
                     mirror_drm.bind_context();
                     let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
                     let full_damage = DamageRegion::from_rect(dst_bounds);
-                    let source_tex = src_drm.output(src_crtc_id).and_then(|src_output| {
-                        if src_output.pipeline.last_presented_protected() != Some(protected) {
-                            return None;
-                        }
-                        let buf = src_output.pipeline.displayed_buffer();
-                        let size = (buf.width, buf.height);
-                        let dmabuf = buf.bo.dmabuf()?;
-                        match mirror_drm.renderer.import_dmabuf(dmabuf) {
-                            Ok(tex) => Some((tex, size)),
-                            Err(error) => {
-                                log::warn!("cross-GPU mirror dmabuf import failed: {error}");
-                                None
+                    let (source_tex, src_crtc_size) =
+                        match src_drm.output(src_crtc_id).and_then(|src_output| {
+                            if src_output.pipeline.last_presented_protected() != Some(protected) {
+                                return None;
                             }
-                        }
-                    });
+                            let crtc = src_output.crtc_bounds();
+                            let buf = src_output.pipeline.displayed_buffer();
+                            let size = (buf.width, buf.height);
+                            let dmabuf = buf.bo.dmabuf()?;
+                            match mirror_drm.renderer.import_dmabuf(dmabuf) {
+                                Ok(tex) => Some(((tex, size), (crtc.width, crtc.height))),
+                                Err(error) => {
+                                    log::warn!("cross-GPU mirror dmabuf import failed: {error}");
+                                    None
+                                }
+                            }
+                        }) {
+                            Some((tex_and_size, crtc_size)) => (Some(tex_and_size), crtc_size),
+                            None => (None, (0, 0)),
+                        };
                     let recipe = build_mirror_frame_recipe(
                         &mut *mirror_drm.renderer,
                         source_tex,
+                        src_crtc_size,
                         dst_bounds.width,
                         dst_bounds.height,
                         cursor_overlay.as_ref(),
@@ -9385,26 +9874,32 @@ impl DrmOutputModel {
                 mirror_drm.bind_context();
                 let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
                 let full_damage = DamageRegion::from_rect(dst_bounds);
-                let source_tex = source_drm_ref.and_then(|(_, src_crtc_id)| {
-                    let Drm { renderer, outputs, .. } = mirror_drm;
-                    outputs.get_mut(&src_crtc_id).and_then(|src_output| {
-                        if src_output.pipeline.last_presented_protected() != Some(protected) {
-                            return None;
-                        }
-                        let buf = src_output.pipeline.displayed_buffer_mut();
-                        let size = (buf.width, buf.height);
-                        match render_buffer_capture_source(&mut **renderer, buf) {
-                            Ok(tex) => Some((tex, size)),
-                            Err(error) => {
-                                log::warn!("mirror source buffer cannot be sampled: {error}");
-                                None
+                let (source_tex, src_crtc_size) =
+                    match source_drm_ref.and_then(|(_, src_crtc_id)| {
+                        let Drm { renderer, outputs, .. } = mirror_drm;
+                        outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                            if src_output.pipeline.last_presented_protected() != Some(protected) {
+                                return None;
                             }
-                        }
-                    })
-                });
+                            let crtc = src_output.crtc_bounds();
+                            let buf = src_output.pipeline.displayed_buffer_mut();
+                            let size = (buf.width, buf.height);
+                            match render_buffer_capture_source(&mut **renderer, buf) {
+                                Ok(tex) => Some(((tex, size), (crtc.width, crtc.height))),
+                                Err(error) => {
+                                    log::warn!("mirror source buffer cannot be sampled: {error}");
+                                    None
+                                }
+                            }
+                        })
+                    }) {
+                        Some((tex_and_size, crtc_size)) => (Some(tex_and_size), crtc_size),
+                        None => (None, (0, 0)),
+                    };
                 let recipe = build_mirror_frame_recipe(
                     &mut *mirror_drm.renderer,
                     source_tex,
+                    src_crtc_size,
                     dst_bounds.width,
                     dst_bounds.height,
                     cursor_overlay.as_ref(),
@@ -9648,6 +10143,13 @@ impl DrmOutputModel {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+            );
+            reconcile_output_supersample(
+                state,
+                self.drm_id,
+                drm_crtc_id,
+                self.output_id,
+                dispatcher,
             );
             if state
                 .outputs
@@ -10048,11 +10550,18 @@ impl DrmOutputModel {
                     output.in_use.overlay_planes().next().is_some(),
                 )
             };
-            let inhibit_overlays = capture_pending
-                || has_active_mirrors
-                || pending_modeset
-                || protected
-                || live_workspace_transition;
+            let active_supersample = state
+                .outputs
+                .try_get(self.output_id)
+                .and_then(|output| output.active_supersample);
+            let inhibit_overlays = should_inhibit_overlays(
+                capture_pending,
+                has_active_mirrors,
+                pending_modeset,
+                protected,
+                live_workspace_transition,
+                active_supersample.is_some(),
+            );
             let overlays = if !inhibit_overlays && has_overlay_planes {
                 let primary_geometry = drm.requested_render_geometry(drm_crtc_id);
                 overlay_alloc::allocate_overlay_planes(
@@ -11854,26 +12363,32 @@ pub(crate) fn render_virtual_output_capture(
         };
         let drm = state.drm.get_mut(drm_id);
         drm.bind_context();
-        let source_tex = mirror_source_drm_ref.and_then(|(_, src_crtc_id)| {
-            let Drm { renderer, outputs, .. } = drm;
-            outputs.get_mut(&src_crtc_id).and_then(|src_output| {
-                if src_output.pipeline.last_presented_protected() != Some(protected) {
-                    return None;
-                }
-                let buf = src_output.pipeline.displayed_buffer_mut();
-                let size = (buf.width, buf.height);
-                match render_buffer_capture_source(&mut **renderer, buf) {
-                    Ok(tex) => Some((tex, size)),
-                    Err(error) => {
-                        log::warn!("virtual mirror source buffer cannot be sampled: {error}");
-                        None
+        let (source_tex, src_crtc_size) =
+            match mirror_source_drm_ref.and_then(|(_, src_crtc_id)| {
+                let Drm { renderer, outputs, .. } = drm;
+                outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                    if src_output.pipeline.last_presented_protected() != Some(protected) {
+                        return None;
                     }
-                }
-            })
-        });
+                    let crtc = src_output.crtc_bounds();
+                    let buf = src_output.pipeline.displayed_buffer_mut();
+                    let size = (buf.width, buf.height);
+                    match render_buffer_capture_source(&mut **renderer, buf) {
+                        Ok(tex) => Some(((tex, size), (crtc.width, crtc.height))),
+                        Err(error) => {
+                            log::warn!("virtual mirror source buffer cannot be sampled: {error}");
+                            None
+                        }
+                    }
+                })
+            }) {
+                Some((tex_and_size, crtc_size)) => (Some(tex_and_size), crtc_size),
+                None => (None, (0, 0)),
+            };
         let recipe = build_mirror_frame_recipe(
             &mut *drm.renderer,
             source_tex,
+            src_crtc_size,
             mode_width,
             mode_height,
             cursor_overlay.as_ref(),
@@ -12603,6 +13118,11 @@ fn push_scene_items_from_snapshots(
             .overlay_planes()
             .any(|plane| !plane.color_pipelines.pipelines.is_empty())
     });
+    let render_scale = if output.is_some_and(|o| o.output_bounds() != o.crtc_bounds()) {
+        crate::state::FractionalScale::TWO
+    } else {
+        output_scale
+    };
     push_scene_items_from_snapshots_with(
         items,
         objects,
@@ -12614,6 +13134,7 @@ fn push_scene_items_from_snapshots(
         alpha,
         content_mapping,
         output_scale,
+        render_scale,
         output_color,
         consume_for_output,
         night_light,
@@ -12703,6 +13224,7 @@ fn push_scene_items_from_snapshots_with(
     alpha: u8,
     content_mapping: Option<crate::render::RectMapping>,
     output_scale: crate::state::FractionalScale,
+    render_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
     night_light: Option<[[f64; 3]; 3]>,
@@ -12786,7 +13308,7 @@ fn push_scene_items_from_snapshots_with(
             output_bounds,
             buffer_width,
             buffer_height,
-            output_scale,
+            render_scale,
         );
         let scanout_sync_ok =
             scanout_sync_is_supported(&surface_state.sync.acquire, primary_allows_in_fence_fd);
@@ -16575,6 +17097,7 @@ mod window_animation_tests {
             u8::MAX,
             Some(content_mapping),
             crate::state::FractionalScale::ONE,
+            crate::state::FractionalScale::ONE,
             Some(&output_color),
             true,
             None,
@@ -19268,6 +19791,7 @@ mod render_recipe_tests {
             128, // Even during fade (alpha < 255), intra-window occlusion skips parent upload.
             None,
             crate::state::FractionalScale::ONE,
+            crate::state::FractionalScale::ONE,
             None,
             false,
             None,
@@ -21298,6 +21822,7 @@ mod presentation_timing_tests {
             u8::MAX,
             None,
             FractionalScale::ONE,
+            FractionalScale::ONE,
             Some(&output_color),
             false,
             None,
@@ -21327,6 +21852,7 @@ mod presentation_timing_tests {
             false,
             u8::MAX,
             None,
+            FractionalScale::ONE,
             FractionalScale::ONE,
             Some(&output_color),
             false,
@@ -21450,6 +21976,7 @@ mod presentation_timing_tests {
             u8::MAX,
             None,
             FractionalScale::ONE,
+            FractionalScale::ONE,
             Some(&output_color),
             false,
             None,
@@ -21482,6 +22009,7 @@ mod presentation_timing_tests {
             false,
             u8::MAX,
             None,
+            FractionalScale::ONE,
             FractionalScale::ONE,
             Some(&output_color),
             false,
@@ -21623,6 +22151,7 @@ mod presentation_timing_tests {
             u8::MAX,
             None,
             FractionalScale::ONE,
+            FractionalScale::ONE,
             Some(&output_color),
             true,
             None,
@@ -21655,6 +22184,7 @@ mod presentation_timing_tests {
             false,
             u8::MAX,
             None,
+            FractionalScale::ONE,
             FractionalScale::ONE,
             Some(&output_color),
             true,
@@ -21691,6 +22221,7 @@ mod presentation_timing_tests {
             u8::MAX,
             None,
             FractionalScale::ONE,
+            FractionalScale::ONE,
             Some(&output_color),
             false,
             None,
@@ -21726,6 +22257,7 @@ mod presentation_timing_tests {
             false,
             u8::MAX,
             None,
+            FractionalScale::ONE,
             FractionalScale::ONE,
             Some(&output_color),
             true,
@@ -21806,6 +22338,7 @@ mod presentation_timing_tests {
             false,
             200,
             None,
+            FractionalScale::ONE,
             FractionalScale::ONE,
             Some(&output_color),
             true,
@@ -23298,6 +23831,7 @@ mod crtc_assignment_tests {
             1,
             FbId::new(50).unwrap(),
             (1920, 1080),
+            (1920, 1080),
             None,
         );
         assert_eq!(req_prop_value(&req, 140, 924), Some(0));
@@ -23672,6 +24206,7 @@ mod crtc_assignment_tests {
                 mode_blob_id: 700,
                 fb: FbId::new(501).unwrap(),
                 size: (1920, 1080),
+                fb_size: (1920, 1080),
                 max_bpc: None,
             },
             RestoreModesetTarget {
@@ -23679,6 +24214,7 @@ mod crtc_assignment_tests {
                 mode_blob_id: 701,
                 fb: FbId::new(502).unwrap(),
                 size: (2560, 1440),
+                fb_size: (2560, 1440),
                 max_bpc: None,
             },
         ];
@@ -25054,5 +25590,193 @@ mod phase_tests {
         let (rect, scale) = super::compute_mirror_letterbox(3840, 2160, 1920, 1080);
         assert_eq!(rect, crate::region::RectI::new(0, 0, 1920, 1080).unwrap());
         assert!((scale - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolve_hw_kms_target_size_checks_mode_fractional_and_limits() {
+        use crate::config::SupersampleMode;
+
+        // Auto with fractional candidate within DRM and GPU limits -> Some
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (16384, 16384),
+                16384,
+            ),
+            Some((5120, 2880))
+        );
+
+        // Off or Gpu -> None (M3a)
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Off,
+                Some((5120, 2880)),
+                (16384, 16384),
+                16384,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                (16384, 16384),
+                16384,
+            ),
+            None
+        );
+
+        // Non-fractional / missing candidate or non-positive dims -> None
+        assert_eq!(
+            super::resolve_hw_kms_target_size(SupersampleMode::Auto, None, (16384, 16384), 16384,),
+            None
+        );
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((0, 2880)),
+                (16384, 16384),
+                16384,
+            ),
+            None
+        );
+
+        // gpu_max == 0 conservatively declines
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (16384, 16384),
+                0,
+            ),
+            None
+        );
+
+        // Exceeds drm_max or gpu_max -> None
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (4096, 4096),
+                16384,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (16384, 16384),
+                4096,
+            ),
+            None
+        );
+
+        // Exact boundary match -> Some
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (5120, 2880),
+                5120,
+            ),
+            Some((5120, 2880))
+        );
+    }
+
+    #[test]
+    fn scale_damage_rect_to_crtc_maps_2x_damage_into_mode_bounds() {
+        use crate::region::RectI;
+
+        // Full 5120x2880 -> 3840x2160
+        assert_eq!(
+            super::scale_damage_rect_to_crtc(
+                RectI::new(0, 0, 5120, 2880).unwrap(),
+                (5120, 2880),
+                (3840, 2160),
+            ),
+            Some(RectI::new(0, 0, 3840, 2160).unwrap())
+        );
+
+        // Fractional sub-rect rounds outward and stays inside CRTC bounds
+        // [2..5) * 3/4 = [1.5..3.75) -> [1..4) => x=1, w=3
+        assert_eq!(
+            super::scale_damage_rect_to_crtc(
+                RectI::new(2, 2, 3, 3).unwrap(),
+                (5120, 2880),
+                (3840, 2160),
+            ),
+            Some(RectI::new(1, 1, 3, 3).unwrap())
+        );
+
+        // Edge pixel clamps cleanly to mode bounds
+        assert_eq!(
+            super::scale_damage_rect_to_crtc(
+                RectI::new(5119, 2879, 10, 10).unwrap(),
+                (5120, 2880),
+                (3840, 2160),
+            ),
+            Some(RectI::new(3839, 2159, 1, 1).unwrap())
+        );
+
+        // Out-of-bounds rect returns None
+        assert_eq!(
+            super::scale_damage_rect_to_crtc(
+                RectI::new(5120, 0, 10, 10).unwrap(),
+                (5120, 2880),
+                (3840, 2160),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn inhibit_overlays_true_when_supersample_active() {
+        assert!(!super::should_inhibit_overlays(false, false, false, false, false, false));
+        assert!(super::should_inhibit_overlays(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn shm_capture_downsamples_2x_buffer_to_crtc_rect() {
+        use crate::region::RectI;
+
+        // 4x4 render buffer downsampled to 2x2 CRTC buffer (and sub-rect 1x1 at (1,1))
+        let mut src_pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                // Top-left 2x2: (10,20,30,255); bottom-right 2x2: (200,100,50,255); others: (40,80,120,255)
+                let px = if x < 2 && y < 2 {
+                    [10u8, 20, 30, 255]
+                } else if x >= 2 && y >= 2 {
+                    [200u8, 100, 50, 255]
+                } else {
+                    [40u8, 80, 120, 255]
+                };
+                src_pixels.extend_from_slice(&px);
+            }
+        }
+        let mut requested_rect = None;
+        let (bytes, read_ok) = super::read_output_capture_rect_with(
+            |rect, stride, dst| {
+                requested_rect = Some(rect);
+                assert_eq!(rect, RectI::new(0, 0, 4, 4).unwrap());
+                assert_eq!(stride, 16);
+                dst.copy_from_slice(&src_pixels);
+                true
+            },
+            (4, 4),
+            (2, 2),
+            crate::capture::CapturePixelRect { x: 0, y: 0, width: 2, height: 2 },
+            8,
+            crate::capture::CaptureCursor::Hidden,
+            None,
+        );
+        assert!(read_ok);
+        assert_eq!(requested_rect, Some(RectI::new(0, 0, 4, 4).unwrap()));
+        assert_eq!(
+            bytes,
+            vec![10, 20, 30, 255, 40, 80, 120, 255, 40, 80, 120, 255, 200, 100, 50, 255,]
+        );
     }
 }

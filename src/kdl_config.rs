@@ -1157,6 +1157,14 @@ fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Resu
                 mark_seen(&mut seen, name, "general")?;
                 out.vrr = single_string(node, &ctx)?;
             }
+            "supersample-2x" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.supersample_2x = single_string(node, &ctx)?;
+            }
+            "supersample-filter" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.supersample_filter = single_string(node, &ctx)?;
+            }
             "workspaces" => {
                 mark_seen(&mut seen, name, "general")?;
                 out.workspaces = single_u32(node, &ctx)? as usize;
@@ -1650,6 +1658,10 @@ fn parse_output(
             }
             "vrr" => {
                 out.vrr
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
+            "supersample-2x" => {
+                out.supersample_2x
                     .insert(connector.to_string(), single_string(node, &ctx)?);
             }
             "workspaces" => {
@@ -2333,6 +2345,8 @@ mod tests {
             defaults.general.fullscreen_hides_top_layer
         );
         assert_eq!(parsed.general.vrr, defaults.general.vrr);
+        assert_eq!(parsed.general.supersample_2x, defaults.general.supersample_2x);
+        assert_eq!(parsed.general.supersample_filter, defaults.general.supersample_filter);
         assert_eq!(parsed.general.anr_timeout_ms, defaults.general.anr_timeout_ms);
         assert!(parsed.general.exec_once.is_empty());
 

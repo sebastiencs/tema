@@ -273,7 +273,12 @@ impl VulkanDevice {
         let (queue_family, distinct_transfer_queue_family) =
             select_queue_families(instance, physical, node_major, node_minor)?;
         sync::require_sync_file(instance, physical)?;
-        let formats = format::query_formats(instance, physical)?;
+        let max_render_target_size = properties
+            .limits
+            .max_image_dimension2_d
+            .min(properties.limits.max_framebuffer_width)
+            .min(properties.limits.max_framebuffer_height);
+        let formats = format::query_formats(instance, physical, max_render_target_size)?;
         require_xrgb8888(&formats)?;
         let device =
             create_device(instance, physical, queue_family, distinct_transfer_queue_family)?;

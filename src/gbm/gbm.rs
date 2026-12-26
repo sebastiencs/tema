@@ -177,8 +177,27 @@ impl GbmDevice {
         modifiers: &[Modifier],
     ) -> Option<BufferObject> {
         let (width, height) = mode.size();
+        self.try_create_scanout_bo_with_size(
+            u32::from(width),
+            u32::from(height),
+            format,
+            flags,
+            modifiers,
+        )
+    }
+
+    /// Scanout allocation for an explicit framebuffer size `(width, height)` (used by `hw-kms`
+    /// primary-plane scaling when the framebuffer is larger than the CRTC mode).
+    pub fn try_create_scanout_bo_with_size(
+        &self,
+        width: u32,
+        height: u32,
+        format: crate::kms::DrmFourcc,
+        flags: UseFlags,
+        modifiers: &[Modifier],
+    ) -> Option<BufferObject> {
         exported_bo(
-            self.allocate_bo_ptr(width as u32, height as u32, format, flags, modifiers),
+            self.allocate_bo_ptr(width, height, format, flags, modifiers),
             Rc::clone(&self.inner),
         )
     }

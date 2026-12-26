@@ -495,6 +495,7 @@ mod tests {
             powered: true,
             modes: Vec::new(),
             mirror_of: None,
+            supersample: None,
         }
     }
 

@@ -530,12 +530,12 @@ fn copy_element(
     }
 }
 
-/// Copy `rect` of an output buffer (`source`, `source_width` x `source_height`) into a
-/// `rect`-sized target, then draw the cursor at `place` (output buffer pixels).
+/// Copy `rect` (in physical CRTC pixels) of an output buffer (`source`) drawn into
+/// `crtc_width` x `crtc_height` destination space, then draw the cursor at `place` (CRTC pixels).
 pub(crate) fn output_copy_recipe(
     source: Rc<dyn Texture>,
-    source_width: i32,
-    source_height: i32,
+    crtc_width: i32,
+    crtc_height: i32,
     rect: CapturePixelRect,
     cursor: Option<(Rc<dyn Texture>, CapturePixelRect)>,
 ) -> OutputFrameRecipe {
@@ -543,8 +543,8 @@ pub(crate) fn output_copy_recipe(
         source,
         -rect.x,
         -rect.y,
-        source_width,
-        source_height,
+        crtc_width,
+        crtc_height,
         rect.width,
         rect.height,
         false,
@@ -688,14 +688,14 @@ fn render_into(
     }
 }
 
-/// Output capture: copy `rect` of the output buffer `source` into `content`, with the
-/// cursor when `cursor` is given. `source_fence` is the output render's fence; the copy
-/// waits for it once the client buffer is imported.
+/// Output capture: copy `rect` (in physical CRTC pixels) of the output buffer `source` into
+/// `content`, scaling `source` into `crtc_size` and drawing `cursor` when given. `source_fence`
+/// is the output render's fence; the copy waits for it once the client buffer is imported.
 pub(crate) fn copy_output_to_dmabuf(
     renderer: &mut dyn Renderer,
     cache: &mut CaptureTargetCache,
     source: Rc<dyn Texture>,
-    source_size: (i32, i32),
+    crtc_size: (i32, i32),
     content: &Rc<BufferContent>,
     rect: CapturePixelRect,
     cursor: Option<&CaptureCursorImage>,
@@ -703,7 +703,7 @@ pub(crate) fn copy_output_to_dmabuf(
     source_fence: Option<&OwnedFd>,
 ) -> Result<Option<OwnedFd>, RendererError> {
     let cursor = cursor.and_then(|cursor| cursor_texture(renderer, cursor));
-    let recipe = output_copy_recipe(source, source_size.0, source_size.1, rect, cursor);
+    let recipe = output_copy_recipe(source, crtc_size.0, crtc_size.1, rect, cursor);
     render_into(renderer, cache, content, &recipe, sync_mode, None, source_fence)
 }
 
@@ -1001,6 +1001,31 @@ mod tests {
             None,
         );
         assert_eq!(without.elements.len(), 1);
+    }
+
+    #[test]
+    fn output_copy_recipe_scales_2x_source_into_crtc_bounds() {
+        let recipe = output_copy_recipe(
+            crate::render::inert_texture(),
+            3840,
+            2160,
+            CapturePixelRect { x: 100, y: 50, width: 800, height: 600 },
+            Some((
+                crate::render::inert_texture(),
+                CapturePixelRect { x: 120, y: 70, width: 32, height: 32 },
+            )),
+        );
+        assert_eq!(recipe.elements.len(), 2);
+        let FrameElement::Texture { element: source, .. } = &recipe.elements[0] else {
+            panic!("the source is a texture element");
+        };
+        assert_eq!((source.x, source.y, source.width, source.height), (-100, -50, 3840, 2160));
+        assert_eq!(source.damage.extents(), RectI::new(0, 0, 800, 600));
+        let FrameElement::Texture { element: cursor, .. } = &recipe.elements[1] else {
+            panic!("the cursor is a texture element");
+        };
+        assert_eq!((cursor.x, cursor.y, cursor.width, cursor.height), (20, 20, 32, 32));
+        assert_eq!(cursor.damage.extents(), RectI::new(0, 0, 800, 600));
     }
 
     #[test]
