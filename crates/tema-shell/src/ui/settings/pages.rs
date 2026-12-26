@@ -706,6 +706,17 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Locale => super::locale::build_locale_page(
+            theme,
+            &dbus.locale,
+            hovered,
+            s,
+            border_w,
+            open_dropdown,
+            dropdowns,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::UsersAbout => super::about::build_about_page(
             theme,
             about,

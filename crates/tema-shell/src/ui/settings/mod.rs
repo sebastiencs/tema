@@ -42,6 +42,7 @@ mod desktop;
 mod displays;
 mod input;
 mod keyboard;
+mod locale;
 mod pages;
 mod power;
 mod printers;
@@ -122,6 +123,7 @@ pub enum SettingsPage {
     Notifications,
     DefaultApps,
     DateTime,
+    Locale,
     UsersAbout,
 }
 
@@ -147,6 +149,7 @@ impl SettingsPage {
             "notifications" | "notifications_apps" => Some(Self::Notifications),
             "default_apps" | "apps" => Some(Self::DefaultApps),
             "datetime" | "date_time" => Some(Self::DateTime),
+            "locale" | "language" | "region" => Some(Self::Locale),
             "about" | "users_about" => Some(Self::UsersAbout),
             _ => None,
         }
@@ -171,6 +174,7 @@ impl SettingsPage {
             Self::Notifications => "Notifications",
             Self::DefaultApps => "Default Applications",
             Self::DateTime => "Date & Time",
+            Self::Locale => "Region & Language",
             Self::UsersAbout => "Users & About",
         }
     }
@@ -496,8 +500,20 @@ pub enum SettingsAction {
     SetDevicesAutoSwitchUsbAudio(bool),
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
+    SetLocaleLang(String),
+    SetLocaleCategory { category: LocaleCategory, value: Option<String> },
+    LaunchImeConfig(String),
     ToggleDropdown(DropdownId),
     CloseDropdown,
+}
+
+/// Locale format category override (`LC_TIME`, `LC_NUMERIC`, `LC_MONETARY`, `LC_MEASUREMENT`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocaleCategory {
+    Time,
+    Numeric,
+    Monetary,
+    Measurement,
 }
 
 /// Identifier for a floating dropdown popover menu in [`SettingsView`].
@@ -507,6 +523,11 @@ pub enum DropdownId {
     DisplayRefreshRate,
     DefaultApp(DefaultAppCategory),
     Timezone,
+    LocaleLang,
+    LocaleTime,
+    LocaleNumeric,
+    LocaleMonetary,
+    LocaleMeasurement,
     KeyboardLayout,
     KeyboardVariant,
     SoundOutput,
