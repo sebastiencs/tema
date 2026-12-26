@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Size, Style,
+    LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -21,9 +21,9 @@ use crate::{
 use super::{
     widgets::{
         alloc_hit, card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
-        is_action_hovered, mono_text_node, pill_button, rounded_style, row_with_control,
-        section_group, section_header_row, segmented_pills, select_row, setting_header, text_node,
-        toggle_switch, uniform_padding, zero_rgba,
+        is_action_hovered, modal_single_input_box, mono_text_node, pill_button, rounded_style,
+        row_with_control, section_group, section_header_row, segmented_pills, select_row,
+        setting_header, text_node, toggle_switch, uniform_padding, zero_rgba,
     },
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, FIRST_MODAL_HIT_ID,
     HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
@@ -494,53 +494,8 @@ pub(super) fn build_weather_location_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let (display_text, text_color) = if query.is_empty() {
-        ("Search city (e.g. Paris, Tokyo)...".to_string(), theme.muted)
-    } else {
-        let (before, after) = query.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            min_size: Size {
-                width: LengthPercentageAuto::length(0.0),
-                height: LengthPercentageAuto::auto(),
-            },
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::auto(),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            text_color,
-        )]),
-    };
+    let input_box =
+        modal_single_input_box(theme, query, "Search city (e.g. Paris, Tokyo)...", false, true, s);
 
     let can_search = !searching && !query.text().trim().is_empty();
     let search_btn = pill_button(

@@ -17,9 +17,9 @@ use crate::{
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
-        mono_text_node, pill_button, rounded_style, row_with_control, section_group,
-        section_header_row, segmented_pills, select_row, setting_header, status_pill, text_node,
-        toggle_switch, uniform_padding, zero_rgba,
+        modal_single_input_box, mono_text_node, pill_button, rounded_style, row_with_control,
+        section_group, section_header_row, segmented_pills, select_row, setting_header,
+        status_pill, text_node, toggle_switch, uniform_padding, zero_rgba,
     },
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, FIRST_MODAL_HIT_ID,
     HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
@@ -369,47 +369,7 @@ pub(super) fn build_add_firewall_port_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let (display_text, text_color) = if port.is_empty() {
-        ("e.g. 8080 or 8000-8010".to_string(), theme.muted)
-    } else {
-        let (before, after) = port.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            text_color,
-        )]),
-    };
+    let input_box = modal_single_input_box(theme, port, "e.g. 8080 or 8000-8010", false, false, s);
 
     let port_field = UiNode {
         style: Style {

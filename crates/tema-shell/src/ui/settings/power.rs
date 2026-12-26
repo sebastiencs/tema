@@ -3,11 +3,8 @@ use std::collections::HashMap;
 use crate::{
     battery::{BatteryState, BatteryStatus},
     config::{CriticalBatteryAction, LidCloseAction, PowerConfig, ThemeConfig},
-    ddc::{DdcSnapshot, DDC_PERMISSION_HINT},
     settings::kdl_edit::CompositorSettings,
-    system::{
-        format_duration_hm, BrightnessState, PowerCapabilities, PowerProfileState, UpowerRootState,
-    },
+    system::{format_duration_hm, PowerCapabilities, PowerProfileState, UpowerRootState},
     ui::layout::{fade_rgba, HitId, UiNode},
 };
 
@@ -15,18 +12,15 @@ use super::{
     widgets::{
         card_row, grouped_card, growing_column, icon_badge, icon_leading, row_with_control,
         section_group, section_header_row, segmented_pills, select_row, setting_header,
-        slider_block, status_pill, text_node, toggle_switch,
+        status_pill, toggle_switch,
     },
-    DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, SettingsSlider,
-    MAX_DDC_SLIDERS,
+    DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
 };
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_power_page(
     theme: &ThemeConfig,
     battery: &BatteryState,
-    brightness: &BrightnessState,
-    ddc: &DdcSnapshot,
     power_profile: &PowerProfileState,
     compositor_settings: &CompositorSettings,
     power_cfg: &PowerConfig,
@@ -41,7 +35,6 @@ pub(super) fn build_power_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let mut cards = Vec::new();
-    let mut brightness_rows = Vec::new();
     let mut power_rows = Vec::new();
 
     if battery.is_present {
@@ -78,67 +71,6 @@ pub(super) fn build_power_page(
             ],
             s,
         ));
-    }
-
-    if let Some(device) = brightness.device.as_deref() {
-        let pct = brightness.percent();
-        let ratio = ((pct.clamp(5, 100) as f32 - 5.0) / 95.0).clamp(0.0, 1.0);
-        brightness_rows.push(card_row(
-            vec![icon_leading(
-                icon_badge("\u{f00e0}", theme, true, s, border_w),
-                growing_column(
-                    vec![slider_block(
-                        theme,
-                        "Display Brightness",
-                        Some(&format!("Backlight: {device} (5%–100%)")),
-                        format!("{pct}%"),
-                        SettingsSlider::Brightness,
-                        ratio,
-                        hovered,
-                        s,
-                        border_w,
-                    )],
-                    0.0,
-                ),
-                s,
-            )],
-            s,
-        ));
-    }
-
-    for (idx, display) in ddc.displays.iter().take(MAX_DDC_SLIDERS).enumerate() {
-        let pct = display.percent.min(100);
-        let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
-        brightness_rows.push(card_row(
-            vec![icon_leading(
-                icon_badge("\u{f00e0}", theme, true, s, border_w),
-                growing_column(
-                    vec![slider_block(
-                        theme,
-                        &display.label,
-                        Some(&format!("DDC/CI · {} (0%–100%)", display.connector)),
-                        format!("{pct}%"),
-                        SettingsSlider::DdcBrightness(idx),
-                        ratio,
-                        hovered,
-                        s,
-                        border_w,
-                    )],
-                    0.0,
-                ),
-                s,
-            )],
-            s,
-        ));
-    }
-
-    if ddc.permission_denied {
-        let hint = ddc
-            .permission_hint
-            .as_deref()
-            .unwrap_or(DDC_PERMISSION_HINT);
-        brightness_rows
-            .push(card_row(vec![text_node(hint, theme, 11.5 * s, false, theme.muted)], s));
     }
 
     if power_profile.available {
@@ -196,15 +128,15 @@ pub(super) fn build_power_page(
         }
     }
 
-    if brightness_rows.is_empty() && power_rows.is_empty() {
+    if power_rows.is_empty() {
         let row = card_row(
             vec![icon_leading(
                 icon_badge("\u{f0079}", theme, false, s, border_w),
                 growing_column(
                     vec![setting_header(
                         theme,
-                        "Power & Brightness",
-                        Some("No battery, backlight, or power profile controls detected."),
+                        "Power",
+                        Some("No battery or power profile controls detected."),
                         s,
                     )],
                     0.0,
@@ -215,14 +147,8 @@ pub(super) fn build_power_page(
         );
         cards.push(grouped_card(theme, vec![row], s, border_w));
     } else {
-        if !brightness_rows.is_empty() {
-            cards.push(section_header_row(theme, "Display Brightness", None, s));
-            cards.push(grouped_card(theme, brightness_rows, s, border_w));
-        }
-        if !power_rows.is_empty() {
-            cards.push(section_header_row(theme, "System Power", None, s));
-            cards.push(grouped_card(theme, power_rows, s, border_w));
-        }
+        cards.push(section_header_row(theme, "System Power", None, s));
+        cards.push(grouped_card(theme, power_rows, s, border_w));
     }
 
     let screen_blank_row = idle_timeout_row(
