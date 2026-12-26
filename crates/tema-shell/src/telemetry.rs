@@ -67,6 +67,25 @@ pub struct MountMetrics {
     pub total_gb: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskDeviceMetrics {
+    pub name: String,
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_history: Vec<f32>,  // MiB/s, capped at HISTORY_LEN
+    pub write_history: Vec<f32>, // MiB/s, capped at HISTORY_LEN
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetIfaceMetrics {
+    pub name: String,
+    pub is_loopback: bool,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub rx_history: Vec<f32>, // bytes/s, capped at HISTORY_LEN
+    pub tx_history: Vec<f32>, // bytes/s, capped at HISTORY_LEN
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub cpu_model: String,
@@ -203,25 +222,15 @@ fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, f32, u64) {
     (used_gib, total_gib, cache_gib, ram_pct, swap_pct, mem_total)
 }
 
-/// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback interfaces.
-pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
-    let (rx_total, tx_total, _) = parse_proc_net_dev_with_iface(content);
-    (rx_total, tx_total)
-}
-
-/// Parse `/proc/net/dev` returning `(rx_total, tx_total, primary_iface)`.
-pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut first_iface: Option<String> = None;
-    let mut best_iface: Option<(u64, String)> = None;
-
+/// Parse `/proc/net/dev` returning `(iface, rx_bytes, tx_bytes)` for every interface including `"lo"`.
+pub fn parse_proc_net_dev_all(content: &str) -> Vec<(String, u64, u64)> {
+    let mut ifaces = Vec::new();
     for line in content.lines() {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
         let iface = iface.trim();
-        if iface.is_empty() || iface == "lo" {
+        if iface.is_empty() {
             continue;
         }
         let mut cols = rest.split_whitespace();
@@ -231,15 +240,30 @@ pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
         let Some(tx) = cols.nth(7).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        ifaces.push((iface.to_string(), rx, tx));
+    }
+    ifaces
+}
+
+fn summarize_net_dev_ifaces(ifaces: &[(String, u64, u64)]) -> (u64, u64, String) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    let mut first_iface: Option<String> = None;
+    let mut best_iface: Option<(u64, String)> = None;
+
+    for (iface, rx, tx) in ifaces {
+        if iface == "lo" {
+            continue;
+        }
         if first_iface.is_none() {
-            first_iface = Some(iface.to_string());
+            first_iface = Some(iface.clone());
         }
-        let total = rx.saturating_add(tx);
+        let total = rx.saturating_add(*tx);
         if total > 0 && best_iface.as_ref().is_none_or(|(best, _)| total > *best) {
-            best_iface = Some((total, iface.to_string()));
+            best_iface = Some((total, iface.clone()));
         }
-        rx_total = rx_total.saturating_add(rx);
-        tx_total = tx_total.saturating_add(tx);
+        rx_total = rx_total.saturating_add(*rx);
+        tx_total = tx_total.saturating_add(*tx);
     }
 
     let primary = best_iface
@@ -247,6 +271,18 @@ pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
         .or(first_iface)
         .unwrap_or_default();
     (rx_total, tx_total, primary)
+}
+
+/// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback interfaces.
+pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
+    let (rx_total, tx_total, _) = parse_proc_net_dev_with_iface(content);
+    (rx_total, tx_total)
+}
+
+/// Parse `/proc/net/dev` returning `(rx_total, tx_total, primary_iface)`.
+pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
+    let ifaces = parse_proc_net_dev_all(content);
+    summarize_net_dev_ifaces(&ifaces)
 }
 
 /// Parse `/proc/<pid>/stat` returning `(comm, utime + stime, rss_pages)`.
@@ -369,12 +405,18 @@ fn read_file_into(path: &str, buf: &mut String) -> bool {
 /// Two-tier native `/proc` & `/sys` telemetry collector.
 pub struct TelemetryCollector {
     full_mode: bool,
+    monitor_mode: bool,
     process_sort: ProcessSort,
     page_size_bytes: u64,
     prev_cpu_agg: Option<CpuTicks>,
     prev_per_core: Vec<CpuTicks>,
     prev_net: Option<(Instant, u64, u64)>,
     prev_disk: Option<(Instant, u64, u64)>,
+    per_core_history: Vec<Vec<f32>>,
+    prev_disk_devs: HashMap<String, (u64, u64)>,
+    disk_devices: Vec<DiskDeviceMetrics>,
+    prev_net_ifaces: HashMap<String, (u64, u64)>,
+    net_ifaces: Vec<NetIfaceMetrics>,
     proc_buf: String,
     proc_path_buf: String,
     proc_slots: HashMap<u32, ProcessSlot>,
@@ -394,12 +436,18 @@ impl TelemetryCollector {
         let snapshot = TelemetrySnapshot { cpu_model: detect_cpu_model(), ..Default::default() };
         Self {
             full_mode: false,
+            monitor_mode: false,
             process_sort: ProcessSort::default(),
             page_size_bytes: page_size,
             prev_cpu_agg: None,
             prev_per_core: Vec::new(),
             prev_net: None,
             prev_disk: None,
+            per_core_history: Vec::new(),
+            prev_disk_devs: HashMap::new(),
+            disk_devices: Vec::new(),
+            prev_net_ifaces: HashMap::new(),
+            net_ifaces: Vec::new(),
             proc_buf: String::new(),
             proc_path_buf: String::new(),
             proc_slots: HashMap::new(),
@@ -408,24 +456,42 @@ impl TelemetryCollector {
         }
     }
 
+    fn clear_full_tier(&mut self) {
+        self.prev_per_core.clear();
+        self.prev_disk = None;
+        self.proc_slots.clear();
+        self.snapshot.cpu_freq_ghz = None;
+        self.snapshot.zram_used_gb = 0.0;
+        self.snapshot.zram_total_gb = 0.0;
+        self.snapshot.disk_read_mb_s = 0.0;
+        self.snapshot.disk_write_mb_s = 0.0;
+        self.snapshot.per_core_pct.clear();
+        self.snapshot.load_avg = [0.0; 3];
+        self.snapshot.uptime_secs = 0;
+        self.snapshot.gpu = None;
+        self.snapshot.gpu_history.clear();
+        self.snapshot.mounts.clear();
+        self.snapshot.top_processes.clear();
+    }
+
     pub fn set_full_mode(&mut self, full: bool) {
         self.full_mode = full;
-        if !full {
-            self.prev_per_core.clear();
-            self.prev_disk = None;
-            self.proc_slots.clear();
-            self.snapshot.cpu_freq_ghz = None;
-            self.snapshot.zram_used_gb = 0.0;
-            self.snapshot.zram_total_gb = 0.0;
-            self.snapshot.disk_read_mb_s = 0.0;
-            self.snapshot.disk_write_mb_s = 0.0;
-            self.snapshot.per_core_pct.clear();
-            self.snapshot.load_avg = [0.0; 3];
-            self.snapshot.uptime_secs = 0;
-            self.snapshot.gpu = None;
-            self.snapshot.gpu_history.clear();
-            self.snapshot.mounts.clear();
-            self.snapshot.top_processes.clear();
+        if !full && !self.monitor_mode {
+            self.clear_full_tier();
+        }
+    }
+
+    pub fn set_monitor_mode(&mut self, enabled: bool) {
+        self.monitor_mode = enabled;
+        if !enabled {
+            self.per_core_history.clear();
+            self.prev_disk_devs.clear();
+            self.disk_devices.clear();
+            self.prev_net_ifaces.clear();
+            self.net_ifaces.clear();
+            if !self.full_mode {
+                self.clear_full_tier();
+            }
         }
     }
 
@@ -441,7 +507,20 @@ impl TelemetryCollector {
         &self.snapshot
     }
 
+    pub fn per_core_history(&self) -> &[Vec<f32>] {
+        &self.per_core_history
+    }
+
+    pub fn disk_devices(&self) -> &[DiskDeviceMetrics] {
+        &self.disk_devices
+    }
+
+    pub fn net_ifaces(&self) -> &[NetIfaceMetrics] {
+        &self.net_ifaces
+    }
+
     pub fn sample(&mut self, now: Instant) {
+        let collect_full = self.full_mode || self.monitor_mode;
         let mut delta_total_cpu = 0u64;
         if read_file_into("/proc/stat", &mut self.proc_buf) {
             if let Some((agg, per_core)) = parse_proc_stat_totals(&self.proc_buf) {
@@ -455,7 +534,7 @@ impl TelemetryCollector {
                     .unwrap_or(0);
                 self.prev_cpu_agg = Some(agg);
 
-                if self.full_mode {
+                if collect_full {
                     self.snapshot.per_core_pct = per_core
                         .iter()
                         .enumerate()
@@ -467,6 +546,17 @@ impl TelemetryCollector {
                         })
                         .collect();
                     self.prev_per_core = per_core;
+                    if self.monitor_mode {
+                        self.per_core_history
+                            .resize_with(self.snapshot.per_core_pct.len(), Vec::new);
+                        for (hist, &pct) in self
+                            .per_core_history
+                            .iter_mut()
+                            .zip(self.snapshot.per_core_pct.iter())
+                        {
+                            push_history(hist, pct);
+                        }
+                    }
                 }
             }
         }
@@ -486,21 +576,34 @@ impl TelemetryCollector {
         self.snapshot.temp_c = read_cpu_temp();
 
         if read_file_into("/proc/net/dev", &mut self.proc_buf) {
-            let (rx, tx, iface) = parse_proc_net_dev_with_iface(&self.proc_buf);
+            let net_dt = self
+                .prev_net
+                .map(|(prev_time, _, _)| now.saturating_duration_since(prev_time).as_secs_f64())
+                .unwrap_or(0.0);
+            let (rx, tx, iface, all_ifaces) = if self.monitor_mode {
+                let ifaces = parse_proc_net_dev_all(&self.proc_buf);
+                let (rx, tx, iface) = summarize_net_dev_ifaces(&ifaces);
+                (rx, tx, iface, Some(ifaces))
+            } else {
+                let (rx, tx, iface) = parse_proc_net_dev_with_iface(&self.proc_buf);
+                (rx, tx, iface, None)
+            };
             self.snapshot.net_iface = iface;
-            if let Some((prev_time, prev_rx, prev_tx)) = self.prev_net {
-                let dt = now.saturating_duration_since(prev_time).as_secs_f64();
-                if dt > 0.0 {
+            if let Some((_, prev_rx, prev_tx)) = self.prev_net {
+                if net_dt > 0.0 {
                     self.snapshot.net_rx_bps =
-                        ((rx.saturating_sub(prev_rx) as f64) / dt).round() as u64;
+                        ((rx.saturating_sub(prev_rx) as f64) / net_dt).round() as u64;
                     self.snapshot.net_tx_bps =
-                        ((tx.saturating_sub(prev_tx) as f64) / dt).round() as u64;
+                        ((tx.saturating_sub(prev_tx) as f64) / net_dt).round() as u64;
                 } else {
                     self.snapshot.net_rx_bps = 0;
                     self.snapshot.net_tx_bps = 0;
                 }
             }
             self.prev_net = Some((now, rx, tx));
+            if let Some(ifaces) = all_ifaces {
+                self.update_net_ifaces(ifaces, net_dt);
+            }
         }
 
         push_history(&mut self.snapshot.cpu_history, self.snapshot.cpu_pct);
@@ -512,28 +615,42 @@ impl TelemetryCollector {
             / 1024.0;
         push_history(&mut self.snapshot.net_history, net_kbps);
 
-        if self.full_mode {
+        if collect_full {
             self.snapshot.cpu_freq_ghz = read_cpu_freq_ghz();
             let (zram_used_gb, zram_total_gb) = read_zram_stats();
             self.snapshot.zram_used_gb = zram_used_gb;
             self.snapshot.zram_total_gb = zram_total_gb;
 
             if read_file_into("/proc/diskstats", &mut self.proc_buf) {
-                let (read_sectors, write_sectors) = parse_proc_diskstats(&self.proc_buf);
-                if let Some((prev_time, prev_read, prev_write)) = self.prev_disk {
-                    let dt = now.saturating_duration_since(prev_time).as_secs_f64();
-                    if dt > 0.0 {
+                let disk_dt = self
+                    .prev_disk
+                    .map(|(prev_time, _, _)| now.saturating_duration_since(prev_time).as_secs_f64())
+                    .unwrap_or(0.0);
+                let (read_sectors, write_sectors, all_devices) = if self.monitor_mode {
+                    let devices = parse_proc_diskstats_devices(&self.proc_buf);
+                    let (r, w) = summarize_diskstats_devices(&devices);
+                    (r, w, Some(devices))
+                } else {
+                    let (r, w) = parse_proc_diskstats(&self.proc_buf);
+                    (r, w, None)
+                };
+                if let Some((_, prev_read, prev_write)) = self.prev_disk {
+                    if disk_dt > 0.0 {
                         let read_bytes = read_sectors.saturating_sub(prev_read) as f64 * 512.0;
                         let write_bytes = write_sectors.saturating_sub(prev_write) as f64 * 512.0;
-                        self.snapshot.disk_read_mb_s = (read_bytes / dt / MIB_BYTES as f64) as f32;
+                        self.snapshot.disk_read_mb_s =
+                            (read_bytes / disk_dt / MIB_BYTES as f64) as f32;
                         self.snapshot.disk_write_mb_s =
-                            (write_bytes / dt / MIB_BYTES as f64) as f32;
+                            (write_bytes / disk_dt / MIB_BYTES as f64) as f32;
                     } else {
                         self.snapshot.disk_read_mb_s = 0.0;
                         self.snapshot.disk_write_mb_s = 0.0;
                     }
                 }
                 self.prev_disk = Some((now, read_sectors, write_sectors));
+                if let Some(devices) = all_devices {
+                    self.update_disk_devices(devices, disk_dt);
+                }
             }
 
             if read_file_into("/proc/loadavg", &mut self.proc_buf) {
@@ -553,6 +670,99 @@ impl TelemetryCollector {
             self.snapshot.mounts = read_mounts();
             self.snapshot.top_processes = self.sample_top_processes(delta_total_cpu, mem_total_kib);
         }
+    }
+
+    fn update_disk_devices(&mut self, devices: Vec<(String, u64, u64)>, dt: f64) {
+        self.disk_devices
+            .retain(|m| devices.iter().any(|(name, _, _)| name == &m.name));
+        self.prev_disk_devs
+            .retain(|name, _| devices.iter().any(|(d, _, _)| d == name));
+
+        for (name, r_sec, w_sec) in devices {
+            let (read_bps, write_bps, read_mib_s, write_mib_s) = if dt > 0.0 {
+                if let Some(&(prev_r, prev_w)) = self.prev_disk_devs.get(&name) {
+                    let read_bytes = r_sec.saturating_sub(prev_r) as f64 * 512.0;
+                    let write_bytes = w_sec.saturating_sub(prev_w) as f64 * 512.0;
+                    (
+                        (read_bytes / dt).round() as u64,
+                        (write_bytes / dt).round() as u64,
+                        (read_bytes / dt / MIB_BYTES as f64) as f32,
+                        (write_bytes / dt / MIB_BYTES as f64) as f32,
+                    )
+                } else {
+                    (0, 0, 0.0, 0.0)
+                }
+            } else {
+                (0, 0, 0.0, 0.0)
+            };
+            self.prev_disk_devs.insert(name.clone(), (r_sec, w_sec));
+
+            if let Some(existing) = self.disk_devices.iter_mut().find(|m| m.name == name) {
+                existing.read_bps = read_bps;
+                existing.write_bps = write_bps;
+                push_history(&mut existing.read_history, read_mib_s);
+                push_history(&mut existing.write_history, write_mib_s);
+            } else {
+                let mut entry = DiskDeviceMetrics {
+                    name,
+                    read_bps,
+                    write_bps,
+                    read_history: Vec::with_capacity(HISTORY_LEN),
+                    write_history: Vec::with_capacity(HISTORY_LEN),
+                };
+                push_history(&mut entry.read_history, read_mib_s);
+                push_history(&mut entry.write_history, write_mib_s);
+                self.disk_devices.push(entry);
+            }
+        }
+
+        self.disk_devices.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    fn update_net_ifaces(&mut self, ifaces: Vec<(String, u64, u64)>, dt: f64) {
+        self.net_ifaces
+            .retain(|m| ifaces.iter().any(|(name, _, _)| name == &m.name));
+        self.prev_net_ifaces
+            .retain(|name, _| ifaces.iter().any(|(n, _, _)| n == name));
+
+        for (name, rx, tx) in ifaces {
+            let (rx_bps, tx_bps) = if dt > 0.0 {
+                if let Some(&(prev_rx, prev_tx)) = self.prev_net_ifaces.get(&name) {
+                    (
+                        ((rx.saturating_sub(prev_rx) as f64) / dt).round() as u64,
+                        ((tx.saturating_sub(prev_tx) as f64) / dt).round() as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            self.prev_net_ifaces.insert(name.clone(), (rx, tx));
+            let is_loopback = name == "lo";
+
+            if let Some(existing) = self.net_ifaces.iter_mut().find(|m| m.name == name) {
+                existing.is_loopback = is_loopback;
+                existing.rx_bps = rx_bps;
+                existing.tx_bps = tx_bps;
+                push_history(&mut existing.rx_history, rx_bps as f32);
+                push_history(&mut existing.tx_history, tx_bps as f32);
+            } else {
+                let mut entry = NetIfaceMetrics {
+                    name,
+                    is_loopback,
+                    rx_bps,
+                    tx_bps,
+                    rx_history: Vec::with_capacity(HISTORY_LEN),
+                    tx_history: Vec::with_capacity(HISTORY_LEN),
+                };
+                push_history(&mut entry.rx_history, rx_bps as f32);
+                push_history(&mut entry.tx_history, tx_bps as f32);
+                self.net_ifaces.push(entry);
+            }
+        }
+
+        self.net_ifaces.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
     fn sample_top_processes(
@@ -773,13 +983,15 @@ fn is_whole_disk_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("sd").or_else(|| name.strip_prefix("vd")) {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
     }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
     false
 }
 
-/// Parse `/proc/diskstats` summing `(read_sectors, write_sectors)` across whole-disk block devices.
-pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
-    let mut read_sectors = 0u64;
-    let mut write_sectors = 0u64;
+/// Parse `/proc/diskstats` returning `(dev_name, sectors_read, sectors_written)` for whole-disk block devices.
+pub fn parse_proc_diskstats_devices(content: &str) -> Vec<(String, u64, u64)> {
+    let mut devices = Vec::new();
     for line in content.lines() {
         let mut cols = line.split_whitespace();
         let Some(_major) = cols.next() else {
@@ -800,10 +1012,25 @@ pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
         let Some(w_sec) = cols.nth(3).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        devices.push((dev.to_string(), r_sec, w_sec));
+    }
+    devices
+}
+
+fn summarize_diskstats_devices(devices: &[(String, u64, u64)]) -> (u64, u64) {
+    let mut read_sectors = 0u64;
+    let mut write_sectors = 0u64;
+    for &(_, r_sec, w_sec) in devices {
         read_sectors = read_sectors.saturating_add(r_sec);
         write_sectors = write_sectors.saturating_add(w_sec);
     }
     (read_sectors, write_sectors)
+}
+
+/// Parse `/proc/diskstats` summing `(read_sectors, write_sectors)` across whole-disk block devices.
+pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
+    let devices = parse_proc_diskstats_devices(content);
+    summarize_diskstats_devices(&devices)
 }
 
 fn read_device_tree_model() -> Option<String> {
@@ -1447,5 +1674,185 @@ Inter-|   Receive                                                |  Transmit
                     .any(|e| e.pid == target_pid && e.cpu_pct >= 99.0));
             }
         }
+    }
+
+    #[test]
+    fn parse_proc_diskstats_devices_filters_partitions_and_keeps_whole_disks() {
+        let diskstats = "\
+ 259       0 nvme0n1 100 0 2048 10 50 0 4096 20 0 30 30 0 0 0 0 0 0
+ 259       1 nvme0n1p1 60 0 1024 5 25 0 2048 10 0 15 15 0 0 0 0 0 0
+   8       0 sda 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+   8       1 sda1 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+ 253       0 vda 2 0 50 1 1 0 100 1 0 2 2 0 0 0 0 0 0
+ 179       0 mmcblk0 3 0 300 1 2 0 600 1 0 2 2 0 0 0 0 0 0
+ 179       1 mmcblk0p1 3 0 300 1 2 0 600 1 0 2 2 0 0 0 0 0 0
+ 179       8 mmcblk0boot0 1 0 10 1 0 0 0 0 0 1 1 0 0 0 0 0 0
+ 251       0 zram0 500 0 8000 10 500 0 8000 10 0 20 20 0 0 0 0 0 0
+   7       0 loop0 50 0 400 1 0 0 0 0 0 1 1 0 0 0 0 0 0
+";
+        let devices = parse_proc_diskstats_devices(diskstats);
+        assert_eq!(
+            devices,
+            vec![
+                ("nvme0n1".to_string(), 2048, 4096),
+                ("sda".to_string(), 100, 200),
+                ("vda".to_string(), 50, 100),
+                ("mmcblk0".to_string(), 300, 600),
+            ]
+        );
+        assert_eq!(
+            parse_proc_diskstats(diskstats),
+            (2048 + 100 + 50 + 300, 4096 + 200 + 100 + 600)
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_dev_all_includes_loopback_and_preserves_non_lo_totals() {
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999     100    0    0    0     0          0         0  8888888     100    0    0    0     0       0          0
+  eth0: 1000         10    0    0    0     0          0         0     2000        20    0    0    0     0       0          0
+  wlan0: 3000        30    0    0    0     0          0         0     4000        40    0    0    0     0       0          0
+";
+        assert_eq!(
+            parse_proc_net_dev_all(net_dev),
+            vec![
+                ("lo".to_string(), 9_999_999, 8_888_888),
+                ("eth0".to_string(), 1000, 2000),
+                ("wlan0".to_string(), 3000, 4000),
+            ]
+        );
+        assert_eq!(parse_proc_net_dev_with_iface(net_dev), (4000, 6000, "wlan0".to_string()));
+    }
+
+    #[test]
+    fn monitor_mode_tracks_per_core_disk_and_net_histories_capped_at_history_len() {
+        let mut collector = TelemetryCollector::new();
+        assert!(!collector.full_mode);
+        assert!(!collector.monitor_mode);
+
+        collector.set_monitor_mode(true);
+        let base = Instant::now();
+        for i in 0..(HISTORY_LEN as u64 + 15) {
+            collector.sample(base + Duration::from_secs(i));
+        }
+
+        // Shared full-tier fields are populated in monitor mode even when full_mode == false.
+        let snap = collector.snapshot();
+        assert!(!snap.per_core_pct.is_empty());
+        assert!(!snap.mounts.is_empty());
+        assert_eq!(snap.gpu_history.len(), HISTORY_LEN);
+
+        // Per-core history is populated and capped at HISTORY_LEN.
+        let per_core_hist = collector.per_core_history();
+        assert_eq!(per_core_hist.len(), snap.per_core_pct.len());
+        for hist in per_core_hist {
+            assert_eq!(hist.len(), HISTORY_LEN);
+        }
+
+        // Network interfaces (at least loopback "lo") are populated and capped at HISTORY_LEN.
+        let net_ifaces = collector.net_ifaces();
+        assert!(!net_ifaces.is_empty());
+        let lo = net_ifaces.iter().find(|n| n.name == "lo");
+        if let Some(lo) = lo {
+            assert!(lo.is_loopback);
+        }
+        for iface in net_ifaces {
+            assert_eq!(iface.is_loopback, iface.name == "lo");
+            assert_eq!(iface.rx_history.len(), HISTORY_LEN);
+            assert_eq!(iface.tx_history.len(), HISTORY_LEN);
+        }
+
+        // Any present block devices have histories capped at HISTORY_LEN.
+        for dev in collector.disk_devices() {
+            assert_eq!(dev.read_history.len(), HISTORY_LEN);
+            assert_eq!(dev.write_history.len(), HISTORY_LEN);
+        }
+
+        // Synthetic disk and net update check: rates, sorting, pruning, and HISTORY_LEN cap.
+        collector.disk_devices.clear();
+        collector.prev_disk_devs.clear();
+        collector.net_ifaces.clear();
+        collector.prev_net_ifaces.clear();
+        for step in 0..(HISTORY_LEN + 5) {
+            let r_sec = (step as u64) * 2048; // +1 MiB/s
+            let w_sec = (step as u64) * 4096; // +2 MiB/s
+            let devs = if step == 0 {
+                vec![("sda".to_string(), r_sec, w_sec), ("vda".to_string(), 0, 0)]
+            } else {
+                vec![("sda".to_string(), r_sec, w_sec)]
+            };
+            collector.update_disk_devices(devs, 1.0);
+
+            let ifaces = if step == 0 {
+                vec![
+                    ("eth0".to_string(), (step as u64) * 1000, (step as u64) * 2000),
+                    ("lo".to_string(), (step as u64) * 500, (step as u64) * 500),
+                    ("wlan0".to_string(), 0, 0),
+                ]
+            } else {
+                vec![
+                    ("lo".to_string(), (step as u64) * 500, (step as u64) * 500),
+                    ("eth0".to_string(), (step as u64) * 1000, (step as u64) * 2000),
+                ]
+            };
+            collector.update_net_ifaces(ifaces, 1.0);
+        }
+        assert_eq!(collector.disk_devices().len(), 1);
+        let sda = &collector.disk_devices()[0];
+        assert_eq!(sda.name, "sda");
+        assert_eq!(sda.read_bps, MIB_BYTES);
+        assert_eq!(sda.write_bps, 2 * MIB_BYTES);
+        assert_eq!(sda.read_history.len(), HISTORY_LEN);
+        assert_eq!(sda.write_history.len(), HISTORY_LEN);
+        assert!((sda.read_history.last().copied().unwrap_or(0.0) - 1.0).abs() < 0.01);
+        assert!((sda.write_history.last().copied().unwrap_or(0.0) - 2.0).abs() < 0.01);
+
+        assert_eq!(collector.net_ifaces().len(), 2);
+        assert_eq!(collector.net_ifaces()[0].name, "eth0");
+        assert!(!collector.net_ifaces()[0].is_loopback);
+        assert_eq!(collector.net_ifaces()[0].rx_bps, 1000);
+        assert_eq!(collector.net_ifaces()[0].tx_bps, 2000);
+        assert_eq!(collector.net_ifaces()[0].rx_history.len(), HISTORY_LEN);
+        assert_eq!(collector.net_ifaces()[1].name, "lo");
+        assert!(collector.net_ifaces()[1].is_loopback);
+        assert_eq!(collector.net_ifaces()[1].rx_bps, 500);
+        assert_eq!(collector.net_ifaces()[1].tx_history.len(), HISTORY_LEN);
+
+        // Verify interaction between full_mode and monitor_mode on disable.
+        collector.set_full_mode(true);
+        collector.set_monitor_mode(false);
+        assert!(collector.per_core_history().is_empty());
+        assert!(collector.disk_devices().is_empty());
+        assert!(collector.net_ifaces().is_empty());
+        assert!(collector.prev_disk_devs.is_empty());
+        assert!(collector.prev_net_ifaces.is_empty());
+        assert!(!collector.snapshot().per_core_pct.is_empty());
+
+        collector.set_monitor_mode(true);
+        collector.sample(base + Duration::from_secs(HISTORY_LEN as u64 + 16));
+        collector.set_full_mode(false);
+        assert!(!collector.snapshot().per_core_pct.is_empty());
+        assert!(!collector.per_core_history().is_empty());
+
+        collector.set_monitor_mode(false);
+        assert!(collector.per_core_history().is_empty());
+        assert!(collector.disk_devices().is_empty());
+        assert!(collector.net_ifaces().is_empty());
+        assert!(collector.prev_disk_devs.is_empty());
+        assert!(collector.prev_net_ifaces.is_empty());
+        let cleared = collector.snapshot();
+        assert!(cleared.per_core_pct.is_empty());
+        assert!(cleared.top_processes.is_empty());
+        assert!(cleared.mounts.is_empty());
+        assert!(cleared.gpu.is_none());
+        assert!(cleared.gpu_history.is_empty());
+        assert!(cleared.cpu_freq_ghz.is_none());
+        assert_eq!(cleared.zram_used_gb, 0.0);
+        assert_eq!(cleared.zram_total_gb, 0.0);
+        assert_eq!(cleared.disk_read_mb_s, 0.0);
+        assert_eq!(cleared.disk_write_mb_s, 0.0);
+        assert_eq!(cleared.uptime_secs, 0);
     }
 }
