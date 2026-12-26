@@ -8,10 +8,13 @@ use taffy::{
 use crate::{
     config::{Rgba, ThemeConfig},
     printers::{
-        JobState, MarkerSupply, PrintJob, PrinterInfo, PrinterState, PrintersServiceStatus,
-        PrintersState,
+        DiscoveredDevice, JobState, MarkerSupply, PrintJob, PrinterInfo, PrinterState,
+        PrintersServiceStatus, PrintersState,
     },
-    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
+    ui::{
+        layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
+        text_input::TextInput,
+    },
 };
 
 use super::{
@@ -20,7 +23,8 @@ use super::{
         is_action_hovered, pill_button, rounded_style, section_group, section_header_row,
         setting_header, status_pill, text_node, uniform_padding, zero_rgba,
     },
-    HoverTarget, SettingsAction,
+    AddPrinterField, HoverTarget, SettingsAction, FIRST_MODAL_BODY_HIT_ID, FIRST_MODAL_HIT_ID,
+    HIT_MODAL_BACKDROP, HIT_MODAL_BODY_SLOT, HIT_MODAL_CARD,
 };
 
 const WARNING_AMBER: Rgba = Rgba::rgb(0xE8, 0xB8, 0x4B);
@@ -784,6 +788,571 @@ fn danger_pill_button(
     }
 }
 
+pub fn sanitize_queue_name(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() || matches!(c, '/' | '#' | '?') { '_' } else { c })
+        .collect();
+    let trimmed = replaced.trim_matches('_');
+    let truncated: String = trimmed.chars().take(64).collect();
+    let final_name = truncated.trim_matches('_');
+    if final_name.is_empty() {
+        "printer".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_add_printer_modal(
+    theme: &ThemeConfig,
+    state: &PrintersState,
+    uri: &TextInput,
+    name: &TextInput,
+    location: &TextInput,
+    focused: AddPrinterField,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    spinner_frame: u8,
+    shell_hits: &mut HashMap<HitId, SettingsAction>,
+    body_hits: &mut HashMap<HitId, SettingsAction>,
+) -> (UiNode, UiNode) {
+    shell_hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_shell_hit = FIRST_MODAL_HIT_ID;
+    let mut next_body_hit = FIRST_MODAL_BODY_HIT_ID;
+
+    let scan_label = if state.discovering {
+        let glyph = SPINNER_FRAMES[(spinner_frame as usize) % SPINNER_FRAMES.len()];
+        format!("{glyph} Scan Again")
+    } else {
+        "Scan Again".to_string()
+    };
+    let scan_btn = pill_button(
+        theme,
+        &scan_label,
+        false,
+        Some(SettingsAction::DiscoverPrinters),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        shell_hits,
+    );
+    let header_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            flex_shrink: 0.0,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            growing_column(
+                vec![setting_header(
+                    theme,
+                    "Add Printer",
+                    Some("Select a discovered printer or enter an IPP Everywhere URI."),
+                    s,
+                )],
+                0.0,
+            ),
+            scan_btn,
+        ]),
+    };
+
+    let body_slot = UiNode {
+        style: Style {
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::length(0.0),
+            },
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_MODAL_BODY_SLOT),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        shell_hits,
+    );
+    let add_btn = pill_button(
+        theme,
+        "Add Printer",
+        true,
+        Some(SettingsAction::SubmitAddPrinter),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        shell_hits,
+    );
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            flex_shrink: 0.0,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![cancel_btn, add_btn]),
+    };
+
+    let mut card_children = vec![header_row, body_slot];
+    if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
+        card_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                padding: uniform_padding(10.0 * s),
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(theme.danger, 0.14),
+                8.0 * s,
+                border_w,
+                fade_rgba(theme.danger, 0.65),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                err,
+                theme,
+                11.5 * s,
+                false,
+                theme.danger,
+            )]),
+        });
+    }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length((500.0 * s).min((w - 32.0 * s).max(1.0))),
+                height: Dimension::length((520.0 * s).min((h - 32.0 * s).max(1.0))),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    let modal_shell = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    };
+
+    let mut body_sections = Vec::new();
+    body_sections.push(section_header_row(theme, "Discovered Printers", None, s));
+
+    if state.discovering {
+        body_sections.push(grouped_card(
+            theme,
+            vec![card_row(
+                vec![text_node(
+                    "Scanning for local and network printers...",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
+            )],
+            s,
+            border_w,
+        ));
+    }
+
+    if let Some(err) = state
+        .discovery_error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        body_sections.push(build_notice_card(
+            theme,
+            "Discovery Unavailable",
+            &format!("{err} — you can still enter an IPP URI manually below."),
+            WARNING_AMBER,
+            fade_rgba(WARNING_AMBER, 0.14),
+            WARNING_AMBER,
+            s,
+            border_w,
+        ));
+    }
+
+    if !state.discovered.is_empty() {
+        let current_uri = uri.text().trim();
+        let rows: Vec<UiNode> = state
+            .discovered
+            .iter()
+            .map(|dev| {
+                build_discovered_device_row(
+                    theme,
+                    dev,
+                    current_uri,
+                    hovered,
+                    s,
+                    border_w,
+                    &mut next_body_hit,
+                    body_hits,
+                )
+            })
+            .collect();
+        body_sections.push(grouped_card(theme, rows, s, border_w));
+    } else if !state.discovering && state.discovery_error.is_none() {
+        body_sections.push(grouped_card(
+            theme,
+            vec![card_row(
+                vec![text_node(
+                    "No printers discovered yet — click Scan Again or enter a URI below.",
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
+            )],
+            s,
+            border_w,
+        ));
+    }
+
+    body_sections.push(section_header_row(theme, "Manual Setup (IPP Everywhere)", None, s));
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Printer URI",
+        "ipp://192.168.1.50/ipp/print",
+        uri,
+        AddPrinterField::Uri,
+        focused,
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Queue Name",
+        "Office_Printer",
+        name,
+        AddPrinterField::Name,
+        focused,
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Location (optional)",
+        "Desk / Home Office",
+        location,
+        AddPrinterField::Location,
+        focused,
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+
+    let modal_body = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::ZERO,
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(10.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(body_sections),
+    };
+
+    (modal_shell, modal_body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_discovered_device_row(
+    theme: &ThemeConfig,
+    device: &DiscoveredDevice,
+    current_uri: &str,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let title = if !device.info.trim().is_empty() {
+        device.info.trim()
+    } else if !device.make_and_model.trim().is_empty() {
+        device.make_and_model.trim()
+    } else {
+        device.uri.as_str()
+    };
+
+    if device.supports_everywhere() {
+        let selected = !current_uri.is_empty() && current_uri == device.uri.trim();
+        let action = SettingsAction::SelectDiscoveredPrinter {
+            uri: device.uri.clone(),
+            info: device.info.clone(),
+            location: device.location.clone(),
+        };
+        let is_hovered = is_action_hovered(hovered, &action);
+        let hit_id = alloc_hit(next_hit_id, hits, action);
+
+        let mut sub_parts = Vec::new();
+        if !device.make_and_model.trim().is_empty() && device.make_and_model.trim() != title {
+            sub_parts.push(device.make_and_model.trim());
+        }
+        if !device.location.trim().is_empty() {
+            sub_parts.push(device.location.trim());
+        }
+        if device.uri != title {
+            sub_parts.push(device.uri.as_str());
+        }
+        let subtitle =
+            if sub_parts.is_empty() { device.uri.clone() } else { sub_parts.join(" · ") };
+
+        let badge = if selected {
+            status_pill(
+                theme,
+                "Selected",
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.2),
+                theme.highlight,
+                s,
+                border_w,
+            )
+        } else {
+            status_pill(
+                theme,
+                "IPP",
+                theme.secondary_text,
+                fade_rgba(theme.text, 0.05),
+                fade_rgba(theme.text, 0.12),
+                s,
+                border_w,
+            )
+        };
+
+        let fill = if selected {
+            fade_rgba(theme.highlight, 0.14)
+        } else if is_hovered {
+            fade_rgba(theme.text, 0.06)
+        } else {
+            zero_rgba()
+        };
+
+        let mut row = card_row(
+            vec![
+                growing_column(
+                    vec![
+                        text_node(title, theme, 12.5 * s, selected, theme.text),
+                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                    ],
+                    3.0 * s,
+                ),
+                badge,
+            ],
+            s,
+        );
+        row.background = UiBackground::RoundedRect(rounded_style(fill, 0.0, 0.0, zero_rgba()));
+        row.hit_id = Some(hit_id);
+        row
+    } else {
+        card_row(
+            vec![growing_column(
+                vec![
+                    text_node(title, theme, 12.5 * s, false, theme.muted),
+                    text_node(
+                        "Requires PPD driver (coming in M3)",
+                        theme,
+                        11.0 * s,
+                        false,
+                        theme.muted,
+                    ),
+                ],
+                3.0 * s,
+            )],
+            s,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_labeled_text_input(
+    theme: &ThemeConfig,
+    label: &str,
+    placeholder: &str,
+    input: &TextInput,
+    field: AddPrinterField,
+    focused: AddPrinterField,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let is_focused = focused == field;
+    let action = SettingsAction::FocusAddPrinterField(field);
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let border_color = if is_focused {
+        theme.highlight
+    } else if is_hovered {
+        fade_rgba(theme.highlight, 0.55)
+    } else {
+        theme.accent
+    };
+
+    let (display_text, text_color) = if is_focused {
+        let (before, after) = input.split_at_cursor();
+        (format!("{before}|{after}"), theme.text)
+    } else if input.is_empty() {
+        (placeholder.to_string(), theme.muted)
+    } else {
+        (input.text().to_string(), theme.text)
+    };
+
+    let label_node = text_node(
+        label,
+        theme,
+        11.5 * s,
+        is_focused,
+        if is_focused { theme.text } else { theme.secondary_text },
+    );
+
+    let input_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(36.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(
+            display_text,
+            theme,
+            12.5 * s,
+            false,
+            text_color,
+        )]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![label_node, input_box]),
+    }
+}
+
 fn row_group(children: Vec<UiNode>, gap_px: f32) -> UiNode {
     UiNode {
         style: Style {
@@ -1074,5 +1643,97 @@ mod tests {
         assert!(empty_texts
             .iter()
             .any(|t| t.contains("No printers configured")));
+    }
+
+    #[test]
+    fn sanitize_queue_name_cleans_invalid_cups_chars() {
+        assert_eq!(sanitize_queue_name("Office Laser"), "Office_Laser");
+        assert_eq!(sanitize_queue_name("HP/Laser#2?"), "HP_Laser_2");
+        assert_eq!(sanitize_queue_name("  _foo / bar_  "), "foo___bar");
+        assert_eq!(sanitize_queue_name(""), "printer");
+        assert_eq!(sanitize_queue_name("///###???   "), "printer");
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_queue_name(&long).chars().count(), 64);
+    }
+
+    #[test]
+    fn add_printer_modal_renders_ipp_clickable_and_non_ipp_muted() {
+        let theme = ThemeConfig::default();
+        let state = PrintersState {
+            discovered: vec![
+                DiscoveredDevice {
+                    uri: "ipp://192.168.1.50/ipp/print".into(),
+                    info: "Brother HL-L2350DW".into(),
+                    make_and_model: "Brother HL-L2350DW series".into(),
+                    location: "Study".into(),
+                    ..Default::default()
+                },
+                DiscoveredDevice {
+                    uri: "socket://192.168.1.99:9100".into(),
+                    info: "Legacy JetDirect".into(),
+                    ..Default::default()
+                },
+            ],
+            discovery_error: Some("Polkit cancelled".into()),
+            ..Default::default()
+        };
+        let uri = TextInput::new(256);
+        let name = TextInput::new(64);
+        let location = TextInput::new(128);
+        let mut shell_hits = HashMap::new();
+        let mut body_hits = HashMap::new();
+
+        let (shell, body) = build_add_printer_modal(
+            &theme,
+            &state,
+            &uri,
+            &name,
+            &location,
+            AddPrinterField::Uri,
+            Some("Invalid URI"),
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut shell_hits,
+            &mut body_hits,
+        );
+
+        let shell_texts = collect_all_texts(&[shell]);
+        let body_texts = collect_all_texts(&[body]);
+        assert!(shell_texts.iter().any(|t| t == "Add Printer"));
+        assert!(shell_texts.iter().any(|t| t == "Invalid URI"));
+        assert!(body_texts.iter().any(
+            |t| t.contains("Polkit cancelled — you can still enter an IPP URI manually below.")
+        ));
+        assert!(body_texts
+            .iter()
+            .any(|t| t == "Requires PPD driver (coming in M3)"));
+
+        assert!(body_hits.values().any(|a| {
+            matches!(
+                a,
+                SettingsAction::SelectDiscoveredPrinter { uri, .. }
+                    if uri == "ipp://192.168.1.50/ipp/print"
+            )
+        }));
+        assert!(!body_hits.values().any(|a| {
+            matches!(
+                a,
+                SettingsAction::SelectDiscoveredPrinter { uri, .. }
+                    if uri == "socket://192.168.1.99:9100"
+            )
+        }));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::Uri)));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::Name)));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::Location)));
     }
 }

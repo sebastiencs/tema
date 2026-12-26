@@ -76,7 +76,6 @@ const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
 const FIRST_MODAL_HIT_ID: u64 = 5000;
 const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
 const FIRST_SIDEBAR_NAV_HIT_ID: u64 = 8000;
-#[allow(dead_code)]
 const FIRST_MODAL_BODY_HIT_ID: u64 = 9000;
 const WIFI_LIST_MAX_HEIGHT_LOGICAL: f32 = 260.0;
 
@@ -158,6 +157,15 @@ pub enum SettingsModal {
         old_combo: String,
         action_label: String,
         captured: Option<String>,
+        error: Option<String>,
+    },
+    AddPrinter {
+        uri: TextInput,
+        name: TextInput,
+        location: TextInput,
+        selected_info: String,
+        name_auto_filled: bool,
+        focused: AddPrinterField,
         error: Option<String>,
     },
 }
@@ -509,6 +517,101 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
+    /// Open the Add Printer modal with IPP Everywhere discovery and manual URI inputs.
+    pub fn open_add_printer_modal(&mut self) {
+        self.modal = Some(SettingsModal::AddPrinter {
+            uri: TextInput::new(256),
+            name: TextInput::new(64),
+            location: TextInput::new(128),
+            selected_info: String::new(),
+            name_auto_filled: true,
+            focused: AddPrinterField::Uri,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Focus a text field inside the Add Printer modal.
+    pub fn focus_add_printer_field(&mut self, field: AddPrinterField) {
+        if let Some(SettingsModal::AddPrinter { focused, .. }) = &mut self.modal {
+            *focused = field;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Populate Add Printer inputs from a discovered IPP Everywhere device and focus Queue Name.
+    pub fn select_discovered_printer(&mut self, uri: &str, info: &str, location: &str) {
+        if let Some(SettingsModal::AddPrinter {
+            uri: uri_input,
+            name: name_input,
+            location: location_input,
+            selected_info,
+            name_auto_filled,
+            focused,
+            error,
+        }) = &mut self.modal
+        {
+            uri_input.set_text(uri);
+            *selected_info = info.to_string();
+            if name_input.text().is_empty() || *name_auto_filled {
+                name_input.set_text(printers::sanitize_queue_name(info));
+                *name_auto_filled = true;
+            }
+            location_input.set_text(location);
+            *error = None;
+            *focused = AddPrinterField::Name;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Validate and consume the Add Printer modal submission, returning `(name, uri, info, location)`.
+    pub fn take_add_printer_submission(
+        &mut self,
+    ) -> Result<(String, String, String, String), String> {
+        let Some(SettingsModal::AddPrinter { uri, name, location, selected_info, error, .. }) =
+            &mut self.modal
+        else {
+            return Err("Add Printer modal is not open".to_string());
+        };
+
+        let uri_val = uri.text().trim().to_string();
+        let valid_uri = uri_val.starts_with("ipp://")
+            || uri_val.starts_with("ipps://")
+            || uri_val.starts_with("dnssd://")
+            || uri_val.starts_with("ippusb://");
+        if !valid_uri {
+            let msg = "M2 supports IPP Everywhere URIs (ipp://, ipps://, dnssd://, ippusb://)"
+                .to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let name_val = name.text().trim().to_string();
+        if name_val.is_empty()
+            || name_val
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '#' | '?'))
+        {
+            let msg = "Queue name must be non-empty without spaces, /, #, or ?".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let location_val = location.text().trim().to_string();
+        let info_val =
+            if selected_info.trim().is_empty() { name_val.clone() } else { selected_info.clone() };
+
+        self.modal = None;
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        Ok((name_val, uri_val, info_val, location_val))
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -529,7 +632,8 @@ impl SettingsView {
     pub fn set_modal_error(&mut self, error: Option<String>) {
         match &mut self.modal {
             Some(SettingsModal::WifiPassword { error: slot, .. })
-            | Some(SettingsModal::ShortcutCapture { error: slot, .. }) => {
+            | Some(SettingsModal::ShortcutCapture { error: slot, .. })
+            | Some(SettingsModal::AddPrinter { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -699,6 +803,56 @@ impl SettingsView {
                 if let Some(combo) = format_captured_shortcut(keysym, modifiers) {
                     *captured = Some(combo);
                     *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                name_auto_filled,
+                focused,
+                error,
+                ..
+            } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitAddPrinter);
+                }
+                let is_shift_tab = keysym == xkbcommon::xkb::keysyms::KEY_ISO_Left_Tab
+                    || (keysym == xkbcommon::xkb::keysyms::KEY_Tab && modifiers.shift);
+                let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
+                if is_shift_tab {
+                    *focused = match *focused {
+                        AddPrinterField::Uri => AddPrinterField::Location,
+                        AddPrinterField::Name => AddPrinterField::Uri,
+                        AddPrinterField::Location => AddPrinterField::Name,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_tab {
+                    *focused = match *focused {
+                        AddPrinterField::Uri => AddPrinterField::Name,
+                        AddPrinterField::Name => AddPrinterField::Location,
+                        AddPrinterField::Location => AddPrinterField::Uri,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                let target = match *focused {
+                    AddPrinterField::Uri => uri,
+                    AddPrinterField::Name => name,
+                    AddPrinterField::Location => location,
+                };
+                if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                    if *focused == AddPrinterField::Name {
+                        *name_auto_filled = false;
+                    }
                 }
                 SettingsKeyOutcome::Redraw
             }
@@ -1390,6 +1544,26 @@ impl SettingsView {
                     ),
                     None,
                 ),
+                SettingsModal::AddPrinter { uri, name, location, focused, error, .. } => {
+                    let (shell, body) = printers::build_add_printer_modal(
+                        &config.theme,
+                        &dbus.printers,
+                        uri,
+                        name,
+                        location,
+                        *focused,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
+                }
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
             if let Some(pos) = self
@@ -4834,6 +5008,218 @@ mod tests {
             &wifi_cached.wifi_list_layout,
             &wifi_relaid.wifi_list_layout,
             "18-AP wifi_list_layout after outer + inner scroll",
+        );
+    }
+
+    #[test]
+    fn add_printer_modal_cycles_focus_with_tab_and_shift_tab() {
+        use xkbcommon::xkb::keysyms;
+
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        let no_mods = KeyModifiers::default();
+        let shift_mods = KeyModifiers { shift: true, ..Default::default() };
+
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_a, "a", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_b, "b", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_c, "c", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        // Shift+Tab via KEY_ISO_Left_Tab and KEY_Tab+shift reverses the cycle.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", shift_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+        ));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
+        ));
+
+        match view.modal() {
+            Some(SettingsModal::AddPrinter { uri, name, location, name_auto_filled, .. }) => {
+                assert_eq!(uri.text(), "a");
+                assert_eq!(name.text(), "b");
+                assert_eq!(location.text(), "c");
+                assert!(!*name_auto_filled);
+            }
+            other => panic!("expected AddPrinter modal, got {other:?}"),
+        }
+
+        // Enter emits SubmitAddPrinter without closing; Escape closes and resets modal_scroll.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitAddPrinter)
+        );
+        assert!(view.modal().is_some());
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_select_discovered_autofills_and_validates() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+
+        // Invalid URI fails and populates error + invalidates layout.
+        view.layout_valid = true;
+        let err = view
+            .take_add_printer_submission()
+            .expect_err("empty URI should fail");
+        assert!(err.contains("ipp://"));
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::AddPrinter { error: Some(_), .. })));
+
+        view.set_modal_error(Some("Custom error".into()));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::AddPrinter { error: Some(e), .. }) if e == "Custom error"
+        ));
+
+        // Selecting a discovered printer fills fields, clears error, focuses Name.
+        view.select_discovered_printer(
+            "ipp://192.168.1.50/ipp/print",
+            "Brother HL-L2350DW",
+            "Home Office",
+        );
+        match view.modal() {
+            Some(SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                focused,
+                error,
+                name_auto_filled,
+                ..
+            }) => {
+                assert_eq!(uri.text(), "ipp://192.168.1.50/ipp/print");
+                assert_eq!(name.text(), "Brother_HL-L2350DW");
+                assert_eq!(location.text(), "Home Office");
+                assert_eq!(*focused, AddPrinterField::Name);
+                assert!(error.is_none());
+                assert!(*name_auto_filled);
+            }
+            other => panic!("expected AddPrinter modal, got {other:?}"),
+        }
+
+        // Invalid queue name fails validation and keeps modal open.
+        if let Some(SettingsModal::AddPrinter { name, .. }) = &mut view.modal {
+            name.set_text("bad name/1");
+        }
+        view.layout_valid = true;
+        assert!(view.take_add_printer_submission().is_err());
+        assert!(!view.layout_valid);
+        assert!(view.modal().is_some());
+
+        // Valid queue name succeeds and closes modal.
+        if let Some(SettingsModal::AddPrinter { name, .. }) = &mut view.modal {
+            name.set_text("Office_Brother");
+        }
+        let res = view
+            .take_add_printer_submission()
+            .expect("valid submission should succeed");
+        assert_eq!(
+            res,
+            (
+                "Office_Brother".to_string(),
+                "ipp://192.168.1.50/ipp/print".to_string(),
+                "Brother HL-L2350DW".to_string(),
+                "Home Office".to_string(),
+            )
+        );
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_body_scrolls_at_min_height() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.printers.discovered = (0..12)
+            .map(|i| crate::printers::DiscoveredDevice {
+                uri: format!("ipp://192.168.1.{}/ipp/print", 10 + i),
+                info: format!("Printer {i:02}"),
+                make_and_model: format!("Model {i:02}"),
+                location: format!("Room {i:02}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Printers);
+        view.open_add_printer_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+
+        let body_clip = view.modal_body_rect.expect("missing modal_body_rect");
+        assert!(
+            view.modal_max_scroll > 0.0,
+            "12 discovered printers at 720x480 must overflow modal body, got {}",
+            view.modal_max_scroll
+        );
+        assert!(view.scroll_by(32.0));
+        assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
+
+        // Scroll to the bottom so the Manual Setup Uri field moves into the visible clip and is hit-testable.
+        let (_, cy_before) =
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
+                .expect("missing Uri field hit rect");
+        let remaining = view.modal_max_scroll - view.modal_scroll;
+        if remaining > 0.0 {
+            assert!(view.scroll_by(remaining));
+        }
+        let (uri_cx, uri_cy) =
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
+                .expect("missing Uri field hit rect after scroll");
+        assert!(uri_cy < cy_before || remaining <= 0.0);
+        assert!(rect_contains(body_clip, uri_cx, uri_cy));
+        assert_eq!(
+            view.hit_test(uri_cx, uri_cy),
+            Some(SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
         );
     }
 }
