@@ -274,6 +274,64 @@ impl Default for SwitcherConfig {
     }
 }
 
+pub const DEFAULT_DEVICE_RULE_COOLDOWN_MS: u64 = 1500;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceRuleEvent {
+    Plug,
+    Unplug,
+    Mount,
+    Unmount,
+}
+
+impl DeviceRuleEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plug => "plug",
+            Self::Unplug => "unplug",
+            Self::Mount => "mount",
+            Self::Unmount => "unmount",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceRuleCategory {
+    Storage,
+    Mtp,
+    Camera,
+    Audio,
+    Gamepad,
+    Monitor,
+    Usb,
+}
+
+impl DeviceRuleCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Storage => "storage",
+            Self::Mtp => "mtp",
+            Self::Camera => "camera",
+            Self::Audio => "audio",
+            Self::Gamepad => "gamepad",
+            Self::Monitor => "monitor",
+            Self::Usb => "usb",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceRule {
+    pub on: DeviceRuleEvent,
+    pub category: Option<DeviceRuleCategory>,
+    pub vid_pid: Option<String>,
+    pub label: Option<String>,
+    pub uuid: Option<String>,
+    pub run: Vec<String>,
+    pub allow_when_locked: bool,
+    pub cooldown_ms: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DevicesConfig {
     pub auto_mount: bool,
@@ -286,6 +344,7 @@ pub struct DevicesConfig {
     pub auto_switch_usb_audio: bool,
     pub notify_mtp: bool,
     pub notify_gamepads: bool,
+    pub rules: Vec<DeviceRule>,
 }
 
 impl Default for DevicesConfig {
@@ -301,6 +360,7 @@ impl Default for DevicesConfig {
             auto_switch_usb_audio: false,
             notify_mtp: true,
             notify_gamepads: true,
+            rules: Vec::new(),
         }
     }
 }
@@ -936,6 +996,13 @@ fn expect_u32(field: &str, value: &KdlValue) -> Result<u32, ConfigError> {
         .as_integer()
         .ok_or_else(|| invalid(field, "expected non-negative integer"))?;
     u32::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for u32")))
+}
+
+fn expect_u64(field: &str, value: &KdlValue) -> Result<u64, ConfigError> {
+    let raw = value
+        .as_integer()
+        .ok_or_else(|| invalid(field, "expected non-negative integer"))?;
+    u64::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for u64")))
 }
 
 fn parse_bar_position(field: &str, value: &KdlValue) -> Result<BarPosition, ConfigError> {
@@ -1757,6 +1824,195 @@ fn apply_devices_setting(
     Ok(())
 }
 
+#[derive(Default)]
+struct DeviceRuleDraft {
+    on: Option<DeviceRuleEvent>,
+    category: Option<DeviceRuleCategory>,
+    vid_pid: Option<String>,
+    label: Option<String>,
+    uuid: Option<String>,
+    run: Option<Vec<String>>,
+    allow_when_locked: bool,
+    cooldown_ms: u64,
+}
+
+fn parse_device_rule_event(field: &str, value: &KdlValue) -> Result<DeviceRuleEvent, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "plug" => Ok(DeviceRuleEvent::Plug),
+        "unplug" => Ok(DeviceRuleEvent::Unplug),
+        "mount" => Ok(DeviceRuleEvent::Mount),
+        "unmount" => Ok(DeviceRuleEvent::Unmount),
+        _ => Err(invalid(
+            field,
+            format!("expected \"plug\", \"unplug\", \"mount\", or \"unmount\", got `{s}`"),
+        )),
+    }
+}
+
+fn parse_device_rule_category(
+    field: &str,
+    value: &KdlValue,
+) -> Result<DeviceRuleCategory, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "storage" => Ok(DeviceRuleCategory::Storage),
+        "mtp" => Ok(DeviceRuleCategory::Mtp),
+        "camera" => Ok(DeviceRuleCategory::Camera),
+        "audio" => Ok(DeviceRuleCategory::Audio),
+        "gamepad" => Ok(DeviceRuleCategory::Gamepad),
+        "monitor" => Ok(DeviceRuleCategory::Monitor),
+        "usb" => Ok(DeviceRuleCategory::Usb),
+        _ => Err(invalid(
+            field,
+            format!(
+                "expected \"storage\", \"mtp\", \"camera\", \"audio\", \"gamepad\", \"monitor\", or \"usb\", got `{s}`"
+            ),
+        )),
+    }
+}
+
+fn parse_vid_pid(field: &str, value: &KdlValue) -> Result<String, ConfigError> {
+    let s = expect_string(field, value)?.trim();
+    let Some((vid, pid)) = s.split_once(':') else {
+        return Err(invalid(field, format!("expected `vvvv:pppp` hex pair, got `{s}`")));
+    };
+    if vid.len() != 4
+        || pid.len() != 4
+        || !vid.bytes().all(|b| b.is_ascii_hexdigit())
+        || !pid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid(field, format!("expected `vvvv:pppp` hex pair, got `{s}`")));
+    }
+    Ok(format!("{}:{}", vid.to_ascii_lowercase(), pid.to_ascii_lowercase()))
+}
+
+fn parse_non_empty_rule_value(field: &str, value: &KdlValue) -> Result<String, ConfigError> {
+    let s = expect_string(field, value)?;
+    if s.trim().is_empty() {
+        return Err(invalid(field, "value must not be empty"));
+    }
+    Ok(s.to_string())
+}
+
+fn apply_device_rule_scalar(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    draft: &mut DeviceRuleDraft,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "on" => draft.on = Some(parse_device_rule_event(field, value)?),
+        "category" => draft.category = Some(parse_device_rule_category(field, value)?),
+        "vid_pid" => draft.vid_pid = Some(parse_vid_pid(field, value)?),
+        "label" => draft.label = Some(parse_non_empty_rule_value(field, value)?),
+        "uuid" => draft.uuid = Some(parse_non_empty_rule_value(field, value)?.trim().to_string()),
+        "allow_when_locked" => draft.allow_when_locked = expect_bool(field, value)?,
+        "cooldown_ms" => draft.cooldown_ms = expect_u64(field, value)?,
+        "run" if is_property => {
+            return Err(invalid(
+                field,
+                "`run` must be a child node `run \"cmd\" \"arg1\" ...`, not a property",
+            ));
+        }
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_device_rule_run_node(node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+    let field = "devices.rule.run";
+    ensure_no_children(node, field)?;
+    let mut argv = Vec::new();
+    for entry in node.entries() {
+        if let Some(prop) = entry.name() {
+            return Err(invalid(
+                field,
+                format!("unexpected named property `{}` on `run`", prop.value()),
+            ));
+        }
+        let arg = expect_string(field, entry.value())?;
+        argv.push(arg.to_string());
+    }
+    if argv.is_empty() {
+        return Err(invalid(field, "`run` requires at least one command argument"));
+    }
+    if argv[0].trim().is_empty() {
+        return Err(invalid(field, "`run` command executable must not be empty"));
+    }
+    Ok(argv)
+}
+
+fn parse_device_rule_node(node: &KdlNode) -> Result<DeviceRule, ConfigError> {
+    let mut draft = DeviceRuleDraft {
+        cooldown_ms: DEFAULT_DEVICE_RULE_COOLDOWN_MS,
+        ..Default::default()
+    };
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("devices.rule", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("devices.rule.{key}");
+        apply_device_rule_scalar(&key, &field, entry.value(), &mut draft, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            if key == "run" {
+                draft.run = Some(parse_device_rule_run_node(child)?);
+                continue;
+            }
+            let field = format!("devices.rule.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_device_rule_scalar(&key, &field, first.value(), &mut draft, false)?;
+        }
+    }
+
+    let Some(on) = draft.on else {
+        return Err(invalid("devices.rule.on", "missing required `on` event"));
+    };
+    let Some(run) = draft.run else {
+        return Err(invalid("devices.rule.run", "missing required `run` command"));
+    };
+    if draft.category.is_none()
+        && draft.vid_pid.is_none()
+        && draft.label.is_none()
+        && draft.uuid.is_none()
+    {
+        return Err(invalid(
+            "devices.rule",
+            "rule must specify at least one match predicate (`category`, `vid-pid`, `label`, or `uuid`)",
+        ));
+    }
+
+    Ok(DeviceRule {
+        on,
+        category: draft.category,
+        vid_pid: draft.vid_pid,
+        label: draft.label,
+        uuid: draft.uuid,
+        run,
+        allow_when_locked: draft.allow_when_locked,
+        cooldown_ms: draft.cooldown_ms,
+    })
+}
+
 fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(), ConfigError> {
     for entry in node.entries() {
         let Some(prop) = entry.name() else {
@@ -1774,6 +2030,10 @@ fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(),
         for child in children.nodes() {
             let raw_key = child.name().value();
             let key = normalize_key(raw_key);
+            if key == "rule" {
+                devices.rules.push(parse_device_rule_node(child)?);
+                continue;
+            }
             let field = format!("devices.{key}");
             let Some(setting) = parse_devices_field(&key) else {
                 return Err(invalid(field, format!("unknown child node `{raw_key}`")));
@@ -2513,6 +2773,7 @@ mod tests {
                 auto_switch_usb_audio: false,
                 notify_mtp: true,
                 notify_gamepads: true,
+                rules: Vec::new(),
             }
         );
 
@@ -2550,6 +2811,7 @@ mod tests {
                 auto_switch_usb_audio: true,
                 notify_mtp: false,
                 notify_gamepads: false,
+                rules: Vec::new(),
             }
         );
 
@@ -2576,6 +2838,7 @@ mod tests {
                 auto_switch_usb_audio: true,
                 notify_mtp: false,
                 notify_gamepads: true,
+                rules: Vec::new(),
             }
         );
 
@@ -2596,6 +2859,7 @@ mod tests {
                 auto_switch_usb_audio: true,
                 notify_mtp: false,
                 notify_gamepads: false,
+                rules: Vec::new(),
             }
         );
     }
@@ -2633,6 +2897,131 @@ mod tests {
         assert!(matches!(
             parse_kdl("devices {\n auto-mount\n}"),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.auto_mount"
+        ));
+    }
+
+    #[test]
+    fn parse_devices_rules_valid_and_invalid() {
+        let valid_unified = r#"
+            shell {
+                devices {
+                    rule {
+                        on "mount"
+                        category "storage"
+                        label "BACKUP_*"
+                        uuid "ABCD-1234"
+                        vid-pid "1050:0407"
+                        run "/usr/local/bin/backup.sh" "--full"
+                        allow-when-locked #true
+                        cooldown-ms 2500
+                    }
+                    rule on="plug" vid_pid="1A2B:3C4D" allow_when_locked=#false {
+                        on "unplug"
+                        run "/usr/bin/notify-send" "unplugged"
+                    }
+                }
+            }
+        "#;
+        let (cfg, saw_shell) = parse_unified_kdl(valid_unified).expect("valid unified rules");
+        assert!(saw_shell);
+        assert_eq!(cfg.devices.rules.len(), 2);
+        assert_eq!(
+            cfg.devices.rules[0],
+            DeviceRule {
+                on: DeviceRuleEvent::Mount,
+                category: Some(DeviceRuleCategory::Storage),
+                vid_pid: Some("1050:0407".to_string()),
+                label: Some("BACKUP_*".to_string()),
+                uuid: Some("ABCD-1234".to_string()),
+                run: vec!["/usr/local/bin/backup.sh".to_string(), "--full".to_string(),],
+                allow_when_locked: true,
+                cooldown_ms: 2500,
+            }
+        );
+        assert_eq!(
+            cfg.devices.rules[1],
+            DeviceRule {
+                on: DeviceRuleEvent::Unplug,
+                category: None,
+                vid_pid: Some("1a2b:3c4d".to_string()),
+                label: None,
+                uuid: None,
+                run: vec!["/usr/bin/notify-send".to_string(), "unplugged".to_string(),],
+                allow_when_locked: false,
+                cooldown_ms: DEFAULT_DEVICE_RULE_COOLDOWN_MS,
+            }
+        );
+
+        // Missing `on`
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { category "usb"; run "/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.on"
+        ));
+
+        // Missing `run`
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { on "plug"; category "usb" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.run"
+        ));
+
+        // Missing match predicate
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { on "plug"; run "/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule"
+        ));
+
+        // Invalid `vid-pid`
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { on "plug"; vid-pid "123:zzzz"; run "/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.vid_pid"
+        ));
+
+        // `run` as property is rejected
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule on="plug" category="usb" run="/usr/bin/true" } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.run"
+        ));
+
+        // Named property on `run` is rejected
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { on "plug"; category "usb"; run cmd="/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.run"
+        ));
+
+        // Empty `run` executable is rejected
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule { on "plug"; category "usb"; run "   " } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.run"
+        ));
+
+        // Positional arg on `rule` is rejected
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule "bad" { on "plug"; category "usb"; run "/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule"
+        ));
+
+        // Unknown property on `rule` is rejected
+        assert!(matches!(
+            parse_unified_kdl(
+                r#"shell { devices { rule unknown-prop=#true { on "plug"; category "usb"; run "/usr/bin/true" } } }"#
+            ),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.unknown_prop"
         ));
     }
 }
