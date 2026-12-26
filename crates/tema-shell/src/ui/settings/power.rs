@@ -41,7 +41,8 @@ pub(super) fn build_power_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let mut cards = Vec::new();
-    let mut hw_rows = Vec::new();
+    let mut brightness_rows = Vec::new();
+    let mut power_rows = Vec::new();
 
     if battery.is_present {
         let pct = battery.percentage.round().clamp(0.0, 100.0) as u8;
@@ -66,7 +67,7 @@ pub(super) fn build_power_page(
             s,
             border_w,
         );
-        hw_rows.push(card_row(
+        power_rows.push(card_row(
             vec![
                 icon_leading(
                     icon_badge("\u{f0079}", theme, true, s, border_w),
@@ -82,7 +83,7 @@ pub(super) fn build_power_page(
     if let Some(device) = brightness.device.as_deref() {
         let pct = brightness.percent();
         let ratio = ((pct.clamp(5, 100) as f32 - 5.0) / 95.0).clamp(0.0, 1.0);
-        hw_rows.push(card_row(
+        brightness_rows.push(card_row(
             vec![icon_leading(
                 icon_badge("\u{f00e0}", theme, true, s, border_w),
                 growing_column(
@@ -108,7 +109,7 @@ pub(super) fn build_power_page(
     for (idx, display) in ddc.displays.iter().take(MAX_DDC_SLIDERS).enumerate() {
         let pct = display.percent.min(100);
         let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
-        hw_rows.push(card_row(
+        brightness_rows.push(card_row(
             vec![icon_leading(
                 icon_badge("\u{f00e0}", theme, true, s, border_w),
                 growing_column(
@@ -136,7 +137,8 @@ pub(super) fn build_power_page(
             .permission_hint
             .as_deref()
             .unwrap_or(DDC_PERMISSION_HINT);
-        hw_rows.push(card_row(vec![text_node(hint, theme, 11.5 * s, false, theme.muted)], s));
+        brightness_rows
+            .push(card_row(vec![text_node(hint, theme, 11.5 * s, false, theme.muted)], s));
     }
 
     if power_profile.available {
@@ -154,7 +156,7 @@ pub(super) fn build_power_page(
             })
             .collect();
         if options.is_empty() {
-            hw_rows.push(card_row(
+            power_rows.push(card_row(
                 vec![icon_leading(
                     icon_badge("\u{f0079}", theme, false, s, border_w),
                     growing_column(
@@ -172,7 +174,7 @@ pub(super) fn build_power_page(
             ));
         } else {
             let pills = segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
-            hw_rows.push(card_row(
+            power_rows.push(card_row(
                 vec![
                     icon_leading(
                         icon_badge("\u{f0079}", theme, true, s, border_w),
@@ -194,7 +196,7 @@ pub(super) fn build_power_page(
         }
     }
 
-    if hw_rows.is_empty() {
+    if brightness_rows.is_empty() && power_rows.is_empty() {
         let row = card_row(
             vec![icon_leading(
                 icon_badge("\u{f0079}", theme, false, s, border_w),
@@ -213,7 +215,14 @@ pub(super) fn build_power_page(
         );
         cards.push(grouped_card(theme, vec![row], s, border_w));
     } else {
-        cards.push(grouped_card(theme, hw_rows, s, border_w));
+        if !brightness_rows.is_empty() {
+            cards.push(section_header_row(theme, "Display Brightness", None, s));
+            cards.push(grouped_card(theme, brightness_rows, s, border_w));
+        }
+        if !power_rows.is_empty() {
+            cards.push(section_header_row(theme, "System Power", None, s));
+            cards.push(grouped_card(theme, power_rows, s, border_w));
+        }
     }
 
     let screen_blank_row = idle_timeout_row(

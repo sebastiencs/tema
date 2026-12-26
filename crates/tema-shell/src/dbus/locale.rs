@@ -207,12 +207,41 @@ fn ibus_bus_dir() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".config/ibus/bus"))
 }
 
-fn has_ibus_bus_socket_dir() -> bool {
-    ibus_bus_dir().is_some_and(|dir| {
-        std::fs::read_dir(&dir)
-            .ok()
-            .is_some_and(|mut entries| entries.any(|entry| entry.is_ok()))
-    })
+fn is_ibus_bus_file_live(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(pid_str) = trimmed.strip_prefix("IBUS_DAEMON_PID=") {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                if pid > 0 {
+                    let comm_path = format!("/proc/{pid}/comm");
+                    if let Ok(comm) = std::fs::read_to_string(&comm_path) {
+                        if comm.trim().starts_with("ibus") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_live_ibus_bus_socket() -> bool {
+    let Some(dir) = ibus_bus_dir() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if is_ibus_bus_file_live(&content) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn bus_name_has_owner(dbus: &zbus::fdo::DBusProxy<'_>, name: &str) -> bool {
@@ -244,7 +273,7 @@ pub async fn detect_ime(session_conn: Option<&zbus::Connection>) -> ImeStatus {
         Some(proxy) => bus_name_has_owner(proxy, IBUS_DEST).await,
         None => false,
     };
-    if ibus_owned || has_ibus_bus_socket_dir() {
+    if ibus_owned || has_live_ibus_bus_socket() {
         let path_env = std::env::var_os("PATH");
         let config_tool =
             find_in_path("ibus-setup", path_env.as_deref()).then(|| "ibus-setup".to_string());

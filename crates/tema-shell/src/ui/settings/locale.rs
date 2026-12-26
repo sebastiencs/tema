@@ -80,6 +80,111 @@ fn build_category_row(
     )
 }
 
+fn is_imperial_locale(loc: &str) -> bool {
+    let base = loc.split(['.', '@']).next().unwrap_or(loc);
+    base.eq_ignore_ascii_case("en_US")
+        || base.eq_ignore_ascii_case("my_MM")
+        || base.eq_ignore_ascii_case("en_LR")
+}
+
+fn pick_metric_locale(available: &[String]) -> String {
+    for preferred in ["en_GB.UTF-8", "en_DK.UTF-8", "fr_FR.UTF-8", "de_DE.UTF-8", "C.UTF-8"] {
+        if let Some(found) = available.iter().find(|l| l.eq_ignore_ascii_case(preferred)) {
+            return found.clone();
+        }
+    }
+    if let Some(found) = available
+        .iter()
+        .find(|l| !is_imperial_locale(l) && !l.eq_ignore_ascii_case("POSIX") && *l != "C")
+    {
+        return found.clone();
+    }
+    "en_GB.UTF-8".to_string()
+}
+
+fn pick_imperial_locale(available: &[String]) -> String {
+    if let Some(found) = available
+        .iter()
+        .find(|l| l.eq_ignore_ascii_case("en_US.UTF-8"))
+    {
+        return found.clone();
+    }
+    if let Some(found) = available.iter().find(|l| is_imperial_locale(l)) {
+        return found.clone();
+    }
+    "en_US.UTF-8".to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_measurement_row(
+    current: Option<&str>,
+    available_locales: &[String],
+    open_dropdown: Option<DropdownId>,
+    hovered: Option<&HoverTarget>,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+    dropdowns: &mut DropdownRegistry,
+) -> UiNode {
+    let active_val = current.map(str::trim).filter(|v| !v.is_empty());
+    let metric_locale = pick_metric_locale(available_locales);
+    let imperial_locale = pick_imperial_locale(available_locales);
+
+    let (current_label, metric_selected, imperial_selected) = match active_val {
+        None => ("Same as Language", false, false),
+        Some(v) if is_imperial_locale(v) => ("Imperial (US)", false, true),
+        Some(_) => ("Metric", true, false),
+    };
+
+    let options = vec![
+        DropdownOption {
+            label: "Same as Language".to_string(),
+            subtitle: None,
+            selected: active_val.is_none(),
+            action: SettingsAction::SetLocaleCategory {
+                category: LocaleCategory::Measurement,
+                value: None,
+            },
+        },
+        DropdownOption {
+            label: "Metric".to_string(),
+            subtitle: Some(format!("cm, kg, °C ({metric_locale})")),
+            selected: metric_selected,
+            action: SettingsAction::SetLocaleCategory {
+                category: LocaleCategory::Measurement,
+                value: Some(metric_locale),
+            },
+        },
+        DropdownOption {
+            label: "Imperial (US)".to_string(),
+            subtitle: Some(format!("in, lb, °F ({imperial_locale})")),
+            selected: imperial_selected,
+            action: SettingsAction::SetLocaleCategory {
+                category: LocaleCategory::Measurement,
+                value: Some(imperial_locale),
+            },
+        },
+    ];
+
+    select_row(
+        "Measurement",
+        Some("Metric or imperial units"),
+        current_label,
+        DropdownId::LocaleMeasurement,
+        options,
+        open_dropdown,
+        hovered,
+        theme,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+        dropdowns,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_locale_page(
     theme: &ThemeConfig,
@@ -262,11 +367,7 @@ pub(super) fn build_locale_page(
             hits,
             dropdowns,
         );
-        let measurement_row = build_category_row(
-            "Measurement",
-            "Metric or imperial units",
-            LocaleCategory::Measurement,
-            DropdownId::LocaleMeasurement,
+        let measurement_row = build_measurement_row(
             locale.lc_measurement.as_deref(),
             &locale.available_locales,
             open_dropdown,

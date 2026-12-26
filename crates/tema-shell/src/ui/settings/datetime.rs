@@ -306,6 +306,11 @@ pub(super) fn build_datetime_page(
         s,
     );
 
+    let has_manual_location = weather_cfg.location.is_some()
+        || weather_cfg
+            .location_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
     let location_display = weather_cfg
         .location_name
         .as_deref()
@@ -321,8 +326,37 @@ pub(super) fn build_datetime_page(
         next_hit_id,
         hits,
     );
+    let location_controls = if has_manual_location {
+        let clear_city_btn = ghost_button(
+            theme,
+            "Clear",
+            false,
+            Some(SettingsAction::ClearWeatherLocation),
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        );
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![clear_city_btn, choose_city_btn]),
+        }
+    } else {
+        choose_city_btn
+    };
     let location_row = card_row(
-        vec![row_with_control(theme, "Location", Some(location_display), choose_city_btn, s)],
+        vec![row_with_control(theme, "Location", Some(location_display), location_controls, s)],
         s,
     );
 

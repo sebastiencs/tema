@@ -102,7 +102,7 @@ impl RecordingOverlayOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingOverlayPressOutcome {
     ToolbarUpdated,
-    StartOutputRecording,
+    StartRecording,
     CanvasPress,
 }
 
@@ -121,9 +121,11 @@ enum OverlayMode {
         options: RecordingOverlayOptions,
         targets: Vec<WindowPickTarget>,
         hovered: Option<usize>,
+        selected_window: Option<usize>,
         anchor: Option<(f32, f32)>,
         current: Option<(f32, f32)>,
         dragging: bool,
+        selected_zone: Option<(u32, u32, u32, u32)>,
         hovered_toolbar_btn: Option<RecordingToolbarButton>,
         toolbar_hover_t: [f32; TOOLBAR_BUTTON_COUNT],
         toolbar_anim_last: Option<Instant>,
@@ -162,13 +164,88 @@ impl ScreenshotOverlayView {
                 options,
                 targets,
                 hovered: None,
+                selected_window: None,
                 anchor: None,
                 current: None,
                 dragging: false,
+                selected_zone: None,
                 hovered_toolbar_btn: None,
                 toolbar_hover_t: [0.0; TOOLBAR_BUTTON_COUNT],
                 toolbar_anim_last: None,
             },
+        }
+    }
+
+    /// Return `true` when the `Record` action is ready to start (always in Output mode,
+    /// or after a Zone drag / Window click selection has been made).
+    pub fn is_record_ready(&self) -> bool {
+        match &self.mode {
+            OverlayMode::Recording {
+                options, dragging, selected_zone, selected_window, ..
+            } => match options.mode {
+                RecordingPickMode::Output => true,
+                RecordingPickMode::Zone => !*dragging && selected_zone.is_some(),
+                RecordingPickMode::Window => selected_window.is_some(),
+            },
+            OverlayMode::Zone { .. } | OverlayMode::WindowPick { .. } => false,
+        }
+    }
+
+    /// Return the currently locked Zone selection `(x, y, w, h)` in physical pixels, if any.
+    pub fn selected_recording_zone(&self) -> Option<(u32, u32, u32, u32)> {
+        match &self.mode {
+            OverlayMode::Recording { options, selected_zone, .. }
+                if options.mode == RecordingPickMode::Zone =>
+            {
+                *selected_zone
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the currently locked Window target in Recording mode, if any.
+    pub fn selected_recording_window(&self) -> Option<&WindowPickTarget> {
+        match &self.mode {
+            OverlayMode::Recording { options, targets, selected_window, .. }
+                if options.mode == RecordingPickMode::Window =>
+            {
+                selected_window.and_then(|idx| targets.get(idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lock the window under `(phys_x, phys_y)` as the selected recording target.
+    pub fn select_recording_window(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        let OverlayMode::Recording { options, targets, hovered, selected_window, .. } =
+            &mut self.mode
+        else {
+            return false;
+        };
+        if options.mode != RecordingPickMode::Window {
+            return false;
+        }
+        let next = find_hovered_target(targets, phys_x, phys_y);
+        *hovered = next;
+        let changed = *selected_window != next;
+        *selected_window = next;
+        changed || next.is_some()
+    }
+
+    /// Finish a Zone drag in Recording mode, storing the selected region for 2-step confirmation.
+    pub fn finish_recording_zone_drag(&mut self) -> bool {
+        let rect = self.on_release();
+        let OverlayMode::Recording { options, selected_zone, .. } = &mut self.mode else {
+            return false;
+        };
+        if options.mode != RecordingPickMode::Zone {
+            return false;
+        }
+        if let Some(r) = rect {
+            *selected_zone = Some(r);
+            true
+        } else {
+            selected_zone.take().is_some()
         }
     }
 
@@ -182,16 +259,18 @@ impl ScreenshotOverlayView {
         scale: f32,
     ) -> OverlayCursorTarget {
         match &self.mode {
-            OverlayMode::Recording { options, .. } => {
-                let rects = recording_toolbar_rects(phys_w, phys_h, scale, options.mode);
-                if hit_test_toolbar_button(&rects, phys_x, phys_y).is_some() {
-                    OverlayCursorTarget::ToolbarButton
-                } else if rect_contains(rects.bar, phys_x, phys_y) {
-                    OverlayCursorTarget::ToolbarBackground
-                } else if options.mode == RecordingPickMode::Window {
-                    OverlayCursorTarget::CanvasPointer
-                } else {
-                    OverlayCursorTarget::CanvasCrosshair
+            OverlayMode::Recording { .. } => {
+                let record_ready = self.is_record_ready();
+                let rects = recording_toolbar_rects(phys_w, phys_h, scale);
+                match hit_test_toolbar_button(&rects, phys_x, phys_y) {
+                    Some(RecordingToolbarButton::Record) if !record_ready => {
+                        OverlayCursorTarget::ToolbarBackground
+                    }
+                    Some(_) => OverlayCursorTarget::ToolbarButton,
+                    None if rect_contains(rects.bar, phys_x, phys_y) => {
+                        OverlayCursorTarget::ToolbarBackground
+                    }
+                    None => OverlayCursorTarget::CanvasCrosshair,
                 }
             }
             OverlayMode::WindowPick { .. } => OverlayCursorTarget::CanvasPointer,
@@ -209,13 +288,14 @@ impl ScreenshotOverlayView {
         scale: f32,
         now: Instant,
     ) -> bool {
-        let OverlayMode::Recording { options, hovered_toolbar_btn, toolbar_anim_last, .. } =
-            &mut self.mode
+        let record_ready = self.is_record_ready();
+        let OverlayMode::Recording { hovered_toolbar_btn, toolbar_anim_last, .. } = &mut self.mode
         else {
             return false;
         };
-        let rects = recording_toolbar_rects(phys_w, phys_h, scale, options.mode);
-        let next = hit_test_toolbar_button(&rects, phys_x, phys_y);
+        let rects = recording_toolbar_rects(phys_w, phys_h, scale);
+        let next = hit_test_toolbar_button(&rects, phys_x, phys_y)
+            .filter(|&btn| btn != RecordingToolbarButton::Record || record_ready);
         if *hovered_toolbar_btn == next {
             return false;
         }
@@ -350,13 +430,22 @@ impl ScreenshotOverlayView {
         phys_h: f32,
         scale: f32,
     ) -> RecordingOverlayPressOutcome {
-        let OverlayMode::Recording { options, hovered, anchor, current, dragging, .. } =
-            &mut self.mode
+        let record_ready = self.is_record_ready();
+        let OverlayMode::Recording {
+            options,
+            hovered,
+            selected_window,
+            anchor,
+            current,
+            dragging,
+            selected_zone,
+            ..
+        } = &mut self.mode
         else {
             return RecordingOverlayPressOutcome::CanvasPress;
         };
 
-        let rects = recording_toolbar_rects(phys_w, phys_h, scale, options.mode);
+        let rects = recording_toolbar_rects(phys_w, phys_h, scale);
 
         let mut switch_mode = |next_mode: RecordingPickMode| {
             options.mode = next_mode;
@@ -364,6 +453,8 @@ impl ScreenshotOverlayView {
             *anchor = None;
             *current = None;
             *hovered = None;
+            *selected_window = None;
+            *selected_zone = None;
             RecordingOverlayPressOutcome::ToolbarUpdated
         };
 
@@ -388,10 +479,11 @@ impl ScreenshotOverlayView {
             options.paint_cursors = !options.paint_cursors;
             return RecordingOverlayPressOutcome::ToolbarUpdated;
         }
-        if let Some(record_rect) = rects.record {
-            if rect_contains(record_rect, phys_x, phys_y) {
-                return RecordingOverlayPressOutcome::StartOutputRecording;
+        if rect_contains(rects.record, phys_x, phys_y) {
+            if record_ready {
+                return RecordingOverlayPressOutcome::StartRecording;
             }
+            return RecordingOverlayPressOutcome::ToolbarUpdated;
         }
         if rect_contains(rects.bar, phys_x, phys_y) {
             return RecordingOverlayPressOutcome::ToolbarUpdated;
@@ -408,9 +500,10 @@ impl ScreenshotOverlayView {
                 *current = Some((phys_x, phys_y));
                 *dragging = true;
             }
-            OverlayMode::Recording { options, anchor, current, dragging, .. }
-                if options.mode == RecordingPickMode::Zone =>
-            {
+            OverlayMode::Recording {
+                options, anchor, current, dragging, selected_zone, ..
+            } if options.mode == RecordingPickMode::Zone => {
+                *selected_zone = None;
                 *anchor = Some((phys_x, phys_y));
                 *current = Some((phys_x, phys_y));
                 *dragging = true;
@@ -571,8 +664,16 @@ impl ScreenshotOverlayView {
                 }
             }
             OverlayMode::Recording {
-                options, targets, hovered, dragging, toolbar_hover_t, ..
+                options,
+                targets,
+                hovered,
+                selected_window,
+                dragging,
+                selected_zone,
+                toolbar_hover_t,
+                ..
             } => {
+                let record_ready = self.is_record_ready();
                 match options.mode {
                     RecordingPickMode::Output => {
                         render_idle_hint(
@@ -580,17 +681,31 @@ impl ScreenshotOverlayView {
                             phys_w,
                             phys_h,
                             s,
-                            "Click Record to capture output  ·  Esc to cancel",
+                            "Click Record (or Enter) to capture output  ·  Esc to cancel",
                             renderer,
                             text,
                         );
                     }
                     RecordingPickMode::Zone => {
-                        if let Some(raw_sel) = self.selection_rect().filter(|_| *dragging) {
+                        let active_sel = if *dragging {
+                            self.selection_rect()
+                        } else {
+                            selected_zone.map(|(x, y, w, h)| RectF {
+                                x: x as f32,
+                                y: y as f32,
+                                width: w as f32,
+                                height: h as f32,
+                            })
+                        };
+                        if let Some(raw_sel) = active_sel {
                             let sel = clamp_rect(raw_sel, phys_w, phys_h);
                             let logical_w = (sel.width / s).round().max(0.0) as u32;
                             let logical_h = (sel.height / s).round().max(0.0) as u32;
-                            let label = format!("{logical_w} × {logical_h}");
+                            let label = if *dragging {
+                                format!("{logical_w} × {logical_h}")
+                            } else {
+                                format!("{logical_w} × {logical_h}  ·  Click Record or Enter")
+                            };
                             render_cutout_highlight(
                                 config, phys_w, phys_h, s, sel, &label, renderer, text,
                             );
@@ -607,14 +722,20 @@ impl ScreenshotOverlayView {
                         }
                     }
                     RecordingPickMode::Window => {
-                        if let Some(target) = hovered.and_then(|idx| targets.get(idx)) {
+                        let shown = selected_window
+                            .and_then(|idx| targets.get(idx).map(|t| (t, true)))
+                            .or_else(|| {
+                                hovered.and_then(|idx| targets.get(idx).map(|t| (t, false)))
+                            });
+                        if let Some((target, is_locked)) = shown {
                             let sel = clamp_rect(target.rect, phys_w, phys_h);
                             let logical_w = (target.rect.width / s).round().max(0.0) as u32;
                             let logical_h = (target.rect.height / s).round().max(0.0) as u32;
+                            let suffix = if is_locked { "  ·  Click Record or Enter" } else { "" };
                             let label = if target.title.is_empty() {
-                                format!("{logical_w} × {logical_h}")
+                                format!("{logical_w} × {logical_h}{suffix}")
                             } else {
-                                format!("{}  ·  {logical_w} × {logical_h}", target.title)
+                                format!("{}  ·  {logical_w} × {logical_h}{suffix}", target.title)
                             };
                             render_cutout_highlight(
                                 config, phys_w, phys_h, s, sel, &label, renderer, text,
@@ -625,7 +746,7 @@ impl ScreenshotOverlayView {
                                 phys_w,
                                 phys_h,
                                 s,
-                                "Click a window to record  ·  Esc to cancel",
+                                "Click a window to select  ·  Esc to cancel",
                                 renderer,
                                 text,
                             );
@@ -638,6 +759,7 @@ impl ScreenshotOverlayView {
                     phys_h,
                     s,
                     *options,
+                    record_ready,
                     toolbar_hover_t,
                     renderer,
                     text,
@@ -655,15 +777,10 @@ struct RecordingToolbarRects {
     sys_audio: RectF,
     mic: RectF,
     cursor: RectF,
-    record: Option<RectF>,
+    record: RectF,
 }
 
-fn recording_toolbar_rects(
-    phys_w: f32,
-    phys_h: f32,
-    scale: f32,
-    mode: RecordingPickMode,
-) -> RecordingToolbarRects {
+fn recording_toolbar_rects(phys_w: f32, phys_h: f32, scale: f32) -> RecordingToolbarRects {
     let s = scale.max(0.5);
     let pad_x = 12.0 * s;
     let pad_y = 7.0 * s;
@@ -679,7 +796,6 @@ fn recording_toolbar_rects(
     let w_cursor = 68.0 * s;
     let w_record = 74.0 * s;
 
-    let show_record = mode == RecordingPickMode::Output;
     let content_w = w_output
         + gap
         + w_zone
@@ -691,7 +807,8 @@ fn recording_toolbar_rects(
         + w_mic
         + gap
         + w_cursor
-        + if show_record { group_gap + w_record } else { 0.0 };
+        + group_gap
+        + w_record;
 
     let bar_w = content_w + 2.0 * pad_x;
     let bar_h = btn_h + 2.0 * pad_y;
@@ -712,7 +829,7 @@ fn recording_toolbar_rects(
     x += w_mic + gap;
     let cursor = RectF { x, y, width: w_cursor, height: btn_h };
     x += w_cursor + group_gap;
-    let record = show_record.then_some(RectF { x, y, width: w_record, height: btn_h });
+    let record = RectF { x, y, width: w_record, height: btn_h };
 
     RecordingToolbarRects {
         bar: RectF { x: bar_x, y: bar_y, width: bar_w, height: bar_h },
@@ -759,10 +876,7 @@ fn hit_test_toolbar_button(
         Some(RecordingToolbarButton::Mic)
     } else if rect_contains(rects.cursor, phys_x, phys_y) {
         Some(RecordingToolbarButton::Cursor)
-    } else if rects
-        .record
-        .is_some_and(|r| rect_contains(r, phys_x, phys_y))
-    {
+    } else if rect_contains(rects.record, phys_x, phys_y) {
         Some(RecordingToolbarButton::Record)
     } else {
         None
@@ -786,12 +900,13 @@ fn render_recording_toolbar(
     phys_h: f32,
     s: f32,
     options: RecordingOverlayOptions,
+    record_ready: bool,
     hover_t: &[f32; TOOLBAR_BUTTON_COUNT],
     renderer: &mut GlesRenderer,
     text: &mut TextEngine,
 ) {
     let theme = &config.theme;
-    let rects = recording_toolbar_rects(phys_w, phys_h, s, options.mode);
+    let rects = recording_toolbar_rects(phys_w, phys_h, s);
     let white = Rgba::new(255, 255, 255, 255);
 
     let toggle_colors = |active: bool, t: f32| {
@@ -808,7 +923,17 @@ fn render_recording_toolbar(
         }
     };
 
-    let mut buttons = vec![
+    let record_colors = if record_ready {
+        let t = hover_t[RecordingToolbarButton::Record.index()].clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(2);
+        let fill = lerp_rgba(theme.danger, white, 0.18 * ease);
+        let border = lerp_rgba(theme.danger, white, 0.48 * ease);
+        (fill, border, theme.background, true, ease)
+    } else {
+        (fade_rgba(theme.danger, 0.25), fade_rgba(theme.danger, 0.42), theme.muted, false, 0.0)
+    };
+
+    let buttons = vec![
         (
             rects.output,
             "Output",
@@ -848,14 +973,8 @@ fn render_recording_toolbar(
             "Cursor",
             toggle_colors(options.paint_cursors, hover_t[RecordingToolbarButton::Cursor.index()]),
         ),
+        (rects.record, "Record", record_colors),
     ];
-    if let Some(record_rect) = rects.record {
-        let t = hover_t[RecordingToolbarButton::Record.index()].clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(2);
-        let fill = lerp_rgba(theme.danger, white, 0.18 * ease);
-        let border = lerp_rgba(theme.danger, white, 0.48 * ease);
-        buttons.push((record_rect, "Record", (fill, border, theme.background, true, ease)));
-    }
 
     let shaped_buttons: Vec<_> = buttons
         .into_iter()
@@ -1172,7 +1291,7 @@ mod tests {
         let (phys_w, phys_h, scale) = (1280.0, 720.0, 1.0);
         let center_of = |r: RectF| (r.x + r.width * 0.5, r.y + r.height * 0.5);
 
-        let rects = recording_toolbar_rects(phys_w, phys_h, scale, RecordingPickMode::Output);
+        let rects = recording_toolbar_rects(phys_w, phys_h, scale);
 
         // Toggle Sys Audio off -> None.
         let (x, y) = center_of(rects.sys_audio);
@@ -1205,14 +1324,15 @@ mod tests {
         );
         assert!(!view.recording_options().unwrap().paint_cursors);
 
-        // Click Record button in Output mode.
-        let (x, y) = center_of(rects.record.expect("record button in output mode"));
+        // Click Record button in Output mode (always ready).
+        assert!(view.is_record_ready());
+        let (x, y) = center_of(rects.record);
         assert_eq!(
             view.on_press_recording(x, y, phys_w, phys_h, scale),
-            RecordingOverlayPressOutcome::StartOutputRecording
+            RecordingOverlayPressOutcome::StartRecording
         );
 
-        // Switch to Zone mode.
+        // Switch to Zone mode: bar keeps the same width, Record starts disabled until dragged.
         let (x, y) = center_of(rects.zone);
         assert_eq!(
             view.on_press_recording(x, y, phys_w, phys_h, scale),
@@ -1220,11 +1340,14 @@ mod tests {
         );
         assert_eq!(view.recording_options().unwrap().mode, RecordingPickMode::Zone);
         assert!(!view.is_window_pick());
-        assert!(recording_toolbar_rects(phys_w, phys_h, scale, RecordingPickMode::Zone)
-            .record
-            .is_none());
+        assert!(!view.is_record_ready());
+        let (rx, ry) = center_of(rects.record);
+        assert_eq!(
+            view.on_press_recording(rx, ry, phys_w, phys_h, scale),
+            RecordingOverlayPressOutcome::ToolbarUpdated
+        );
 
-        // Canvas press falls through without mutating drag state, then on_press/on_motion/on_release drags zone.
+        // Canvas press falls through, then dragging and finishing locks the zone and enables Record.
         assert_eq!(
             view.on_press_recording(100.0, 100.0, phys_w, phys_h, scale),
             RecordingOverlayPressOutcome::CanvasPress
@@ -1233,35 +1356,45 @@ mod tests {
         view.on_press(100.0, 100.0);
         assert!(view.on_motion(260.0, 220.0));
         assert!(view.selection_rect().is_some());
+        assert!(view.finish_recording_zone_drag());
+        assert_eq!(view.selected_recording_zone(), Some((100, 100, 160, 120)));
+        assert!(view.is_record_ready());
+        assert_eq!(
+            view.on_press_recording(rx, ry, phys_w, phys_h, scale),
+            RecordingOverlayPressOutcome::StartRecording
+        );
 
-        // Switching to Window mode clears any in-progress Zone drag and enables window picking.
-        let zone_rects = recording_toolbar_rects(phys_w, phys_h, scale, RecordingPickMode::Zone);
-        let (x, y) = center_of(zone_rects.window);
+        // Switching to Window mode clears any Zone selection and disables Record until a window is picked.
+        let (x, y) = center_of(rects.window);
         assert_eq!(
             view.on_press_recording(x, y, phys_w, phys_h, scale),
             RecordingOverlayPressOutcome::ToolbarUpdated
         );
         assert_eq!(view.recording_options().unwrap().mode, RecordingPickMode::Window);
         assert!(view.is_window_pick());
-        assert!(view.selection_rect().is_none());
+        assert!(view.selected_recording_zone().is_none());
+        assert!(!view.is_record_ready());
 
-        // Rescale targets even before hovering, then hover target and verify CanvasPress.
+        // Rescale targets, select window -> enables Record.
         view.rescale_targets(2.0);
         assert!(view.on_motion(100.0, 120.0));
         assert_eq!(view.hovered_window_target().map(|t| t.window_id), Some(7));
+        assert!(view.select_recording_window(100.0, 120.0));
+        assert_eq!(view.selected_recording_window().map(|t| t.window_id), Some(7));
+        assert!(view.is_record_ready());
         assert_eq!(
-            view.on_press_recording(100.0, 120.0, phys_w, phys_h, scale),
-            RecordingOverlayPressOutcome::CanvasPress
+            view.on_press_recording(rx, ry, phys_w, phys_h, scale),
+            RecordingOverlayPressOutcome::StartRecording
         );
-        assert_eq!(view.on_release(), None);
 
-        // Switching back to Output clears hovered window target.
-        let win_rects = recording_toolbar_rects(phys_w, phys_h, scale, RecordingPickMode::Window);
-        let (x, y) = center_of(win_rects.output);
+        // Switching back to Output clears hovered/selected window target.
+        let (x, y) = center_of(rects.output);
         assert_eq!(
             view.on_press_recording(x, y, phys_w, phys_h, scale),
             RecordingOverlayPressOutcome::ToolbarUpdated
         );
         assert!(view.hovered_window_target().is_none());
+        assert!(view.selected_recording_window().is_none());
+        assert!(view.is_record_ready());
     }
 }

@@ -12,8 +12,8 @@ pub const FEEDBACK_CARD_MARGIN: f32 = 14.0;
 pub const FEEDBACK_FLASH_DURATION: Duration = Duration::from_millis(260);
 pub const FEEDBACK_FLY_START: Duration = Duration::from_millis(40);
 pub const FEEDBACK_FLY_END: Duration = Duration::from_millis(360);
-pub const FEEDBACK_HOLD_UNTIL: Duration = Duration::from_millis(3640);
-pub const FEEDBACK_TOTAL_DURATION: Duration = Duration::from_millis(3900);
+pub const FEEDBACK_HOLD_UNTIL: Duration = Duration::from_millis(8360);
+pub const FEEDBACK_TOTAL_DURATION: Duration = Duration::from_millis(8620);
 pub const FEEDBACK_DISMISS_DURATION: Duration = Duration::from_millis(220);
 
 pub const COUNTDOWN_LOGICAL_W: u32 = 96;
@@ -43,6 +43,8 @@ pub struct ScreenshotFeedbackView {
     started_at: Instant,
     dismissed_at: Option<Instant>,
     hovered: bool,
+    hover_paused_at: Option<Instant>,
+    hover_paused_total: Duration,
     edit_hovered: bool,
     edit_button_rect: Option<RectF>,
 }
@@ -55,8 +57,30 @@ impl ScreenshotFeedbackView {
             started_at: now,
             dismissed_at: None,
             hovered: false,
+            hover_paused_at: None,
+            hover_paused_total: Duration::ZERO,
             edit_hovered: false,
             edit_button_rect: None,
+        }
+    }
+
+    fn effective_elapsed(&self, now: Instant) -> Duration {
+        let raw_elapsed = now.saturating_duration_since(self.started_at);
+        if raw_elapsed < FEEDBACK_FLY_END {
+            return raw_elapsed;
+        }
+        let paused_current = self
+            .hover_paused_at
+            .map(|p| now.saturating_duration_since(p))
+            .unwrap_or(Duration::ZERO);
+        let total_paused = self.hover_paused_total.saturating_add(paused_current);
+        let adjusted = raw_elapsed.saturating_sub(total_paused);
+        if self.hovered && self.dismissed_at.is_none() {
+            adjusted
+                .max(FEEDBACK_FLY_END)
+                .min(FEEDBACK_HOLD_UNTIL.saturating_sub(Duration::from_millis(1)))
+        } else {
+            adjusted.max(FEEDBACK_FLY_END)
         }
     }
 
@@ -68,7 +92,7 @@ impl ScreenshotFeedbackView {
             return FeedbackPhase::CardDismissing;
         }
 
-        let elapsed = now.saturating_duration_since(self.started_at);
+        let elapsed = self.effective_elapsed(now);
         if elapsed < FEEDBACK_FLY_END {
             FeedbackPhase::FlashAndShrink
         } else if elapsed < FEEDBACK_HOLD_UNTIL {
@@ -95,10 +119,16 @@ impl ScreenshotFeedbackView {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         match self.phase(now) {
             FeedbackPhase::FlashAndShrink => Some(self.started_at + FEEDBACK_FLY_END),
-            FeedbackPhase::CardHold => Some(self.started_at + FEEDBACK_HOLD_UNTIL),
+            FeedbackPhase::CardHold => {
+                if self.hovered {
+                    None
+                } else {
+                    Some(self.started_at + FEEDBACK_HOLD_UNTIL + self.hover_paused_total)
+                }
+            }
             FeedbackPhase::CardDismissing => Some(match self.dismissed_at {
                 Some(d) => d + FEEDBACK_DISMISS_DURATION,
-                None => self.started_at + FEEDBACK_TOTAL_DURATION,
+                None => self.started_at + FEEDBACK_TOTAL_DURATION + self.hover_paused_total,
             }),
             FeedbackPhase::Finished => Some(now),
         }
@@ -111,7 +141,22 @@ impl ScreenshotFeedbackView {
     }
 
     pub fn set_hovered(&mut self, hovered: bool) -> bool {
+        self.set_hovered_at(hovered, Instant::now())
+    }
+
+    pub fn set_hovered_at(&mut self, hovered: bool, now: Instant) -> bool {
         let mut changed = self.hovered != hovered;
+        if hovered && !self.hovered {
+            if self.dismissed_at.is_none() {
+                self.hover_paused_at = Some(now.max(self.started_at + FEEDBACK_FLY_END));
+            }
+        } else if !hovered && self.hovered {
+            if let Some(paused_at) = self.hover_paused_at.take() {
+                self.hover_paused_total = self
+                    .hover_paused_total
+                    .saturating_add(now.saturating_duration_since(paused_at));
+            }
+        }
         self.hovered = hovered;
         if !hovered && self.edit_hovered {
             self.edit_hovered = false;
@@ -218,7 +263,7 @@ impl ScreenshotFeedbackView {
         };
 
         let theme = &config.theme;
-        let elapsed = now.saturating_duration_since(self.started_at);
+        let elapsed = self.effective_elapsed(now);
 
         match phase {
             FeedbackPhase::FlashAndShrink => {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, Size, Style,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
@@ -23,7 +23,8 @@ use super::{
         zero_rgba,
     },
     DesktopUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
-    FIRST_MODAL_HIT_ID, HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
+    FIRST_CONTENT_ICON_HIT_ID, FIRST_MODAL_HIT_ID, HIT_AUTOSTART_INFO, HIT_MODAL_BACKDROP,
+    HIT_MODAL_CARD,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -58,17 +59,90 @@ pub(super) fn build_autostart_page(
     } else {
         eligible
             .into_iter()
-            .map(|entry| {
-                build_autostart_entry_row(theme, entry, hovered, s, border_w, next_hit_id, hits)
+            .enumerate()
+            .map(|(idx, entry)| {
+                build_autostart_entry_row(
+                    theme,
+                    entry,
+                    HitId(FIRST_CONTENT_ICON_HIT_ID + idx as u64),
+                    hovered,
+                    s,
+                    border_w,
+                    next_hit_id,
+                    hits,
+                )
             })
             .collect()
     };
 
-    let entries_section = section_group(
-        section_header_row(theme, "Startup Applications", None, s),
-        grouped_card(theme, entry_rows, s, border_w),
-        s,
-    );
+    let info_hovered = matches!(hovered, Some(HoverTarget::AutostartInfo));
+    let info_badge = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(16.0 * s),
+                height: Dimension::length(16.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            if info_hovered {
+                fade_rgba(theme.highlight, 0.22)
+            } else {
+                fade_rgba(theme.text, 0.06)
+            },
+            8.0 * s,
+            border_w,
+            if info_hovered {
+                fade_rgba(theme.highlight, 0.65)
+            } else {
+                fade_rgba(theme.text, 0.20)
+            },
+        )),
+        hit_id: Some(HIT_AUTOSTART_INFO),
+        content: UiContent::Container(vec![text_node(
+            "?",
+            theme,
+            10.0 * s,
+            true,
+            if info_hovered { theme.highlight } else { theme.secondary_text },
+        )]),
+    };
+    let entries_header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(4.0 * s),
+                right: LengthPercentage::length(4.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::length(2.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("Startup Applications", theme, 12.0 * s, true, theme.secondary_text),
+            info_badge,
+        ]),
+    };
+
+    let entries_section =
+        section_group(entries_header, grouped_card(theme, entry_rows, s, border_w), s);
 
     let existing_filenames: HashSet<String> = desktop
         .autostart_entries
@@ -180,9 +254,11 @@ pub(super) fn build_autostart_page(
     vec![entries_section, add_section]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_autostart_entry_row(
     theme: &ThemeConfig,
     entry: &AutostartEntry,
+    icon_hit_id: HitId,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -196,13 +272,56 @@ fn build_autostart_entry_row(
         .filter(|c| !c.is_empty())
         .unwrap_or(&entry.exec);
 
-    let left_col = growing_column(
-        vec![
-            text_node(&entry.name, theme, 13.0 * s, true, theme.text),
-            text_node(preview, theme, 11.0 * s, false, theme.muted),
-        ],
-        3.0 * s,
-    );
+    // Constrain text width so long Flatpak/Exec commands ellipsize cleanly before the
+    // User/System badge, Remove button, and toggle switch.
+    let max_text_w = if entry.source == AutostartSource::User { 350.0 * s } else { 420.0 * s };
+    let mut name_node = text_node(&entry.name, theme, 13.0 * s, true, theme.text);
+    name_node.style.max_size = Size {
+        width: LengthPercentageAuto::length(max_text_w),
+        height: LengthPercentageAuto::auto(),
+    };
+    let mut preview_node = text_node(preview, theme, 11.0 * s, false, theme.muted);
+    preview_node.style.max_size = Size {
+        width: LengthPercentageAuto::length(max_text_w),
+        height: LengthPercentageAuto::auto(),
+    };
+
+    let icon_slot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(28.0 * s),
+                height: Dimension::length(28.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(icon_hit_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let left_col = growing_column(vec![name_node, preview_node], 3.0 * s);
+    let leading = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![icon_slot, left_col]),
+    };
 
     let badge = match entry.source {
         AutostartSource::User => status_pill(
@@ -269,7 +388,7 @@ fn build_autostart_entry_row(
         content: UiContent::Container(controls),
     };
 
-    card_row(vec![left_col, controls_row], s)
+    card_row(vec![leading, controls_row], s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -830,5 +949,102 @@ mod tests {
         assert!(matches!(view.modal(), Some(SettingsModal::AddAutostart { active_field: 0, .. })));
         assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
         assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn autostart_icons_tooltip_and_draggable_dropdown_scrollbar() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::StartupApps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        let installed_apps: Vec<DesktopEntry> = (0..18)
+            .map(|i| sample_desktop_app(&format!("app-{i:02}"), &format!("App {i:02}"), "app"))
+            .collect();
+        let desktop = DesktopUiData {
+            autostart_entries: vec![sample_autostart(
+                "app-00.desktop",
+                "App 00",
+                true,
+                true,
+                true,
+                AutostartSource::User,
+            )],
+            installed_apps,
+            ..Default::default()
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &status,
+            920,
+            800,
+            1.0,
+        );
+
+        // App icon slot extracted for startup entry and resolved from installed_apps fallback.
+        assert_eq!(view.content_icon_slots.len(), 1);
+        assert_eq!(view.content_icon_slots[0].1.as_deref(), Some("app-00"));
+
+        // Hovering the '?' info badge lays out the explanation tooltip.
+        let info_rect = view
+            .autostart_info_rect
+            .expect("missing autostart info badge rect");
+        assert!(view.tooltip_layout.draw_ops.is_empty());
+        assert!(view.set_hovered(
+            info_rect.x + info_rect.width * 0.5,
+            info_rect.y + info_rect.height * 0.5
+        ));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        assert!(!view.tooltip_layout.draw_ops.is_empty());
+
+        // Open the app picker dropdown: icon slots extracted + scrollbar draggable.
+        assert!(view.toggle_dropdown(DropdownId::AddAutostartApp));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &status,
+            920,
+            800,
+            1.0,
+        );
+        assert_eq!(view.dropdown_icon_slots.len(), 17);
+        assert!(view.dropdown_max_scroll > 0.0);
+        let (hit_rect, thumb_rect, _, _) = view
+            .dropdown_scrollbar_geometry()
+            .expect("dropdown scrollbar geometry");
+        let sb_x = hit_rect.x + hit_rect.width * 0.5;
+        assert!(view.begin_scrollbar_drag(sb_x, thumb_rect.y + 4.0));
+        assert!(view.is_dragging_scrollbar());
+        assert!(view.drag_scrollbar_to(thumb_rect.y + 80.0));
+        assert!(view.dropdown_scroll > 0.0);
+        assert!(view.end_scrollbar_drag());
+        assert!(!view.is_dragging_scrollbar());
     }
 }

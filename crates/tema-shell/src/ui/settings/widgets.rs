@@ -18,8 +18,8 @@ use crate::{
 
 use super::{
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, SettingsSlider,
-    FIRST_DROPDOWN_HIT_ID, FIRST_MODAL_HIT_ID, HIT_DROPDOWN_BACKDROP, HIT_DROPDOWN_CARD,
-    HIT_DROPDOWN_LIST_SLOT, HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
+    FIRST_DROPDOWN_HIT_ID, FIRST_DROPDOWN_ICON_HIT_ID, FIRST_MODAL_HIT_ID, HIT_DROPDOWN_BACKDROP,
+    HIT_DROPDOWN_CARD, HIT_DROPDOWN_LIST_SLOT, HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
 };
 
 pub(super) fn alloc_hit(
@@ -1203,11 +1203,18 @@ pub(super) fn build_dropdown_option_rows(
     let row_pad_x = 10.0 * s;
     let gap_x = 8.0 * s;
     let check_slot_w = 16.0 * s;
-    let text_max_w = (list_width - 2.0 * row_pad_x - gap_x - check_slot_w).max(40.0 * s);
+    let has_app_icons = options
+        .iter()
+        .any(|opt| matches!(opt.action, SettingsAction::AddAutostartFromApp { .. }));
+    let icon_slot_w = if has_app_icons { 22.0 * s } else { 0.0 };
+    let icon_extra_w = if has_app_icons { icon_slot_w + gap_x } else { 0.0 };
+    let text_max_w =
+        (list_width - 2.0 * row_pad_x - gap_x - check_slot_w - icon_extra_w).max(40.0 * s);
 
     let rows: Vec<UiNode> = options
         .iter()
-        .map(|opt| {
+        .enumerate()
+        .map(|(idx, opt)| {
             let is_hovered = is_action_hovered(hovered, &opt.action);
             let hit_id = alloc_hit(&mut next_hit_id, hits, opt.action.clone());
             let bg_fill = if opt.selected {
@@ -1280,6 +1287,25 @@ pub(super) fn build_dropdown_option_rows(
                 }),
             };
 
+            let mut row_children = Vec::with_capacity(if has_app_icons { 3 } else { 2 });
+            if has_app_icons {
+                row_children.push(UiNode {
+                    style: Style {
+                        flex_shrink: 0.0,
+                        size: Size {
+                            width: Dimension::length(icon_slot_w),
+                            height: Dimension::length(icon_slot_w),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: Some(HitId(FIRST_DROPDOWN_ICON_HIT_ID + idx as u64)),
+                    content: UiContent::Container(Vec::new()),
+                });
+            }
+            row_children.push(text_col);
+            row_children.push(check_slot);
+
             let row_h = if opt.subtitle.is_some() { 44.0 * s } else { 34.0 * s };
             UiNode {
                 style: Style {
@@ -1313,7 +1339,7 @@ pub(super) fn build_dropdown_option_rows(
                     zero_rgba(),
                 )),
                 hit_id: Some(hit_id),
-                content: UiContent::Container(vec![text_col, check_slot]),
+                content: UiContent::Container(row_children),
             }
         })
         .collect();

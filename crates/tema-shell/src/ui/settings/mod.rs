@@ -31,6 +31,7 @@ use crate::{
         },
     },
     ui::{
+        launcher::LauncherIconCache,
         layout::{
             compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, UiBackground, UiContent, UiNode,
         },
@@ -92,6 +93,7 @@ const HIT_MODAL_CARD: HitId = HitId(91);
 const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
 const HIT_SIDEBAR_NAV_SLOT: HitId = HitId(96);
 const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
+pub(super) const HIT_AUTOSTART_INFO: HitId = HitId(98);
 pub(super) const HIT_DROPDOWN_BACKDROP: HitId = HitId(92);
 pub(super) const HIT_DROPDOWN_CARD: HitId = HitId(93);
 pub(super) const HIT_DROPDOWN_LIST_SLOT: HitId = HitId(94);
@@ -100,6 +102,8 @@ pub(super) const FIRST_DROPDOWN_HIT_ID: u64 = 6000;
 const FIRST_WIFI_LIST_HIT_ID: u64 = 7000;
 const FIRST_SIDEBAR_NAV_HIT_ID: u64 = 8000;
 const FIRST_MODAL_BODY_HIT_ID: u64 = 9000;
+pub(super) const FIRST_CONTENT_ICON_HIT_ID: u64 = 10_000;
+pub(super) const FIRST_DROPDOWN_ICON_HIT_ID: u64 = 11_000;
 const WIFI_LIST_MAX_HEIGHT_LOGICAL: f32 = 260.0;
 
 const BAR_HEIGHT_MIN: u32 = 24;
@@ -584,6 +588,7 @@ pub enum SettingsAction {
         lat_e4: i32,
         lon_e4: i32,
     },
+    ClearWeatherLocation,
     RefreshPrinters,
     OpenAddPrinterModal,
     DiscoverPrinters,
@@ -758,6 +763,8 @@ enum HoverTarget {
     Scrollbar,
     WifiListScrollbar,
     ModalBodyScrollbar,
+    DropdownScrollbar,
+    AutostartInfo,
 }
 
 /// Sidebar Studio settings view laid out with `taffy` and painted via [`GlesRenderer`].
@@ -809,6 +816,12 @@ pub struct SettingsView {
     dropdown_scroll: f32,
     dropdown_max_scroll: f32,
     laid_out_dropdown_scroll: f32,
+    dropdown_drag_grab_y: Option<f32>,
+    icon_cache: LauncherIconCache,
+    content_icon_slots: Vec<(RectF, Option<String>, String)>,
+    dropdown_icon_slots: Vec<(RectF, Option<String>, String)>,
+    autostart_info_rect: Option<RectF>,
+    tooltip_layout: LayoutOutput,
     confirming_remove_printer: Option<String>,
     confirm_remove_vpn: Option<String>,
     tailscale_peers_expanded: bool,
@@ -880,6 +893,12 @@ impl SettingsView {
             dropdown_scroll: 0.0,
             dropdown_max_scroll: 0.0,
             laid_out_dropdown_scroll: 0.0,
+            dropdown_drag_grab_y: None,
+            icon_cache: LauncherIconCache::new(),
+            content_icon_slots: Vec::new(),
+            dropdown_icon_slots: Vec::new(),
+            autostart_info_rect: None,
+            tooltip_layout: LayoutOutput::default(),
             confirming_remove_printer: None,
             confirm_remove_vpn: None,
             tailscale_peers_expanded: false,
@@ -910,6 +929,7 @@ impl SettingsView {
         self.scroll_target = self.scroll_offset;
         self.hovered = None;
         self.dropdown_scroll = 0.0;
+        self.dropdown_drag_grab_y = None;
         self.layout_valid = false;
         if self.open_dropdown == Some(id) {
             self.open_dropdown = None;
@@ -925,6 +945,7 @@ impl SettingsView {
         if self.open_dropdown.take().is_some() {
             self.hovered = None;
             self.dropdown_scroll = 0.0;
+            self.dropdown_drag_grab_y = None;
             self.layout_valid = false;
             true
         } else {
@@ -2202,8 +2223,36 @@ impl SettingsView {
         Some((hit_rect, thumb_rect, pad, track_h))
     }
 
-    /// Begin dragging the modal body scrollbar, inner Wi-Fi list scrollbar, or main content
-    /// scrollbar if `(phys_x, phys_y)` hits its right-edge track strip.
+    fn dropdown_scrollbar_geometry(&self) -> Option<(RectF, RectF, f32, f32)> {
+        if self.open_dropdown.is_none() || self.dropdown_max_scroll <= 0.0 {
+            return None;
+        }
+        let clip = self.dropdown_list_rect?;
+        let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+        let pad = 4.0 * s;
+        let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+        let total_h = (clip.height + self.dropdown_max_scroll).max(1.0);
+        let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+        let frac = (self.dropdown_scroll / self.dropdown_max_scroll).clamp(0.0, 1.0);
+        let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+        let active = self.dropdown_drag_grab_y.is_some()
+            || matches!(self.hovered, Some(HoverTarget::DropdownScrollbar));
+        let thumb_w = if active { 6.5 * s } else { 4.0 * s };
+        let thumb_x = clip.x + clip.width - thumb_w - 2.0 * s;
+        let hit_w = 12.0 * s;
+        let hit_rect = RectF {
+            x: clip.x + clip.width - hit_w,
+            y: clip.y,
+            width: hit_w,
+            height: clip.height,
+        };
+        let thumb_rect = RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+        Some((hit_rect, thumb_rect, pad, track_h))
+    }
+
+    /// Begin dragging the modal body scrollbar, open dropdown scrollbar, inner Wi-Fi list
+    /// scrollbar, or main content scrollbar if `(phys_x, phys_y)` hits its right-edge track strip.
     /// Clicking the thumb preserves the grab offset; clicking the track jumps the thumb there.
     pub fn begin_scrollbar_drag(&mut self, phys_x: f32, phys_y: f32) -> bool {
         if self.modal.is_some() {
@@ -2222,7 +2271,19 @@ impl SettingsView {
             return true;
         }
         if self.open_dropdown.is_some() {
-            return false;
+            let Some((hit_rect, thumb_rect, _, _)) = self.dropdown_scrollbar_geometry() else {
+                return false;
+            };
+            if !rect_contains(hit_rect, phys_x, phys_y) {
+                return false;
+            }
+            if phys_y >= thumb_rect.y && phys_y <= thumb_rect.y + thumb_rect.height {
+                self.dropdown_drag_grab_y = Some(phys_y - thumb_rect.y);
+            } else {
+                self.dropdown_drag_grab_y = Some(thumb_rect.height * 0.5);
+                self.drag_scrollbar_to(phys_y);
+            }
+            return true;
         }
         if let (Some(clip), Some((hit_rect, thumb_rect, _, _))) =
             (self.wifi_list_visible_clip(), self.wifi_list_scrollbar_geometry())
@@ -2273,6 +2334,24 @@ impl SettingsView {
             }
             return changed;
         }
+        if let Some(grab_y) = self.dropdown_drag_grab_y {
+            let Some((_, thumb_rect, pad, track_h)) = self.dropdown_scrollbar_geometry() else {
+                return false;
+            };
+            let Some(clip) = self.dropdown_list_rect else {
+                return false;
+            };
+            let travel = (track_h - thumb_rect.height).max(1.0);
+            let track_top = clip.y + pad;
+            let frac = ((phys_y - grab_y - track_top) / travel).clamp(0.0, 1.0);
+            let next = frac * self.dropdown_max_scroll;
+            let changed = (next - self.dropdown_scroll).abs() >= 1e-3;
+            self.dropdown_scroll = next;
+            if changed && self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return changed;
+        }
         if let Some(grab_y) = self.wifi_list_drag_grab_y {
             let Some((_, thumb_rect, pad, track_h)) = self.wifi_list_scrollbar_geometry() else {
                 return false;
@@ -2315,7 +2394,8 @@ impl SettingsView {
         let outer = self.scrollbar_drag_grab_y.take().is_some();
         let inner = self.wifi_list_drag_grab_y.take().is_some();
         let modal = self.modal_body_drag_grab_y.take().is_some();
-        outer || inner || modal
+        let dropdown = self.dropdown_drag_grab_y.take().is_some();
+        outer || inner || modal || dropdown
     }
 
     /// Return `true` while the user is actively dragging a scrollbar thumb.
@@ -2323,6 +2403,7 @@ impl SettingsView {
         self.scrollbar_drag_grab_y.is_some()
             || self.wifi_list_drag_grab_y.is_some()
             || self.modal_body_drag_grab_y.is_some()
+            || self.dropdown_drag_grab_y.is_some()
     }
 
     /// Update the hovered control from physical coordinates `(phys_x, phys_y)`,
@@ -2464,6 +2545,10 @@ impl SettingsView {
         self.dropdown_list_layout = LayoutOutput::default();
         self.dropdown_list_hits.clear();
         self.dropdown_max_scroll = 0.0;
+        self.content_icon_slots.clear();
+        self.dropdown_icon_slots.clear();
+        self.autostart_info_rect = None;
+        self.tooltip_layout = LayoutOutput::default();
         self.wifi_list_rect = None;
         self.wifi_list_max_scroll = 0.0;
         self.wifi_list_content_height = 0.0;
@@ -2656,6 +2741,40 @@ impl SettingsView {
                 self.wifi_list_layout = wifi_layout;
             }
         }
+        if self.active_page == SettingsPage::StartupApps {
+            let eligible: Vec<&AutostartEntry> = desktop
+                .autostart_entries
+                .iter()
+                .filter(|entry| entry.matches_desktop && entry.try_exec_ok)
+                .collect();
+            let mut extracted = Vec::new();
+            content_layout.hit_rects.retain(|hr| {
+                if hr.id == HIT_AUTOSTART_INFO {
+                    self.autostart_info_rect = Some(hr.rect);
+                    return false;
+                }
+                if hr.id.0 >= FIRST_CONTENT_ICON_HIT_ID && hr.id.0 < FIRST_DROPDOWN_ICON_HIT_ID {
+                    let idx = (hr.id.0 - FIRST_CONTENT_ICON_HIT_ID) as usize;
+                    if let Some(entry) = eligible.get(idx) {
+                        let resolved_icon = entry.icon.clone().or_else(|| {
+                            let stem = entry.filename.trim_end_matches(".desktop");
+                            desktop
+                                .installed_apps
+                                .iter()
+                                .find(|app| {
+                                    app.id.eq_ignore_ascii_case(stem)
+                                        || app.name.eq_ignore_ascii_case(&entry.name)
+                                })
+                                .and_then(|app| app.icon.clone())
+                        });
+                        extracted.push((hr.rect, resolved_icon, entry.name.clone()));
+                    }
+                    return false;
+                }
+                true
+            });
+            self.content_icon_slots = extracted;
+        }
         for hr in &content_layout.hit_rects {
             if let Some(slider) = SettingsSlider::from_hit_id(hr.id) {
                 self.slider_rects.push((slider, hr.rect));
@@ -2750,6 +2869,25 @@ impl SettingsView {
                                 list_rect.x,
                                 list_rect.y - self.dropdown_scroll,
                             );
+                            let mut dd_icons = Vec::new();
+                            list_layout.hit_rects.retain(|hr| {
+                                if hr.id.0 >= FIRST_DROPDOWN_ICON_HIT_ID {
+                                    let idx = (hr.id.0 - FIRST_DROPDOWN_ICON_HIT_ID) as usize;
+                                    if let Some(opt) = options.get(idx) {
+                                        if let SettingsAction::AddAutostartFromApp {
+                                            icon,
+                                            name,
+                                            ..
+                                        } = &opt.action
+                                        {
+                                            dd_icons.push((hr.rect, icon.clone(), name.clone()));
+                                        }
+                                    }
+                                    return false;
+                                }
+                                true
+                            });
+                            self.dropdown_icon_slots = dd_icons;
                             self.dropdown_list_rect = Some(list_rect);
                             self.dropdown_list_layout = list_layout;
                         }
@@ -3011,6 +3149,29 @@ impl SettingsView {
             }
         }
 
+        if self.modal.is_none()
+            && self.open_dropdown.is_none()
+            && matches!(self.hovered, Some(HoverTarget::AutostartInfo))
+        {
+            if let Some(anchor) = self.autostart_info_rect {
+                let tip_w = (330.0 * s).min((w - 24.0 * s).max(160.0 * s));
+                let tip_node = build_autostart_info_tooltip(&config.theme, tip_w, s, border_w);
+                let mut tip_layout =
+                    compute_layout(&tip_node, tip_w, CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s, text);
+                let tip_h = measure_layout_bottom(&tip_layout);
+                let tip_x =
+                    (anchor.x - 12.0 * s).clamp(12.0 * s, (w - tip_w - 12.0 * s).max(12.0 * s));
+                let below_y = anchor.y + anchor.height + 6.0 * s;
+                let tip_y = if below_y + tip_h + 12.0 * s <= h {
+                    below_y
+                } else {
+                    (anchor.y - tip_h - 6.0 * s).max(12.0 * s)
+                };
+                offset_layout(&mut tip_layout, tip_x, tip_y);
+                self.tooltip_layout = tip_layout;
+            }
+        }
+
         self.layout_valid = true;
         self.laid_out_size = (phys_w, phys_h, scale.to_bits());
         self.laid_out_atlas_gen = text.atlas().generation();
@@ -3027,6 +3188,12 @@ impl SettingsView {
             offset_layout(&mut self.content_layout, 0.0, dy_outer);
             for (_, r) in &mut self.slider_rects {
                 r.y += dy_outer;
+            }
+            for (r, _, _) in &mut self.content_icon_slots {
+                r.y += dy_outer;
+            }
+            if let Some(ir) = &mut self.autostart_info_rect {
+                ir.y += dy_outer;
             }
             if let Some(wr) = &mut self.wifi_list_rect {
                 wr.y += dy_outer;
@@ -3053,6 +3220,9 @@ impl SettingsView {
             let dy_dropdown = -(self.dropdown_scroll - self.laid_out_dropdown_scroll);
             if dy_dropdown.abs() > 1e-4 {
                 offset_layout(&mut self.dropdown_list_layout, 0.0, dy_dropdown);
+                for (r, _, _) in &mut self.dropdown_icon_slots {
+                    r.y += dy_dropdown;
+                }
                 self.laid_out_dropdown_scroll = self.dropdown_scroll;
             }
         }
@@ -3106,11 +3276,12 @@ impl SettingsView {
     }
 
     fn paint_laid_out(
-        &self,
+        &mut self,
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
         config: &ShellConfig,
     ) {
+        let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
         self.chrome_layout.paint(renderer, text);
 
         if let Some(clip) = self.sidebar_nav_rect {
@@ -3121,6 +3292,15 @@ impl SettingsView {
 
         renderer.set_clip(Some(self.content_rect));
         self.content_layout.paint(renderer, text);
+        paint_app_icon_slots(
+            renderer,
+            text,
+            &mut self.icon_cache,
+            &self.content_icon_slots,
+            self.content_rect,
+            &config.theme,
+            s,
+        );
         renderer.set_clip(None);
 
         if let Some(clip) = self.wifi_list_visible_clip() {
@@ -3186,24 +3366,27 @@ impl SettingsView {
             if let Some(clip) = self.dropdown_list_rect {
                 renderer.set_clip(Some(clip));
                 self.dropdown_list_layout.paint(renderer, text);
-                if self.dropdown_max_scroll > 0.0 {
-                    let s =
-                        if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
-                    let pad = 4.0 * s;
-                    let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
-                    let total_h = (clip.height + self.dropdown_max_scroll).max(1.0);
-                    let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
-                    let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
-                    let frac = (self.dropdown_scroll / self.dropdown_max_scroll).clamp(0.0, 1.0);
-                    let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
-                    let thumb_w = 4.0 * s;
-                    let thumb_x = clip.x + clip.width - thumb_w - 2.0 * s;
-                    let thumb_rect =
-                        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+                paint_app_icon_slots(
+                    renderer,
+                    text,
+                    &mut self.icon_cache,
+                    &self.dropdown_icon_slots,
+                    clip,
+                    &config.theme,
+                    s,
+                );
+                if let Some((_, thumb_rect, _, _)) = self.dropdown_scrollbar_geometry() {
+                    let thumb_color = if self.dropdown_drag_grab_y.is_some() {
+                        fade_rgba(config.theme.highlight, 0.85)
+                    } else if matches!(self.hovered, Some(HoverTarget::DropdownScrollbar)) {
+                        fade_rgba(config.theme.secondary_text, 0.78)
+                    } else {
+                        fade_rgba(config.theme.muted, 0.55)
+                    };
                     renderer.draw_rounded_rect(
                         thumb_rect,
                         rounded_style(
-                            fade_rgba(config.theme.muted, 0.55),
+                            thumb_color,
                             thumb_rect.width * 0.5,
                             0.0,
                             Rgba::new(0, 0, 0, 0),
@@ -3212,6 +3395,8 @@ impl SettingsView {
                 }
                 renderer.set_clip(None);
             }
+        } else if !self.tooltip_layout.draw_ops.is_empty() {
+            self.tooltip_layout.paint(renderer, text);
         }
     }
 
@@ -3242,6 +3427,11 @@ impl SettingsView {
         if self.open_dropdown.is_some() {
             if let Some(clip) = self.dropdown_list_rect {
                 if rect_contains(clip, phys_x, phys_y) {
+                    if let Some((hit_rect, _, _, _)) = self.dropdown_scrollbar_geometry() {
+                        if rect_contains(hit_rect, phys_x, phys_y) {
+                            return Some(HoverTarget::DropdownScrollbar);
+                        }
+                    }
                     if let Some(id) = self.dropdown_list_layout.hit_test(phys_x, phys_y) {
                         return self
                             .dropdown_list_hits
@@ -3256,6 +3446,15 @@ impl SettingsView {
         if let Some((hit_rect, _, _, _)) = self.scrollbar_geometry() {
             if rect_contains(hit_rect, phys_x, phys_y) {
                 return Some(HoverTarget::Scrollbar);
+            }
+        }
+        if self.active_page == SettingsPage::StartupApps {
+            if let Some(info_rect) = self.autostart_info_rect {
+                if rect_contains(self.content_rect, phys_x, phys_y)
+                    && rect_contains(info_rect, phys_x, phys_y)
+                {
+                    return Some(HoverTarget::AutostartInfo);
+                }
             }
         }
         if let Some(clip) = self.wifi_list_visible_clip() {
@@ -3469,6 +3668,123 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
     for hr in &mut layout.hit_rects {
         hr.rect.x += dx;
         hr.rect.y += dy;
+    }
+}
+
+fn paint_app_icon_slots(
+    renderer: &mut GlesRenderer,
+    text: &mut TextEngine,
+    icon_cache: &mut LauncherIconCache,
+    slots: &[(RectF, Option<String>, String)],
+    clip: RectF,
+    theme: &crate::config::ThemeConfig,
+    s: f32,
+) {
+    let clip_bottom = clip.y + clip.height;
+    for (rect, icon_name, app_name) in slots {
+        if rect.y + rect.height < clip.y || rect.y > clip_bottom {
+            continue;
+        }
+        let radius = (rect.width * 0.24).clamp(4.0 * s, 8.0 * s);
+        if let Some(name) = icon_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            if let Some(tex) = icon_cache.get_or_load(renderer, name) {
+                renderer.draw_texture(*rect, 0.0, tex, Rgba::new(255, 255, 255, 255));
+                continue;
+            }
+        }
+        renderer.draw_rounded_rect(
+            *rect,
+            rounded_style(
+                fade_rgba(theme.accent, 0.45),
+                radius,
+                (1.0 * s).max(1.0),
+                fade_rgba(theme.text, 0.14),
+            ),
+        );
+        let initial: String = app_name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let font_px = (rect.height * 0.48).max(10.0 * s);
+        let shaped = text.shape_line(&initial, widgets::UI_FONT_FAMILY, font_px, true, None);
+        let tx = rect.x + (rect.width - shaped.width) * 0.5;
+        let ty = rect.y + (rect.height - shaped.height) * 0.5;
+        renderer.draw_text(tx, ty, &shaped, theme.text);
+    }
+}
+
+fn build_autostart_info_tooltip(
+    theme: &crate::config::ThemeConfig,
+    width: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let inner_w = (width - 24.0 * s).max(120.0 * s);
+    let make_line = |txt: &str, size: f32, bold: bool, color: Rgba| {
+        let mut node = widgets::text_node(txt, theme, size, bold, color);
+        node.style.max_size = Size {
+            width: LengthPercentageAuto::length(inner_w),
+            height: LengthPercentageAuto::auto(),
+        };
+        node
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::length(width), height: Dimension::auto() },
+            padding: uniform_padding(12.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(5.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(crate::render::RoundedRectStyle {
+            fill: theme.surface,
+            radius: 10.0 * s,
+            border_width: border_w,
+            border_color: fade_rgba(theme.highlight, 0.45),
+            shadow_radius: 16.0 * s,
+            shadow_offset_y: 6.0 * s,
+            shadow_color: fade_rgba(Rgba::rgb(0x00, 0x00, 0x00), 0.42),
+        }),
+        hit_id: None,
+        content: UiContent::Container(vec![
+            make_line("Where do these come from?", 12.0 * s, true, theme.text),
+            make_line(
+                "• User: ~/.config/autostart/*.desktop",
+                11.0 * s,
+                false,
+                theme.secondary_text,
+            ),
+            make_line(
+                "• System: /etc/xdg/autostart/*.desktop",
+                11.0 * s,
+                false,
+                theme.secondary_text,
+            ),
+            make_line(
+                "Toggling a System entry saves a per-user override in",
+                10.5 * s,
+                false,
+                theme.muted,
+            ),
+            make_line(
+                "~/.config/autostart/ without modifying system files.",
+                10.5 * s,
+                false,
+                theme.muted,
+            ),
+        ]),
     }
 }
 

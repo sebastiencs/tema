@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -40,6 +43,7 @@ const GLYPH_CLEAR: &str = "\u{f00e0}";
 const GLYPH_PIN: &str = "\u{f0403}";
 const GLYPH_DELETE: &str = "\u{f01b4}";
 const GLYPH_IMAGE: &str = "\u{f0219}";
+const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1400);
 
 /// Interactive action emitted by [`ClipboardView`] via keyboard or pointer hit-testing.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +88,7 @@ pub struct ClipboardView {
     search_hovered: bool,
     clear_search_hovered: bool,
     caret_visible: bool,
+    copied_feedback: Option<(u64, Instant)>,
 }
 
 impl Default for ClipboardView {
@@ -118,6 +123,7 @@ impl ClipboardView {
             search_hovered: false,
             clear_search_hovered: false,
             caret_visible: true,
+            copied_feedback: None,
         }
     }
 
@@ -144,6 +150,28 @@ impl ClipboardView {
         self.search_hovered = false;
         self.clear_search_hovered = false;
         self.caret_visible = true;
+        self.copied_feedback = None;
+    }
+
+    /// Record that clipboard entry `entry_id` was copied at `now` for inline `"Copied ✓"` feedback.
+    pub fn mark_copied(&mut self, entry_id: u64, now: Instant) {
+        self.copied_feedback = Some((entry_id, now + COPIED_FEEDBACK_DURATION));
+    }
+
+    /// Deadline when the active `"Copied ✓"` feedback should clear, if any.
+    pub fn copied_feedback_deadline(&self) -> Option<Instant> {
+        self.copied_feedback.map(|(_, until)| until)
+    }
+
+    /// Clear expired `"Copied ✓"` feedback at `now`, returning `true` if a redraw is needed.
+    pub fn clear_expired_copied_feedback(&mut self, now: Instant) -> bool {
+        if let Some((_, until)) = self.copied_feedback {
+            if now >= until {
+                self.copied_feedback = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Current live search query string.
@@ -483,7 +511,7 @@ impl ClipboardView {
             content: UiContent::Container(Vec::new()),
         };
         let bottom_divider = build_divider(theme, s);
-        let footer = build_footer(theme, s);
+        let footer = build_footer(theme, self.copied_feedback.is_some(), s);
 
         let root = UiNode {
             style: Style {
@@ -548,6 +576,7 @@ impl ClipboardView {
                     theme,
                     &filtered,
                     self.selected_idx,
+                    self.copied_feedback.map(|(id, _)| id),
                     &self.hovered_action,
                     body_w,
                     pad_x,
@@ -1057,6 +1086,7 @@ fn build_entries_list(
     theme: &ThemeConfig,
     entries: &[&ClipboardEntry],
     selected_idx: usize,
+    copied_entry_id: Option<u64>,
     hovered_action: &Option<ClipboardUiAction>,
     row_w: f32,
     pad_left: f32,
@@ -1075,6 +1105,7 @@ fn build_entries_list(
         let row_hit_id = alloc_hit(next_hit_id, hit_map, ClipboardUiAction::Select(entry.id));
         row_hit_ids.push((entry.id, row_hit_id));
 
+        let is_copied = copied_entry_id == Some(entry.id);
         let is_selected = idx == selected_idx;
         let is_hovered = !is_selected
             && matches!(hovered_action, Some(ClipboardUiAction::Select(id)) if *id == entry.id);
@@ -1085,6 +1116,7 @@ fn build_entries_list(
             row_hit_id,
             is_selected,
             is_hovered,
+            is_copied,
             hovered_action,
             row_w,
             s,
@@ -1127,6 +1159,7 @@ fn build_entry_row(
     row_hit_id: HitId,
     is_selected: bool,
     is_hovered: bool,
+    is_copied: bool,
     hovered_action: &Option<ClipboardUiAction>,
     row_w: f32,
     s: f32,
@@ -1143,7 +1176,9 @@ fn build_entry_row(
     let btn_gap = 4.0 * s;
     let actions_w = btn_dim * 2.0 + btn_gap;
 
-    let (row_fill, row_border_color) = if is_selected {
+    let (row_fill, row_border_color) = if is_copied {
+        (fade_rgba(theme.success, 0.18), theme.success)
+    } else if is_selected {
         (theme.accent, fade_rgba(theme.highlight, 0.75))
     } else if is_hovered {
         (fade_rgba(theme.surface, 0.95), fade_rgba(theme.accent, 0.65))
@@ -1467,7 +1502,7 @@ fn build_icon_button(
     }
 }
 
-fn build_footer(theme: &ThemeConfig, s: f32) -> UiNode {
+fn build_footer(theme: &ThemeConfig, copied_active: bool, s: f32) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -1496,13 +1531,17 @@ fn build_footer(theme: &ThemeConfig, s: f32) -> UiNode {
         )),
         hit_id: None,
         content: UiContent::Container(vec![
-            text_node(
-                "↵ Copy   ↑↓ Navigate   Del Delete",
-                theme,
-                11.0 * s,
-                false,
-                theme.secondary_text,
-            ),
+            if copied_active {
+                text_node("Copied ✓", theme, 11.5 * s, true, theme.success)
+            } else {
+                text_node(
+                    "Click/↵ Copy   ↑↓ Navigate   Del Delete",
+                    theme,
+                    11.0 * s,
+                    false,
+                    theme.secondary_text,
+                )
+            },
             text_node("Esc Close", theme, 11.0 * s, false, theme.muted),
         ]),
     }

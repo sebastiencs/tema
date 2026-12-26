@@ -248,27 +248,34 @@ fn sorted_dir_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Discovers the `/dev/i2c-<N>` bus number for a DRM `connector` under `sysfs_root`.
-///
-/// Resolution order:
-/// 1. `{sysfs_root}/class/drm/card*-{connector}/ddc` symlink target (`i2c-<N>`).
-/// 2. `{sysfs_root}/class/drm/card*-{connector}/drm_dp_aux*/i2c-*` entries.
+/// Discovers all candidate `/dev/i2c-<N>` bus numbers for a DRM `connector` under `sysfs_root`
+/// in priority order (deduplicated):
+/// 1. Direct `{sysfs_root}/class/drm/card*-{connector}/i2c-*` (e.g. AMDGPU DisplayPort AUX bus)
+///    and `{sysfs_root}/class/drm/card*-{connector}/drm_dp_aux*/i2c-*` entries.
+/// 2. `{sysfs_root}/class/drm/card*-{connector}/ddc` symlink target (`i2c-<N>`).
 /// 3. EDID match against `{sysfs_root}/class/drm/card*-{connector}/edid` across GPU-filtered
 ///    buses from [`list_gpu_i2c_buses_in`].
-pub fn discover_i2c_bus_in<F>(
+pub fn discover_i2c_buses_in<F>(
     sysfs_root: &Path,
     connector: &str,
     mut read_bus_edid: F,
-) -> Option<u32>
+) -> Vec<u32>
 where
     F: FnMut(u32) -> Option<Vec<u8>>,
 {
     let conn_dirs = drm_connector_dirs(sysfs_root, connector);
     if conn_dirs.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    // Stage 1: direct `ddc` symlink under card*-{connector}/ddc.
+    let mut candidates = Vec::new();
+    fn push_unique(candidates: &mut Vec<u32>, bus: u32) {
+        if !candidates.contains(&bus) {
+            candidates.push(bus);
+        }
+    }
+
+    // Stage 1: direct `ddc` symlink under card*-{connector}/ddc (HDMI/DVI hw bus).
     for conn_dir in &conn_dirs {
         let ddc_path = conn_dir.join("ddc");
         if let Ok(target) = fs::read_link(&ddc_path) {
@@ -277,41 +284,59 @@ where
                 .and_then(|f| f.to_str())
                 .and_then(parse_i2c_bus_name)
             {
-                return Some(bus);
+                push_unique(&mut candidates, bus);
             }
         }
     }
 
-    // Stage 2: DisplayPort / MST / USB-C `drm_dp_aux*/i2c-*`.
+    // Stage 2: DisplayPort / MST / USB-C direct `i2c-*` child (e.g. AMDGPU DM aux hw bus)
+    // and `drm_dp_aux*/i2c-*`.
     for conn_dir in &conn_dirs {
-        for (name, aux_path) in sorted_dir_entries(conn_dir) {
-            if !name.starts_with("drm_dp_aux") {
-                continue;
-            }
-            for (sub_name, _) in sorted_dir_entries(&aux_path) {
-                if let Some(bus) = parse_i2c_bus_name(&sub_name) {
-                    return Some(bus);
+        for (name, child_path) in sorted_dir_entries(conn_dir) {
+            if let Some(bus) = parse_i2c_bus_name(&name) {
+                push_unique(&mut candidates, bus);
+            } else if name.starts_with("drm_dp_aux") {
+                for (sub_name, _) in sorted_dir_entries(&child_path) {
+                    if let Some(bus) = parse_i2c_bus_name(&sub_name) {
+                        push_unique(&mut candidates, bus);
+                    }
                 }
             }
         }
     }
 
+    if !candidates.is_empty() {
+        return candidates;
+    }
+
     // Stage 3: EDID comparison across PCI display-class (0x03) I2C buses only.
-    let connector_edid = conn_dirs.iter().find_map(|conn_dir| {
+    let Some(connector_edid) = conn_dirs.iter().find_map(|conn_dir| {
         let bytes = fs::read(conn_dir.join("edid")).ok()?;
         (bytes.len() >= EDID_BLOCK_LEN).then_some(bytes)
-    })?;
+    }) else {
+        return candidates;
+    };
     let expected_edid = &connector_edid[..EDID_BLOCK_LEN];
 
     for bus in list_gpu_i2c_buses_in(sysfs_root) {
         if let Some(bus_edid) = read_bus_edid(bus) {
             if bus_edid.len() >= EDID_BLOCK_LEN && &bus_edid[..EDID_BLOCK_LEN] == expected_edid {
-                return Some(bus);
+                push_unique(&mut candidates, bus);
             }
         }
     }
 
-    None
+    candidates
+}
+
+/// Discovers the primary `/dev/i2c-<N>` bus number for a DRM `connector` under `sysfs_root`.
+pub fn discover_i2c_bus_in<F>(sysfs_root: &Path, connector: &str, read_bus_edid: F) -> Option<u32>
+where
+    F: FnMut(u32) -> Option<Vec<u8>>,
+{
+    discover_i2c_buses_in(sysfs_root, connector, read_bus_edid)
+        .into_iter()
+        .next()
 }
 
 /// Discovers the `/dev/i2c-<N>` bus number for a DRM `connector` under `/sys`.
@@ -613,58 +638,59 @@ fn run_ddc_worker(
             let mut new_bus_map = HashMap::new();
 
             for hint in outputs {
-                let bus = discover_i2c_bus_in(Path::new("/sys"), &hint.connector, |b| {
-                    match read_i2c_edid_result(b) {
-                        Ok(edid) => Some(edid),
+                let candidate_buses =
+                    discover_i2c_buses_in(Path::new("/sys"), &hint.connector, |b| {
+                        match read_i2c_edid_result(b) {
+                            Ok(edid) => Some(edid),
+                            Err(err) => {
+                                if err.kind() == io::ErrorKind::PermissionDenied {
+                                    saw_eacces = true;
+                                }
+                                None
+                            }
+                        }
+                    });
+                for i2c_bus in candidate_buses {
+                    match open_i2c_dev(i2c_bus) {
+                        Ok(file) => match ddc_get_vcp(file.as_raw_fd(), DDC_VCP_LUMINANCE) {
+                            Ok((current, max_value)) if max_value > 0 => {
+                                let percent = normalize_to_percent(current, max_value);
+                                new_bus_map.insert(hint.connector.clone(), (i2c_bus, max_value));
+                                displays.push(DdcDisplay {
+                                    connector: hint.connector.clone(),
+                                    label: hint.label.clone(),
+                                    i2c_bus,
+                                    current,
+                                    max_value,
+                                    percent,
+                                });
+                                break;
+                            }
+                            Ok(_) => {
+                                log::debug!(
+                                    "DDC/CI on {} (/dev/i2c-{}) reported max_value=0; skipping",
+                                    hint.connector,
+                                    i2c_bus
+                                );
+                            }
+                            Err(err) => {
+                                log::debug!(
+                                    "DDC/CI probe failed on {} (/dev/i2c-{}): {err}",
+                                    hint.connector,
+                                    i2c_bus
+                                );
+                            }
+                        },
                         Err(err) => {
                             if err.kind() == io::ErrorKind::PermissionDenied {
                                 saw_eacces = true;
+                            } else {
+                                log::debug!(
+                                    "failed to open /dev/i2c-{} for {}: {err}",
+                                    i2c_bus,
+                                    hint.connector
+                                );
                             }
-                            None
-                        }
-                    }
-                });
-                let Some(i2c_bus) = bus else {
-                    continue;
-                };
-                match open_i2c_dev(i2c_bus) {
-                    Ok(file) => match ddc_get_vcp(file.as_raw_fd(), DDC_VCP_LUMINANCE) {
-                        Ok((current, max_value)) if max_value > 0 => {
-                            let percent = normalize_to_percent(current, max_value);
-                            new_bus_map.insert(hint.connector.clone(), (i2c_bus, max_value));
-                            displays.push(DdcDisplay {
-                                connector: hint.connector,
-                                label: hint.label,
-                                i2c_bus,
-                                current,
-                                max_value,
-                                percent,
-                            });
-                        }
-                        Ok(_) => {
-                            log::debug!(
-                                "DDC/CI on {} (/dev/i2c-{}) reported max_value=0; skipping",
-                                hint.connector,
-                                i2c_bus
-                            );
-                        }
-                        Err(err) => {
-                            log::debug!(
-                                "DDC/CI probe failed on {} (/dev/i2c-{}): {err}",
-                                hint.connector,
-                                i2c_bus
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        if err.kind() == io::ErrorKind::PermissionDenied {
-                            saw_eacces = true;
-                        } else {
-                            log::debug!(
-                                "failed to open /dev/i2c-{} for {}: {err}",
-                                i2c_bus,
-                                hint.connector
-                            );
                         }
                     }
                 }

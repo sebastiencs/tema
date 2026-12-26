@@ -1,20 +1,25 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write},
     os::{
-        fd::{BorrowedFd, FromRawFd, RawFd},
-        unix::fs::OpenOptionsExt,
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 use {
+    futures_lite::StreamExt,
     image::{ImageReader, RgbaImage},
     nix::{
         errno::Errno,
@@ -22,6 +27,7 @@ use {
         sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
     },
     xkbcommon::xkb::keysyms,
+    zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant},
 };
 
 use tema_shell::{
@@ -1327,15 +1333,155 @@ fn perform_save(
     }
 }
 
+enum SaveAsResult {
+    Saved(PathBuf),
+    SavedCopy(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+struct SaveAsChannel {
+    wake_r: OwnedFd,
+    wake_w: OwnedFd,
+    tx: mpsc::Sender<SaveAsResult>,
+    rx: mpsc::Receiver<SaveAsResult>,
+    pending: bool,
+}
+
+impl SaveAsChannel {
+    fn new() -> Result<Self, String> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(format!("pipe2 failed: {}", std::io::Error::last_os_error()));
+        }
+        let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (tx, rx) = mpsc::channel();
+        Ok(Self { wake_r, wake_w, tx, rx, pending: false })
+    }
+
+    fn drain_wakeup(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n =
+                unsafe { libc::read(self.wake_r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let os = <std::ffi::OsStr as OsStrExt>::from_bytes(&out);
+    Some(PathBuf::from(os))
+}
+
+fn portal_save_file_dialog(dir: &Path, suggested_name: &str) -> Result<Option<PathBuf>, String> {
+    zbus::block_on(async {
+        let conn = Connection::session()
+            .await
+            .map_err(|err| format!("session D-Bus unavailable: {err}"))?;
+        let unique = conn
+            .unique_name()
+            .ok_or_else(|| "missing D-Bus unique name".to_string())?;
+        let sender_slug = unique.as_str().trim_start_matches(':').replace('.', "_");
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("tema_annotate_{}_{seq}", std::process::id());
+        let expected_path =
+            format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{token}");
+
+        let req_proxy = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            expected_path.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .await
+        .map_err(|err| format!("request proxy: {err}"))?;
+        let mut signals = req_proxy
+            .receive_signal("Response")
+            .await
+            .map_err(|err| format!("subscribe Response: {err}"))?;
+
+        let mut folder_bytes = dir.as_os_str().as_bytes().to_vec();
+        folder_bytes.push(0);
+
+        let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+        options.insert("handle_token", Variant::from(token.as_str()));
+        options.insert("current_name", Variant::from(suggested_name));
+        options.insert("current_folder", Variant::from(folder_bytes));
+
+        let chooser = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+        )
+        .await
+        .map_err(|err| format!("FileChooser proxy: {err}"))?;
+
+        let _handle: OwnedObjectPath = chooser
+            .call("SaveFile", &("", "Save Annotated Screenshot", options))
+            .await
+            .map_err(|err| format!("FileChooser.SaveFile call failed: {err}"))?;
+
+        let Some(msg) = signals.next().await else {
+            return Err("portal Request.Response stream closed".to_string());
+        };
+        let (response, results): (u32, HashMap<String, OwnedVariant>) = msg
+            .body()
+            .deserialize()
+            .map_err(|err| format!("decode portal Response: {err}"))?;
+
+        if response != 0 {
+            return Ok(None);
+        }
+
+        let uris = results
+            .get("uris")
+            .and_then(|v| <Vec<String>>::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let Some(first_uri) = uris.first() else {
+            return Ok(None);
+        };
+        decode_file_uri(first_uri)
+            .map(Some)
+            .ok_or_else(|| format!("unsupported file URI from portal: {first_uri}"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn perform_save_as(
     gpu: &mut GpuState,
     base_tex: &GlesTexture,
     theme: &ThemeConfig,
     doc: &mut AnnotateDocument,
     save_target: Option<&Path>,
+    save_as: &mut SaveAsChannel,
     window: &mut WindowState,
 ) {
     let now = Instant::now();
+    if save_as.pending {
+        return;
+    }
     let png = match export_annotated_png(gpu, base_tex, theme, doc) {
         Ok(png) => png,
         Err(err) => {
@@ -1345,20 +1491,59 @@ fn perform_save_as(
         }
     };
 
-    let result =
-        save_dir_for_source(save_target).and_then(|dir| write_new_timestamped_png(&dir, &png));
-    match result {
-        Ok(path) => {
-            log::info!("saved copy to {}", path.display());
-            window.set_banner("Saved copy", false, now);
-        }
+    let dir = match save_dir_for_source(save_target) {
+        Ok(dir) => dir,
         Err(err) => {
             log::warn!("save-as failed: {err}");
             window.set_banner(format!("Save As failed: {err}"), true, now);
+            return;
         }
-    }
+    };
+
+    let suggested_name = save_target
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|stem| format!("{stem}-annotated.png"))
+        .unwrap_or_else(|| {
+            screenshot::build_screenshot_path(&dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tema-annotated.png")
+                .to_string()
+        });
+
+    let tx = save_as.tx.clone();
+    let wake_fd = save_as.wake_w.as_raw_fd();
+    save_as.pending = true;
+    let _ = std::thread::Builder::new()
+        .name("tema-annotate-save-as".into())
+        .spawn(move || {
+            let outcome = match portal_save_file_dialog(&dir, &suggested_name) {
+                Ok(Some(path)) => match atomic_overwrite_png(&path, &png) {
+                    Ok(()) => SaveAsResult::Saved(path),
+                    Err(err) => SaveAsResult::Failed(err),
+                },
+                Ok(None) => SaveAsResult::Cancelled,
+                Err(portal_err) => {
+                    log::debug!(
+                        "portal FileChooser unavailable ({portal_err}); falling back to copy"
+                    );
+                    match write_new_timestamped_png(&dir, &png) {
+                        Ok(path) => SaveAsResult::SavedCopy(path),
+                        Err(err) => SaveAsResult::Failed(err),
+                    }
+                }
+            };
+            let _ = tx.send(outcome);
+            let byte = [1u8; 1];
+            unsafe {
+                let _ = libc::write(wake_fd, byte.as_ptr().cast(), 1);
+            }
+        });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_toolbar_action(
     action: ToolbarAction,
     gpu: &mut GpuState,
@@ -1366,6 +1551,7 @@ fn handle_toolbar_action(
     theme: &ThemeConfig,
     doc: &mut AnnotateDocument,
     save_target: &mut Option<PathBuf>,
+    save_as: &mut SaveAsChannel,
     window: &mut WindowState,
 ) {
     match action {
@@ -1400,7 +1586,7 @@ fn handle_toolbar_action(
         ToolbarAction::Copy => perform_copy(gpu, base_tex, theme, doc, window),
         ToolbarAction::Save => perform_save(gpu, base_tex, theme, doc, save_target, window),
         ToolbarAction::SaveAs => {
-            perform_save_as(gpu, base_tex, theme, doc, save_target.as_deref(), window);
+            perform_save_as(gpu, base_tex, theme, doc, save_target.as_deref(), save_as, window);
         }
     }
 }
@@ -1416,6 +1602,7 @@ fn handle_key_event(
     theme: &ThemeConfig,
     doc: &mut AnnotateDocument,
     save_target: &mut Option<PathBuf>,
+    save_as: &mut SaveAsChannel,
     window: &mut WindowState,
 ) -> bool {
     if modifiers.ctrl && !modifiers.alt && !modifiers.logo {
@@ -1445,7 +1632,7 @@ fn handle_key_event(
             return false;
         }
         if modifiers.shift && (keysym == keysyms::KEY_S || keysym == keysyms::KEY_s) {
-            perform_save_as(gpu, base_tex, theme, doc, save_target.as_deref(), window);
+            perform_save_as(gpu, base_tex, theme, doc, save_target.as_deref(), save_as, window);
             return false;
         }
         if !modifiers.shift && (keysym == keysyms::KEY_s || keysym == keysyms::KEY_S) {
@@ -1604,6 +1791,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
     let mut doc = AnnotateDocument::new(img_w, img_h);
     let mut window = WindowState::new(img_w, img_h);
     let mut last_enter_serial: Option<u32> = None;
+    let mut save_as = SaveAsChannel::new()?;
 
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
@@ -1620,12 +1808,14 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
             PollFlags::POLLIN
         };
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+        let save_as_fd = unsafe { BorrowedFd::borrow_raw(save_as.wake_r.as_raw_fd()) };
         let shell_watcher_fd = shell_watcher
             .as_ref()
             .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
 
-        let mut pollfds = Vec::with_capacity(2);
+        let mut pollfds = Vec::with_capacity(3);
         pollfds.push(PollFd::new(wl_fd, wl_events));
+        pollfds.push(PollFd::new(save_as_fd, PollFlags::POLLIN));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
@@ -1647,6 +1837,38 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
 
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
+        }
+
+        save_as.drain_wakeup();
+        while let Ok(res) = save_as.rx.try_recv() {
+            save_as.pending = false;
+            let res_now = Instant::now();
+            match res {
+                SaveAsResult::Saved(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    log::info!("saved annotated screenshot to {}", path.display());
+                    save_target = Some(path);
+                    window.set_banner(format!("Saved {name}"), false, res_now);
+                }
+                SaveAsResult::SavedCopy(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("copy")
+                        .to_string();
+                    log::info!("saved copy to {}", path.display());
+                    window.set_banner(format!("Saved {name}"), false, res_now);
+                }
+                SaveAsResult::Cancelled => {}
+                SaveAsResult::Failed(err) => {
+                    log::warn!("save-as failed: {err}");
+                    window.set_banner(format!("Save As failed: {err}"), true, res_now);
+                }
+            }
         }
 
         let now = Instant::now();
@@ -1721,6 +1943,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
                         &config.theme,
                         &mut doc,
                         &mut save_target,
+                        &mut save_as,
                         &mut window,
                     ) {
                         break 'main_loop Ok(());
@@ -1799,6 +2022,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
                                 &config.theme,
                                 &mut doc,
                                 &mut save_target,
+                                &mut save_as,
                                 &mut window,
                             );
                         } else if phys_y <= xform.toolbar_h {

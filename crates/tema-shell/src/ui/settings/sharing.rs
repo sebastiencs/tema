@@ -243,13 +243,22 @@ pub(super) fn build_sharing_page(
             vec![icon_leading(
                 icon_badge("\u{f0497}", theme, false, s, border_w),
                 growing_column(
-                    vec![setting_header(
-                        theme,
-                        "No Sharing Services Installed",
-                        Some("No supported screen sharing (wayvnc, Sunshine, krfb, RustDesk) or file sharing (Samba, WebDAV) services were found."),
-                        s,
-                    )],
-                    0.0,
+                    vec![
+                        setting_header(
+                            theme,
+                            "No Sharing Services Installed",
+                            Some("No supported screen sharing (wayvnc, Sunshine, krfb, RustDesk)"),
+                            s,
+                        ),
+                        text_node(
+                            "or file sharing (Samba, WebDAV) services were found.",
+                            theme,
+                            11.5 * s,
+                            false,
+                            theme.muted,
+                        ),
+                    ],
+                    2.0 * s,
                 ),
                 s,
             )],
@@ -342,9 +351,8 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Sharing"));
         assert!(texts.iter().any(|t| t == "Refresh"));
         assert!(texts.iter().any(|t| t == "No Sharing Services Installed"));
-        assert!(texts
-            .iter()
-            .any(|t| t.contains("wayvnc") && t.contains("Samba")));
+        assert!(texts.iter().any(|t| t.contains("wayvnc")));
+        assert!(texts.iter().any(|t| t.contains("Samba")));
         assert!(!texts.iter().any(|t| t == "Screen Sharing"));
         assert!(!texts.iter().any(|t| t == "File Sharing"));
         assert!(hits.values().any(|a| *a == SettingsAction::RefreshSharing));

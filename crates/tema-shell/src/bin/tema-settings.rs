@@ -462,6 +462,16 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::ClearWeatherLocation => {
+            if config.weather.location.is_none() && config.weather.location_name.is_none() {
+                return false;
+            }
+            ShellSettingsPatch {
+                weather_location: Some(None),
+                weather_location_name: Some(None),
+                ..Default::default()
+            }
+        }
         SettingsAction::SetLauncherLayout(layout) => {
             if config.launcher.layout == layout {
                 return false;
@@ -1462,6 +1472,7 @@ fn apply_compositor_action(
         | SettingsAction::OpenWeatherLocationModal
         | SettingsAction::SearchWeatherLocation
         | SettingsAction::SelectWeatherLocation { .. }
+        | SettingsAction::ClearWeatherLocation
         | SettingsAction::OpenShortcutCapture { .. }
         | SettingsAction::RefreshPrinters
         | SettingsAction::OpenAddPrinterModal

@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -14,8 +17,8 @@ use crate::{
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     ui::{
         layout::{
-            compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, TextSpec, UiBackground,
-            UiContent, UiNode,
+            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
         },
         text_input::{TextInput, TextInputEvent},
     },
@@ -48,6 +51,8 @@ const BODY_UNBOUNDED_HEIGHT_LOGICAL: f32 = 16384.0;
 
 const GLYPH_SEARCH: &str = "\u{f0349}";
 const GLYPH_RECENT: &str = "🕒";
+const EMOJI_COLOR_FONT: &str = "Noto Color Emoji";
+const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1400);
 
 /// Interactive action emitted by [`EmojiView`] via keyboard or pointer hit-testing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +99,7 @@ pub struct EmojiView {
     search_hovered: bool,
     clear_search_hovered: bool,
     caret_visible: bool,
+    copied_feedback: Option<(usize, Instant)>,
 }
 
 impl Default for EmojiView {
@@ -128,6 +134,7 @@ impl EmojiView {
             search_hovered: false,
             clear_search_hovered: false,
             caret_visible: true,
+            copied_feedback: None,
         }
     }
 
@@ -153,6 +160,28 @@ impl EmojiView {
         self.search_hovered = false;
         self.clear_search_hovered = false;
         self.caret_visible = true;
+        self.copied_feedback = None;
+    }
+
+    /// Record that dataset entry `index` was copied at `now` for inline `"Copied ✓"` feedback.
+    pub fn mark_copied(&mut self, index: usize, now: Instant) {
+        self.copied_feedback = Some((index, now + COPIED_FEEDBACK_DURATION));
+    }
+
+    /// Deadline when the active `"Copied ✓"` feedback should clear, if any.
+    pub fn copied_feedback_deadline(&self) -> Option<Instant> {
+        self.copied_feedback.map(|(_, until)| until)
+    }
+
+    /// Clear expired `"Copied ✓"` feedback at `now`, returning `true` if a redraw is needed.
+    pub fn clear_expired_copied_feedback(&mut self, now: Instant) -> bool {
+        if let Some((_, until)) = self.copied_feedback {
+            if now >= until {
+                self.copied_feedback = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn skin_tone(&self) -> SkinTone {
@@ -553,7 +582,9 @@ impl EmojiView {
         let bottom_divider = build_divider(theme, s);
 
         let preview_entry = self.preview_entry(dataset);
-        let footer = build_footer(theme, preview_entry, self.skin_tone, inner_w, s, text);
+        let copied_active = self.copied_feedback.is_some();
+        let footer =
+            build_footer(theme, preview_entry, self.skin_tone, copied_active, inner_w, s, text);
 
         let root = UiNode {
             style: Style {
@@ -581,6 +612,7 @@ impl EmojiView {
             ]),
         };
 
+        let gen_before = text.atlas().generation();
         self.layout = compute_layout(&root, w, h, text);
         self.search_box_rect = self
             .layout
@@ -606,6 +638,50 @@ impl EmojiView {
             let pad_y = 8.0 * s;
             let scrollbar_reserve = 8.0 * s;
             let pad_right = pad_x + scrollbar_reserve;
+            let cell_h = 44.0 * s;
+            let row_gap = 4.0 * s;
+            let row_pitch = cell_h + row_gap;
+
+            let total_rows = self.results.len().div_ceil(EMOJI_GRID_COLS);
+            let content_bottom = if self.results.is_empty() {
+                rect.height
+            } else {
+                2.0 * pad_y
+                    + (total_rows as f32) * cell_h
+                    + (total_rows.saturating_sub(1) as f32) * row_gap
+            };
+            self.max_scroll = (content_bottom - rect.height).max(0.0);
+
+            if self.pending_scroll_to_selected {
+                self.pending_scroll_to_selected = false;
+                if !self.results.is_empty() {
+                    let sel_row = self.selected_idx / EMOJI_GRID_COLS;
+                    let row_top = pad_y + (sel_row as f32) * row_pitch;
+                    let row_bottom = row_top + cell_h;
+                    let top_edge = (row_top - pad_y).max(0.0);
+                    let bottom_edge = row_bottom + pad_y;
+                    if top_edge < self.scroll_y {
+                        self.scroll_y = top_edge;
+                    } else if bottom_edge > self.scroll_y + rect.height {
+                        self.scroll_y = (bottom_edge - rect.height).max(0.0);
+                    }
+                }
+            }
+
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+
+            let (first_row, last_row) = if self.results.is_empty() {
+                (0, 0)
+            } else {
+                let first = (((self.scroll_y - pad_y).max(0.0) / row_pitch).floor() as usize)
+                    .saturating_sub(1)
+                    .min(total_rows);
+                let last = ((((self.scroll_y + rect.height - pad_y).max(0.0)) / row_pitch).ceil()
+                    as usize
+                    + 1)
+                .min(total_rows);
+                (first, last.max(first))
+            };
 
             let body = if self.results.is_empty() {
                 build_empty_state(theme, self.filter, !self.search.is_empty(), rect.height, s)
@@ -614,7 +690,10 @@ impl EmojiView {
                     theme,
                     dataset,
                     &self.results,
+                    first_row,
+                    last_row,
                     self.selected_idx,
+                    self.copied_feedback.map(|(idx, _)| idx),
                     self.skin_tone,
                     &self.hovered_action,
                     pad_x,
@@ -631,36 +710,40 @@ impl EmojiView {
             let mut body_out =
                 compute_layout(&body, rect.width.max(1.0), BODY_UNBOUNDED_HEIGHT_LOGICAL * s, text);
 
-            let content_bottom = if self.results.is_empty() {
-                rect.height
-            } else {
-                layout_content_bottom(&body_out) + pad_y
-            };
-            self.max_scroll = (content_bottom - rect.height).max(0.0);
-
-            if self.pending_scroll_to_selected {
-                self.pending_scroll_to_selected = false;
-                if let Some(&(_, cell_hit_id)) = self.cell_hit_ids.get(self.selected_idx) {
-                    if let Some(cell_rect) = body_out
-                        .hit_rects
-                        .iter()
-                        .find(|hr| hr.id == cell_hit_id)
-                        .map(|hr| hr.rect)
-                    {
-                        let top_edge = (cell_rect.y - pad_y).max(0.0);
-                        let bottom_edge = cell_rect.y + cell_rect.height + pad_y;
-                        if top_edge < self.scroll_y {
-                            self.scroll_y = top_edge;
-                        } else if bottom_edge > self.scroll_y + rect.height {
-                            self.scroll_y = (bottom_edge - rect.height).max(0.0);
-                        }
-                    }
+            // If rasterizing visible emojis caused the glyph atlas to reset mid-frame,
+            // re-shape chrome and visible body once against the fresh atlas so no quad
+            // references stale UVs.
+            if text.atlas().generation() != gen_before {
+                self.layout = compute_layout(&root, w, h, text);
+                self.search_box_rect = self
+                    .layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_SEARCH_BOX)
+                    .map(|idx| self.layout.hit_rects.remove(idx).rect);
+                self.clear_search_rect = self
+                    .layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_CLEAR_SEARCH)
+                    .map(|idx| self.layout.hit_rects.remove(idx).rect);
+                if let Some(idx) = self
+                    .layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_BODY_SLOT)
+                {
+                    self.layout.hit_rects.remove(idx);
                 }
+                body_out = compute_layout(
+                    &body,
+                    rect.width.max(1.0),
+                    BODY_UNBOUNDED_HEIGHT_LOGICAL * s,
+                    text,
+                );
             }
 
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
-
-            let dy = rect.y - self.scroll_y;
+            let dy = rect.y - self.scroll_y + (first_row as f32) * row_pitch;
             body_out.apply_motion_transform(0.0, 0.0, rect.x, dy, 1.0, 1.0);
 
             self.body_layout = body_out;
@@ -1088,8 +1171,19 @@ fn build_category_bar(
 
             let (flex_grow, content) = match filter {
                 EmojiFilter::All => (1.2, text_node("All", theme, 11.0 * s, true, fg)),
-                EmojiFilter::Recent => (1.0, icon_node(GLYPH_RECENT, theme, 13.5 * s, fg)),
-                EmojiFilter::Category(cat) => (1.0, icon_node(cat.icon(), theme, 13.5 * s, fg)),
+                EmojiFilter::Recent => {
+                    (1.0, emoji_icon_node(GLYPH_RECENT, false, theme, 13.5 * s, fg))
+                }
+                EmojiFilter::Category(cat) => (
+                    1.0,
+                    emoji_icon_node(
+                        cat.icon(),
+                        cat == EmojiCategory::NerdSymbols,
+                        theme,
+                        13.5 * s,
+                        fg,
+                    ),
+                ),
             };
 
             UiNode {
@@ -1198,7 +1292,10 @@ fn build_emoji_grid(
     theme: &ThemeConfig,
     dataset: &EmojiDataset,
     results: &[usize],
+    first_row: usize,
+    last_row: usize,
     selected_idx: usize,
+    copied_dataset_idx: Option<usize>,
     skin_tone: SkinTone,
     hovered_action: &Option<EmojiUiAction>,
     pad_left: f32,
@@ -1215,11 +1312,14 @@ fn build_emoji_grid(
     let cell_gap = 5.0 * s;
     let row_gap = 4.0 * s;
 
-    let mut rows = Vec::with_capacity(results.len().div_ceil(EMOJI_GRID_COLS));
-    for (chunk_idx, chunk) in results.chunks(EMOJI_GRID_COLS).enumerate() {
+    let mut rows = Vec::with_capacity(last_row.saturating_sub(first_row));
+    for chunk_idx in first_row..last_row {
+        let start = chunk_idx * EMOJI_GRID_COLS;
+        let end = (start + EMOJI_GRID_COLS).min(results.len());
+        let chunk = &results[start..end];
         let mut cells = Vec::with_capacity(chunk.len());
         for (col_idx, &dataset_idx) in chunk.iter().enumerate() {
-            let result_pos = chunk_idx * EMOJI_GRID_COLS + col_idx;
+            let result_pos = start + col_idx;
             let Some(entry) = dataset.get(dataset_idx) else {
                 continue;
             };
@@ -1231,6 +1331,7 @@ fn build_emoji_grid(
             );
             cell_hit_ids.push((dataset_idx, cell_hit_id));
 
+            let is_copied = copied_dataset_idx == Some(dataset_idx);
             let is_selected = result_pos == selected_idx;
             let is_hovered = !is_selected
                 && matches!(
@@ -1238,7 +1339,9 @@ fn build_emoji_grid(
                     Some(EmojiUiAction::Pick { index, .. }) if *index == dataset_idx
                 );
 
-            let (fill, border_color) = if is_selected {
+            let (fill, border_color) = if is_copied {
+                (fade_rgba(theme.success, 0.25), theme.success)
+            } else if is_selected {
                 (theme.accent, theme.highlight)
             } else if is_hovered {
                 (fade_rgba(theme.surface, 0.95), fade_rgba(theme.accent, 0.7))
@@ -1268,8 +1371,9 @@ fn build_emoji_grid(
                     border_color,
                 )),
                 hit_id: Some(cell_hit_id),
-                content: UiContent::Container(vec![icon_node(
+                content: UiContent::Container(vec![emoji_icon_node(
                     glyph.as_ref(),
+                    entry.category == EmojiCategory::NerdSymbols,
                     theme,
                     24.0 * s,
                     theme.text,
@@ -1324,6 +1428,7 @@ fn build_footer(
     theme: &ThemeConfig,
     preview: Option<EmojiEntry>,
     skin_tone: SkinTone,
+    copied_active: bool,
     inner_w: f32,
     s: f32,
     text: &mut TextEngine,
@@ -1334,8 +1439,10 @@ fn build_footer(
     let preview_row = if let Some(entry) = preview {
         let glyph = apply_skin_tone(entry, skin_tone);
         let glyph_size = 16.0 * s;
+        let is_nerd = entry.category == EmojiCategory::NerdSymbols;
+        let glyph_font = if is_nerd { theme.font.as_str() } else { EMOJI_COLOR_FONT };
         let glyph_w = text
-            .shape_line(glyph.as_ref(), &theme.font, glyph_size, false, None)
+            .shape_line(glyph.as_ref(), glyph_font, glyph_size, false, None)
             .width;
         let shortcode = entry
             .shortcodes
@@ -1363,7 +1470,7 @@ fn build_footer(
         );
 
         let mut items = vec![
-            icon_node(glyph.as_ref(), theme, glyph_size, theme.text),
+            emoji_icon_node(glyph.as_ref(), is_nerd, theme, glyph_size, theme.text),
             text_node(fitted_name, theme, 12.0 * s, true, theme.text),
         ];
         if !shortcode.is_empty() {
@@ -1428,13 +1535,11 @@ fn build_footer(
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(vec![
-            text_node(
-                "Enter copy · Shift+Enter multi-pick",
-                theme,
-                10.5 * s,
-                false,
-                theme.secondary_text,
-            ),
+            if copied_active {
+                text_node("Copied ✓", theme, 11.0 * s, true, theme.success)
+            } else {
+                text_node("Click/Enter copy", theme, 10.5 * s, false, theme.secondary_text)
+            },
             text_node("Tab category · Esc close", theme, 10.5 * s, false, theme.muted),
         ]),
     };
@@ -1530,6 +1635,29 @@ fn icon_node(glyph: &str, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiN
     }
 }
 
+fn emoji_icon_node(
+    glyph: &str,
+    is_nerd_symbol: bool,
+    theme: &ThemeConfig,
+    size_px: f32,
+    color: Rgba,
+) -> UiNode {
+    let font_family =
+        if is_nerd_symbol { theme.font.clone() } else { EMOJI_COLOR_FONT.to_string() };
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.to_string(),
+            font_family,
+            font_size_px: size_px,
+            bold: false,
+            color,
+        }),
+    }
+}
+
 fn uniform_rect(v: f32) -> taffy::Rect<LengthPercentage> {
     taffy::Rect {
         left: LengthPercentage::length(v),
@@ -1569,28 +1697,6 @@ fn alloc_hit(
 
 fn rect_contains(rect: RectF, x: f32, y: f32) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
-}
-
-fn layout_content_bottom(layout: &LayoutOutput) -> f32 {
-    let mut bottom = 0.0_f32;
-    for op in &layout.draw_ops {
-        let op_bottom = match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
-                rect.y + rect.height
-            }
-            DrawOp::Text { y, shaped, .. } => y + shaped.height,
-        };
-        if op_bottom > bottom {
-            bottom = op_bottom;
-        }
-    }
-    for hr in &layout.hit_rects {
-        let hr_bottom = hr.rect.y + hr.rect.height;
-        if hr_bottom > bottom {
-            bottom = hr_bottom;
-        }
-    }
-    bottom
 }
 
 fn truncate_single_line_to_width(
@@ -1723,7 +1829,7 @@ fn fit_input_with_cursor(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, crate::ui::layout::DrawOp};
 
     const NO_MODS: KeyModifiers =
         KeyModifiers { ctrl: false, alt: false, shift: false, logo: false };
@@ -2163,5 +2269,36 @@ mod tests {
         assert!(!view.set_caret_visible(false));
         assert!(view.set_caret_visible(true));
         assert!(view.caret_visible());
+    }
+
+    #[test]
+    fn virtualized_emoji_grid_avoids_atlas_overflow() {
+        let ds = EmojiDataset::global();
+        let frecency = EmojiFrecencyStore::default();
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let mut view = EmojiView::new();
+        view.refresh_results(ds, &frecency, 1_000);
+        assert!(view.results().len() > 500);
+
+        let gen_before = text.atlas().generation();
+        view.layout(
+            &mut text,
+            ds,
+            &theme,
+            (EMOJI_LOGICAL_W * 2) as f32,
+            (EMOJI_LOGICAL_H * 2) as f32,
+            2.0,
+        );
+        assert_eq!(
+            text.atlas().generation(),
+            gen_before,
+            "virtualized emoji grid must not overflow/reset the glyph atlas on open"
+        );
+        assert!(
+            view.body_layout().hit_rects.len() <= 96,
+            "expected only visible + overscan rows in body_layout, got {}",
+            view.body_layout().hit_rects.len()
+        );
     }
 }
