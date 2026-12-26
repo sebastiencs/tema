@@ -1,7 +1,9 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     ffi::CString,
+    fmt::Write as _,
     fs,
+    io::Read as _,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
@@ -350,6 +352,20 @@ pub fn format_uptime(secs: u64) -> String {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ProcessSlot {
+    generation: u64,
+    ticks: u64,
+}
+
+fn read_file_into(path: &str, buf: &mut String) -> bool {
+    buf.clear();
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    file.read_to_string(buf).is_ok()
+}
+
 /// Two-tier native `/proc` & `/sys` telemetry collector.
 pub struct TelemetryCollector {
     full_mode: bool,
@@ -359,7 +375,10 @@ pub struct TelemetryCollector {
     prev_per_core: Vec<CpuTicks>,
     prev_net: Option<(Instant, u64, u64)>,
     prev_disk: Option<(Instant, u64, u64)>,
-    prev_proc_ticks: HashMap<u32, u64>,
+    proc_buf: String,
+    proc_path_buf: String,
+    proc_slots: HashMap<u32, ProcessSlot>,
+    proc_generation: u64,
     snapshot: TelemetrySnapshot,
 }
 
@@ -381,7 +400,10 @@ impl TelemetryCollector {
             prev_per_core: Vec::new(),
             prev_net: None,
             prev_disk: None,
-            prev_proc_ticks: HashMap::new(),
+            proc_buf: String::new(),
+            proc_path_buf: String::new(),
+            proc_slots: HashMap::new(),
+            proc_generation: 0,
             snapshot,
         }
     }
@@ -391,7 +413,7 @@ impl TelemetryCollector {
         if !full {
             self.prev_per_core.clear();
             self.prev_disk = None;
-            self.prev_proc_ticks.clear();
+            self.proc_slots.clear();
             self.snapshot.cpu_freq_ghz = None;
             self.snapshot.zram_used_gb = 0.0;
             self.snapshot.zram_total_gb = 0.0;
@@ -421,8 +443,8 @@ impl TelemetryCollector {
 
     pub fn sample(&mut self, now: Instant) {
         let mut delta_total_cpu = 0u64;
-        if let Ok(stat) = fs::read_to_string("/proc/stat") {
-            if let Some((agg, per_core)) = parse_proc_stat_totals(&stat) {
+        if read_file_into("/proc/stat", &mut self.proc_buf) {
+            if let Some((agg, per_core)) = parse_proc_stat_totals(&self.proc_buf) {
                 self.snapshot.cpu_pct = self
                     .prev_cpu_agg
                     .map(|prev| agg.usage_pct_since(prev))
@@ -450,9 +472,9 @@ impl TelemetryCollector {
         }
 
         let mut mem_total_kib = 0u64;
-        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        if read_file_into("/proc/meminfo", &mut self.proc_buf) {
             let (used_gib, total_gib, cache_gib, ram_pct, swap_pct, total_kib) =
-                parse_proc_meminfo_raw(&meminfo);
+                parse_proc_meminfo_raw(&self.proc_buf);
             self.snapshot.ram_used_gb = used_gib;
             self.snapshot.ram_total_gb = total_gib;
             self.snapshot.ram_cache_gb = cache_gib;
@@ -463,8 +485,8 @@ impl TelemetryCollector {
 
         self.snapshot.temp_c = read_cpu_temp();
 
-        if let Ok(net_dev) = fs::read_to_string("/proc/net/dev") {
-            let (rx, tx, iface) = parse_proc_net_dev_with_iface(&net_dev);
+        if read_file_into("/proc/net/dev", &mut self.proc_buf) {
+            let (rx, tx, iface) = parse_proc_net_dev_with_iface(&self.proc_buf);
             self.snapshot.net_iface = iface;
             if let Some((prev_time, prev_rx, prev_tx)) = self.prev_net {
                 let dt = now.saturating_duration_since(prev_time).as_secs_f64();
@@ -496,8 +518,8 @@ impl TelemetryCollector {
             self.snapshot.zram_used_gb = zram_used_gb;
             self.snapshot.zram_total_gb = zram_total_gb;
 
-            if let Ok(diskstats) = fs::read_to_string("/proc/diskstats") {
-                let (read_sectors, write_sectors) = parse_proc_diskstats(&diskstats);
+            if read_file_into("/proc/diskstats", &mut self.proc_buf) {
+                let (read_sectors, write_sectors) = parse_proc_diskstats(&self.proc_buf);
                 if let Some((prev_time, prev_read, prev_write)) = self.prev_disk {
                     let dt = now.saturating_duration_since(prev_time).as_secs_f64();
                     if dt > 0.0 {
@@ -514,11 +536,11 @@ impl TelemetryCollector {
                 self.prev_disk = Some((now, read_sectors, write_sectors));
             }
 
-            if let Ok(loadavg) = fs::read_to_string("/proc/loadavg") {
-                self.snapshot.load_avg = parse_proc_loadavg(&loadavg);
+            if read_file_into("/proc/loadavg", &mut self.proc_buf) {
+                self.snapshot.load_avg = parse_proc_loadavg(&self.proc_buf);
             }
-            if let Ok(uptime) = fs::read_to_string("/proc/uptime") {
-                self.snapshot.uptime_secs = parse_proc_uptime(&uptime);
+            if read_file_into("/proc/uptime", &mut self.proc_buf) {
+                self.snapshot.uptime_secs = parse_proc_uptime(&self.proc_buf);
             }
             self.snapshot.gpu = read_gpu_metrics();
             let gpu_busy = self
@@ -538,12 +560,13 @@ impl TelemetryCollector {
         delta_total_cpu: u64,
         mem_total_kib: u64,
     ) -> Vec<ProcessEntry> {
-        let mut next_ticks = HashMap::new();
+        self.proc_generation = self.proc_generation.wrapping_add(1);
+        let generation = self.proc_generation;
         let mut entries = Vec::new();
         let ram_total_bytes = mem_total_kib.saturating_mul(1024);
 
         let Ok(proc_dir) = fs::read_dir("/proc") else {
-            self.prev_proc_ticks.clear();
+            self.proc_slots.clear();
             return entries;
         };
 
@@ -555,19 +578,32 @@ impl TelemetryCollector {
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            let stat_path = entry.path().join("stat");
-            let Ok(stat) = fs::read_to_string(stat_path) else {
+            self.proc_path_buf.clear();
+            let _ = write!(&mut self.proc_path_buf, "/proc/{pid}/stat");
+            if !read_file_into(&self.proc_path_buf, &mut self.proc_buf) {
                 continue;
-            };
-            let Some((name, ticks, rss_pages)) = parse_proc_pid_stat(&stat) else {
+            }
+            let Some((name, ticks, rss_pages)) = parse_proc_pid_stat(&self.proc_buf) else {
                 continue;
             };
 
-            next_ticks.insert(pid, ticks);
+            let prev_ticks = match self.proc_slots.entry(pid) {
+                Entry::Occupied(mut occupied) => {
+                    let slot = occupied.get_mut();
+                    let prev = slot.ticks;
+                    slot.ticks = ticks;
+                    slot.generation = generation;
+                    Some(prev)
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(ProcessSlot { generation, ticks });
+                    None
+                }
+            };
+
             let cpu_pct = if delta_total_cpu > 0 {
-                self.prev_proc_ticks
-                    .get(&pid)
-                    .map(|&prev| {
+                prev_ticks
+                    .map(|prev| {
                         let d_proc = ticks.saturating_sub(prev);
                         ((d_proc as f64 / delta_total_cpu as f64) * 100.0).clamp(0.0, 100.0) as f32
                     })
@@ -586,7 +622,8 @@ impl TelemetryCollector {
             entries.push(ProcessEntry { pid, name, cpu_pct, mem_pct, rss_bytes });
         }
 
-        self.prev_proc_ticks = next_ticks;
+        self.proc_slots
+            .retain(|_, slot| slot.generation == generation);
 
         match self.process_sort {
             ProcessSort::Cpu => entries.sort_by(|a, b| {
@@ -1340,5 +1377,75 @@ Inter-|   Receive                                                |  Transmit
             parse_zram_mm_stat_and_disksize("1073741824 0 0 0 0 0 0 0 0\n", "8589934592\n");
         assert!((zu - 1.0).abs() < 0.01);
         assert!((zt - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn read_file_into_reuses_buffer_capacity_and_returns_false_on_missing() {
+        let mut buf = String::with_capacity(16 * 1024);
+        let initial_cap = buf.capacity();
+
+        assert!(read_file_into("/proc/stat", &mut buf));
+        assert!(!buf.is_empty());
+        let cap_after_stat = buf.capacity();
+        assert!(cap_after_stat >= initial_cap);
+
+        assert!(read_file_into("/proc/uptime", &mut buf));
+        assert!(!buf.is_empty());
+        assert_eq!(buf.lines().count(), 1);
+        assert_eq!(buf.capacity(), cap_after_stat);
+
+        assert!(!read_file_into("/proc/nonexistent_tema_telemetry_test", &mut buf));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap_after_stat);
+    }
+
+    #[test]
+    fn process_slot_generation_sweeps_exited_pids() {
+        let mut collector = TelemetryCollector::new();
+        let self_pid = std::process::id();
+
+        collector.sample_top_processes(100, 16 * 1024 * 1024);
+        let gen1 = collector.proc_generation;
+        assert_eq!(gen1, 1);
+        let self_ticks_1 = collector
+            .proc_slots
+            .get(&self_pid)
+            .expect("self pid tracked")
+            .ticks;
+
+        // Inject a stale/dead PID slot from the prior generation and verify it is swept.
+        let dead_pid = u32::MAX;
+        collector
+            .proc_slots
+            .insert(dead_pid, ProcessSlot { generation: gen1, ticks: 1234 });
+
+        collector.sample_top_processes(100, 16 * 1024 * 1024);
+        let gen2 = collector.proc_generation;
+        assert_eq!(gen2, 2);
+        assert!(!collector.proc_slots.contains_key(&dead_pid));
+
+        let self_slot = collector
+            .proc_slots
+            .get(&self_pid)
+            .expect("surviving self pid kept");
+        assert_eq!(self_slot.generation, gen2);
+        assert!(self_slot.ticks >= self_ticks_1);
+
+        // Verify surviving slots preserve prior tick counts for CPU delta computation.
+        if let Some((target_pid, prev_ticks)) = collector
+            .proc_slots
+            .iter()
+            .filter(|(_, slot)| slot.ticks >= 1_000)
+            .max_by_key(|(_, slot)| slot.ticks)
+            .map(|(&pid, slot)| (pid, slot.ticks))
+        {
+            collector.proc_slots.get_mut(&target_pid).unwrap().ticks = 0;
+            let entries = collector.sample_top_processes(prev_ticks, 16 * 1024 * 1024);
+            if collector.proc_slots.contains_key(&target_pid) {
+                assert!(entries
+                    .iter()
+                    .any(|e| e.pid == target_pid && e.cpu_pct >= 99.0));
+            }
+        }
     }
 }
