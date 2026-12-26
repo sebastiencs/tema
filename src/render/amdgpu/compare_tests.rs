@@ -13,7 +13,7 @@ use crate::{
         Coefficients, ColorManager, ColorRepresentation, ColorTransform, ImageDescriptionParams,
         Luminances, NamedPrimaries, Primaries, RenderIntent, TransferFunction, YuvConversion,
     },
-    config::{RgbaColor, RoundingPower, ShadowPower},
+    config::{RgbaColor, RoundingPower, ShadowPower, SupersampleFilter},
     dmabuf::{
         export_sync_file, DmaBuf, DmaBufId, DmaBufPlane, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE,
     },
@@ -23,10 +23,10 @@ use crate::{
     region::{DamageRegion, RectI},
     render::{
         inert_texture, vulkan::VulkanRenderer, BlurRegion, BlurVisualStyle, BorderGradient,
-        EffectElement, FrameElement, FramePhase, OffscreenTarget, OutputFrameRecipe,
-        RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererError,
-        RoundedRing, ShadowVisualStyle, ShmImage, Texture, TextureElement, TextureMask,
-        TextureSource, OUTPUT_BACKGROUND,
+        EffectElement, FrameElement, FramePhase, GpuSupersampleFrame, OffscreenTarget,
+        OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
+        RendererError, RoundedRing, ShadowVisualStyle, ShmImage, Texture, TextureElement,
+        TextureMask, TextureSource, OUTPUT_BACKGROUND,
     },
     state::RootSurfaceClip,
     sync::{AcquireSync, SyncTimeline},
@@ -4845,4 +4845,203 @@ fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
             );
         }
     }
+}
+
+fn paint_offscreen_supersample(
+    renderer: &mut dyn Renderer,
+    elements: Vec<FrameElement>,
+    dst_width: i32,
+    dst_height: i32,
+    clear_color: Option<[f32; 4]>,
+    supersample: GpuSupersampleFrame,
+) -> Vec<u8> {
+    let mut target = renderer
+        .create_offscreen_target(dst_width, dst_height)
+        .expect("supersample offscreen target");
+    let recipe = OutputFrameRecipe { elements };
+    let damage = DamageRegion::from_rect(
+        RectI::new(0, 0, supersample.render_width, supersample.render_height)
+            .expect("supersample damage"),
+    );
+    renderer
+        .render(
+            &mut *target,
+            RenderFrame {
+                recipe: &recipe,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color,
+                linear_blend: None,
+                supersample: Some(supersample),
+            },
+        )
+        .expect("render offscreen supersample");
+    read_target(renderer, &*target, dst_width, dst_height)
+}
+
+#[test]
+fn live_compare_vulkan_supersample_all_filters() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_supersample_all_filters: no Navi 31 node");
+        return;
+    };
+
+    let render_width = 512;
+    let render_height = 288;
+    let dst_width = 384;
+    let dst_height = 216;
+    let clear_color = Some([0.12, 0.18, 0.28, 1.0]);
+
+    let make_scene = |renderer: &mut dyn Renderer| {
+        let base_w = render_width - 32;
+        let base_h = render_height - 32;
+        let base_tex = renderer
+            .upload_rgba(&rich_tiled_pattern_rgba(base_w, base_h), base_w, base_h)
+            .expect("upload supersample base rgba");
+
+        let ov_w = 128;
+        let ov_h = 96;
+        let mut ov_rgba = Vec::with_capacity((ov_w * ov_h * 4) as usize);
+        for y in 0..ov_h {
+            for x in 0..ov_w {
+                let r = ((x * 255) / ov_w) as u8;
+                let g = ((y * 255) / ov_h) as u8;
+                let b = 215_u8;
+                let a = 180_u8;
+                let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                ov_rgba.extend_from_slice(&[premul(r), premul(g), premul(b), a]);
+            }
+        }
+        let ov_tex = renderer
+            .upload_rgba(&ov_rgba, ov_w, ov_h)
+            .expect("upload supersample overlay rgba");
+
+        let shadow_clip = RootSurfaceClip::new(
+            RectI::new(180, 72, 160, 128).expect("supersample shadow clip"),
+            14,
+            RoundingPower::default(),
+        );
+        let border_ring = RoundedRing {
+            outer: RootSurfaceClip::new(
+                RectI::new(172, 64, 176, 144).expect("supersample border outer"),
+                16,
+                RoundingPower::default(),
+            ),
+            inner: RootSurfaceClip::new(
+                RectI::new(184, 76, 152, 120).expect("supersample border inner"),
+                10,
+                RoundingPower::default(),
+            ),
+        };
+
+        vec![
+            simple_element(base_tex, 16, 16, base_w, base_h),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowShadow {
+                    clip: shadow_clip,
+                    style: ShadowVisualStyle {
+                        radius: 12,
+                        offset_x: 6,
+                        offset_y: 6,
+                        color: RgbaColor::new(18, 24, 52, 210).into(),
+                        power: ShadowPower::default(),
+                    },
+                    alpha: 210,
+                },
+            },
+            tex_element(ov_tex, 196, 88, ov_w, ov_h, true, 220, u32::MAX, Mat3::identity()),
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::WindowBorder {
+                    ring: border_ring,
+                    gradient: BorderGradient {
+                        start_color: RgbaColor::new(255, 175, 40, 240).into(),
+                        end_color: RgbaColor::new(40, 200, 255, 240).into(),
+                        angle_degrees: 40,
+                    },
+                    alpha: u8::MAX,
+                },
+            },
+        ]
+    };
+
+    let amd_scene = make_scene(&mut rig.amdgpu);
+    let vk_scene = make_scene(&mut rig.vulkan);
+
+    let mut catmull_srgb = None;
+    for filter in
+        [SupersampleFilter::Catmull, SupersampleFilter::Lanczos2, SupersampleFilter::Mitchell]
+    {
+        let ss = GpuSupersampleFrame {
+            render_width,
+            render_height,
+            filter,
+            output_tf: TransferFunction::CompoundPower24,
+        };
+        let amd_pixels = paint_offscreen_supersample(
+            &mut rig.amdgpu,
+            amd_scene.clone(),
+            dst_width,
+            dst_height,
+            clear_color,
+            ss,
+        );
+        let vk_pixels = paint_offscreen_supersample(
+            &mut rig.vulkan,
+            vk_scene.clone(),
+            dst_width,
+            dst_height,
+            clear_color,
+            ss,
+        );
+        assert_ne!(
+            pixel(&amd_pixels, dst_width, 2, 2),
+            pixel(&amd_pixels, dst_width, dst_width / 2, dst_height / 2),
+            "supersample {filter} output must not be uniform"
+        );
+        assert_pixels_close(
+            &format!("supersample {filter} CompoundPower24 vs Vulkan"),
+            &amd_pixels,
+            &vk_pixels,
+            2,
+        );
+        if matches!(filter, SupersampleFilter::Catmull) {
+            catmull_srgb = Some(amd_pixels);
+        }
+    }
+
+    let power_ss = GpuSupersampleFrame {
+        render_width,
+        render_height,
+        filter: SupersampleFilter::Catmull,
+        output_tf: TransferFunction::Power(2.4),
+    };
+    let amd_power = paint_offscreen_supersample(
+        &mut rig.amdgpu,
+        amd_scene,
+        dst_width,
+        dst_height,
+        clear_color,
+        power_ss,
+    );
+    let vk_power = paint_offscreen_supersample(
+        &mut rig.vulkan,
+        vk_scene,
+        dst_width,
+        dst_height,
+        clear_color,
+        power_ss,
+    );
+    assert_pixels_close("supersample catmull Power(2.4) vs Vulkan", &amd_power, &vk_power, 2);
+    assert_ne!(
+        catmull_srgb
+            .as_deref()
+            .expect("catmull CompoundPower24 pixels"),
+        amd_power.as_slice(),
+        "Power(2.4) output must differ from CompoundPower24 (verifies UBO offset 28)"
+    );
 }
