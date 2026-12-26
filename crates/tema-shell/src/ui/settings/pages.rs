@@ -706,7 +706,15 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
-        SettingsPage::UsersAbout => super::about::build_about_page(theme, about, s, border_w),
+        SettingsPage::UsersAbout => super::about::build_about_page(
+            theme,
+            about,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
     }
 }
 
@@ -914,7 +922,7 @@ fn build_devices_page(
                     if match_parts.is_empty() { "any".to_string() } else { match_parts.join(" ") };
                 let key = format!("{} · {}", rule.on.as_str(), matcher);
                 let val = rule.run.join(" ");
-                kv_row(theme, &key, &val, true, s)
+                kv_row(theme, &key, &val, None, true, hovered, s, next_hit_id, hits)
             })
             .collect()
     };

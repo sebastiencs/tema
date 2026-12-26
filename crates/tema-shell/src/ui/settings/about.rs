@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use taffy::{
     AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent, Size, Style,
 };
@@ -5,20 +7,27 @@ use taffy::{
 use crate::{
     about::SystemAboutInfo,
     config::ThemeConfig,
-    ui::layout::{fade_rgba, UiBackground, UiContent, UiNode},
+    ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
 
-use super::widgets::{
-    card_row, grouped_card, growing_column, kv_row, mono_text_node, rounded_style, section_group,
-    section_header_row, text_node, uniform_padding,
+use super::{
+    widgets::{
+        card_row, ghost_button, grouped_card, growing_column, kv_row, mono_text_node,
+        rounded_style, section_group, section_header_row, text_node, uniform_padding,
+    },
+    HoverTarget, SettingsAction,
 };
 
 /// Build the DESKTOP → Users & About settings page nodes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_about_page(
     theme: &ThemeConfig,
     about: &SystemAboutInfo,
+    hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let initial = monogram_initial(&about.display_name, &about.username);
     let avatar_badge = UiNode {
@@ -78,10 +87,30 @@ pub(super) fn build_about_page(
 
     let system_rows = rows
         .into_iter()
-        .map(|(label, value, mono)| kv_row(theme, label, value, mono, s))
+        .map(|(label, value, mono)| {
+            kv_row(theme, label, value, None, mono, hovered, s, next_hit_id, hits)
+        })
         .collect();
+    let copy_all_text = rows
+        .iter()
+        .filter(|(_, v, _)| !v.trim().is_empty())
+        .map(|(k, v, _)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let copy_all_btn = (!copy_all_text.is_empty()).then(|| {
+        ghost_button(
+            theme,
+            "Copy All",
+            false,
+            Some(SettingsAction::CopyToClipboard(copy_all_text)),
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        )
+    });
     let system_section = section_group(
-        section_header_row(theme, "About System", None, s),
+        section_header_row(theme, "About System", copy_all_btn, s),
         grouped_card(theme, system_rows, s, border_w),
         s,
     );

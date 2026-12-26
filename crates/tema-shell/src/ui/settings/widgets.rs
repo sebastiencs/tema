@@ -612,25 +612,111 @@ pub(super) fn section_group(header: UiNode, card: UiNode, s: f32) -> UiNode {
     }
 }
 
-pub(super) fn kv_row(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copyable_text_button(
     theme: &ThemeConfig,
-    label: &str,
-    value: &str,
+    display_value: &str,
+    copy_value: String,
     mono_value: bool,
+    bold: bool,
+    size_px: f32,
+    hovered: Option<&HoverTarget>,
     s: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let mut key_node = text_node(label, theme, 12.5 * s, false, theme.secondary_text);
-    key_node.style.flex_shrink = 0.0;
+    let action = SettingsAction::CopyToClipboard(copy_value);
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let text_color = if is_hovered { theme.highlight } else { theme.text };
+    let icon_color = if is_hovered { theme.highlight } else { theme.muted };
+    let fill = if is_hovered { fade_rgba(theme.text, 0.06) } else { zero_rgba() };
 
     let mut val_node = if mono_value {
-        mono_text_node(value, theme, 12.5 * s, false, theme.text)
+        mono_text_node(display_value, theme, size_px, bold, text_color)
     } else {
-        text_node(value, theme, 12.5 * s, false, theme.text)
+        text_node(display_value, theme, size_px, bold, text_color)
     };
     val_node.style.flex_shrink = 1.0;
     val_node.style.min_size = Size {
         width: LengthPercentageAuto::length(0.0),
         height: LengthPercentageAuto::auto(),
+    };
+
+    let mut copy_icon = icon_node("\u{f018f}", theme, 12.0 * s, icon_color);
+    copy_icon.style.flex_shrink = 0.0;
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 1.0,
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(6.0 * s),
+                right: LengthPercentage::length(6.0 * s),
+                top: LengthPercentage::length(3.0 * s),
+                bottom: LengthPercentage::length(3.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, 0.0, zero_rgba())),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![val_node, copy_icon]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kv_row(
+    theme: &ThemeConfig,
+    label: &str,
+    value: &str,
+    copy_value: Option<&str>,
+    mono_value: bool,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let mut key_node = text_node(label, theme, 12.5 * s, false, theme.secondary_text);
+    key_node.style.flex_shrink = 0.0;
+
+    let copy_str = copy_value.unwrap_or(value).trim();
+    let val_node = if !copy_str.is_empty() {
+        copyable_text_button(
+            theme,
+            value,
+            copy_str.to_string(),
+            mono_value,
+            false,
+            12.5 * s,
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        )
+    } else {
+        let mut node = if mono_value {
+            mono_text_node(value, theme, 12.5 * s, false, theme.text)
+        } else {
+            text_node(value, theme, 12.5 * s, false, theme.text)
+        };
+        node.style.flex_shrink = 1.0;
+        node.style.min_size = Size {
+            width: LengthPercentageAuto::length(0.0),
+            height: LengthPercentageAuto::auto(),
+        };
+        node
     };
 
     card_row(vec![key_node, val_node], s)

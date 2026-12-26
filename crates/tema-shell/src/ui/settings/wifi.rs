@@ -17,10 +17,10 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, ghost_button, grouped_card, growing_column, hairline_divider, icon_badge,
-        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, row_with_control,
-        section_group, section_header_row, segmented_pills, setting_header, status_pill, text_node,
-        toggle_switch, uniform_padding,
+        card_row, copyable_text_button, ghost_button, grouped_card, growing_column,
+        hairline_divider, icon_badge, icon_leading, kv_row, mono_text_node, pill_button,
+        rounded_style, row_with_control, section_group, section_header_row, segmented_pills,
+        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
@@ -335,23 +335,36 @@ pub(super) fn build_wifi_page(
     }
 
     if let Some(details) = &wifi.active_details {
-        let mut rows = Vec::new();
+        let mut rows: Vec<(&str, String, Option<String>)> = Vec::new();
         if let Some(ipv4) = details.ipv4.as_deref().filter(|v| !v.is_empty()) {
-            rows.push(("IPv4", ipv4.to_string()));
+            let bare_ip = ipv4.split('/').next().unwrap_or(ipv4).to_string();
+            rows.push(("IPv4", ipv4.to_string(), Some(bare_ip)));
         }
         if let Some(gateway) = details.gateway.as_deref().filter(|v| !v.is_empty()) {
-            rows.push(("Gateway", gateway.to_string()));
+            rows.push(("Gateway", gateway.to_string(), None));
         }
         if !details.dns.is_empty() {
-            rows.push(("DNS", details.dns.join(", ")));
+            rows.push(("DNS", details.dns.join(", "), None));
         }
         if let Some(mac) = details.mac.as_deref().filter(|v| !v.is_empty()) {
-            rows.push(("MAC Address", mac.to_string()));
+            rows.push(("MAC Address", mac.to_string(), None));
         }
         if !rows.is_empty() {
             let kv_rows = rows
                 .into_iter()
-                .map(|(label, value)| kv_row(theme, label, &value, true, s))
+                .map(|(label, value, copy_val)| {
+                    kv_row(
+                        theme,
+                        label,
+                        &value,
+                        copy_val.as_deref(),
+                        true,
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    )
+                })
                 .collect();
             cards.push(section_group(
                 section_header_row(theme, "Active Connection Details", None, s),
@@ -401,13 +414,44 @@ pub(super) fn build_wifi_page(
             s,
         )];
         if let Some(dev) = wifi.wired.device_name.as_deref().filter(|v| !v.is_empty()) {
-            wired_rows.push(kv_row(theme, "Interface", dev, true, s));
+            wired_rows.push(kv_row(
+                theme,
+                "Interface",
+                dev,
+                None,
+                true,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         if let Some(ipv4) = wifi.wired.ipv4.as_deref().filter(|v| !v.is_empty()) {
-            wired_rows.push(kv_row(theme, "IPv4", ipv4, true, s));
+            let bare_ip = ipv4.split('/').next().unwrap_or(ipv4);
+            wired_rows.push(kv_row(
+                theme,
+                "IPv4",
+                ipv4,
+                Some(bare_ip),
+                true,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         if let Some(mac) = wifi.wired.mac.as_deref().filter(|v| !v.is_empty()) {
-            wired_rows.push(kv_row(theme, "MAC Address", mac, true, s));
+            wired_rows.push(kv_row(
+                theme,
+                "MAC Address",
+                mac,
+                None,
+                true,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         cards.push(section_group(
             section_header_row(theme, "Wired Ethernet", None, s),
@@ -677,13 +721,33 @@ pub(super) fn build_wifi_page(
         }
 
         if let Some(ipv4) = ts.self_ipv4.as_deref().filter(|v| !v.is_empty()) {
-            ts_rows.push(kv_row(theme, "Tailscale IPv4", ipv4, true, s));
+            ts_rows.push(kv_row(
+                theme,
+                "Tailscale IPv4",
+                ipv4,
+                None,
+                true,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         if let Some(ipv6) = ts.self_ipv6.as_deref().filter(|v| !v.is_empty()) {
-            ts_rows.push(kv_row(theme, "Tailscale IPv6", ipv6, true, s));
+            ts_rows.push(kv_row(
+                theme,
+                "Tailscale IPv6",
+                ipv6,
+                None,
+                true,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         if let Some(dns) = ts.dns_name.as_deref().filter(|v| !v.is_empty()) {
-            ts_rows.push(kv_row(theme, "MagicDNS", dns, true, s));
+            ts_rows.push(kv_row(theme, "MagicDNS", dns, None, true, hovered, s, next_hit_id, hits));
         }
         if let Some(err) = ts
             .last_error
@@ -842,11 +906,25 @@ pub(super) fn build_wifi_page(
                         peer.id.as_str()
                     };
                     let peer_status = if peer.online { "Online" } else { "Offline" };
+                    let short_name = peer_name
+                        .split('.')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(peer_name);
+                    let name_btn = copyable_text_button(
+                        theme,
+                        peer_name,
+                        short_name.to_string(),
+                        false,
+                        peer.online,
+                        12.5 * s,
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    );
                     let left_col = growing_column(
-                        vec![
-                            text_node(peer_name, theme, 12.5 * s, peer.online, theme.text),
-                            text_node(peer_status, theme, 11.0 * s, false, theme.muted),
-                        ],
+                        vec![name_btn, text_node(peer_status, theme, 11.0 * s, false, theme.muted)],
                         2.0 * s,
                     );
                     let mut row_children = vec![left_col];
@@ -855,7 +933,7 @@ pub(super) fn build_wifi_page(
                             theme,
                             ip,
                             false,
-                            Some(SettingsAction::CopyTailscaleIp(ip.to_string())),
+                            Some(SettingsAction::CopyToClipboard(ip.to_string())),
                             hovered,
                             s,
                             border_w,

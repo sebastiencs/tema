@@ -398,7 +398,7 @@ pub enum SettingsAction {
     TailscaleSetShieldsUp(bool),
     TailscaleSwitchProfile(String),
     ToggleTailscalePeers,
-    CopyTailscaleIp(String),
+    CopyToClipboard(String),
     MullvadConnect,
     MullvadDisconnect,
     MullvadSetCountry(String),
@@ -4976,7 +4976,12 @@ mod tests {
             1.0,
             &mut hits,
         );
-        assert!(hits.is_empty());
+        assert!(hits
+            .values()
+            .any(|a| *a == SettingsAction::CopyToClipboard("tema-workstation".to_string())));
+        assert!(hits.values().any(|a| {
+            matches!(a, SettingsAction::CopyToClipboard(s) if s.contains("Hostname: tema-workstation") && s.contains('\n'))
+        }));
 
         let mut texts = Vec::new();
         for node in &nodes {
@@ -5009,7 +5014,17 @@ mod tests {
             ..Default::default()
         };
         let mut fallback_texts = Vec::new();
-        for node in &about::build_about_page(&config.theme, &blank_display, 1.0, 1.0) {
+        let mut next_hit_id = 1_u64;
+        let mut hits = HashMap::new();
+        for node in &about::build_about_page(
+            &config.theme,
+            &blank_display,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        ) {
             collect_texts(node, &mut fallback_texts);
         }
         assert!(
@@ -5018,7 +5033,15 @@ mod tests {
         );
 
         let mut empty_texts = Vec::new();
-        for node in &about::build_about_page(&config.theme, &SystemAboutInfo::default(), 1.0, 1.0) {
+        for node in &about::build_about_page(
+            &config.theme,
+            &SystemAboutInfo::default(),
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        ) {
             collect_texts(node, &mut empty_texts);
         }
         assert!(empty_texts.iter().any(|t| t == "?"), "missing fallback ? in {empty_texts:?}");
@@ -8359,9 +8382,9 @@ mod tests {
             assert_eq!(view.hit_test(cx, cy), Some(expected_action));
         }
         assert!(
-            hit_center(&view, &SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
+            hit_center(&view, &SettingsAction::CopyToClipboard("100.64.0.21".to_string()))
                 .is_none(),
-            "CopyTailscaleIp hit rect should not exist while peers are collapsed"
+            "CopyToClipboard hit rect should not exist while peers are collapsed"
         );
 
         // Expand peers via toggle_tailscale_peers_expanded and re-layout.
@@ -8413,11 +8436,18 @@ mod tests {
             );
         }
         let (copy_x, copy_y) =
-            hit_center(&view, &SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
-                .expect("missing CopyTailscaleIp hit rect when peers expanded");
+            hit_center(&view, &SettingsAction::CopyToClipboard("100.64.0.21".to_string()))
+                .expect("missing CopyToClipboard hit rect when peers expanded");
         assert_eq!(
             view.hit_test(copy_x, copy_y),
-            Some(SettingsAction::CopyTailscaleIp("100.64.0.21".to_string()))
+            Some(SettingsAction::CopyToClipboard("100.64.0.21".to_string()))
+        );
+        // Peer short hostnames (both direct host_name and MagicDNS fallback) are copyable.
+        assert!(
+            hit_center(&view, &SettingsAction::CopyToClipboard("peer-alpha".to_string())).is_some()
+        );
+        assert!(
+            hit_center(&view, &SettingsAction::CopyToClipboard("peer-beta".to_string())).is_some()
         );
 
         // Without an active exit node or multiple profiles, Allow LAN Access and Account are hidden.
