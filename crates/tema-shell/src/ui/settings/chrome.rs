@@ -530,6 +530,17 @@ pub(super) fn build_sidebar_nav_tree(
                 hits,
             ),
             nav_pill(
+                "\u{f0483}",
+                "Privacy",
+                SettingsPage::Privacy,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
                 "\u{f003b}",
                 "Default Applications",
                 SettingsPage::DefaultApps,

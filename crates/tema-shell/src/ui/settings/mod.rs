@@ -15,7 +15,7 @@ use crate::{
         NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
         Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
-    dbus::DbusSnapshot,
+    dbus::{DbusSnapshot, PermissionCategory, PermissionDecision},
     launcher::desktop::DesktopEntry,
     network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
@@ -50,6 +50,7 @@ mod locale;
 mod pages;
 mod power;
 mod printers;
+mod privacy;
 mod sound;
 mod widgets;
 mod wifi;
@@ -125,6 +126,7 @@ pub enum SettingsPage {
     Printers,
     Devices,
     Notifications,
+    Privacy,
     DefaultApps,
     StartupApps,
     DateTime,
@@ -152,6 +154,7 @@ impl SettingsPage {
             "printers" => Some(Self::Printers),
             "devices" => Some(Self::Devices),
             "notifications" | "notifications_apps" => Some(Self::Notifications),
+            "privacy" | "permissions" => Some(Self::Privacy),
             "default_apps" | "apps" => Some(Self::DefaultApps),
             "startup" | "autostart" | "startup_apps" => Some(Self::StartupApps),
             "datetime" | "date_time" => Some(Self::DateTime),
@@ -178,6 +181,7 @@ impl SettingsPage {
             Self::Printers => "Printers",
             Self::Devices => "Devices",
             Self::Notifications => "Notifications",
+            Self::Privacy => "Privacy & Permissions",
             Self::DefaultApps => "Default Applications",
             Self::StartupApps => "Startup Applications",
             Self::DateTime => "Date & Time",
@@ -578,6 +582,15 @@ pub enum SettingsAction {
     StartFingerprintEnroll(String),
     CancelFingerprintEnroll,
     DeleteAllFingerprints,
+    SetClipboardClearOnLock(bool),
+    SetAppPermission {
+        app_id: String,
+        category: PermissionCategory,
+        decision: PermissionDecision,
+    },
+    SetPortalCameraDenied(bool),
+    RevokeScreencastTokens,
+    RefreshPermissions,
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }

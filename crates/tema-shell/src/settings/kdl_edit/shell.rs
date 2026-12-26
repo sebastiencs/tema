@@ -64,6 +64,7 @@ pub struct ShellSettingsPatch {
     pub notifications_sound_volume: Option<u32>,
     pub notifications_app_rule_upsert: Option<NotificationAppRule>,
     pub notifications_app_rule_remove: Option<String>,
+    pub clipboard_clear_on_lock: Option<bool>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -301,6 +302,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.devices_auto_switch_usb_audio.is_some()
         || patch.devices_notify_mtp.is_some()
         || patch.devices_notify_gamepads.is_some()
+        || patch.clipboard_clear_on_lock.is_some()
         || shell_patch_has_notifications(patch)
 }
 
@@ -729,6 +731,29 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             }
         }
     }
+
+    if let Some(enabled) = patch.clipboard_clear_on_lock {
+        let clipboard_node = find_or_append_top_node(doc, "clipboard", indent);
+        remove_property(clipboard_node, "clear-on-lock");
+        if clipboard_node.children().is_none() {
+            if let Some(fmt) = clipboard_node.format_mut() {
+                if fmt.before_children.is_empty() {
+                    fmt.before_children = " ".into();
+                }
+            }
+        }
+        let clipboard_block = clipboard_node.ensure_children();
+        clipboard_block
+            .nodes_mut()
+            .retain(|child| child.name().value() != "clear_on_lock");
+        let child_indent = format!("{indent}    ");
+        upsert_child_scalar(
+            clipboard_block,
+            "clear-on-lock",
+            KdlValue::Bool(enabled),
+            &child_indent,
+        );
+    }
 }
 
 pub fn apply_shell_patch_to_str(
@@ -807,4 +832,100 @@ pub fn edit_unified_shell_config_file(
     let updated = apply_unified_shell_patch_to_str(&existing, patch)?;
     write_atomic_preserving_symlink(path, &updated)?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::config::{parse_kdl, parse_unified_kdl},
+    };
+
+    #[test]
+    fn clipboard_clear_on_lock_patch_roundtrips() {
+        // Standalone shell config: creates clipboard block from empty file.
+        let created = apply_shell_patch_to_str(
+            "",
+            &ShellSettingsPatch { clipboard_clear_on_lock: Some(true), ..Default::default() },
+        )
+        .expect("create clipboard block");
+        assert!(created.contains("clear-on-lock #true"));
+        assert!(
+            parse_kdl(&created)
+                .expect("parse created")
+                .clipboard
+                .clear_on_lock
+        );
+
+        // Standalone shell config: normalizes inline property and legacy underscore child,
+        // while preserving existing clipboard properties and children.
+        let legacy_standalone = r#"clipboard enabled=#true max-items=42 clear_on_lock=#false {
+    persist #true
+    clear_on_lock #false
+}
+"#;
+        let updated_standalone = apply_shell_patch_to_str(
+            legacy_standalone,
+            &ShellSettingsPatch { clipboard_clear_on_lock: Some(true), ..Default::default() },
+        )
+        .expect("normalize standalone clipboard");
+        assert!(!updated_standalone.contains("clear_on_lock"));
+        assert_eq!(updated_standalone.matches("clear-on-lock").count(), 1);
+        let parsed_standalone = parse_kdl(&updated_standalone).expect("parse standalone");
+        assert!(parsed_standalone.clipboard.enabled);
+        assert_eq!(parsed_standalone.clipboard.max_items, 42);
+        assert!(parsed_standalone.clipboard.persist);
+        assert!(parsed_standalone.clipboard.clear_on_lock);
+
+        // Standalone: toggle back to false.
+        let disabled_standalone = apply_shell_patch_to_str(
+            &updated_standalone,
+            &ShellSettingsPatch { clipboard_clear_on_lock: Some(false), ..Default::default() },
+        )
+        .expect("disable standalone clear-on-lock");
+        assert!(
+            !parse_kdl(&disabled_standalone)
+                .expect("parse disabled standalone")
+                .clipboard
+                .clear_on_lock
+        );
+
+        // Unified config.kdl: creates shell -> clipboard when no shell block exists.
+        let unified_no_shell = r#"general {
+    outer-gap 4
+}
+"#;
+        let unified_created = apply_unified_shell_patch_to_str(
+            unified_no_shell,
+            &ShellSettingsPatch { clipboard_clear_on_lock: Some(true), ..Default::default() },
+        )
+        .expect("create unified shell clipboard block");
+        let (parsed_unified_created, has_shell_created) =
+            parse_unified_kdl(&unified_created).expect("parse unified created");
+        assert!(has_shell_created);
+        assert!(parsed_unified_created.clipboard.clear_on_lock);
+        assert!(unified_created.contains("outer-gap 4"));
+
+        // Unified config.kdl: normalizes inline clear-on-lock property inside shell block.
+        let unified_inline = r#"general {
+    outer-gap 8
+}
+
+shell {
+    clipboard max-items=25 clear-on-lock=#false
+}
+"#;
+        let unified_updated = apply_unified_shell_patch_to_str(
+            unified_inline,
+            &ShellSettingsPatch { clipboard_clear_on_lock: Some(true), ..Default::default() },
+        )
+        .expect("update unified inline clipboard");
+        assert_eq!(unified_updated.matches("clear-on-lock").count(), 1);
+        assert!(!unified_updated.contains("clear-on-lock=#"));
+        let (parsed_unified, has_shell_updated) =
+            parse_unified_kdl(&unified_updated).expect("parse unified updated");
+        assert!(has_shell_updated);
+        assert_eq!(parsed_unified.clipboard.max_items, 25);
+        assert!(parsed_unified.clipboard.clear_on_lock);
+    }
 }

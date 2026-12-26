@@ -27,7 +27,10 @@ use tema_shell::{
         TextRenderingMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
-    dbus::{DbusRuntime, DbusSnapshot, FingerprintCommand, LocaleCommand, LocaleState},
+    dbus::{
+        DbusRuntime, DbusSnapshot, FingerprintCommand, LocaleCommand, LocaleState,
+        PermissionCommand,
+    },
     ipc::TemaIpcClient,
     launcher::desktop,
     network::NetworkCommand,
@@ -675,6 +678,12 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::SetClipboardClearOnLock(enabled) => {
+            if config.clipboard.clear_on_lock == enabled {
+                return false;
+            }
+            ShellSettingsPatch { clipboard_clear_on_lock: Some(enabled), ..Default::default() }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -816,6 +825,10 @@ fn apply_shell_action(
         | SettingsAction::StartFingerprintEnroll(_)
         | SettingsAction::CancelFingerprintEnroll
         | SettingsAction::DeleteAllFingerprints
+        | SettingsAction::SetAppPermission { .. }
+        | SettingsAction::SetPortalCameraDenied(_)
+        | SettingsAction::RevokeScreencastTokens
+        | SettingsAction::RefreshPermissions
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1338,6 +1351,11 @@ fn apply_compositor_action(
         | SettingsAction::StartFingerprintEnroll(_)
         | SettingsAction::CancelFingerprintEnroll
         | SettingsAction::DeleteAllFingerprints
+        | SettingsAction::SetClipboardClearOnLock(_)
+        | SettingsAction::SetAppPermission { .. }
+        | SettingsAction::SetPortalCameraDenied(_)
+        | SettingsAction::RevokeScreencastTokens
+        | SettingsAction::RefreshPermissions
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -1631,11 +1649,15 @@ fn refresh_autostart_entries(desktop_ui: &mut DesktopUiData) {
     );
 }
 
-fn load_startup_apps_data(desktop_ui: &mut DesktopUiData) {
-    refresh_autostart_entries(desktop_ui);
+fn ensure_installed_apps_loaded(desktop_ui: &mut DesktopUiData) {
     if desktop_ui.installed_apps.is_empty() {
         desktop_ui.installed_apps = desktop::scan_desktop_dirs(&desktop::xdg_application_dirs());
     }
+}
+
+fn load_startup_apps_data(desktop_ui: &mut DesktopUiData) {
+    refresh_autostart_entries(desktop_ui);
+    ensure_installed_apps_loaded(desktop_ui);
 }
 
 fn find_autostart_entry(
@@ -2287,6 +2309,24 @@ fn locale_command_for_action(
     }
 }
 
+fn permission_command_for_action(action: &SettingsAction) -> Option<PermissionCommand> {
+    match action {
+        SettingsAction::RefreshPermissions => Some(PermissionCommand::Refresh),
+        SettingsAction::SetAppPermission { app_id, category, decision } => {
+            Some(PermissionCommand::SetAppPermission {
+                app_id: app_id.clone(),
+                category: *category,
+                decision: *decision,
+            })
+        }
+        SettingsAction::SetPortalCameraDenied(denied) => {
+            Some(PermissionCommand::SetPortalCameraDenied(*denied))
+        }
+        SettingsAction::RevokeScreencastTokens => Some(PermissionCommand::RevokeScreencastTokens),
+        _ => None,
+    }
+}
+
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -2554,6 +2594,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_locale(LocaleCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::UsersAbout) {
         dbus.send_fingerprint(FingerprintCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::Privacy) {
+        dbus.send_permission(PermissionCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -2569,6 +2611,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     };
     if opts.initial_page == Some(SettingsPage::StartupApps) {
         load_startup_apps_data(&mut desktop_ui);
+    } else if opts.initial_page == Some(SettingsPage::Privacy) {
+        ensure_installed_apps_loaded(&mut desktop_ui);
     }
 
     let mut last_scroll_tick = Instant::now();
@@ -3015,6 +3059,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
                                     } else if page == SettingsPage::StartupApps {
                                         load_startup_apps_data(&mut desktop_ui);
+                                    } else if page == SettingsPage::Privacy {
+                                        ensure_installed_apps_loaded(&mut desktop_ui);
+                                        dbus.send_permission(PermissionCommand::Refresh);
                                     }
                                     window.dirty = true;
                                     window.layout_dirty = true;
@@ -3173,6 +3220,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 }
                                 SettingsAction::DeleteAllFingerprints => {
                                     dbus.send_fingerprint(FingerprintCommand::DeleteAll);
+                                }
+                                act @ (SettingsAction::RefreshPermissions
+                                | SettingsAction::SetAppPermission { .. }
+                                | SettingsAction::SetPortalCameraDenied(_)
+                                | SettingsAction::RevokeScreencastTokens) => {
+                                    if let Some(cmd) = permission_command_for_action(&act) {
+                                        dbus.send_permission(cmd);
+                                        window.dirty = true;
+                                        window.layout_dirty = true;
+                                    }
                                 }
                                 SettingsAction::SetDnd(enabled) => {
                                     match send_ctl_request(
@@ -4506,6 +4563,95 @@ mod tests {
                 parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
             assert_eq!(parsed.initial_page, Some(SettingsPage::Locale));
         }
+    }
+
+    #[test]
+    fn cli_parses_privacy_page_flag() {
+        for flag in ["privacy", "permissions", "Privacy", "Permissions"] {
+            let parsed =
+                parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
+            assert_eq!(parsed.initial_page, Some(SettingsPage::Privacy));
+        }
+    }
+
+    #[test]
+    fn apply_shell_action_updates_clipboard_clear_on_lock_and_ignores_portal_actions() {
+        let dir = TempDir::new("apply-clipboard-lock");
+        let config_path = dir.path().join("config.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed config.kdl");
+
+        let mut config = config::load_from_path(&config_path).expect("load seeded config");
+        let mut status = SettingsStatus::default();
+        assert!(!config.clipboard.clear_on_lock);
+
+        // No-op guard when value already matches.
+        assert!(!apply_shell_action(
+            SettingsAction::SetClipboardClearOnLock(false),
+            &mut config,
+            &config_path,
+            false,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        assert!(apply_shell_action(
+            SettingsAction::SetClipboardClearOnLock(true),
+            &mut config,
+            &config_path,
+            false,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Saved"));
+        assert!(config.clipboard.clear_on_lock);
+
+        let reloaded = config::load_from_path(&config_path).expect("reload config.kdl");
+        assert!(reloaded.clipboard.clear_on_lock);
+
+        let mut compositor = CompositorUiData::default();
+        let tema_path = dir.path().join("tema.kdl");
+        for act in [
+            SettingsAction::SetClipboardClearOnLock(false),
+            SettingsAction::RefreshPermissions,
+            SettingsAction::SetPortalCameraDenied(true),
+            SettingsAction::RevokeScreencastTokens,
+            SettingsAction::SetAppPermission {
+                app_id: "org.mozilla.firefox".into(),
+                category: tema_shell::dbus::PermissionCategory::Camera,
+                decision: tema_shell::dbus::PermissionDecision::Deny,
+            },
+        ] {
+            assert!(!apply_compositor_action(act, &mut compositor, &tema_path, None, &mut status));
+        }
+
+        assert_eq!(
+            permission_command_for_action(&SettingsAction::RefreshPermissions),
+            Some(PermissionCommand::Refresh)
+        );
+        assert_eq!(
+            permission_command_for_action(&SettingsAction::SetPortalCameraDenied(true)),
+            Some(PermissionCommand::SetPortalCameraDenied(true))
+        );
+        assert_eq!(
+            permission_command_for_action(&SettingsAction::RevokeScreencastTokens),
+            Some(PermissionCommand::RevokeScreencastTokens)
+        );
+        assert_eq!(
+            permission_command_for_action(&SettingsAction::SetAppPermission {
+                app_id: "org.mozilla.firefox".into(),
+                category: tema_shell::dbus::PermissionCategory::Camera,
+                decision: tema_shell::dbus::PermissionDecision::Allow,
+            }),
+            Some(PermissionCommand::SetAppPermission {
+                app_id: "org.mozilla.firefox".into(),
+                category: tema_shell::dbus::PermissionCategory::Camera,
+                decision: tema_shell::dbus::PermissionDecision::Allow,
+            })
+        );
+        assert_eq!(
+            permission_command_for_action(&SettingsAction::SetClipboardClearOnLock(true)),
+            None
+        );
     }
 
     #[test]

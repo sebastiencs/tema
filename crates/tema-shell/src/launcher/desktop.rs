@@ -254,6 +254,38 @@ pub fn scan_desktop_dirs(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
     entries
 }
 
+/// Resolves a portal/Flatpak/XDG `app_id` (with or without `.desktop` suffix)
+/// to a matching `DesktopEntry` using exact ID, case-insensitive ID, or
+/// `StartupWMClass` match.
+pub fn find_desktop_entry_by_app_id<'a>(
+    entries: &'a [DesktopEntry],
+    app_id: &str,
+) -> Option<&'a DesktopEntry> {
+    let trimmed = app_id.trim();
+    let normalized = trimmed.strip_suffix(".desktop").unwrap_or(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+
+    if let Some(exact) = entries.iter().find(|entry| entry.id == normalized) {
+        return Some(exact);
+    }
+
+    if let Some(case_insensitive) = entries
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(normalized))
+    {
+        return Some(case_insensitive);
+    }
+
+    entries.iter().find(|entry| {
+        entry
+            .startup_wm_class
+            .as_deref()
+            .is_some_and(|w| w.eq_ignore_ascii_case(normalized))
+    })
+}
+
 fn scan_dir_recursive(
     root: &Path,
     dir: &Path,
@@ -1036,5 +1068,61 @@ Name=Broken Without Exec
                 PathBuf::from("/usr/share/applications"),
             ]
         );
+    }
+
+    #[test]
+    fn find_desktop_entry_by_app_id_matches_exact_suffix_and_wm_class() {
+        let make_entry = |id: &str, name: &str, wm_class: Option<&str>| DesktopEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            generic_name: None,
+            comment: None,
+            icon: None,
+            exec: id.to_string(),
+            working_dir: None,
+            terminal: false,
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            startup_wm_class: wm_class.map(ToString::to_string),
+            actions: Vec::new(),
+        };
+
+        let entries = vec![
+            make_entry("wm-first", "WM Class Collision", Some("org.mozilla.firefox")),
+            make_entry("org.mozilla.firefox", "Firefox", Some("firefox-nightly")),
+            make_entry("com.obsproject.Studio", "OBS Studio", Some("obs")),
+        ];
+
+        // Exact ID match wins over earlier StartupWMClass match.
+        assert_eq!(
+            find_desktop_entry_by_app_id(&entries, "org.mozilla.firefox").map(|e| e.name.as_str()),
+            Some("Firefox")
+        );
+        // Optional `.desktop` suffix is stripped.
+        assert_eq!(
+            find_desktop_entry_by_app_id(&entries, "org.mozilla.firefox.desktop")
+                .map(|e| e.name.as_str()),
+            Some("Firefox")
+        );
+        // Case-insensitive ID match (with `.desktop` suffix).
+        assert_eq!(
+            find_desktop_entry_by_app_id(&entries, "com.obsproject.studio.desktop")
+                .map(|e| e.name.as_str()),
+            Some("OBS Studio")
+        );
+        // Fallback to case-insensitive StartupWMClass match.
+        assert_eq!(
+            find_desktop_entry_by_app_id(&entries, "OBS").map(|e| e.name.as_str()),
+            Some("OBS Studio")
+        );
+        assert_eq!(
+            find_desktop_entry_by_app_id(&entries, "Firefox-Nightly.desktop")
+                .map(|e| e.name.as_str()),
+            Some("Firefox")
+        );
+        // Empty / unknown app IDs return None.
+        assert_eq!(find_desktop_entry_by_app_id(&entries, ""), None);
+        assert_eq!(find_desktop_entry_by_app_id(&entries, ".desktop"), None);
+        assert_eq!(find_desktop_entry_by_app_id(&entries, "org.unknown.App"), None);
     }
 }
