@@ -536,11 +536,27 @@ pub enum WeekStart {
     Sunday,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CalDavAccountConfig {
+    pub url: String,
+    pub username: Option<String>,
+    pub password_cmd: Vec<String>,
+    pub label: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CalendarConfig {
     pub week_start: WeekStart,
     pub show_week_numbers: bool,
     pub ics_paths: Vec<String>,
+    pub caldav: Vec<CalDavAccountConfig>,
+    pub eds_enabled: bool,
+}
+
+impl CalendarConfig {
+    pub fn has_agenda_sources(&self) -> bool {
+        !self.ics_paths.is_empty() || !self.caldav.is_empty() || self.eds_enabled
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2722,6 +2738,119 @@ fn parse_week_start(field: &str, value: &KdlValue) -> Result<WeekStart, ConfigEr
     }
 }
 
+fn parse_caldav_url(field: &str, value: &KdlValue) -> Result<String, ConfigError> {
+    let s = expect_string(field, value)?.trim();
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"));
+    if rest.is_none_or(|r| r.is_empty()) {
+        return Err(invalid(field, "CalDAV `url` must start with `https://` or `http://`"));
+    }
+    Ok(s.to_string())
+}
+
+fn parse_caldav_password_cmd_node(node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+    let field = "calendar.caldav.password-cmd";
+    ensure_no_children(node, field)?;
+    let mut argv = Vec::new();
+    for entry in node.entries() {
+        if let Some(prop) = entry.name() {
+            return Err(invalid(
+                field,
+                format!("unexpected named property `{}` on `password-cmd`", prop.value()),
+            ));
+        }
+        let arg = expect_string(field, entry.value())?;
+        argv.push(arg.to_string());
+    }
+    if argv.is_empty() {
+        return Err(invalid(field, "`password-cmd` requires at least one command argument"));
+    }
+    if argv[0].trim().is_empty() {
+        return Err(invalid(field, "`password-cmd` command executable must not be empty"));
+    }
+    Ok(argv)
+}
+
+#[derive(Default)]
+struct CalDavAccountDraft {
+    url: Option<String>,
+    username: Option<String>,
+    password_cmd: Vec<String>,
+    label: Option<String>,
+}
+
+fn apply_caldav_scalar(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    draft: &mut CalDavAccountDraft,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "url" => draft.url = Some(parse_caldav_url(field, value)?),
+        "username" => draft.username = Some(parse_non_empty_rule_value(field, value)?),
+        "label" => draft.label = Some(parse_non_empty_rule_value(field, value)?),
+        "password_cmd" if is_property => {
+            return Err(invalid(
+                "calendar.caldav.password-cmd",
+                "`password-cmd` must be a child node `password-cmd \"cmd\" \"arg1\" ...`, not a property",
+            ));
+        }
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_caldav_node(node: &KdlNode) -> Result<CalDavAccountConfig, ConfigError> {
+    let mut draft = CalDavAccountDraft::default();
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("calendar.caldav", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("calendar.caldav.{key}");
+        apply_caldav_scalar(&key, &field, entry.value(), &mut draft, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            if key == "password_cmd" {
+                draft.password_cmd = parse_caldav_password_cmd_node(child)?;
+                continue;
+            }
+            let field = format!("calendar.caldav.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_caldav_scalar(&key, &field, first.value(), &mut draft, false)?;
+        }
+    }
+
+    let Some(url) = draft.url else {
+        return Err(invalid("calendar.caldav.url", "missing required `url`"));
+    };
+
+    Ok(CalDavAccountConfig {
+        url,
+        username: draft.username,
+        password_cmd: draft.password_cmd,
+        label: draft.label,
+    })
+}
+
 fn apply_calendar_setting(
     key: &str,
     field: &str,
@@ -2732,6 +2861,7 @@ fn apply_calendar_setting(
     match key {
         "week_start" => calendar.week_start = parse_week_start(field, value)?,
         "show_week_numbers" => calendar.show_week_numbers = expect_bool(field, value)?,
+        "eds_enabled" => calendar.eds_enabled = expect_bool(field, value)?,
         "ics_path" if !is_property => {
             let path = expect_string(field, value)?;
             if path.trim().is_empty() {
@@ -2761,6 +2891,10 @@ fn parse_calendar_node(node: &KdlNode, calendar: &mut CalendarConfig) -> Result<
         for child in children.nodes() {
             let raw_key = child.name().value();
             let key = normalize_key(raw_key);
+            if key == "caldav" {
+                calendar.caldav.push(parse_caldav_node(child)?);
+                continue;
+            }
             let field = format!("calendar.{key}");
             ensure_no_children(child, &field)?;
 
@@ -4512,6 +4646,7 @@ mod tests {
                 week_start: WeekStart::Monday,
                 show_week_numbers: false,
                 ics_paths: Vec::new(),
+                ..CalendarConfig::default()
             }
         );
 
@@ -4531,6 +4666,7 @@ mod tests {
                 week_start: WeekStart::Sunday,
                 show_week_numbers: true,
                 ics_paths: Vec::new(),
+                ..CalendarConfig::default()
             }
         );
 
@@ -4544,6 +4680,7 @@ mod tests {
                 week_start: WeekStart::Sunday,
                 show_week_numbers: true,
                 ics_paths: Vec::new(),
+                ..CalendarConfig::default()
             }
         );
 
@@ -4560,6 +4697,7 @@ mod tests {
                 week_start: WeekStart::Monday,
                 show_week_numbers: false,
                 ics_paths: Vec::new(),
+                ..CalendarConfig::default()
             }
         );
 
@@ -4617,6 +4755,104 @@ mod tests {
         assert!(matches!(
             parse_kdl(r#"calendar ics-path="/tmp/work.ics""#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+    }
+
+    #[test]
+    fn calendar_caldav_and_eds_kdl_parsing() {
+        assert!(!CalendarConfig::default().has_agenda_sources());
+        assert!(CalendarConfig {
+            ics_paths: vec!["/tmp/a.ics".to_string()],
+            ..CalendarConfig::default()
+        }
+        .has_agenda_sources());
+        assert!(
+            CalendarConfig { eds_enabled: true, ..CalendarConfig::default() }.has_agenda_sources()
+        );
+
+        let kdl = r#"
+            shell {
+                calendar {
+                    eds-enabled #true
+                    caldav {
+                        url "https://cal.example.com/dav/work/"
+                        username "alice@example.com"
+                        password-cmd "pass" "show" "caldav/work"
+                        label "Work"
+                    }
+                    caldav url="http://127.0.0.1:5232/alice/public/" label="Public"
+                }
+            }
+        "#;
+        let (cfg, saw_shell) = parse_unified_kdl(kdl).expect("valid caldav & eds config");
+        assert!(saw_shell);
+        assert!(cfg.calendar.eds_enabled);
+        assert!(cfg.calendar.has_agenda_sources());
+        assert_eq!(
+            cfg.calendar.caldav,
+            vec![
+                CalDavAccountConfig {
+                    url: "https://cal.example.com/dav/work/".to_string(),
+                    username: Some("alice@example.com".to_string()),
+                    password_cmd: vec![
+                        "pass".to_string(),
+                        "show".to_string(),
+                        "caldav/work".to_string(),
+                    ],
+                    label: Some("Work".to_string()),
+                },
+                CalDavAccountConfig {
+                    url: "http://127.0.0.1:5232/alice/public/".to_string(),
+                    username: None,
+                    password_cmd: Vec::new(),
+                    label: Some("Public".to_string()),
+                },
+            ]
+        );
+
+        let inline_eds =
+            parse_kdl("calendar eds-enabled=#false").expect("valid inline eds-enabled");
+        assert!(!inline_eds.calendar.eds_enabled);
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { label "NoUrl" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "ftp://example.com/cal" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; username "   " } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.username"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; label "" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.label"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; password-cmd } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; password-cmd "  " } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav url="https://example.com/cal" password-cmd="pass" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav "bad" { url "https://example.com/cal" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { eds-enabled "yes" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.eds_enabled"
         ));
     }
 

@@ -2113,6 +2113,7 @@ mod tests {
             week_start: WeekStart::Monday,
             show_week_numbers: true,
             ics_paths: vec!["/tmp/test.ics".to_string()],
+            ..CalendarConfig::default()
         });
         view.set_weather_config(WeatherConfig { enabled: true, ..Default::default() });
         let w2 = calendar_popup_logical_width_with_agenda(true, true) as f32 * 2.0;
