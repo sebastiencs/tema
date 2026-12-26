@@ -27,7 +27,10 @@ use tema_shell::{
         TextRenderingMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
-    dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState},
+    dbus::{
+        validate_firewall_port, DbusRuntime, DbusSnapshot, FirewallCommand, LocaleCommand,
+        LocaleState,
+    },
     ipc::TemaIpcClient,
     launcher::desktop,
     network::NetworkCommand,
@@ -812,6 +815,14 @@ fn apply_shell_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::SelectFirewallZone(_)
+        | SettingsAction::SetFirewallPanicMode(_)
+        | SettingsAction::ToggleFirewallService { .. }
+        | SettingsAction::OpenAddFirewallPortModal(_)
+        | SettingsAction::SetFirewallModalProtocol(_)
+        | SettingsAction::SubmitAddFirewallPort
+        | SettingsAction::RemoveFirewallPort { .. }
+        | SettingsAction::RefreshFirewall
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1330,6 +1341,14 @@ fn apply_compositor_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::SelectFirewallZone(_)
+        | SettingsAction::SetFirewallPanicMode(_)
+        | SettingsAction::ToggleFirewallService { .. }
+        | SettingsAction::OpenAddFirewallPortModal(_)
+        | SettingsAction::SetFirewallModalProtocol(_)
+        | SettingsAction::SubmitAddFirewallPort
+        | SettingsAction::RemoveFirewallPort { .. }
+        | SettingsAction::RefreshFirewall
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2279,6 +2298,87 @@ fn locale_command_for_action(
     }
 }
 
+fn firewall_command_for_action(action: &SettingsAction) -> Option<FirewallCommand> {
+    match action {
+        SettingsAction::SetFirewallPanicMode(enable) => {
+            Some(FirewallCommand::SetPanicMode(*enable))
+        }
+        SettingsAction::ToggleFirewallService { zone, service, allowed } => {
+            Some(FirewallCommand::SetServiceAllowed {
+                zone: zone.clone(),
+                service: service.clone(),
+                allowed: *allowed,
+            })
+        }
+        SettingsAction::RemoveFirewallPort { zone, port, protocol } => {
+            Some(FirewallCommand::RemovePort {
+                zone: zone.clone(),
+                port: port.clone(),
+                protocol: *protocol,
+            })
+        }
+        SettingsAction::RefreshFirewall => Some(FirewallCommand::Refresh),
+        _ => None,
+    }
+}
+
+fn handle_firewall_action(
+    action: SettingsAction,
+    dbus: &DbusRuntime,
+    window: &mut WindowState,
+) -> bool {
+    match action {
+        SettingsAction::SelectFirewallZone(zone) => {
+            window.view.set_selected_firewall_zone(zone);
+            window.dirty = true;
+            window.layout_dirty = true;
+            true
+        }
+        SettingsAction::OpenAddFirewallPortModal(zone) => {
+            window.dragging_slider = None;
+            window.view.open_add_firewall_port_modal(zone);
+            window.dirty = true;
+            window.layout_dirty = true;
+            true
+        }
+        SettingsAction::SetFirewallModalProtocol(proto) => {
+            window.view.set_firewall_modal_protocol(proto);
+            window.dirty = true;
+            window.layout_dirty = true;
+            true
+        }
+        SettingsAction::SubmitAddFirewallPort => {
+            if let Some((zone, raw_port, protocol)) = window.view.add_firewall_port_submission() {
+                match validate_firewall_port(&raw_port) {
+                    Ok(valid_port) => {
+                        window.view.close_modal();
+                        dbus.send_firewall(FirewallCommand::AddPort {
+                            zone,
+                            port: valid_port,
+                            protocol,
+                        });
+                    }
+                    Err(msg) => {
+                        window.view.set_modal_error(Some(msg));
+                    }
+                }
+                window.dirty = true;
+                window.layout_dirty = true;
+            }
+            true
+        }
+        other => {
+            if let Some(cmd) = firewall_command_for_action(&other) {
+                dbus.send_firewall(cmd);
+                window.dirty = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -2542,6 +2642,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let dbus = DbusRuntime::start_settings_client();
     if opts.initial_page == Some(SettingsPage::Wifi) {
         dbus.send_vpn(VpnCommand::RefreshAll);
+        dbus.send_firewall(FirewallCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::Locale) {
         dbus.send_locale(LocaleCommand::Refresh);
     }
@@ -2832,6 +2933,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SubmitAddAutostart) => {
                                     handle_autostart_action(act, &mut desktop_ui, &mut window);
                                 }
+                                act @ (SettingsAction::SelectFirewallZone(_)
+                                | SettingsAction::SetFirewallPanicMode(_)
+                                | SettingsAction::ToggleFirewallService { .. }
+                                | SettingsAction::OpenAddFirewallPortModal(_)
+                                | SettingsAction::SetFirewallModalProtocol(_)
+                                | SettingsAction::SubmitAddFirewallPort
+                                | SettingsAction::RemoveFirewallPort { .. }
+                                | SettingsAction::RefreshFirewall) => {
+                                    handle_firewall_action(act, &dbus, &mut window);
+                                }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
@@ -2975,6 +3086,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     if page == SettingsPage::Wifi {
                                         dbus.send_network(NetworkCommand::Refresh);
                                         dbus.send_vpn(VpnCommand::RefreshAll);
+                                        dbus.send_firewall(FirewallCommand::Refresh);
                                     } else if page == SettingsPage::Bluetooth {
                                         dbus.send_bluetooth(BluetoothCommand::Refresh);
                                     } else if page == SettingsPage::Printers {
@@ -3048,6 +3160,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     handle_wifi_action(act, &dbus, &mut window);
                                     window.dirty = true;
                                     window.layout_dirty = true;
+                                }
+                                act @ (SettingsAction::SelectFirewallZone(_)
+                                | SettingsAction::SetFirewallPanicMode(_)
+                                | SettingsAction::ToggleFirewallService { .. }
+                                | SettingsAction::OpenAddFirewallPortModal(_)
+                                | SettingsAction::SetFirewallModalProtocol(_)
+                                | SettingsAction::SubmitAddFirewallPort
+                                | SettingsAction::RemoveFirewallPort { .. }
+                                | SettingsAction::RefreshFirewall) => {
+                                    handle_firewall_action(act, &dbus, &mut window);
                                 }
                                 act @ (SettingsAction::ToggleBluetooth(_)
                                 | SettingsAction::ToggleBluetoothScan
@@ -4616,5 +4738,63 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn firewall_action_maps_to_expected_command() {
+        use tema_shell::dbus::FirewallProtocol;
+
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::SetFirewallPanicMode(true)),
+            Some(FirewallCommand::SetPanicMode(true))
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::SetFirewallPanicMode(false)),
+            Some(FirewallCommand::SetPanicMode(false))
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::ToggleFirewallService {
+                zone: "public".into(),
+                service: "ssh".into(),
+                allowed: true,
+            }),
+            Some(FirewallCommand::SetServiceAllowed {
+                zone: "public".into(),
+                service: "ssh".into(),
+                allowed: true,
+            })
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::RemoveFirewallPort {
+                zone: "home".into(),
+                port: "8080".into(),
+                protocol: FirewallProtocol::Tcp,
+            }),
+            Some(FirewallCommand::RemovePort {
+                zone: "home".into(),
+                port: "8080".into(),
+                protocol: FirewallProtocol::Tcp,
+            })
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::RefreshFirewall),
+            Some(FirewallCommand::Refresh)
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::SelectFirewallZone("public".into())),
+            None
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::OpenAddFirewallPortModal("public".into())),
+            None
+        );
+        assert_eq!(
+            firewall_command_for_action(&SettingsAction::SetFirewallModalProtocol(
+                FirewallProtocol::Udp
+            )),
+            None
+        );
+        assert_eq!(firewall_command_for_action(&SettingsAction::SubmitAddFirewallPort), None);
+        assert_eq!(firewall_command_for_action(&SettingsAction::CancelModal), None);
     }
 }
