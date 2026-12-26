@@ -161,6 +161,27 @@ pub struct TelemetrySnapshot {
     pub top_processes: Vec<ProcessEntry>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessDetails {
+    pub pid: u32,
+    pub cmdline: String,
+    pub cgroup: String,
+    pub open_fds: Option<u32>,
+    pub rss_bytes: u64,
+    pub pss_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MonitorSnapshot {
+    pub base: TelemetrySnapshot,
+    pub per_core_history: Vec<Vec<f32>>,
+    pub disk_devices: Vec<DiskDeviceMetrics>,
+    pub net_ifaces: Vec<NetIfaceMetrics>,
+    pub processes: Vec<MonitorProcessEntry>,
+    pub mounts: Vec<MonitorMountMetrics>,
+}
+
 /// Parse `/proc/stat` into aggregate CPU ticks and per-logical-core ticks.
 pub fn parse_proc_stat_totals(content: &str) -> Option<(CpuTicks, Vec<CpuTicks>)> {
     let mut agg = None;
@@ -376,6 +397,56 @@ pub fn parse_proc_pid_io(content: &str) -> Option<(u64, u64)> {
         }
     }
     Some((read_bytes?, write_bytes?))
+}
+
+/// Parse NUL-separated `/proc/<pid>/cmdline` bytes into a trimmed space-joined string.
+pub fn parse_proc_cmdline(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches(['\0', ' '])
+        .replace('\0', " ")
+}
+
+/// Parse `/proc/<pid>/smaps_rollup` returning `(rss_bytes, pss_bytes, shared_bytes)`.
+pub fn parse_proc_smaps_rollup(content: &str) -> (u64, Option<u64>, Option<u64>) {
+    let mut rss_kib: Option<u64> = None;
+    let mut pss_kib: Option<u64> = None;
+    let mut shared_clean_kib: Option<u64> = None;
+    let mut shared_dirty_kib: Option<u64> = None;
+
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(val) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key.trim() {
+            "Rss" => rss_kib = Some(val),
+            "Pss" => pss_kib = Some(val),
+            "Shared_Clean" => shared_clean_kib = Some(val),
+            "Shared_Dirty" => shared_dirty_kib = Some(val),
+            _ => {}
+        }
+    }
+
+    let rss_bytes = rss_kib.unwrap_or(0).saturating_mul(1024);
+    let pss_bytes = pss_kib.map(|v| v.saturating_mul(1024));
+    let shared_bytes = if shared_clean_kib.is_some() || shared_dirty_kib.is_some() {
+        Some(
+            shared_clean_kib
+                .unwrap_or(0)
+                .saturating_add(shared_dirty_kib.unwrap_or(0))
+                .saturating_mul(1024),
+        )
+    } else {
+        None
+    };
+
+    (rss_bytes, pss_bytes, shared_bytes)
 }
 
 /// Order process entries into a DFS-flattened parent->children hierarchy.
@@ -750,6 +821,17 @@ impl TelemetryCollector {
 
     pub fn snapshot(&self) -> &TelemetrySnapshot {
         &self.snapshot
+    }
+
+    pub fn monitor_snapshot(&self) -> MonitorSnapshot {
+        MonitorSnapshot {
+            base: self.snapshot.clone(),
+            per_core_history: self.per_core_history.clone(),
+            disk_devices: self.disk_devices.clone(),
+            net_ifaces: self.net_ifaces.clone(),
+            processes: self.monitor_processes.clone(),
+            mounts: self.monitor_mounts.clone(),
+        }
     }
 
     pub fn per_core_history(&self) -> &[Vec<f32>] {
@@ -1823,6 +1905,62 @@ fn read_mounts() -> Vec<MountMetrics> {
     dedup_mounts_with_sources(raw)
 }
 
+fn read_proc_bytes_capped(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// On-demand single-PID detail reader for the process inspector drawer.
+pub fn read_process_details(pid: u32) -> Option<ProcessDetails> {
+    let proc_dir = format!("/proc/{pid}");
+    if !Path::new(&proc_dir).is_dir() {
+        return None;
+    }
+
+    let cmdline = read_proc_bytes_capped(&format!("{proc_dir}/cmdline"), 16 * 1024)
+        .map(|bytes| parse_proc_cmdline(&bytes))
+        .unwrap_or_default();
+
+    let cgroup = read_proc_bytes_capped(&format!("{proc_dir}/cgroup"), 4 * 1024)
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+
+    let open_fds = fs::read_dir(format!("{proc_dir}/fd")).ok().map(|rd| {
+        let mut count = 0u32;
+        for entry in rd {
+            if entry.is_ok() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    });
+
+    let (rss_bytes, pss_bytes, shared_bytes) =
+        match fs::read_to_string(format!("{proc_dir}/smaps_rollup")) {
+            Ok(content) => parse_proc_smaps_rollup(&content),
+            Err(_) => (0, None, None),
+        };
+
+    Some(ProcessDetails {
+        pid,
+        cmdline,
+        cgroup,
+        open_fds,
+        rss_bytes,
+        pss_bytes,
+        shared_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2509,5 +2647,77 @@ cancelled_write_bytes: 4096
         assert!(collector.prev_proc_time.is_some());
         collector.set_full_mode(false);
         assert!(collector.prev_proc_time.is_none());
+    }
+
+    #[test]
+    fn parse_proc_cmdline_joins_nul_separated_args() {
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/rustc\0--edition\02021\0"),
+            "/usr/bin/rustc --edition 2021"
+        );
+        assert_eq!(parse_proc_cmdline(b""), "");
+        assert_eq!(parse_proc_cmdline(b"\0\0"), "");
+        assert_eq!(parse_proc_cmdline(b"foo\0bar \0 "), "foo bar");
+        assert_eq!(parse_proc_cmdline(b"cmd\0\xff\0"), "cmd \u{FFFD}");
+    }
+
+    #[test]
+    fn parse_proc_smaps_rollup_extracts_rss_pss_and_shared_bytes() {
+        let smaps = "\
+55930bcc4000-7ffea6706000 ---p 00000000 00:00 0                          [rollup]
+Rss:                2224 kB
+Pss:                 176 kB
+Pss_Dirty:           120 kB
+Shared_Clean:       2064 kB
+Shared_Dirty:         16 kB
+Private_Clean:        40 kB
+Private_Dirty:       120 kB
+";
+        assert_eq!(
+            parse_proc_smaps_rollup(smaps),
+            (2224 * 1024, Some(176 * 1024), Some((2064 + 16) * 1024))
+        );
+        assert_eq!(parse_proc_smaps_rollup(""), (0, None, None));
+        assert_eq!(parse_proc_smaps_rollup("Rss: 100 kB\n"), (100 * 1024, None, None));
+    }
+
+    #[test]
+    fn read_process_details_reads_current_process_and_returns_none_for_invalid_pid() {
+        assert_eq!(read_process_details(0), None);
+        assert_eq!(read_process_details(u32::MAX), None);
+
+        let self_pid = std::process::id();
+        let details = read_process_details(self_pid).expect("current process details");
+        assert_eq!(details.pid, self_pid);
+        assert!(!details.cmdline.is_empty());
+        assert!(details.open_fds.is_some_and(|n| n >= 3));
+        assert!(details.rss_bytes > 0);
+        assert!(details.pss_bytes.is_some());
+        assert!(details.shared_bytes.is_some());
+    }
+
+    #[test]
+    fn monitor_snapshot_populates_processes_and_mounts_in_monitor_mode() {
+        let mut collector = TelemetryCollector::new();
+        collector.set_monitor_mode(true);
+        let t0 = Instant::now();
+        collector.sample(t0);
+        collector.sample(t0 + Duration::from_secs(1));
+
+        let snap = collector.monitor_snapshot();
+        assert_eq!(snap.base.cpu_history.len(), 2);
+        assert!(!snap.per_core_history.is_empty());
+        assert!(!snap.net_ifaces.is_empty());
+        assert!(!snap.processes.is_empty());
+        assert!(snap.processes.iter().any(|p| p.pid == std::process::id()));
+        assert!(!snap.mounts.is_empty());
+
+        collector.set_monitor_mode(false);
+        let cleared = collector.monitor_snapshot();
+        assert!(cleared.per_core_history.is_empty());
+        assert!(cleared.disk_devices.is_empty());
+        assert!(cleared.net_ifaces.is_empty());
+        assert!(cleared.processes.is_empty());
+        assert!(cleared.mounts.is_empty());
     }
 }
