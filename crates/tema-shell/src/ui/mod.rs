@@ -4,6 +4,7 @@ pub mod anr_modal;
 pub mod audio_popup;
 pub mod backdrop;
 pub mod bar;
+pub mod clipboard;
 pub mod config_error_banner;
 pub mod control_center;
 pub mod launcher;
@@ -37,6 +38,10 @@ pub use {
     },
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
+    clipboard::{
+        ClipboardKeyOutcome, ClipboardUiAction, ClipboardView, CLIPBOARD_LOGICAL_H,
+        CLIPBOARD_LOGICAL_W,
+    },
     config_error_banner::{ConfigErrorBannerView, CONFIG_ERROR_BANNER_MAX_LINES},
     control_center::{
         ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
