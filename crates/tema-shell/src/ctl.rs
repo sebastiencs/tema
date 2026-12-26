@@ -32,6 +32,7 @@ pub enum LauncherMode {
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum CtlRequest {
     Reload,
+    ToggleAudio,
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
@@ -93,6 +94,7 @@ pub fn default_ctl_socket_path() -> PathBuf {
 pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
     match arg {
         "reload" => Ok(CtlRequest::Reload),
+        "toggle-audio" => Ok(CtlRequest::ToggleAudio),
         "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
@@ -100,7 +102,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)"
         )),
     }
 }
@@ -108,7 +110,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)".to_string(),
         );
     };
 
@@ -366,6 +368,7 @@ mod tests {
 
         let commands = [
             CtlRequest::Reload,
+            CtlRequest::ToggleAudio,
             CtlRequest::ToggleControlCenter,
             CtlRequest::ToggleDnd,
             CtlRequest::ToggleStats,
@@ -419,6 +422,7 @@ mod tests {
     #[test]
     fn ctl_cli_parser_maps_all_subcommands_and_rejects_unknown() {
         assert_eq!(parse_ctl_cli_arg("reload"), Ok(CtlRequest::Reload));
+        assert_eq!(parse_ctl_cli_arg("toggle-audio"), Ok(CtlRequest::ToggleAudio));
         assert_eq!(parse_ctl_cli_arg("toggle-control-center"), Ok(CtlRequest::ToggleControlCenter));
         assert_eq!(parse_ctl_cli_arg("toggle-dnd"), Ok(CtlRequest::ToggleDnd));
         assert_eq!(parse_ctl_cli_arg("toggle-stats"), Ok(CtlRequest::ToggleStats));
@@ -624,5 +628,21 @@ mod tests {
         let decoded: CtlRequest =
             serde_json::from_str(r#"{"command":"inspect"}"#).expect("deserialize inspect");
         assert_eq!(decoded, CtlRequest::Inspect);
+    }
+
+    #[test]
+    fn toggle_audio_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_ctl_cli_arg("toggle-audio"), Ok(CtlRequest::ToggleAudio));
+        assert_eq!(parse_ctl_cli_args(&to_args(&["toggle-audio"])), Ok(CtlRequest::ToggleAudio));
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-audio", "extra"])).is_err());
+
+        let json = serde_json::to_string(&CtlRequest::ToggleAudio).expect("serialize toggle-audio");
+        assert_eq!(json, r#"{"command":"toggle-audio"}"#);
+        let decoded: CtlRequest = serde_json::from_str(r#"{"command":"toggle-audio"}"#)
+            .expect("deserialize toggle-audio");
+        assert_eq!(decoded, CtlRequest::ToggleAudio);
     }
 }

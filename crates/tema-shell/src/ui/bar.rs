@@ -158,6 +158,15 @@ impl BarView {
         self.audio_hit_steps.get(&id).copied()
     }
 
+    /// Physical horizontal center of the audio pill (used to anchor `AudioPopupView`).
+    pub fn audio_pill_center_x(&self) -> Option<f32> {
+        self.last_layout.hit_rects.iter().find_map(|hr| {
+            self.audio_hit_steps
+                .contains_key(&hr.id)
+                .then_some(hr.rect.x + hr.rect.width * 0.5)
+        })
+    }
+
     /// Look up the [`BarAction`] bound to `hit` during the most recent layout pass.
     pub fn action_for_hit(&self, hit: HitId) -> Option<BarAction> {
         self.hit_actions.get(&hit).copied()
@@ -1507,8 +1516,13 @@ mod tests {
         // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 2.
         assert_eq!(bar.last_layout().hit_rects.len(), 5);
         let audio_pill_id = bar.last_layout().hit_rects[2].id;
+        let audio_pill_rect = bar.last_layout().hit_rects[2].rect;
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), Some(3));
         assert_eq!(bar.audio_step_for_hit(bar.last_layout().hit_rects[0].id), None);
+        assert_eq!(
+            bar.audio_pill_center_x(),
+            Some(audio_pill_rect.x + audio_pill_rect.width * 0.5)
+        );
 
         // Standalone audio-only bar verifies exact rendered DrawOp::Text color for all 3 states.
         let mut audio_only_cfg = bar_cfg.clone();
@@ -1608,6 +1622,7 @@ mod tests {
         custom_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
         bar.layout(&config, &custom_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), None);
+        assert_eq!(bar.audio_pill_center_x(), None);
     }
 
     #[test]
