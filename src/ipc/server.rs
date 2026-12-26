@@ -68,6 +68,7 @@ impl std::error::Error for IpcBindError {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum IpcServerAction {
     Start,
@@ -86,6 +87,7 @@ pub(crate) enum IpcServerAction {
     Bell {
         window: Option<u64>,
     },
+    PushEvent(proto::Topic, proto::Event),
     SetOutputPower {
         output: Option<String>,
         on: bool,
@@ -272,6 +274,9 @@ impl Model for IpcServer {
             }
             IpcServerAction::Refresh => self.refresh(state, dispatcher),
             IpcServerAction::Bell { window } => self.bell(window, dispatcher),
+            IpcServerAction::PushEvent(topic, event) => {
+                self.push_event(topic, event, dispatcher);
+            }
             IpcServerAction::SetOutputPower { output, on } => {
                 if let Ok(output_ids) =
                     crate::output_power::outputs_by_name(state, output.as_deref())
@@ -350,16 +355,7 @@ impl IpcServer {
             let event = snapshot::topic(&self.last, topic).expect("bell is not a snapshot topic");
             let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
             for (id, subscribed) in &self.subscribers {
-                if (subscribed.is_empty()
-                    && !matches!(
-                        topic,
-                        proto::Topic::Windows
-                            | proto::Topic::WindowSwitcher
-                            | proto::Topic::ConfigErrors
-                            | proto::Topic::Anr
-                            | proto::Topic::SessionLock
-                    ))
-                    || subscribed.contains(&topic)
+                if (subscribed.is_empty() && !is_opt_in_topic(topic)) || subscribed.contains(&topic)
                 {
                     dispatcher.dispatch_to(*id, IpcConnectionAction::Send(Rc::clone(&bytes)));
                 }
@@ -378,6 +374,30 @@ impl IpcServer {
             }
         }
     }
+
+    fn push_event(&self, topic: proto::Topic, event: proto::Event, dispatcher: &mut Dispatcher) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
+        for (id, subscribed) in &self.subscribers {
+            if (subscribed.is_empty() && !is_opt_in_topic(topic)) || subscribed.contains(&topic) {
+                dispatcher.dispatch_to(*id, IpcConnectionAction::Send(Rc::clone(&bytes)));
+            }
+        }
+    }
+}
+
+fn is_opt_in_topic(topic: proto::Topic) -> bool {
+    matches!(
+        topic,
+        proto::Topic::Windows
+            | proto::Topic::WindowSwitcher
+            | proto::Topic::ConfigErrors
+            | proto::Topic::Anr
+            | proto::Topic::SessionLock
+            | proto::Topic::GlobalShortcuts
+    )
 }
 
 /// Focused window, workspaces, outputs, then night light. Same order as an empty subscribe.
@@ -1156,6 +1176,45 @@ mod tests {
         assert_eq!(
             sent_lines(&mut dispatcher, explicit_id),
             vec!["{\"event\":\"session_lock\",\"locked\":false}\n"]
+        );
+        assert!(sent_lines(&mut dispatcher, all_id).is_empty());
+    }
+
+    #[test]
+    fn push_event_global_shortcuts_reaches_explicit_subscribers_only() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+
+        let explicit_id = IpcConnectionId::from(1);
+        let all_id = IpcConnectionId::from(2);
+        server.connections.insert(explicit_id);
+        server.connections.insert(all_id);
+        server
+            .subscribers
+            .insert(explicit_id, BTreeSet::from([proto::Topic::GlobalShortcuts]));
+        server.subscribers.insert(all_id, BTreeSet::new());
+
+        let mut dispatcher = Dispatcher::default();
+        server
+            .process(
+                &mut state,
+                IpcServerAction::PushEvent(
+                    proto::Topic::GlobalShortcuts,
+                    proto::Event::GlobalShortcutActivated {
+                        session_id: "s1".to_string(),
+                        shortcut_id: "mute".to_string(),
+                        timestamp_ms: 42,
+                    },
+                ),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert_eq!(
+            sent_lines(&mut dispatcher, explicit_id),
+            vec!["{\"event\":\"global_shortcut_activated\",\"session_id\":\"s1\",\"shortcut_id\":\"mute\",\"timestamp_ms\":42}\n"]
         );
         assert!(sent_lines(&mut dispatcher, all_id).is_empty());
     }

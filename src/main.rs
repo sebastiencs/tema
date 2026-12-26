@@ -188,6 +188,7 @@ mod dmabuf_feedback;
 mod drm;
 mod eis;
 mod gbm;
+mod global_shortcuts;
 mod globals;
 mod idle_inhibit;
 mod idle_policy;

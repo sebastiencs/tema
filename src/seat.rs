@@ -2527,6 +2527,21 @@ pub fn handle_keyboard_key_at(
         state.seats[seat].keyboard_focus
     );
 
+    if key_state == 0 {
+        if let Some((session_id, shortcut_id)) = state.global_shortcuts.match_release(key) {
+            if state.ipc_enabled {
+                dispatcher.dispatch(crate::ipc::IpcServerAction::PushEvent(
+                    tema_ipc::Topic::GlobalShortcuts,
+                    tema_ipc::Event::GlobalShortcutDeactivated {
+                        session_id,
+                        shortcut_id,
+                        timestamp_ms: u64::from(time),
+                    },
+                ));
+            }
+        }
+    }
+
     if key_state == 0 && state.seats[seat].take_intercepted_keyboard_key(key) {
         log::debug!("seat swallowed intercepted key release key={} time={}", key, time);
         return;
@@ -2565,18 +2580,18 @@ pub fn handle_keyboard_key_at(
     }
 
     if key_state == 1 && !state.session_lock.input_gated() {
+        let inhibited =
+            crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
+                state, seat,
+            ) || crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::keyboard_grabbed(
+                state, seat,
+            );
         if let Some((action, trigger_mods)) = state
             .config
             .binding_match_for_key(&state.seats[seat].keyboard, key)
         {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
-            let inhibited =
-                crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
-                    state, seat,
-                ) || crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::keyboard_grabbed(
-                    state, seat,
-                );
             if !bypasses_inhibit && inhibited {
                 log::debug!(
                     "seat binding inhibited by the focused surface key={} action={:?}",
@@ -2587,6 +2602,29 @@ pub fn handle_keyboard_key_at(
                 log::info!("seat executing compositor binding key={} action={:?}", key, action);
                 state.seats[seat].intercept_keyboard_key(key);
                 config::execute_action_with_mods(state, dispatcher, seat, action, trigger_mods);
+                return;
+            }
+        }
+        if !inhibited {
+            let mods = crate::global_shortcuts::xkb_mods_to_shortcut_mods(
+                state.xkb.keymap(),
+                state.seats[seat].keyboard.effective_modifiers(),
+            );
+            let raw_keysym = state.seats[seat].keyboard.key_get_one_sym(key).raw();
+            if let Some((session_id, shortcut_id)) =
+                state.global_shortcuts.match_press(key, mods, raw_keysym)
+            {
+                state.seats[seat].intercept_keyboard_key(key);
+                if state.ipc_enabled {
+                    dispatcher.dispatch(crate::ipc::IpcServerAction::PushEvent(
+                        tema_ipc::Topic::GlobalShortcuts,
+                        tema_ipc::Event::GlobalShortcutActivated {
+                            session_id,
+                            shortcut_id,
+                            timestamp_ms: u64::from(time),
+                        },
+                    ));
+                }
                 return;
             }
         }
