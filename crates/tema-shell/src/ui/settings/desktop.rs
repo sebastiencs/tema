@@ -8,7 +8,7 @@ use taffy::{
 use crate::{
     config::{
         NotificationAppMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
-        ShellConfig, ThemeConfig,
+        NotificationSoundPreset, ShellConfig, ThemeConfig,
     },
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
@@ -438,7 +438,139 @@ pub(super) fn build_notifications_page(
         s,
     );
 
-    // Section 4 — Per-Application Rules
+    // Section 4 — Sound
+    let sound_enabled_row = notifications_toggle_row(
+        theme,
+        "Notification Sound",
+        Some("Play a sound when notifications arrive"),
+        notif.sound_enabled,
+        SettingsAction::SetNotificationsSoundEnabled(!notif.sound_enabled),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let preset_options = [
+        ("Subtle", NotificationSoundPreset::Subtle),
+        ("Chime", NotificationSoundPreset::Chime),
+        ("Pop", NotificationSoundPreset::Pop),
+        ("Custom", NotificationSoundPreset::Custom),
+    ]
+    .map(|(label, preset)| {
+        (label, notif.sound_preset == preset, SettingsAction::SetNotificationsSoundPreset(preset))
+    });
+    let sound_preset_row = notifications_segmented_row(
+        theme,
+        "Sound Preset",
+        Some("Chime style played for incoming notifications"),
+        &preset_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let mut sound_rows = vec![sound_enabled_row, sound_preset_row];
+
+    if notif.sound_preset == NotificationSoundPreset::Custom {
+        let file_display = notif
+            .sound_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "No file selected".to_string());
+        let mut file_controls = vec![ghost_button(
+            theme,
+            "Set Path",
+            false,
+            Some(SettingsAction::OpenNotificationSoundFileModal),
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        )];
+        if notif.sound_file.is_some() {
+            file_controls.push(ghost_button(
+                theme,
+                "Clear",
+                false,
+                Some(SettingsAction::SetNotificationsSoundFile(None)),
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
+        }
+        let file_controls_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(file_controls),
+        };
+        sound_rows.push(card_row(
+            vec![row_with_control(theme, "Sound File", Some(&file_display), file_controls_row, s)],
+            s,
+        ));
+    }
+
+    let volume_options =
+        [("25%", 25), ("50%", 50), ("70%", 70), ("100%", 100)].map(|(label, v)| {
+            (label, notif.sound_volume == v, SettingsAction::SetNotificationsSoundVolume(v))
+        });
+    sound_rows.push(notifications_segmented_row(
+        theme,
+        "Volume",
+        Some("Playback volume for notification sounds"),
+        &volume_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    ));
+
+    let preview_sound_btn = ghost_button(
+        theme,
+        "Preview Sound",
+        false,
+        desktop
+            .dnd
+            .map(|_| SettingsAction::PreviewNotificationSound),
+        hovered,
+        s,
+        next_hit_id,
+        hits,
+    );
+    sound_rows.push(card_row(
+        vec![row_with_control(
+            theme,
+            "Preview",
+            Some("Play the configured notification sound now"),
+            preview_sound_btn,
+            s,
+        )],
+        s,
+    ));
+
+    let sound_section = section_group(
+        section_header_row(theme, "Sound", None, s),
+        grouped_card(theme, sound_rows, s, border_w),
+        s,
+    );
+
+    // Section 5 — Per-Application Rules
     let mut app_entries: Vec<(String, Option<&NotificationAppRule>)> = Vec::new();
     for rule in &notif.app_rules {
         if let Some(existing) = app_entries
@@ -554,6 +686,23 @@ pub(super) fn build_notifications_page(
                         next_hit_id,
                         hits,
                     ));
+                    let sound_enabled = sound != Some(false);
+                    controls.push(pill_button(
+                        theme,
+                        "Sound",
+                        sound_enabled,
+                        Some(SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                            app_name: app_name.clone(),
+                            mode,
+                            bypass_dnd,
+                            sound: if sound_enabled { Some(false) } else { None },
+                        })),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    ));
                 }
                 if configured_rule.is_some() {
                     controls.push(ghost_button(
@@ -606,7 +755,7 @@ pub(super) fn build_notifications_page(
         s,
     );
 
-    vec![interruption_section, placement_section, timing_section, per_app_section]
+    vec![interruption_section, placement_section, timing_section, sound_section, per_app_section]
 }
 
 #[allow(clippy::too_many_arguments)]

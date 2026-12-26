@@ -529,6 +529,52 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::SetNotificationsSoundEnabled(sound_enabled) => {
+            if config.notifications.sound_enabled == sound_enabled {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_enabled: Some(sound_enabled),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundPreset(sound_preset) => {
+            if config.notifications.sound_preset == sound_preset {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_preset: Some(sound_preset),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundFile(sound_file) => {
+            let normalized = sound_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let current = config
+                .notifications
+                .sound_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            if current == normalized {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_file: Some(normalized),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundVolume(sound_volume) => {
+            if config.notifications.sound_volume == sound_volume {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_volume: Some(sound_volume),
+                ..Default::default()
+            }
+        }
         SettingsAction::SetNotificationAppRule(rule) => {
             if config.notifications.app_rules.iter().any(|r| r == &rule) {
                 return false;
@@ -621,6 +667,9 @@ fn apply_shell_action(
         | SettingsAction::SendTestNotification
         | SettingsAction::OpenAddNotificationAppModal
         | SettingsAction::SubmitAddNotificationApp
+        | SettingsAction::OpenNotificationSoundFileModal
+        | SettingsAction::SubmitNotificationSoundFile
+        | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_) => return false,
@@ -1053,10 +1102,17 @@ fn apply_compositor_action(
         | SettingsAction::SetNotificationsShowCountdown(_)
         | SettingsAction::SetNotificationsHideBody(_)
         | SettingsAction::SetNotificationsPauseOnHover(_)
+        | SettingsAction::SetNotificationsSoundEnabled(_)
+        | SettingsAction::SetNotificationsSoundPreset(_)
+        | SettingsAction::SetNotificationsSoundFile(_)
+        | SettingsAction::SetNotificationsSoundVolume(_)
         | SettingsAction::SetNotificationAppRule(_)
         | SettingsAction::RemoveNotificationAppRule(_)
         | SettingsAction::OpenAddNotificationAppModal
         | SettingsAction::SubmitAddNotificationApp
+        | SettingsAction::OpenNotificationSoundFileModal
+        | SettingsAction::SubmitNotificationSoundFile
+        | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
@@ -1275,6 +1331,71 @@ fn handle_submit_add_notification_app(
             tema_ipc,
             &mut window.status,
         );
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submit_notification_sound_file(
+    window: &mut WindowState,
+    config: &mut ShellConfig,
+    compositor_ui: &mut CompositorUiData,
+    config_path: &Path,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+) {
+    let path = window
+        .view
+        .notification_sound_file_input()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        window
+            .view
+            .set_modal_error(Some("Enter an audio file path".into()));
+    } else {
+        window.view.close_modal();
+        apply_setting_action(
+            SettingsAction::SetNotificationsSoundFile(Some(path)),
+            config,
+            config_path,
+            compositor_ui,
+            tema_config_path,
+            tema_ipc,
+            &mut window.status,
+        );
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
+}
+
+fn send_ctl_ack_action(
+    req: &CtlRequest,
+    ok_message: &str,
+    desktop_ui: &mut DesktopUiData,
+    window: &mut WindowState,
+) {
+    match send_ctl_request(&default_ctl_socket_path(), req) {
+        Ok(CtlReply::Ok) => {
+            window.status = SettingsStatus { message: Some(ok_message.into()), is_error: false };
+        }
+        Ok(CtlReply::Error { message }) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus { message: Some(message), is_error: true };
+        }
+        Ok(_) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus {
+                message: Some("unexpected reply from tema-shell".into()),
+                is_error: true,
+            };
+        }
+        Err(err) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus { message: Some(err), is_error: true };
+        }
     }
     window.dirty = true;
     window.layout_dirty = true;
@@ -1937,6 +2058,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         Some(&tema_ipc),
                                     );
                                 }
+                                SettingsAction::SubmitNotificationSoundFile => {
+                                    handle_submit_notification_sound_file(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
@@ -2185,42 +2316,20 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     window.layout_dirty = true;
                                 }
                                 SettingsAction::SendTestNotification => {
-                                    match send_ctl_request(
-                                        &default_ctl_socket_path(),
+                                    send_ctl_ack_action(
                                         &CtlRequest::SendTestNotification,
-                                    ) {
-                                        Ok(CtlReply::Ok) => {
-                                            window.status = SettingsStatus {
-                                                message: Some("Test notification sent".into()),
-                                                is_error: false,
-                                            };
-                                        }
-                                        Ok(CtlReply::Error { message }) => {
-                                            desktop_ui.dnd = None;
-                                            window.status = SettingsStatus {
-                                                message: Some(message),
-                                                is_error: true,
-                                            };
-                                        }
-                                        Ok(_) => {
-                                            desktop_ui.dnd = None;
-                                            window.status = SettingsStatus {
-                                                message: Some(
-                                                    "unexpected reply from tema-shell".into(),
-                                                ),
-                                                is_error: true,
-                                            };
-                                        }
-                                        Err(err) => {
-                                            desktop_ui.dnd = None;
-                                            window.status = SettingsStatus {
-                                                message: Some(err),
-                                                is_error: true,
-                                            };
-                                        }
-                                    }
-                                    window.dirty = true;
-                                    window.layout_dirty = true;
+                                        "Test notification sent",
+                                        &mut desktop_ui,
+                                        &mut window,
+                                    );
+                                }
+                                SettingsAction::PreviewNotificationSound => {
+                                    send_ctl_ack_action(
+                                        &CtlRequest::PreviewNotificationSound,
+                                        "Notification sound previewed",
+                                        &mut desktop_ui,
+                                        &mut window,
+                                    );
                                 }
                                 SettingsAction::OpenAddNotificationAppModal => {
                                     window.view.open_add_notification_app_modal();
@@ -2230,6 +2339,29 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 }
                                 SettingsAction::SubmitAddNotificationApp => {
                                     handle_submit_add_notification_app(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
+                                SettingsAction::OpenNotificationSoundFileModal => {
+                                    let current = config
+                                        .notifications
+                                        .sound_file
+                                        .as_ref()
+                                        .map(|p| p.to_string_lossy().into_owned());
+                                    window
+                                        .view
+                                        .open_notification_sound_file_modal(current.as_deref());
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SubmitNotificationSoundFile => {
+                                    handle_submit_notification_sound_file(
                                         &mut window,
                                         &mut config,
                                         &mut compositor_ui,

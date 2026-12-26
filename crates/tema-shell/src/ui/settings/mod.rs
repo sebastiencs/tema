@@ -11,7 +11,8 @@ use crate::{
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
         AnimationStyle, BarPosition, LauncherLayout, NotificationAppRule, NotificationMonitor,
-        NotificationPosition, Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
+        NotificationPosition, NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation,
+        SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
     render::{GlesRenderer, RectF, TextEngine},
@@ -155,6 +156,10 @@ pub enum SettingsModal {
         error: Option<String>,
     },
     AddNotificationApp {
+        input: TextInput,
+        error: Option<String>,
+    },
+    SetNotificationSoundFile {
         input: TextInput,
         error: Option<String>,
     },
@@ -341,6 +346,13 @@ pub enum SettingsAction {
     SetNotificationsShowCountdown(bool),
     SetNotificationsHideBody(bool),
     SetNotificationsPauseOnHover(bool),
+    SetNotificationsSoundEnabled(bool),
+    SetNotificationsSoundPreset(NotificationSoundPreset),
+    SetNotificationsSoundFile(Option<String>),
+    SetNotificationsSoundVolume(u32),
+    OpenNotificationSoundFileModal,
+    SubmitNotificationSoundFile,
+    PreviewNotificationSound,
     SetNotificationAppRule(NotificationAppRule),
     RemoveNotificationAppRule(String),
     OpenAddNotificationAppModal,
@@ -488,6 +500,25 @@ impl SettingsView {
         }
     }
 
+    /// Open the inline modal to set a custom notification sound file path.
+    pub fn open_notification_sound_file_modal(&mut self, current: Option<&str>) {
+        let mut input = TextInput::new(512);
+        if let Some(path) = current {
+            input.set_text(path);
+        }
+        self.modal = Some(SettingsModal::SetNotificationSoundFile { input, error: None });
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Return the current text input when the notification-sound-file modal is open.
+    pub fn notification_sound_file_input(&self) -> Option<&str> {
+        match &self.modal {
+            Some(SettingsModal::SetNotificationSoundFile { input, .. }) => Some(input.text()),
+            _ => None,
+        }
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -508,7 +539,8 @@ impl SettingsView {
         match &mut self.modal {
             Some(SettingsModal::WifiPassword { error: slot, .. })
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
-            | Some(SettingsModal::AddNotificationApp { error: slot, .. }) => {
+            | Some(SettingsModal::AddNotificationApp { error: slot, .. })
+            | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -683,6 +715,20 @@ impl SettingsView {
                 }
                 if is_enter {
                     return SettingsKeyOutcome::Action(SettingsAction::SubmitAddNotificationApp);
+                }
+                if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::SetNotificationSoundFile { input, error } => {
+                if is_escape {
+                    self.modal = None;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitNotificationSoundFile);
                 }
                 if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
@@ -1272,6 +1318,19 @@ impl SettingsView {
                 }
                 SettingsModal::AddNotificationApp { input, error } => {
                     widgets::build_add_notification_app_modal(
+                        &config.theme,
+                        input,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    )
+                }
+                SettingsModal::SetNotificationSoundFile { input, error } => {
+                    widgets::build_notification_sound_file_modal(
                         &config.theme,
                         input,
                         error.as_deref(),
@@ -3363,7 +3422,7 @@ mod tests {
             &desktop,
             &SettingsStatus::default(),
             920,
-            2000,
+            2400,
             1.0,
         );
 
@@ -3410,7 +3469,7 @@ mod tests {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
-            assert!(cy >= 0.0 && cy < 2000.0, "y out of bounds for {target:?}: {cy}");
+            assert!(cy >= 0.0 && cy < 2400.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
 
@@ -3483,6 +3542,194 @@ mod tests {
         assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
         assert!(view.modal().is_none());
         assert_eq!(view.add_notification_app_input(), None);
+    }
+
+    #[test]
+    fn notifications_page_sound_controls_and_custom_file_modal() {
+        use {
+            crate::config::{NotificationAppMode, NotificationSoundPreset},
+            std::path::PathBuf,
+            xkbcommon::xkb::keysyms,
+        };
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Notifications);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        config.notifications.app_rules = vec![NotificationAppRule {
+            app_name: "Firefox".into(),
+            mode: NotificationAppMode::Default,
+            bypass_dnd: false,
+            sound: None,
+        }];
+        let status = SettingsStatus::default();
+
+        let persistent_sound_targets = [
+            SettingsAction::SetNotificationsSoundEnabled(false),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Subtle),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Chime),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Pop),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Custom),
+            SettingsAction::SetNotificationsSoundVolume(25),
+            SettingsAction::SetNotificationsSoundVolume(50),
+            SettingsAction::SetNotificationsSoundVolume(70),
+            SettingsAction::SetNotificationsSoundVolume(100),
+            // Per-app Sound pill toggles sound: Some(false) when currently None.
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: Some(false),
+            }),
+        ];
+
+        // Offline: Preview Sound has no hit, persistent sound controls and per-app Sound toggle do.
+        let offline = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &offline,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::PreviewNotificationSound).is_none());
+        assert!(hit_center(&view, &SettingsAction::OpenNotificationSoundFileModal).is_none());
+        for target in &persistent_sound_targets {
+            let (cx, cy) = hit_center(&view, target)
+                .unwrap_or_else(|| panic!("offline: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 2400.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
+        }
+
+        // Online + Custom preset without file: Preview Sound + Set Path visible, Clear hidden.
+        let online = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        config.notifications.sound_preset = NotificationSoundPreset::Custom;
+        config.notifications.app_rules[0].sound = Some(false);
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        for target in [
+            SettingsAction::PreviewNotificationSound,
+            SettingsAction::OpenNotificationSoundFileModal,
+            // Per-app Sound pill toggles back to None when currently Some(false).
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: None,
+            }),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("online custom: missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+        assert!(hit_center(&view, &SettingsAction::SetNotificationsSoundFile(None)).is_none());
+
+        // Custom preset with file set exposes Clear button.
+        config.notifications.sound_file = Some(PathBuf::from("/tmp/chime.ogg"));
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        let (clear_x, clear_y) =
+            hit_center(&view, &SettingsAction::SetNotificationsSoundFile(None))
+                .expect("missing Clear hit rect when sound_file is set");
+        assert_eq!(
+            view.hit_test(clear_x, clear_y),
+            Some(SettingsAction::SetNotificationsSoundFile(None))
+        );
+
+        // Custom file modal open / type / submit / error / escape flow.
+        let no_mods = KeyModifiers::default();
+        view.open_notification_sound_file_modal(Some("/tmp/chime.ogg"));
+        assert_eq!(view.notification_sound_file_input(), Some("/tmp/chime.ogg"));
+        view.open_notification_sound_file_modal(None);
+        assert_eq!(view.notification_sound_file_input(), Some(""));
+        for ch in "/tmp/pop.wav".chars() {
+            let s = ch.to_string();
+            assert_eq!(view.handle_key(ch as u32, &s, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert_eq!(view.notification_sound_file_input(), Some("/tmp/pop.wav"));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitNotificationSoundFile)
+        );
+
+        view.set_modal_error(Some("Enter an audio file path".into()));
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let save_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == SettingsAction::SubmitNotificationSoundFile)
+                    .then_some(*id)
+            })
+            .expect("missing Save button hit in SetNotificationSoundFile modal");
+        let save_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == save_id)
+            .expect("missing Save hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                save_rect.x + save_rect.width * 0.5,
+                save_rect.y + save_rect.height * 0.5
+            ),
+            Some(SettingsAction::SubmitNotificationSoundFile)
+        );
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+        assert_eq!(view.notification_sound_file_input(), None);
     }
 
     #[test]
