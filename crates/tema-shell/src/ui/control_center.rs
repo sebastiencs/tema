@@ -18,6 +18,7 @@ use crate::{
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     screenshot::{ScreenshotMode, SCREENSHOT_DELAY_OPTIONS},
+    storage::{format_capacity_bytes, RemovableVolume, VolumeKind},
     system::PowerAction,
     ui::{
         anim::MotionFloat,
@@ -50,6 +51,7 @@ pub enum ControlCenterDrawer {
     Bluetooth,
     Audio,
     Screenshot,
+    Drives,
 }
 
 /// Interactive slider inside the Control Center.
@@ -92,6 +94,11 @@ pub enum ControlCenterAction {
     InspectWindow,
     OpenSettings,
     Power(PowerAction),
+    RefreshDrives,
+    OpenDriveMount(String),
+    OpenDriveTerminal(String),
+    MountDriveVolume(String),
+    EjectDrive(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +180,11 @@ impl ControlCenterView {
         }
     }
 
+    /// Explicitly set or clear the expanded drawer (used when opening directly to `Drives`).
+    pub fn set_expanded(&mut self, drawer: Option<ControlCenterDrawer>) {
+        self.expanded = drawer;
+    }
+
     /// Currently expanded inline drawer, if any.
     pub fn expanded_drawer(&self) -> Option<ControlCenterDrawer> {
         self.expanded
@@ -211,6 +223,16 @@ impl ControlCenterView {
             }
             Some(ControlCenterDrawer::Screenshot) => {
                 h += 92;
+            }
+            Some(ControlCenterDrawer::Drives) => {
+                let visible_volume_count: usize = dbus
+                    .storage
+                    .drives
+                    .iter()
+                    .map(|d| visible_drive_volumes(dbus, &d.object_path).count())
+                    .sum();
+                let row_count = (dbus.storage.drives.len() + visible_volume_count).min(6) as u32;
+                h += 44 + 34 * row_count.max(1);
             }
             _ => {}
         }
@@ -352,6 +374,16 @@ impl ControlCenterView {
                     sections.push(build_bluetooth_drawer(
                         theme,
                         &dbus.bluetooth,
+                        &mut next_hit_id,
+                        &mut self.base_hit_actions,
+                        s,
+                        border_w,
+                    ));
+                }
+                Some(ControlCenterDrawer::Drives) => {
+                    sections.push(build_drives_drawer(
+                        theme,
+                        dbus,
                         &mut next_hit_id,
                         &mut self.base_hit_actions,
                         s,
@@ -712,6 +744,40 @@ fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn build_header_icon_pill(
+    theme: &ThemeConfig,
+    glyph: &str,
+    active: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, icon_color) = if active {
+        (theme.highlight, theme.highlight, theme.background)
+    } else {
+        (theme.surface, theme.accent, theme.text)
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(26.0 * s),
+                height: Dimension::length(22.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![icon_node(glyph, theme, 12.0 * s, icon_color)]),
+    }
+}
+
 fn build_header(
     theme: &ThemeConfig,
     dbus: &DbusSnapshot,
@@ -771,71 +837,44 @@ fn build_header(
     };
 
     let inspect_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::InspectWindow);
-    let inspect_pill = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
-            flex_shrink: 0.0,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::length(26.0 * s),
-                height: Dimension::length(22.0 * s),
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            8.0 * s,
-            border_w,
-            theme.accent,
-        )),
-        hit_id: Some(inspect_hit),
-        content: UiContent::Container(vec![icon_node("\u{f01a4}", theme, 12.0 * s, theme.text)]),
-    };
+    let inspect_pill = build_header_icon_pill(theme, "\u{f01a4}", false, inspect_hit, s, border_w);
 
-    let camera_active = expanded == Some(ControlCenterDrawer::Screenshot);
+    let mut right_children =
+        vec![text_node(right_text, theme, 10.0 * s, false, theme.muted), inspect_pill];
+
+    if !dbus.storage.drives.is_empty()
+        || !dbus.storage.volumes.is_empty()
+        || expanded == Some(ControlCenterDrawer::Drives)
+    {
+        let drives_hit = alloc_hit_id(
+            next_hit_id,
+            hit_actions,
+            ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Drives),
+        );
+        right_children.push(build_header_icon_pill(
+            theme,
+            "\u{f287}",
+            expanded == Some(ControlCenterDrawer::Drives),
+            drives_hit,
+            s,
+            border_w,
+        ));
+    }
+
     let camera_hit = alloc_hit_id(
         next_hit_id,
         hit_actions,
         ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot),
     );
-    let (cam_fill, cam_border, cam_icon_color) = if camera_active {
-        (theme.highlight, theme.highlight, theme.background)
-    } else {
-        (theme.surface, theme.accent, theme.text)
-    };
-    let camera_pill = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
-            flex_shrink: 0.0,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::length(26.0 * s),
-                height: Dimension::length(22.0 * s),
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            cam_fill,
-            8.0 * s,
-            border_w,
-            cam_border,
-        )),
-        hit_id: Some(camera_hit),
-        content: UiContent::Container(vec![icon_node(
-            "\u{f0100}",
-            theme,
-            12.0 * s,
-            cam_icon_color,
-        )]),
-    };
+    let camera_pill = build_header_icon_pill(
+        theme,
+        "\u{f0100}",
+        expanded == Some(ControlCenterDrawer::Screenshot),
+        camera_hit,
+        s,
+        border_w,
+    );
+    right_children.push(camera_pill);
 
     let right = UiNode {
         style: Style {
@@ -850,11 +889,7 @@ fn build_header(
         },
         background: UiBackground::None,
         hit_id: None,
-        content: UiContent::Container(vec![
-            text_node(right_text, theme, 10.0 * s, false, theme.muted),
-            inspect_pill,
-            camera_pill,
-        ]),
+        content: UiContent::Container(right_children),
     };
 
     UiNode {
@@ -1495,6 +1530,7 @@ fn build_small_action_button(
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
             box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::auto(),
@@ -1818,6 +1854,242 @@ fn build_bluetooth_drawer(
                     border_w,
                 ));
             }
+        }
+    }
+
+    drawer_card(theme, children, s, border_w)
+}
+
+fn visible_drive_volumes<'a>(
+    dbus: &'a DbusSnapshot,
+    drive_path: &'a str,
+) -> impl Iterator<Item = &'a RemovableVolume> {
+    dbus.storage.volumes.iter().filter(move |v| {
+        v.drive_path == drive_path && !(v.kind == VolumeKind::Encrypted && !v.locked)
+    })
+}
+
+fn build_locked_badge(theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(18.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(7.0 * s),
+                right: LengthPercentage::length(7.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            6.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            "Locked",
+            theme,
+            9.0 * s,
+            false,
+            theme.muted,
+        )]),
+    }
+}
+
+fn build_drives_drawer(
+    theme: &ThemeConfig,
+    dbus: &DbusSnapshot,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let refresh_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::RefreshDrives);
+    let mut children = vec![build_drawer_header(
+        theme,
+        "REMOVABLE DRIVES",
+        "Refresh",
+        false,
+        refresh_hit,
+        s,
+        border_w,
+    )];
+
+    if dbus.storage.drives.is_empty() {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "No removable drives",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+        return drawer_card(theme, children, s, border_w);
+    }
+
+    let mut rendered_rows = 0usize;
+    for drive in &dbus.storage.drives {
+        if rendered_rows >= 6 {
+            break;
+        }
+        rendered_rows += 1;
+
+        let drive_name = drive.display_name();
+        let eject_hit = alloc_hit_id(
+            next_hit_id,
+            hit_actions,
+            ControlCenterAction::EjectDrive(drive.object_path.clone()),
+        );
+        let eject_btn =
+            build_small_action_button(theme, "Eject", false, false, eject_hit, s, border_w);
+
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(24.0 * s),
+                },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(2.0 * s),
+                    right: LengthPercentage::length(2.0 * s),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(sanitize_and_truncate(&drive_name, 24), theme, 9.5 * s, true, theme.text),
+                eject_btn,
+            ]),
+        });
+
+        for vol in visible_drive_volumes(dbus, &drive.object_path) {
+            if rendered_rows >= 6 {
+                break;
+            }
+            rendered_rows += 1;
+
+            let label = sanitize_and_truncate(
+                &format!(
+                    "{} ({})",
+                    vol.display_label(Some(&drive_name)),
+                    format_capacity_bytes(vol.size_bytes)
+                ),
+                24,
+            );
+
+            let mut action_nodes = Vec::new();
+            if vol.kind == VolumeKind::Encrypted && vol.locked {
+                action_nodes.push(build_locked_badge(theme, s, border_w));
+            } else if let Some(mp) = vol.mount_points.first() {
+                let open_hit = alloc_hit_id(
+                    next_hit_id,
+                    hit_actions,
+                    ControlCenterAction::OpenDriveMount(mp.clone()),
+                );
+                let term_hit = alloc_hit_id(
+                    next_hit_id,
+                    hit_actions,
+                    ControlCenterAction::OpenDriveTerminal(mp.clone()),
+                );
+                action_nodes.push(build_small_action_button(
+                    theme, "Open", false, false, open_hit, s, border_w,
+                ));
+                action_nodes.push(build_small_action_button(
+                    theme, "Term", false, false, term_hit, s, border_w,
+                ));
+            } else if vol.kind == VolumeKind::Filesystem {
+                let mount_hit = alloc_hit_id(
+                    next_hit_id,
+                    hit_actions,
+                    ControlCenterAction::MountDriveVolume(vol.object_path.clone()),
+                );
+                action_nodes.push(build_small_action_button(
+                    theme, "Mount", false, false, mount_hit, s, border_w,
+                ));
+            }
+
+            let actions_row = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    gap: Size {
+                        width: LengthPercentage::length(4.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(action_nodes),
+            };
+
+            children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::SPACE_BETWEEN,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(28.0 * s),
+                    },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(8.0 * s),
+                        right: LengthPercentage::length(8.0 * s),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    border: uniform_padding(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    with_alpha(theme.background, 160),
+                    7.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    text_node(label, theme, 9.5 * s, false, theme.secondary_text),
+                    actions_row,
+                ]),
+            });
         }
     }
 
@@ -2522,7 +2794,7 @@ mod tests {
         super::*,
         crate::{
             battery::BatteryState, network::WifiAccessPoint, notifications::NotificationState,
-            system::BrightnessState, ui::layout::DrawOp,
+            storage::RemovableDrive, system::BrightnessState, ui::layout::DrawOp,
         },
     };
 
@@ -3407,5 +3679,213 @@ mod tests {
         view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 2);
         assert!(view.volume_track_rect().is_some());
+    }
+
+    fn sample_drive(
+        object_path: &str,
+        vendor: &str,
+        model: &str,
+        size_bytes: u64,
+    ) -> RemovableDrive {
+        RemovableDrive {
+            object_path: object_path.to_string(),
+            vendor: vendor.to_string(),
+            model: model.to_string(),
+            connection_bus: "usb".to_string(),
+            removable: true,
+            media_removable: true,
+            ejectable: true,
+            can_power_off: true,
+            optical: false,
+            size_bytes,
+        }
+    }
+
+    fn sample_volume(
+        object_path: &str,
+        drive_path: &str,
+        label: &str,
+        size_bytes: u64,
+        kind: VolumeKind,
+        mount_points: Vec<&str>,
+        locked: bool,
+    ) -> RemovableVolume {
+        RemovableVolume {
+            object_path: object_path.to_string(),
+            drive_path: drive_path.to_string(),
+            crypto_backing_path: None,
+            cleartext_path: None,
+            device_path: "/dev/sdb1".to_string(),
+            label: label.to_string(),
+            uuid: "1234-5678".to_string(),
+            fs_type: if kind == VolumeKind::Encrypted { "crypto_LUKS" } else { "ext4" }.to_string(),
+            size_bytes,
+            kind,
+            mount_points: mount_points.into_iter().map(str::to_string).collect(),
+            locked,
+        }
+    }
+
+    #[test]
+    fn control_center_drives_drawer_lists_volumes_and_hit_tests_open_term_mount_and_eject() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let phys_w = CC_LOGICAL_W as f32;
+
+        // With no drives attached, header Drives pill is omitted and empty drawer shows hint.
+        let empty_dbus = sample_dbus(true, false);
+        let mut view = ControlCenterView::new();
+        let base_h = view.preferred_height(&audio, &empty_dbus);
+        view.layout(&config, &audio, &empty_dbus, &tema, phys_w, base_h as f32, 1.0, &mut text);
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Drives)));
+
+        view.set_expanded(Some(ControlCenterDrawer::Drives));
+        assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Drives));
+        let empty_drawer_h = view.preferred_height(&audio, &empty_dbus);
+        assert_eq!(empty_drawer_h, base_h + 44 + 34);
+        view.layout(
+            &config,
+            &audio,
+            &empty_dbus,
+            &tema,
+            phys_w,
+            empty_drawer_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, empty_drawer_h as f32);
+        let (refresh_x, refresh_y) = hit_center_for(&view, &ControlCenterAction::RefreshDrives);
+        assert_eq!(view.hit_test(refresh_x, refresh_y), Some(ControlCenterAction::RefreshDrives));
+        let (hdr_x, hdr_y) =
+            hit_center_for(&view, &ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Drives));
+        assert_eq!(
+            view.hit_test(hdr_x, hdr_y),
+            Some(ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Drives))
+        );
+
+        // Populate drives with mounted, unmounted, locked-LUKS, and unlocked-LUKS-backing volumes.
+        let mut dbus = sample_dbus(true, false);
+        let drive_path = "/org/freedesktop/UDisks2/drives/SanDisk_Ultra";
+        let drive2_path = "/org/freedesktop/UDisks2/drives/Backup_SSD";
+        dbus.storage.drives = vec![
+            sample_drive(drive_path, "SanDisk", "Ultra", 16_000_000_000),
+            sample_drive(drive2_path, "Samsung", "T7", 500_000_000_000),
+        ];
+        dbus.storage.volumes = vec![
+            sample_volume(
+                "/org/freedesktop/UDisks2/block_devices/sdb1",
+                drive_path,
+                "TRAVEL",
+                8_000_000_000,
+                VolumeKind::Filesystem,
+                vec!["/run/media/user/TRAVEL"],
+                false,
+            ),
+            sample_volume(
+                "/org/freedesktop/UDisks2/block_devices/sdb2",
+                drive_path,
+                "DATA",
+                4_000_000_000,
+                VolumeKind::Filesystem,
+                vec![],
+                false,
+            ),
+            sample_volume(
+                "/org/freedesktop/UDisks2/block_devices/sdb3",
+                drive_path,
+                "SECRET",
+                4_000_000_000,
+                VolumeKind::Encrypted,
+                vec![],
+                true,
+            ),
+            // Unlocked LUKS backing container must be hidden by visible_drive_volumes.
+            sample_volume(
+                "/org/freedesktop/UDisks2/block_devices/sdc1",
+                drive2_path,
+                "LUKS_BACKING",
+                500_000_000_000,
+                VolumeKind::Encrypted,
+                vec![],
+                false,
+            ),
+        ];
+
+        // 2 drives + 3 visible volumes (sdc1 skipped) = 5 rows.
+        view.set_expanded(None);
+        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+        view.set_expanded(Some(ControlCenterDrawer::Drives));
+        let expanded_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(expanded_h, base_h + 44 + 34 * 5);
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, expanded_h as f32);
+
+        for expected in [
+            ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Drives),
+            ControlCenterAction::RefreshDrives,
+            ControlCenterAction::EjectDrive(drive_path.to_string()),
+            ControlCenterAction::EjectDrive(drive2_path.to_string()),
+            ControlCenterAction::OpenDriveMount("/run/media/user/TRAVEL".to_string()),
+            ControlCenterAction::OpenDriveTerminal("/run/media/user/TRAVEL".to_string()),
+            ControlCenterAction::MountDriveVolume(
+                "/org/freedesktop/UDisks2/block_devices/sdb2".to_string(),
+            ),
+        ] {
+            let (cx, cy) = hit_center_for(&view, &expected);
+            assert_eq!(view.hit_test(cx, cy), Some(expected));
+        }
+
+        // Verify the locked volume displays a non-clickable "Locked" badge (no Mount/Open action).
+        assert!(!view.hit_actions.values().any(|a| {
+            *a == ControlCenterAction::MountDriveVolume(
+                "/org/freedesktop/UDisks2/block_devices/sdb3".to_string(),
+            ) || *a
+                == ControlCenterAction::MountDriveVolume(
+                    "/org/freedesktop/UDisks2/block_devices/sdc1".to_string(),
+                )
+        }));
+        let mut drawer_texts = Vec::new();
+        let mut dummy_hit_id = FIRST_BUTTON_HIT_ID;
+        let mut dummy_hits = HashMap::new();
+        let drawer_node =
+            build_drives_drawer(&config.theme, &dbus, &mut dummy_hit_id, &mut dummy_hits, 1.0, 1.0);
+        collect_node_texts(&drawer_node, &mut drawer_texts);
+        assert!(drawer_texts.iter().any(|t| t == "Locked"), "expected Locked in {drawer_texts:?}");
+        assert!(
+            !drawer_texts.iter().any(|t| t.contains("LUKS_BACKING")),
+            "unlocked LUKS backing volume should be hidden: {drawer_texts:?}"
+        );
+
+        // Verify 6-row cap and HiDPI layout bounds when >6 rows are present.
+        for idx in 0..4 {
+            dbus.storage.volumes.push(sample_volume(
+                &format!("/org/freedesktop/UDisks2/block_devices/sdc{}", idx + 2),
+                drive2_path,
+                &format!("PART{}", idx + 2),
+                100_000_000_000,
+                VolumeKind::Filesystem,
+                vec![],
+                false,
+            ));
+        }
+        let capped_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(capped_h, base_h + 44 + 34 * 6);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &tema,
+            phys_w * 2.0,
+            (capped_h * 2) as f32,
+            2.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w * 2.0, (capped_h * 2) as f32);
     }
 }
