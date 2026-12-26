@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod bluetooth;
+pub mod locale;
 mod mpris;
 mod network;
 mod notifications;
@@ -44,8 +45,11 @@ mod system;
 mod tray;
 mod vpn;
 
-pub use polkit::{
-    PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
+pub use {
+    locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
+    polkit::{
+        PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
+    },
 };
 
 /// Battery info for a UPower peripheral gaming input device.
@@ -85,6 +89,7 @@ pub struct DbusSnapshot {
     pub gaming_batteries: Vec<PeripheralBattery>,
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
+    pub locale: LocaleState,
 }
 
 enum RuntimeCommand {
@@ -98,6 +103,7 @@ enum RuntimeCommand {
     Storage(StorageCommand),
     Printers(PrinterCommand),
     Vpn(VpnCommand),
+    Locale(LocaleCommand),
     Shutdown,
 }
 
@@ -143,6 +149,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs standalone VPN backends (`SettingsClient` only).
     pub fn supports_vpn(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy locale & IME backend (`SettingsClient` only).
+    pub fn supports_locale(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -365,6 +376,11 @@ impl DbusRuntime {
     /// Queue a standalone VPN command (handled in `SettingsClient` mode).
     pub fn send_vpn(&self, cmd: VpnCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Vpn(cmd));
+    }
+
+    /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
+    pub fn send_locale(&self, cmd: LocaleCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
     }
 }
 
@@ -762,6 +778,15 @@ async fn run_dbus_loop(
                         );
                     }
                 }
+                RuntimeCommand::Locale(locale_cmd) => {
+                    dispatch_locale_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        locale_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -991,6 +1016,15 @@ async fn run_dbus_loop(
                 } else {
                     vpn::spawn_vpn_command(Arc::clone(&snapshot), wakeup_write_fd.clone(), vpn_cmd);
                 }
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Locale(locale_cmd))) => {
+                dispatch_locale_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    locale_cmd,
+                );
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
                 polkit::handle_polkit_helper_result(
@@ -1327,6 +1361,25 @@ fn dispatch_storage_command(
             (guard.storage.drives.clone(), guard.storage.volumes.clone())
         });
     storage::spawn_storage_command(sys.clone(), cmd, drives, volumes, tx.clone());
+}
+
+fn dispatch_locale_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: LocaleCommand,
+) {
+    if !mode.supports_locale() {
+        log::debug!("ignoring locale command in daemon mode");
+    } else {
+        locale::spawn_locale_command(
+            system_conn.cloned(),
+            Arc::clone(snapshot),
+            wakeup_write_fd.cloned(),
+            cmd,
+        );
+    }
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -1703,6 +1756,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_vpn());
         assert!(!DbusMode::Daemon.supports_vpn());
         assert_eq!(DbusSnapshot::default().vpn, VpnServicesState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_locale_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_locale());
+        assert!(!DbusMode::Daemon.supports_locale());
+        assert_eq!(DbusSnapshot::default().locale, LocaleState::default());
     }
 
     #[test]
