@@ -280,6 +280,8 @@ pub struct DevicesConfig {
     pub terminal: Option<String>,
     pub notify_storage: bool,
     pub notify_monitors: bool,
+    pub notify_usb_audio: bool,
+    pub auto_switch_usb_audio: bool,
 }
 
 impl Default for DevicesConfig {
@@ -291,6 +293,8 @@ impl Default for DevicesConfig {
             terminal: None,
             notify_storage: true,
             notify_monitors: true,
+            notify_usb_audio: true,
+            auto_switch_usb_audio: false,
         }
     }
 }
@@ -1669,6 +1673,8 @@ enum DevicesField {
     Terminal,
     NotifyStorage,
     NotifyMonitors,
+    NotifyUsbAudio,
+    AutoSwitchUsbAudio,
 }
 
 fn parse_devices_field(key: &str) -> Option<DevicesField> {
@@ -1679,6 +1685,8 @@ fn parse_devices_field(key: &str) -> Option<DevicesField> {
         "terminal" => Some(DevicesField::Terminal),
         "notify_storage" => Some(DevicesField::NotifyStorage),
         "notify_monitors" => Some(DevicesField::NotifyMonitors),
+        "notify_usb_audio" => Some(DevicesField::NotifyUsbAudio),
+        "auto_switch_usb_audio" => Some(DevicesField::AutoSwitchUsbAudio),
         _ => None,
     }
 }
@@ -1716,6 +1724,12 @@ fn apply_devices_setting(
         }
         DevicesField::NotifyMonitors => {
             devices.notify_monitors = expect_bool(field, value)?;
+        }
+        DevicesField::NotifyUsbAudio => {
+            devices.notify_usb_audio = expect_bool(field, value)?;
+        }
+        DevicesField::AutoSwitchUsbAudio => {
+            devices.auto_switch_usb_audio = expect_bool(field, value)?;
         }
     }
     Ok(())
@@ -2471,6 +2485,8 @@ mod tests {
                 terminal: None,
                 notify_storage: true,
                 notify_monitors: true,
+                notify_usb_audio: true,
+                auto_switch_usb_audio: false,
             }
         );
 
@@ -2486,6 +2502,8 @@ mod tests {
                     terminal "alacritty"
                     notify-storage #false
                     notify-monitors #false
+                    notify-usb-audio #false
+                    auto-switch-usb-audio #true
                 }
             }
         "#;
@@ -2500,6 +2518,8 @@ mod tests {
                 terminal: Some("alacritty".to_string()),
                 notify_storage: false,
                 notify_monitors: false,
+                notify_usb_audio: false,
+                auto_switch_usb_audio: true,
             }
         );
 
@@ -2508,6 +2528,7 @@ mod tests {
                 auto_mount #true
                 file_manager "  nautilus  "
                 notify_storage #false
+                auto_switch_usb_audio #true
             }
         "#;
         let legacy_cfg = parse_kdl(legacy_children).expect("valid legacy devices children");
@@ -2520,11 +2541,13 @@ mod tests {
                 terminal: None,
                 notify_storage: false,
                 notify_monitors: true,
+                notify_usb_audio: true,
+                auto_switch_usb_audio: true,
             }
         );
 
         let legacy_props = r#"
-            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false notify-monitors=#false
+            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false notify-monitors=#false notify-usb-audio=#false auto-switch-usb-audio=#true
         "#;
         let props_cfg = parse_kdl(legacy_props).expect("valid devices properties");
         assert_eq!(
@@ -2536,6 +2559,8 @@ mod tests {
                 terminal: Some("kitty".to_string()),
                 notify_storage: false,
                 notify_monitors: false,
+                notify_usb_audio: false,
+                auto_switch_usb_audio: true,
             }
         );
     }
