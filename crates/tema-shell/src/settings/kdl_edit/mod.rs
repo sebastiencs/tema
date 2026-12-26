@@ -46,9 +46,10 @@ mod tests {
     use {
         super::{ast::TMP_SEQ, *},
         crate::config::{
-            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, NotificationAppMode,
-            NotificationAppRule, NotificationMonitor, NotificationPosition,
-            NotificationSoundPreset, SwitcherAnimation, SwitcherStyle, ThemePreset, WallpaperMode,
+            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout,
+            LockScreenNotificationMode, NotificationAppMode, NotificationAppRule,
+            NotificationMonitor, NotificationPosition, NotificationSoundPreset, SwitcherAnimation,
+            SwitcherStyle, ThemePreset, WallpaperMode,
         },
         std::{
             collections::BTreeMap,
@@ -1922,5 +1923,57 @@ shell {
                 "expected InvalidValue, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn lock_screen_notification_patch_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Keep shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+    }
+}
+"#;
+
+        for mode in [
+            LockScreenNotificationMode::Full,
+            LockScreenNotificationMode::Off,
+            LockScreenNotificationMode::Private,
+        ] {
+            let updated = apply_unified_shell_patch_to_str(
+                source,
+                &ShellSettingsPatch { notifications_lock_screen: Some(mode), ..Default::default() },
+            )
+            .expect("apply lock_screen patch");
+            assert!(updated.contains("// Unified header"));
+            assert!(updated.contains("// Keep shell comment"));
+            assert!(updated.contains("// Keep notification comment"));
+
+            let (cfg, saw_shell) =
+                crate::config::parse_unified_kdl(&updated).expect("parse unified");
+            assert!(saw_shell);
+            assert!(cfg.notifications.enabled);
+            assert_eq!(cfg.notifications.lock_screen, mode);
+        }
+
+        // Also creates `shell { notifications { lock-screen ... } }` when none existed.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let created = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch {
+                notifications_lock_screen: Some(LockScreenNotificationMode::Full),
+                ..Default::default()
+            },
+        )
+        .expect("create shell.notifications.lock-screen");
+        let (cfg, saw_shell) = crate::config::parse_unified_kdl(&created).expect("parse created");
+        assert!(saw_shell);
+        assert_eq!(cfg.notifications.lock_screen, LockScreenNotificationMode::Full);
     }
 }

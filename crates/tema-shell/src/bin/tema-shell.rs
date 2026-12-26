@@ -22,11 +22,11 @@ use tema_shell::{
     bluetooth::BluetoothCommand,
     clock,
     config::{
-        self, BarModule, BarPosition, ConfigWatcher, NotificationMonitor, NotificationPosition,
-        NotificationSoundPreset, NotificationsConfig, Rgba, ShellConfig, SwitcherConfig,
-        SwitcherStyle, WallpaperMode,
+        self, BarModule, BarPosition, ConfigWatcher, LockScreenNotificationMode,
+        NotificationMonitor, NotificationPosition, NotificationSoundPreset, NotificationsConfig,
+        Rgba, ShellConfig, SwitcherConfig, SwitcherStyle, WallpaperMode,
     },
-    ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
+    ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode, LockNotificationItem},
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
     launcher::{
@@ -10062,6 +10062,7 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
         Ok(CtlReply::Ok) => ExitCode::SUCCESS,
         Ok(CtlReply::Dnd { .. }) => ExitCode::SUCCESS,
         Ok(CtlReply::NotificationApps { .. }) => ExitCode::SUCCESS,
+        Ok(CtlReply::LockNotifications { .. }) => ExitCode::SUCCESS,
         Ok(CtlReply::Error { message }) => {
             eprintln!("tema-shell ctl error: {message}");
             ExitCode::FAILURE
@@ -10071,6 +10072,61 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn collect_lock_notification_items<'a>(
+    mode: LockScreenNotificationMode,
+    source: impl ExactSizeIterator<Item = &'a Notification>,
+    now: Instant,
+) -> (usize, Vec<LockNotificationItem>) {
+    let total_count = source.len();
+    let items = source
+        .take(3)
+        .map(|n| {
+            let body = match mode {
+                LockScreenNotificationMode::Full if !n.body.trim().is_empty() => {
+                    Some(n.body.clone())
+                }
+                _ => None,
+            };
+            LockNotificationItem {
+                app_name: n.app_name.clone(),
+                summary: n.summary.clone(),
+                body,
+                urgency: n.urgency as u8,
+                age_secs: now.saturating_duration_since(n.created_at).as_secs(),
+            }
+        })
+        .collect();
+    (total_count, items)
+}
+
+fn build_lock_notifications_reply(
+    mode: LockScreenNotificationMode,
+    state: &NotificationState,
+    now: Instant,
+) -> CtlReply {
+    if mode == LockScreenNotificationMode::Off {
+        return CtlReply::LockNotifications {
+            mode: "off".to_string(),
+            total_count: 0,
+            items: Vec::new(),
+        };
+    }
+
+    let mode_str = match mode {
+        LockScreenNotificationMode::Off => unreachable!(),
+        LockScreenNotificationMode::Private => "private",
+        LockScreenNotificationMode::Full => "full",
+    };
+
+    let (total_count, items) = if state.policy.history_limit > 0 {
+        collect_lock_notification_items(mode, state.history.iter(), now)
+    } else {
+        collect_lock_notification_items(mode, state.active.iter().rev(), now)
+    };
+
+    CtlReply::LockNotifications { mode: mode_str.to_string(), total_count, items }
 }
 
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
@@ -18814,6 +18870,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     log::info!("ctl preview-notification-sound requested");
                     play_notification_sound(&audio, &config.notifications);
                 }
+                CtlRequest::GetLockNotifications => {
+                    pending.reply(build_lock_notifications_reply(
+                        config.notifications.lock_screen,
+                        &dbus_snap.notifications,
+                        Instant::now(),
+                    ));
+                }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
                     apply_reload_config(
@@ -20781,5 +20844,150 @@ mod tests {
         assert!(should_show_config_error_banner(&err_b, Some(&err_a)));
 
         assert!(!should_show_config_error_banner(&[], Some(&err_a)));
+    }
+
+    #[test]
+    fn build_lock_notifications_reply_redacts_private_and_falls_back_when_history_disabled() {
+        use tema_shell::notifications::Urgency;
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        for (idx, (app, summary, body, urgency, offset_secs)) in [
+            ("Mail", "First", "Secret body 1", Urgency::Low, 100u64),
+            ("Chat", "Second", "   ", Urgency::Normal, 40),
+            ("Calendar", "Third", "Meeting at 3pm", Urgency::Normal, 20),
+            ("System", "Fourth", "Update ready", Urgency::Critical, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let created_at = t0 + Duration::from_secs(120 - offset_secs);
+            state.push_or_replace(
+                0,
+                app.into(),
+                summary.into(),
+                body.into(),
+                urgency,
+                false,
+                vec![],
+                None,
+                -1,
+                created_at,
+            );
+            assert_eq!(state.active.len(), idx + 1);
+        }
+        let now = t0 + Duration::from_secs(120);
+
+        // Off mode returns empty regardless of history.
+        assert_eq!(
+            build_lock_notifications_reply(LockScreenNotificationMode::Off, &state, now),
+            CtlReply::LockNotifications {
+                mode: "off".to_string(),
+                total_count: 0,
+                items: Vec::new(),
+            }
+        );
+
+        // Private mode strips body to None, preserves newest-first order and caps at 3.
+        assert_eq!(
+            build_lock_notifications_reply(LockScreenNotificationMode::Private, &state, now),
+            CtlReply::LockNotifications {
+                mode: "private".to_string(),
+                total_count: 4,
+                items: vec![
+                    LockNotificationItem {
+                        app_name: "System".to_string(),
+                        summary: "Fourth".to_string(),
+                        body: None,
+                        urgency: Urgency::Critical as u8,
+                        age_secs: 5,
+                    },
+                    LockNotificationItem {
+                        app_name: "Calendar".to_string(),
+                        summary: "Third".to_string(),
+                        body: None,
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 20,
+                    },
+                    LockNotificationItem {
+                        app_name: "Chat".to_string(),
+                        summary: "Second".to_string(),
+                        body: None,
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 40,
+                    },
+                ],
+            }
+        );
+
+        // Full mode includes non-empty bodies and treats whitespace-only body as None.
+        assert_eq!(
+            build_lock_notifications_reply(LockScreenNotificationMode::Full, &state, now),
+            CtlReply::LockNotifications {
+                mode: "full".to_string(),
+                total_count: 4,
+                items: vec![
+                    LockNotificationItem {
+                        app_name: "System".to_string(),
+                        summary: "Fourth".to_string(),
+                        body: Some("Update ready".to_string()),
+                        urgency: Urgency::Critical as u8,
+                        age_secs: 5,
+                    },
+                    LockNotificationItem {
+                        app_name: "Calendar".to_string(),
+                        summary: "Third".to_string(),
+                        body: Some("Meeting at 3pm".to_string()),
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 20,
+                    },
+                    LockNotificationItem {
+                        app_name: "Chat".to_string(),
+                        summary: "Second".to_string(),
+                        body: None,
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 40,
+                    },
+                ],
+            }
+        );
+
+        // When history_limit == 0, history is cleared and fallback reads from active (newest-first).
+        let mut no_hist_cfg = NotificationsConfig::default();
+        no_hist_cfg.history_limit = 0;
+        let _ = state.set_policy(NotificationPolicy::from(&no_hist_cfg));
+        assert!(state.history.is_empty());
+
+        let reply = build_lock_notifications_reply(LockScreenNotificationMode::Full, &state, now);
+        assert_eq!(
+            reply,
+            CtlReply::LockNotifications {
+                mode: "full".to_string(),
+                total_count: 4,
+                items: vec![
+                    LockNotificationItem {
+                        app_name: "System".to_string(),
+                        summary: "Fourth".to_string(),
+                        body: Some("Update ready".to_string()),
+                        urgency: Urgency::Critical as u8,
+                        age_secs: 5,
+                    },
+                    LockNotificationItem {
+                        app_name: "Calendar".to_string(),
+                        summary: "Third".to_string(),
+                        body: Some("Meeting at 3pm".to_string()),
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 20,
+                    },
+                    LockNotificationItem {
+                        app_name: "Chat".to_string(),
+                        summary: "Second".to_string(),
+                        body: None,
+                        urgency: Urgency::Normal as u8,
+                        age_secs: 40,
+                    },
+                ],
+            }
+        );
     }
 }

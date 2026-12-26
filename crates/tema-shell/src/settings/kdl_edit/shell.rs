@@ -3,9 +3,9 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, NotificationAppMode, NotificationAppRule,
-    NotificationMonitor, NotificationPosition, NotificationSoundPreset, SwitcherAnimation,
-    SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode, NotificationAppMode,
+    NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
+    SwitcherAnimation, SwitcherStyle, ThemePreset,
 };
 
 use super::{
@@ -47,6 +47,7 @@ pub struct ShellSettingsPatch {
     pub notifications_show_countdown: Option<bool>,
     pub notifications_hide_body: Option<bool>,
     pub notifications_pause_on_hover: Option<bool>,
+    pub notifications_lock_screen: Option<LockScreenNotificationMode>,
     pub notifications_sound_enabled: Option<bool>,
     pub notifications_sound_preset: Option<NotificationSoundPreset>,
     /// `None` = leave untouched; `Some(None)` = remove `sound-file` child node;
@@ -137,6 +138,14 @@ fn notification_sound_preset_str(preset: NotificationSoundPreset) -> &'static st
         NotificationSoundPreset::Chime => "chime",
         NotificationSoundPreset::Pop => "pop",
         NotificationSoundPreset::Custom => "custom",
+    }
+}
+
+fn lock_screen_mode_str(mode: LockScreenNotificationMode) -> &'static str {
+    match mode {
+        LockScreenNotificationMode::Off => "off",
+        LockScreenNotificationMode::Private => "private",
+        LockScreenNotificationMode::Full => "full",
     }
 }
 
@@ -254,6 +263,7 @@ fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
         || patch.notifications_show_countdown.is_some()
         || patch.notifications_hide_body.is_some()
         || patch.notifications_pause_on_hover.is_some()
+        || patch.notifications_lock_screen.is_some()
         || patch.notifications_sound_enabled.is_some()
         || patch.notifications_sound_preset.is_some()
         || matches!(patch.notifications_sound_file, Some(Some(_)))
@@ -588,6 +598,14 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             if let Some(val) = opt {
                 upsert_child_scalar(notif_block, key, KdlValue::Bool(val), &child_indent);
             }
+        }
+        if let Some(lock_screen) = patch.notifications_lock_screen {
+            upsert_child_scalar(
+                notif_block,
+                "lock-screen",
+                KdlValue::String(lock_screen_mode_str(lock_screen).into()),
+                &child_indent,
+            );
         }
         if let Some(preset) = patch.notifications_sound_preset {
             upsert_child_scalar(

@@ -308,6 +308,14 @@ pub enum NotificationSoundPreset {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LockScreenNotificationMode {
+    Off,
+    #[default]
+    Private,
+    Full,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationAppRule {
     pub app_name: String,
@@ -331,6 +339,7 @@ pub struct NotificationsConfig {
     pub show_countdown: bool,
     pub hide_body: bool,
     pub pause_on_hover: bool,
+    pub lock_screen: LockScreenNotificationMode,
     pub sound_enabled: bool,
     pub sound_preset: NotificationSoundPreset,
     pub sound_file: Option<PathBuf>,
@@ -354,6 +363,7 @@ impl Default for NotificationsConfig {
             show_countdown: true,
             hide_body: false,
             pause_on_hover: true,
+            lock_screen: LockScreenNotificationMode::Private,
             sound_enabled: true,
             sound_preset: NotificationSoundPreset::Subtle,
             sound_file: None,
@@ -1884,6 +1894,20 @@ fn parse_notifications_node(
             "show_countdown" => notif.show_countdown = expect_bool(&field, value)?,
             "hide_body" => notif.hide_body = expect_bool(&field, value)?,
             "pause_on_hover" => notif.pause_on_hover = expect_bool(&field, value)?,
+            "lock_screen" => {
+                let s = expect_string(&field, value)?;
+                notif.lock_screen = match s.trim().to_ascii_lowercase().as_str() {
+                    "off" => LockScreenNotificationMode::Off,
+                    "private" => LockScreenNotificationMode::Private,
+                    "full" => LockScreenNotificationMode::Full,
+                    _ => {
+                        return Err(invalid(
+                            &field,
+                            format!("expected \"off\", \"private\", or \"full\", got `{s}`"),
+                        ));
+                    }
+                };
+            }
             "sound_enabled" => notif.sound_enabled = expect_bool(&field, value)?,
             "sound_preset" => {
                 let s = expect_string(&field, value)?;
@@ -2882,6 +2906,41 @@ mod tests {
             "notifications { sound-file \"   \" }",
             "notifications { sound-enabled \"yes\" }",
             "notifications { app \"Slack\" sound=\"no\" }",
+        ] {
+            let err = parse_kdl(snippet).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { .. }),
+                "expected InvalidValue for `{snippet}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_lock_screen_notification_mode() {
+        let defaults = NotificationsConfig::default();
+        assert_eq!(defaults.lock_screen, LockScreenNotificationMode::Private);
+
+        for (raw, expected) in [
+            ("off", LockScreenNotificationMode::Off),
+            ("private", LockScreenNotificationMode::Private),
+            ("full", LockScreenNotificationMode::Full),
+            ("  FULL  ", LockScreenNotificationMode::Full),
+        ] {
+            let kdl = format!("notifications {{\n    lock-screen \"{raw}\"\n}}\n");
+            let standalone = parse_kdl(&kdl).expect("parse lock-screen");
+            assert_eq!(standalone.notifications.lock_screen, expected);
+
+            let unified_src = format!("shell {{\n{kdl}}}\n");
+            let (unified, saw_shell) =
+                parse_unified_kdl(&unified_src).expect("parse unified lock-screen");
+            assert!(saw_shell);
+            assert_eq!(unified.notifications.lock_screen, expected);
+        }
+
+        for snippet in [
+            "notifications { lock-screen \"summary\" }",
+            "notifications { lock-screen #true }",
+            "notifications { lock-screen }",
         ] {
             let err = parse_kdl(snippet).unwrap_err();
             assert!(
