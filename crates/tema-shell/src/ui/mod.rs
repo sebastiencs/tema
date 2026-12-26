@@ -8,6 +8,7 @@ pub mod config_error_banner;
 pub mod control_center;
 pub mod launcher;
 pub mod layout;
+pub mod luks_modal;
 pub mod media;
 pub mod monitor;
 pub mod notifications;
@@ -48,6 +49,9 @@ pub use {
     layout::{
         compute_layout, fade_rgba, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground,
         UiContent, UiNode,
+    },
+    luks_modal::{
+        LuksModalAction, LuksModalView, LuksUnlockRequest, LUKS_LOGICAL_H, LUKS_LOGICAL_W,
     },
     media::{
         MediaPopupAction, MediaPopupView, MEDIA_BASE_LOGICAL_H, MEDIA_LOGICAL_W,
