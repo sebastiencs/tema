@@ -26,7 +26,7 @@ pub use {
         WindowLifecycleAnimation, WindowVisualBase,
     },
     workspace::{
-        WorkspaceGroupTransition, WorkspaceMotion, WorkspaceTransitionAdvance,
-        WorkspaceTransitionDirection,
+        rubberband_distance, WorkspaceGroupTransition, WorkspaceMotion, WorkspaceTransitionAdvance,
+        WorkspaceTransitionDirection, WORKSPACE_DIVIDER_LOGICAL_PX,
     },
 };

@@ -14900,6 +14900,15 @@ fn render_workspace_content(
         items,
         frame_elements,
     );
+    if let Some(divider_rect) = state.workspace_divider_rect_for_output(output_id, output_bounds) {
+        frame_elements.push(RecordedFrameElement::Effect {
+            phase: FramePhase::Content,
+            element: EffectElement::DimOverlay {
+                clip: RootSurfaceClip::new(divider_rect, 0, crate::config::RoundingPower::DEFAULT),
+                alpha: u8::MAX,
+            },
+        });
+    }
 }
 
 fn render_composed_entry(
@@ -17263,6 +17272,121 @@ mod closing_capture_tests {
 
         state.advance_visual_animations(now + std::time::Duration::from_millis(150));
         assert!(state.closing_snapshots.is_empty());
+    }
+
+    #[test]
+    fn render_workspace_content_emits_matte_black_divider_below_top_layer() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        let mut output = test_output_drm0_wh(800, 600);
+        output.x = 100;
+        output.y = 50;
+        let output_id = state.insert_output(output);
+        let output_bounds = state.output_bounds(output_id).unwrap();
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let outgoing = state.active_workspace_for_output(output_id).unwrap();
+        let incoming = state.create_workspace(Some(group_id), Some("2".to_string()));
+        assert!(state.activate_workspace(incoming));
+        let now = std::time::Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + std::time::Duration::from_millis(100));
+
+        let snap_bounds = RectI::new(200, 80, 400, 120).unwrap();
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                91,
+                test_resolved_wl_surface_client1(91),
+                crate::window::WindowId::for_tests(91),
+                Some(outgoing),
+                snap_bounds,
+                snap_bounds,
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                state.color_manager.srgb_gamma22(),
+            ));
+
+        let mut items = Vec::new();
+        let mut elements = Vec::new();
+        let output_color = super::output_color_description(&state, output_id);
+        super::render_workspace_content(
+            &mut state,
+            DrmId::from(0usize),
+            0,
+            output_id,
+            output_bounds,
+            &output_color,
+            &[],
+            &mut items,
+            &mut elements,
+        );
+
+        let expected_rect = state
+            .workspace_divider_rect_for_output(output_id, output_bounds)
+            .expect("sliding transition should emit a divider rect");
+        assert_eq!(expected_rect.width, crate::visual_animation::WORKSPACE_DIVIDER_LOGICAL_PX);
+        assert_eq!(expected_rect.height, output_bounds.height);
+        assert_eq!(elements.len(), 2);
+        assert!(matches!(
+            elements[0],
+            RecordedFrameElement::Texture { phase: FramePhase::Content, .. }
+        ));
+        match &elements[1] {
+            RecordedFrameElement::Effect {
+                phase: FramePhase::Content,
+                element: super::EffectElement::DimOverlay { clip, alpha },
+            } => {
+                assert_eq!(clip.outer_rect, expected_rect);
+                assert_eq!(clip.corner_radius, 0);
+                assert_eq!(*alpha, u8::MAX);
+            }
+            other => panic!("expected matte-black Content DimOverlay divider, got {other:?}"),
+        }
+
+        // Top and Overlay tiers always follow `render_workspace_content` in `collect_render_items_for_output_view`.
+        assert!(closing_snapshots_precede_tier(CompositionTier::Top));
+        assert!(closing_snapshots_precede_tier(CompositionTier::Overlay));
+
+        // Fade-only keyboard transitions omit the divider.
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::Fade);
+        let mut fade_items = Vec::new();
+        let mut fade_elements = Vec::new();
+        super::render_workspace_content(
+            &mut state,
+            DrmId::from(0usize),
+            0,
+            output_id,
+            output_bounds,
+            &output_color,
+            &[],
+            &mut fade_items,
+            &mut fade_elements,
+        );
+        assert!(!fade_elements.iter().any(|element| {
+            matches!(
+                element,
+                RecordedFrameElement::Effect {
+                    element: super::EffectElement::DimOverlay { .. },
+                    ..
+                }
+            )
+        }));
     }
 
     #[test]

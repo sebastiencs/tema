@@ -473,7 +473,29 @@ fn track_workspace_swipe(
     let OwnedSwipeMode::Workspace(mut swipe) = owned.mode else {
         return;
     };
-    let travel = swipe.sign * owned.dx;
+    let mut travel = swipe.sign * owned.dx;
+    if travel < 0.0 {
+        swipe.sign = -swipe.sign;
+        swipe.travel = -swipe.travel;
+        swipe.velocity = -swipe.velocity;
+        let opposite_dir = match swipe.start.direction {
+            crate::visual_animation::WorkspaceTransitionDirection::Next => {
+                crate::visual_animation::WorkspaceTransitionDirection::Previous
+            }
+            crate::visual_animation::WorkspaceTransitionDirection::Previous => {
+                crate::visual_animation::WorkspaceTransitionDirection::Next
+            }
+        };
+        if !state.retarget_workspace_swipe(&mut swipe.start, opposite_dir) {
+            if let Some(current) = owned_swipe(state, seat) {
+                current.mode = OwnedSwipeMode::Aborted;
+            }
+            return;
+        }
+        let outputs = state.workspace_group_output_ids(swipe.start.group_id);
+        state.schedule_workspace_publish(dispatcher, outputs);
+        travel = swipe.sign * owned.dx;
+    }
     let dt = time.wrapping_sub(swipe.last_time);
     if dt > 0 && dt < u32::MAX / 2 {
         let instant = (travel - swipe.travel) / f64::from(dt);
@@ -481,14 +503,22 @@ fn track_workspace_swipe(
         swipe.last_time = time;
     }
     swipe.travel = travel;
-    swipe.progress = (travel / WORKSPACE_SWIPE_DISTANCE).clamp(0.0, 1.0);
-    let progress = crate::visual_animation::UnitValue::saturating_from_f64(swipe.progress);
-    let mode = match state.set_workspace_swipe_progress(swipe.start, progress) {
+    let target = if swipe.start.rubberband {
+        crate::visual_animation::rubberband_distance(travel, WORKSPACE_SWIPE_DISTANCE)
+            / WORKSPACE_SWIPE_DISTANCE
+    } else if travel <= WORKSPACE_SWIPE_DISTANCE {
+        (travel / WORKSPACE_SWIPE_DISTANCE).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    swipe.progress = target;
+    let mode = match state.set_workspace_swipe_target(swipe.start, target, swipe.velocity) {
         None => OwnedSwipeMode::Aborted,
-        Some(changed) => {
-            if changed {
+        Some(needs_frames) => {
+            if needs_frames {
                 let outputs = state.workspace_group_output_ids(swipe.start.group_id);
                 crate::drm::request_outputs(state, outputs, dispatcher);
+                crate::drm::kick_visual_animation_pump(dispatcher);
             }
             OwnedSwipeMode::Workspace(swipe)
         }
@@ -513,6 +543,7 @@ fn release_workspace_swipe(
         swipe.velocity
     };
     let commit = !cancelled
+        && !swipe.start.rubberband
         && if velocity.abs() >= WORKSPACE_SWIPE_FLING_VELOCITY {
             velocity > 0.0
         } else {
@@ -1270,6 +1301,11 @@ mod tests {
 
         swipe_update(&mut state, &mut dispatcher, 10, -120.0);
 
+        let base = std::time::Instant::now();
+        for step in 0..40 {
+            state.advance_visual_animations(base + std::time::Duration::from_millis(step * 8));
+        }
+
         let transition = transition_of(&state, output).unwrap();
         assert_eq!(
             transition.progress(),
@@ -1365,10 +1401,11 @@ mod tests {
         swipe_update(&mut state, &mut dispatcher, 10, 150.0);
 
         let transition = transition_of(&state, output).unwrap();
-        assert_eq!(transition.progress(), crate::visual_animation::UnitValue::ZERO);
         assert!(transition.is_tracking());
+        assert!(transition.is_rubberband());
         assert_eq!(transition.from_workspace(), workspaces[0]);
-        assert_eq!(transition.to_workspace(), workspaces[1]);
+        assert_eq!(transition.to_workspace(), workspaces[0]);
+        assert_eq!(transition.direction(), WorkspaceTransitionDirection::Previous);
     }
 
     #[test]
@@ -1382,8 +1419,21 @@ mod tests {
         swipe_update(&mut state, &mut dispatcher, 0, 30.0);
 
         let transition = transition_of(&state, output).unwrap();
-        assert_eq!(transition.to_workspace(), *workspaces.last().unwrap());
+        assert!(transition.is_tracking());
+        assert!(transition.is_rubberband());
+        assert_eq!(transition.from_workspace(), workspaces[0]);
+        assert_eq!(transition.to_workspace(), workspaces[0]);
         assert_eq!(transition.direction(), WorkspaceTransitionDirection::Previous);
+
+        let base = std::time::Instant::now();
+        state.advance_visual_animations(base);
+        state.advance_visual_animations(base + std::time::Duration::from_millis(8));
+        release_at(&mut state, &mut dispatcher, 16, false);
+
+        assert_eq!(active_of(&state, output), workspaces[0]);
+        let transition = transition_of(&state, output).unwrap();
+        assert!(transition.is_rubberband());
+        assert!(!transition.is_tracking());
     }
 
     #[test]
@@ -1418,6 +1468,9 @@ mod tests {
         begin_swipe(&mut state, &mut dispatcher, 0, 3);
         swipe_update(&mut state, &mut dispatcher, 0, -30.0);
         swipe_update(&mut state, &mut dispatcher, 10, -90.0);
+        let base = std::time::Instant::now();
+        state.advance_visual_animations(base);
+        state.advance_visual_animations(base + std::time::Duration::from_millis(8));
         crate::seat::gate_for_session_lock(&mut state, &mut dispatcher);
 
         assert_eq!(owned_mode(&state), OwnedSwipeMode::Aborted);
@@ -1498,6 +1551,9 @@ mod tests {
         begin_swipe(&mut state, &mut dispatcher, 0, 3);
         swipe_update(&mut state, &mut dispatcher, 0, -30.0);
         swipe_update(&mut state, &mut dispatcher, 10, -120.0);
+        let base = std::time::Instant::now();
+        state.advance_visual_animations(base);
+        state.advance_visual_animations(base + std::time::Duration::from_millis(8));
         handle_pointer_gesture_begin(
             &mut state,
             &mut dispatcher,
@@ -1527,5 +1583,181 @@ mod tests {
 
         assert!(transition_of(&state, output).is_none());
         assert_eq!(active_of(&state, output), workspaces[0]);
+    }
+
+    fn advance_until_transition_finishes(
+        state: &mut State,
+        output: OutputId,
+        start: std::time::Instant,
+    ) -> usize {
+        for step in 0..240 {
+            state.advance_visual_animations(
+                start + std::time::Duration::from_millis(step as u64 * 8),
+            );
+            if transition_of(state, output).is_none() {
+                return step + 1;
+            }
+        }
+        panic!("workspace transition did not finish within 240 vblanks");
+    }
+
+    #[test]
+    fn touchpad_swipe_at_first_workspace_enters_rubberband_and_rebounds() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let output = workspace_setup(&mut state);
+        let workspaces = workspaces_of(&state, output);
+        assert_eq!(active_of(&state, output), workspaces[0]);
+
+        begin_swipe(&mut state, &mut dispatcher, 0, 3);
+        swipe_update(&mut state, &mut dispatcher, 0, 60.0);
+        swipe_update(&mut state, &mut dispatcher, 10, 340.0);
+
+        let transition = transition_of(&state, output).unwrap();
+        assert!(transition.is_tracking());
+        assert!(transition.is_rubberband());
+        assert_eq!(transition.from_workspace(), workspaces[0]);
+        assert_eq!(transition.to_workspace(), workspaces[0]);
+        assert_eq!(transition.direction(), WorkspaceTransitionDirection::Previous);
+
+        let base = std::time::Instant::now();
+        state.advance_visual_animations(base);
+        state.advance_visual_animations(base + std::time::Duration::from_millis(8));
+        let motion = state.workspace_motion_for_output(output, Some(workspaces[0]));
+        assert!(motion.translation_x > 0, "expected rightward rubberband offset, got {motion:?}");
+
+        // Even a huge travel + fast fling must never commit on edge rubberband.
+        release_at(&mut state, &mut dispatcher, 15, false);
+        assert_eq!(active_of(&state, output), workspaces[0]);
+        let rebounding = transition_of(&state, output).unwrap();
+        assert!(rebounding.is_rubberband());
+        assert!(!rebounding.is_tracking());
+
+        advance_until_transition_finishes(
+            &mut state,
+            output,
+            base + std::time::Duration::from_millis(16),
+        );
+        assert!(transition_of(&state, output).is_none());
+        assert_eq!(active_of(&state, output), workspaces[0]);
+    }
+
+    #[test]
+    fn touchpad_swipe_at_last_workspace_enters_rubberband_and_rebounds() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let output = workspace_setup(&mut state);
+        let workspaces = workspaces_of(&state, output);
+        let last = *workspaces.last().unwrap();
+        assert!(state.activate_workspace(last));
+        let base = std::time::Instant::now();
+        advance_until_transition_finishes(&mut state, output, base);
+
+        begin_swipe(&mut state, &mut dispatcher, 0, 3);
+        swipe_update(&mut state, &mut dispatcher, 0, -60.0);
+        swipe_update(&mut state, &mut dispatcher, 10, -340.0);
+
+        let transition = transition_of(&state, output).unwrap();
+        assert!(transition.is_tracking());
+        assert!(transition.is_rubberband());
+        assert_eq!(transition.from_workspace(), last);
+        assert_eq!(transition.to_workspace(), last);
+        assert_eq!(transition.direction(), WorkspaceTransitionDirection::Next);
+
+        let t0 = base + std::time::Duration::from_millis(2000);
+        state.advance_visual_animations(t0);
+        state.advance_visual_animations(t0 + std::time::Duration::from_millis(8));
+        let motion = state.workspace_motion_for_output(output, Some(last));
+        assert!(motion.translation_x < 0, "expected leftward rubberband offset, got {motion:?}");
+
+        release_at(&mut state, &mut dispatcher, 15, false);
+        assert_eq!(active_of(&state, output), last);
+        let rebounding = transition_of(&state, output).unwrap();
+        assert!(rebounding.is_rubberband());
+        assert!(!rebounding.is_tracking());
+
+        advance_until_transition_finishes(
+            &mut state,
+            output,
+            t0 + std::time::Duration::from_millis(16),
+        );
+        assert!(transition_of(&state, output).is_none());
+        assert_eq!(active_of(&state, output), last);
+    }
+
+    #[test]
+    fn touchpad_swipe_reversing_across_zero_switches_to_opposite_neighbor() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let output = workspace_setup(&mut state);
+        let workspaces = workspaces_of(&state, output);
+        assert!(state.activate_workspace(workspaces[1]));
+        let base = std::time::Instant::now();
+        advance_until_transition_finishes(&mut state, output, base);
+
+        begin_swipe(&mut state, &mut dispatcher, 0, 3);
+        swipe_update(&mut state, &mut dispatcher, 0, -60.0);
+        let t_next = transition_of(&state, output).unwrap();
+        assert_eq!(t_next.from_workspace(), workspaces[1]);
+        assert_eq!(t_next.to_workspace(), workspaces[2]);
+        assert_eq!(t_next.direction(), WorkspaceTransitionDirection::Next);
+        assert!(!t_next.is_rubberband());
+
+        // Reverse fingers across 0.0 -> dynamically switches to Previous (workspaces[0]).
+        swipe_update(&mut state, &mut dispatcher, 10, 120.0);
+        let t_prev = transition_of(&state, output).unwrap();
+        assert!(t_prev.is_tracking());
+        assert!(!t_prev.is_rubberband());
+        assert_eq!(t_prev.from_workspace(), workspaces[1]);
+        assert_eq!(t_prev.to_workspace(), workspaces[0]);
+        assert_eq!(t_prev.direction(), WorkspaceTransitionDirection::Previous);
+
+        // Reverse again back across 0.0 -> switches back to Next (workspaces[2]).
+        swipe_update(&mut state, &mut dispatcher, 20, -150.0);
+        let t_next_again = transition_of(&state, output).unwrap();
+        assert!(t_next_again.is_tracking());
+        assert!(!t_next_again.is_rubberband());
+        assert_eq!(t_next_again.from_workspace(), workspaces[1]);
+        assert_eq!(t_next_again.to_workspace(), workspaces[2]);
+        assert_eq!(t_next_again.direction(), WorkspaceTransitionDirection::Next);
+
+        // Continue past commit threshold and release -> commits workspaces[2].
+        swipe_update(&mut state, &mut dispatcher, 30, -120.0);
+        release_at(&mut state, &mut dispatcher, 120, false);
+        assert_eq!(active_of(&state, output), workspaces[2]);
+    }
+
+    #[test]
+    fn touchpad_swipe_tracks_smoothly_and_kicks_animation_pump() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let output = workspace_setup(&mut state);
+
+        begin_swipe(&mut state, &mut dispatcher, 0, 3);
+        let _ = dispatcher.test_take_queued_actions::<crate::drm::VisualAnimationPumpAction>();
+        swipe_update(&mut state, &mut dispatcher, 0, -90.0);
+
+        assert!(frame_requested(&dispatcher, output));
+        assert!(dispatcher.test_has_queued_action::<crate::drm::VisualAnimationPumpAction>(
+            |action| matches!(action, crate::drm::VisualAnimationPumpAction::Kick)
+        ));
+
+        // Target is 0.3, but tracked progress starts at 0.0 and smooths across vblanks.
+        let initial = transition_of(&state, output).unwrap().progress().as_f64();
+        assert_eq!(initial, 0.0);
+
+        let base = std::time::Instant::now();
+        state.advance_visual_animations(base);
+        let after_one = transition_of(&state, output).unwrap().progress().as_f64();
+        assert!(
+            after_one > 0.0 && after_one < 0.3,
+            "expected partial smoothing step, got {after_one}"
+        );
+
+        for step in 1..40 {
+            state.advance_visual_animations(base + std::time::Duration::from_millis(step * 8));
+        }
+        let settled = transition_of(&state, output).unwrap().progress();
+        assert_eq!(settled, crate::visual_animation::UnitValue::saturating_from_f64(0.3));
     }
 }
