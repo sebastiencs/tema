@@ -34,9 +34,9 @@ pub(crate) use backend::{
 
 pub use {
     backend::{
-        FormatSupport, GraphicsApi, OffscreenTarget, RenderCompletion, RenderDeviceId, RenderFrame,
-        RenderSyncMode, RenderTarget, Renderer, RendererCapabilities, RendererError, ShmImage,
-        ShmTextureKey, ShmUploadDamage, Texture,
+        FormatSupport, GpuSupersampleFrame, GraphicsApi, OffscreenTarget, RenderCompletion,
+        RenderDeviceId, RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererCapabilities,
+        RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
     },
     recipe::{
         effective_alpha, EffectElement, FrameElement, FramePhase, OutputFrameRecipe,

@@ -654,6 +654,7 @@ fn render_into(
                 blur_reference,
                 clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                 linear_blend: None,
+                supersample: None,
             },
         )
     };

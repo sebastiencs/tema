@@ -95,6 +95,7 @@ pub(crate) struct MockRenderer {
     async_shm_script: VecDeque<AsyncShmStep>,
     async_shm_events: Vec<(AsyncShmTransferId, String)>,
     committed_async_shm_fronts: Vec<(ShmTextureKey, u64, Vec<RectI>, bool)>,
+    last_supersample: RefCell<Option<super::GpuSupersampleFrame>>,
 }
 
 impl Default for MockRenderer {
@@ -106,6 +107,7 @@ impl Default for MockRenderer {
                 render_formats: Vec::new(),
                 explicit_sync: false,
                 max_render_target_size: 16384,
+                supports_gpu_supersample: false,
             },
             live_targets: Rc::new(Cell::new(0)),
             output_imports: Cell::new(0),
@@ -123,6 +125,7 @@ impl Default for MockRenderer {
             async_shm_script: VecDeque::new(),
             async_shm_events: Vec::new(),
             committed_async_shm_fronts: Vec::new(),
+            last_supersample: RefCell::new(None),
         }
     }
 }
@@ -223,6 +226,14 @@ impl MockRenderer {
 
     pub fn set_max_render_target_size(&mut self, max: u32) {
         self.capabilities.max_render_target_size = max;
+    }
+
+    pub fn set_supports_gpu_supersample(&mut self, supported: bool) {
+        self.capabilities.supports_gpu_supersample = supported;
+    }
+
+    pub fn last_supersample(&self) -> Option<super::GpuSupersampleFrame> {
+        *self.last_supersample.borrow()
     }
 }
 
@@ -339,6 +350,7 @@ impl Renderer for MockRenderer {
         frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
         self.record(Call::Render);
+        *self.last_supersample.borrow_mut() = frame.supersample;
         self.rendered_elements
             .borrow_mut()
             .push(frame.recipe.elements.len());
@@ -523,6 +535,7 @@ fn composite_imported_frame(renderer: &mut dyn Renderer) {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render");
@@ -716,5 +729,16 @@ mod tests {
         assert_eq!(renderer.capabilities().max_render_target_size, 16384);
         renderer.set_max_render_target_size(8192);
         assert_eq!(renderer.capabilities().max_render_target_size, 8192);
+    }
+
+    #[test]
+    fn mock_renderer_toggles_supports_gpu_supersample() {
+        let mut renderer = MockRenderer::default();
+        assert!(!renderer.capabilities().supports_gpu_supersample);
+        assert!(renderer.last_supersample().is_none());
+        renderer.set_supports_gpu_supersample(true);
+        assert!(renderer.capabilities().supports_gpu_supersample);
+        renderer.set_supports_gpu_supersample(false);
+        assert!(!renderer.capabilities().supports_gpu_supersample);
     }
 }

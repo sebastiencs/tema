@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/render/shaders_common/rounded_rect.glsl");
     println!("cargo:rerun-if-changed=src/shaders/border.frag");
     println!("cargo:rerun-if-changed=src/shaders/shadow.frag");
+    println!("cargo:rerun-if-changed=src/shaders/downsample.frag");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let shaders = shader_sources(shader_dir);
     let generated =
@@ -177,11 +178,19 @@ fn verify_gles_shaders() {
     let color_texture = format!(
         "precision highp float;\n#define SRC_TF 2\n#define DST_TF 2\n#define HAS_MATRIX 0\n#define ALPHA_MODE 0\n#define YUV_MODE 0\n#define TONEMAP 0\n#define NEEDS_COLOR_PATH 1\n#define COLOR_LOOSE_UNIFORMS 1\n{color}{texture_body}"
     );
+    let downsample = read("src/shaders/downsample.frag");
+    let downsample_body = downsample
+        .strip_prefix("precision highp float;\n")
+        .unwrap_or(&downsample);
+    let downsample_es = format!(
+        "precision highp float;\n#define DST_TF 14\n#define COLOR_LOOSE_UNIFORMS 1\n{color}{downsample_body}"
+    );
     let sources = [
         ("texture_clip.es.frag", expand(&texture)),
         ("texture_clip_color.es.frag", expand(&color_texture)),
         ("border.es.frag", expand(&read("src/shaders/border.frag"))),
         ("shadow.es.frag", expand(&read("src/shaders/shadow.frag"))),
+        ("downsample.es.frag", downsample_es),
     ];
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     for (name, source) in sources {

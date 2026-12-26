@@ -152,6 +152,7 @@ fn capabilities_from(context: &EglContext) -> RendererCapabilities {
         render_formats,
         explicit_sync: context.supports_native_render_fence(),
         max_render_target_size: context.max_render_target_size,
+        supports_gpu_supersample: context.supports_fp16_fbo,
     }
 }
 

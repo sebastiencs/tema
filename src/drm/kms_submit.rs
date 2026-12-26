@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     kms::{AtomicCommitFlags, AtomicReq, ConnectorId, CrtcId, FbId, ModeRect, PlaneId, PropId},
-    region::DamageRegion,
+    region::{DamageRegion, RectI},
     state::OutputId,
     sync::BufferReleaseToken,
     ENABLE_DAMAGE,
@@ -494,6 +494,26 @@ fn overlay_planes_to_detach(
         .collect()
 }
 
+pub(super) fn fb_damage_clips_rects(
+    damage: &DamageRegion,
+    output_bounds: RectI,
+    buf_size: (i32, i32),
+) -> Vec<ModeRect> {
+    let src_size = (output_bounds.width, output_bounds.height);
+    damage
+        .rects()
+        .iter()
+        .filter_map(|rect| {
+            let mapped = if src_size != buf_size {
+                super::scale_damage_rect_to_crtc(*rect, src_size, buf_size)?
+            } else {
+                *rect
+            };
+            Some(ModeRect { x1: mapped.x, y1: mapped.y, x2: mapped.x2(), y2: mapped.y2() })
+        })
+        .collect()
+}
+
 impl Drm {
     fn append_cursor_plane_changes(
         &self,
@@ -794,19 +814,21 @@ impl Drm {
         // One clock read for every content-type decision of this submission: the async
         // gate, the attempt loop and the colour changes must agree on whether a write is due.
         let now = Instant::now();
-        let (primary_plane, fb, crtc) = {
+        let (primary_plane, fb, crtc, output_bounds, buf_size) = {
             let output = self
                 .output(drm_crtc_id)
                 .expect("missing DRM output pipeline for submit");
             let (primary_plane, _) = output.in_use.primary_plane();
-            let fb = output.render_buffer().drm_fb.id();
-            (primary_plane.commit_props(), fb, output.in_use.crtc.handle)
+            let buf = output.render_buffer();
+            (
+                primary_plane.commit_props(),
+                buf.drm_fb.id(),
+                output.in_use.crtc.handle,
+                output.output_bounds(),
+                (buf.width, buf.height),
+            )
         };
-        let rects: Vec<ModeRect> = damage
-            .rects()
-            .iter()
-            .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
-            .collect();
+        let rects = fb_damage_clips_rects(damage, output_bounds, buf_size);
         let (
             want_damage_clips,
             want_in_fence,

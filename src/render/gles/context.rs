@@ -137,6 +137,7 @@ pub struct EglContext {
     supports_unpack_row_length: bool,
     supports_read_format_bgra: bool,
     pub(super) max_render_target_size: u32,
+    pub(super) supports_fp16_fbo: bool,
     pub(super) programs: Rc<GlesPrograms>,
 }
 
@@ -312,6 +313,8 @@ impl EglContext {
             alive: Cell::new(true),
             lost: Cell::new(false),
         });
+        let supports_fp16_fbo = client_version >= 3
+            && super::resources::LinearBlendTarget::new(Rc::clone(&handle), 1, 1).is_some();
 
         Ok(Self {
             egl: egl.clone(),
@@ -329,6 +332,7 @@ impl EglContext {
             supports_unpack_row_length,
             supports_read_format_bgra,
             max_render_target_size,
+            supports_fp16_fbo,
             programs: Rc::new(GlesPrograms::new()),
         })
     }

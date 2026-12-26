@@ -299,6 +299,7 @@ fn capabilities_from(
         render_formats,
         explicit_sync: true,
         max_render_target_size,
+        supports_gpu_supersample: true,
     }
 }
 

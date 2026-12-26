@@ -304,6 +304,7 @@ impl AmdGpuRenderer {
             ]),
             explicit_sync: true,
             max_render_target_size: GFX11_MAX_DIM,
+            supports_gpu_supersample: false,
         };
 
         Ok(Self {
@@ -746,6 +747,7 @@ impl Renderer for AmdGpuRenderer {
                     clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                     blur_reference: frame.blur_reference,
                     linear_blend: Some(output_tf),
+                    supersample: None,
                 };
                 prepare_and_emit_pass(
                     &self.ctx,
@@ -773,6 +775,7 @@ impl Renderer for AmdGpuRenderer {
                     clear_color: frame.clear_color,
                     blur_reference: frame.blur_reference,
                     linear_blend: None,
+                    supersample: None,
                 };
                 prepare_and_emit_pass(
                     &self.ctx,
@@ -849,6 +852,7 @@ impl Renderer for AmdGpuRenderer {
                     clear_color: frame.clear_color,
                     blur_reference: frame.blur_reference,
                     linear_blend: None,
+                    supersample: None,
                 };
                 prepare_and_emit_pass(
                     &self.ctx,
@@ -1208,6 +1212,7 @@ impl Renderer for AmdGpuRenderer {
                 clear_color: None,
                 blur_reference: Some(blur_reference),
                 linear_blend: None,
+                supersample: None,
             },
         )?;
         Ok(Rc::new(AmdGpuTexture {
@@ -2003,6 +2008,7 @@ mod tests {
                         clear_color: None,
                         blur_reference: None,
                         linear_blend,
+                        supersample: None,
                     },
                 )
             };
@@ -2207,6 +2213,7 @@ mod tests {
             clear_color: None,
             blur_reference: None,
             linear_blend: None,
+            supersample: None,
         };
 
         let mut pm4_skip = Pm4Builder::new();
@@ -2450,6 +2457,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::Gamma22),
+                    supersample: None,
                 },
             )
             .expect("render HDR 16x16 frame 1");
@@ -2472,6 +2480,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::Gamma22),
+                    supersample: None,
                 },
             )
             .expect("render HDR 32x24 frame 1");
@@ -2490,6 +2499,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::Gamma22),
+                    supersample: None,
                 },
             )
             .expect("render HDR 16x16 frame 2");
@@ -2513,6 +2523,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::Gamma22),
+                    supersample: None,
                 },
             )
             .expect("render HDR 32x24 frame 2");
@@ -2585,6 +2596,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render blur frame 1");
@@ -2625,6 +2637,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render blur frame 2");
@@ -2823,6 +2836,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render async SHM texture");
@@ -2920,6 +2934,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render rev 3");
@@ -3096,6 +3111,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render zero-copy udmabuf texture");
@@ -3247,6 +3263,7 @@ mod tests {
                     clear_color: None,
                     blur_reference: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("render fallback unaligned texture");

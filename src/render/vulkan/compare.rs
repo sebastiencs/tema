@@ -132,6 +132,7 @@ fn paint_scene(
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render");
@@ -520,6 +521,7 @@ fn vulkan_draws_a_texture_when_the_frame_also_has_an_effect() {
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render the texture under the dim overlay");
@@ -584,6 +586,7 @@ fn paint_elements(
                 blur_reference: None,
                 clear_color: None,
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("render");
@@ -981,6 +984,7 @@ fn vulkan_preserves_untouched_scanout_pixels() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("paint the scanout buffer");
@@ -998,6 +1002,7 @@ fn vulkan_preserves_untouched_scanout_pixels() {
                     blur_reference: None,
                     clear_color: None,
                     linear_blend: None,
+                    supersample: None,
                 },
             )
             .expect("redraw the damaged half");
@@ -1064,6 +1069,7 @@ fn vulkan_output_target_preserves_contents_across_frames() {
                 blur_reference: None,
                 clear_color: Some([1.0, 0.0, 0.0, 1.0]),
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("paint the scanout buffer red");
@@ -1080,6 +1086,7 @@ fn vulkan_output_target_preserves_contents_across_frames() {
                 blur_reference: None,
                 clear_color: Some([0.0, 1.0, 0.0, 1.0]),
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("paint the damaged corner green");
@@ -1195,6 +1202,7 @@ fn clear_output(
                 blur_reference: None,
                 clear_color: Some(color),
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("paint the client buffer");
@@ -1253,6 +1261,7 @@ fn render_cursor_image(
                 blur_reference: None,
                 clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                 linear_blend: None,
+                supersample: None,
             },
         )
         .expect("cursor render");
@@ -1930,6 +1939,7 @@ fn paint_layers(
                 blur_reference: None,
                 clear_color: None,
                 linear_blend,
+                supersample: None,
             },
         )
         .expect("render");
