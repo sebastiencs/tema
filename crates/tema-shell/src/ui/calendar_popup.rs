@@ -6,10 +6,11 @@ use std::{
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, Size, Style,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
+    agenda::AgendaSnapshot,
     calendar::{
         build_month_grid, month_name, next_month, prev_month, weekday_headers, weekday_mon0,
         CalendarDate,
@@ -28,6 +29,7 @@ use crate::{
 
 pub const CALENDAR_POPUP_LOGICAL_W: u32 = 316;
 pub const CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W: u32 = 348;
+pub const CALENDAR_POPUP_AGENDA_EXTRA_W: u32 = 256;
 pub const CALENDAR_POPUP_LOGICAL_H: u32 = 312;
 pub const CALENDAR_POPUP_WITH_WEATHER_LOGICAL_H: u32 = 448;
 
@@ -43,6 +45,11 @@ pub fn calendar_popup_logical_width(show_week_numbers: bool) -> u32 {
     } else {
         CALENDAR_POPUP_LOGICAL_W
     }
+}
+
+pub fn calendar_popup_logical_width_with_agenda(show_week_numbers: bool, show_agenda: bool) -> u32 {
+    calendar_popup_logical_width(show_week_numbers)
+        + if show_agenda { CALENDAR_POPUP_AGENDA_EXTRA_W } else { 0 }
 }
 
 pub fn calendar_popup_logical_height(weather_enabled: bool) -> u32 {
@@ -71,6 +78,7 @@ pub struct CalendarPopupView {
     config: CalendarConfig,
     weather_config: WeatherConfig,
     weather: Arc<WeatherSnapshot>,
+    agenda: Arc<AgendaSnapshot>,
     opened: bool,
     open_anim: MotionFloat,
     hovered: Option<CalendarPopupAction>,
@@ -89,6 +97,7 @@ impl CalendarPopupView {
             config,
             weather_config: WeatherConfig::default(),
             weather: Arc::new(WeatherSnapshot::default()),
+            agenda: Arc::new(AgendaSnapshot::default()),
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             hovered: None,
@@ -145,6 +154,11 @@ impl CalendarPopupView {
     /// Update the live [`WeatherSnapshot`] rendered in the Weather Card.
     pub fn set_weather(&mut self, snap: Arc<WeatherSnapshot>) {
         self.weather = snap;
+    }
+
+    /// Update the live [`AgendaSnapshot`] rendered as day indicator dots and the Day Agenda panel.
+    pub fn set_agenda(&mut self, agenda: Arc<AgendaSnapshot>) {
+        self.agenda = agenda;
     }
 
     /// Update the current local date on midnight rollover, returning `true` if `today` changed.
@@ -264,23 +278,82 @@ impl CalendarPopupView {
         let weekday_row = build_weekday_row(theme, &self.config, s);
         let day_grid = self.build_day_grid(theme, &mut next_hit_id, s, border_w);
 
-        let mut children = vec![header, weekday_row, day_grid];
+        let mut left_children = vec![header, weekday_row, day_grid];
         if self.weather_config.enabled {
-            children.push(self.build_weather_card(theme, &mut next_hit_id, s, border_w));
+            left_children.push(self.build_weather_card(theme, &mut next_hit_id, s, border_w));
         }
+
+        let show_agenda = self.agenda.enabled || !self.config.ics_paths.is_empty();
+        let (root_direction, root_gap, root_children) = if show_agenda {
+            let left_w =
+                (calendar_popup_logical_width(self.config.show_week_numbers) - 24) as f32 * s;
+            let left_col = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(left_w),
+                        height: Dimension::percent(1.0),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(left_children),
+            };
+            let divider = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length((1.0 * s).max(1.0)),
+                        height: Dimension::percent(1.0),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fade_rgba(theme.accent, 0.75),
+                    0.0,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            };
+            let agenda_panel = self.build_agenda_panel(theme, s, border_w);
+            (
+                FlexDirection::Row,
+                Size {
+                    width: LengthPercentage::length(12.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                vec![left_col, divider, agenda_panel],
+            )
+        } else {
+            (
+                FlexDirection::Column,
+                Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(gap),
+                },
+                left_children,
+            )
+        };
 
         let root = UiNode {
             style: Style {
                 display: Display::Flex,
-                flex_direction: FlexDirection::Column,
+                flex_direction: root_direction,
                 box_sizing: BoxSizing::BorderBox,
                 size: Size { width: Dimension::length(w), height: Dimension::length(h) },
                 padding: uniform_padding(pad),
                 border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
-                },
+                gap: root_gap,
                 ..Default::default()
             },
             background: UiBackground::RoundedRect(rounded_style(
@@ -290,7 +363,7 @@ impl CalendarPopupView {
                 theme.accent,
             )),
             hit_id: None,
-            content: UiContent::Container(children),
+            content: UiContent::Container(root_children),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
@@ -455,6 +528,7 @@ impl CalendarPopupView {
                 let hit_id = self.alloc_hit(next_hit_id, action);
                 let is_selected = self.selected_date == cell.date;
                 let is_hovered = self.hovered == Some(action);
+                let event_count = self.agenda.event_count_on(cell.date);
                 row_children.push(build_day_cell(
                     theme,
                     cell.date.day,
@@ -462,6 +536,7 @@ impl CalendarPopupView {
                     cell.is_today,
                     is_selected,
                     is_hovered,
+                    event_count,
                     hit_id,
                     s,
                     border_w,
@@ -710,6 +785,268 @@ impl CalendarPopupView {
             hit_id: None,
             content: UiContent::Container(body),
         }
+    }
+
+    fn build_agenda_panel(&self, theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
+        let heading_text = format_agenda_heading(self.selected_date, self.today);
+        let events = self.agenda.events_on(self.selected_date);
+
+        let mut header_children = vec![text_node(
+            truncate_with_ellipsis(&heading_text, 24),
+            theme,
+            13.0 * s,
+            true,
+            theme.text,
+        )];
+        if !events.is_empty() {
+            let count_label = if events.len() == 1 {
+                "1 event".to_string()
+            } else {
+                format!("{} events", events.len())
+            };
+            header_children.push(text_node(
+                count_label,
+                theme,
+                9.5 * s,
+                false,
+                theme.secondary_text,
+            ));
+        }
+
+        let header_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(28.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(header_children),
+        };
+
+        let mut panel_children = vec![header_row];
+
+        if events.is_empty() {
+            let mut empty_children =
+                vec![text_node("No events", theme, 10.5 * s, false, theme.muted)];
+            if let Some(err) = self.agenda.last_error.as_deref() {
+                empty_children.push(text_node(
+                    truncate_with_ellipsis(err, 32),
+                    theme,
+                    9.0 * s,
+                    false,
+                    theme.muted,
+                ));
+            }
+            panel_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(4.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(empty_children),
+            });
+        } else {
+            let max_rows = if self.weather_config.enabled { 8 } else { 5 };
+            let visible_count = events.len().min(max_rows);
+            let rows: Vec<UiNode> = events[..visible_count]
+                .iter()
+                .map(|event| build_agenda_event_row(theme, event, s, border_w))
+                .collect();
+
+            panel_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(6.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(rows),
+            });
+
+            let hidden_count = events.len().saturating_sub(visible_count);
+            if hidden_count > 0 {
+                panel_children.push(text_node(
+                    format!("+{hidden_count} more"),
+                    theme,
+                    9.5 * s,
+                    false,
+                    theme.secondary_text,
+                ));
+            }
+        }
+
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                min_size: Size {
+                    width: LengthPercentageAuto::length(0.0),
+                    height: LengthPercentageAuto::auto(),
+                },
+                size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(8.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(panel_children),
+        }
+    }
+}
+
+fn format_agenda_heading(date: CalendarDate, today: CalendarDate) -> String {
+    const SHORT_WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const SHORT_MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let wd = SHORT_WEEKDAYS
+        .get(usize::from(weekday_mon0(date)))
+        .copied()
+        .unwrap_or("");
+    let mon = SHORT_MONTHS
+        .get(usize::from(date.month.saturating_sub(1)))
+        .copied()
+        .unwrap_or("");
+    if date == today {
+        format!("Today · {wd}, {mon} {}", date.day)
+    } else if date.year == today.year {
+        format!("{wd}, {mon} {}", date.day)
+    } else {
+        format!("{wd}, {mon} {}, {}", date.day, date.year)
+    }
+}
+
+fn build_agenda_event_row(
+    theme: &ThemeConfig,
+    event: &crate::agenda::AgendaEvent,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (time_label, badge_fill, badge_border, badge_text) = match event.start_minute {
+        None => (
+            "All day".to_string(),
+            fade_rgba(theme.highlight, 0.16),
+            fade_rgba(theme.highlight, 0.45),
+            theme.highlight,
+        ),
+        Some(mins) => {
+            let clamped = mins.min(23 * 60 + 59);
+            (
+                format!("{:02}:{:02}", clamped / 60, clamped % 60),
+                fade_rgba(theme.accent, 0.40),
+                fade_rgba(theme.accent, 0.75),
+                theme.secondary_text,
+            )
+        }
+    };
+
+    let badge = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(46.0 * s),
+                height: Dimension::length(20.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            badge_fill,
+            4.0 * s,
+            border_w,
+            badge_border,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            time_label,
+            theme,
+            9.0 * s,
+            true,
+            badge_text,
+        )]),
+    };
+
+    let normalized_summary: String = event
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let summary_text = if normalized_summary.is_empty() {
+        "(No title)".to_string()
+    } else {
+        truncate_with_ellipsis(&normalized_summary, 22)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(34.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(6.0 * s),
+                right: LengthPercentage::length(6.0 * s),
+                top: LengthPercentage::length(4.0 * s),
+                bottom: LengthPercentage::length(4.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            8.0 * s,
+            border_w,
+            fade_rgba(theme.accent, 0.55),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![
+            badge,
+            text_node(summary_text, theme, 10.0 * s, false, theme.text),
+        ]),
     }
 }
 
@@ -1033,6 +1370,7 @@ fn build_day_cell(
     is_today: bool,
     is_selected: bool,
     is_hovered: bool,
+    event_count: usize,
     hit_id: HitId,
     s: f32,
     border_w: f32,
@@ -1080,10 +1418,60 @@ fn build_day_cell(
         )
     };
 
+    let mut cell_children = vec![text_node(day.to_string(), theme, 11.0 * s, bold, text_color)];
+    let dot_count = event_count.min(3);
+    if dot_count > 0 {
+        let dot_color = if is_today {
+            theme.background
+        } else if in_current_month {
+            theme.highlight
+        } else {
+            theme.muted
+        };
+        let dots = (0..dot_count)
+            .map(|_| UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(4.0 * s),
+                        height: Dimension::length(4.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    dot_color,
+                    2.0 * s,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            })
+            .collect();
+        cell_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                flex_shrink: 0.0,
+                gap: Size {
+                    width: LengthPercentage::length(2.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(dots),
+        });
+    }
+
     UiNode {
         style: Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
             flex_grow: 1.0,
@@ -1091,17 +1479,15 @@ fn build_day_cell(
             box_sizing: BoxSizing::BorderBox,
             size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
             border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(1.5 * s),
+            },
             ..Default::default()
         },
         background: bg,
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![text_node(
-            day.to_string(),
-            theme,
-            11.0 * s,
-            bold,
-            text_color,
-        )]),
+        content: UiContent::Container(cell_children),
     }
 }
 
@@ -1535,5 +1921,223 @@ mod tests {
         }
         let (rx2, ry2) = hit_center_for(&view, CalendarPopupAction::RefreshWeather);
         assert_eq!(view.hit_test(rx2, ry2), Some(CalendarPopupAction::RefreshWeather));
+    }
+
+    #[test]
+    fn calendar_popup_renders_event_dots_and_day_agenda_panel() {
+        use std::collections::BTreeMap;
+
+        use crate::agenda::{AgendaEvent, AgendaSnapshot};
+
+        assert_eq!(
+            calendar_popup_logical_width_with_agenda(false, false),
+            CALENDAR_POPUP_LOGICAL_W
+        );
+        assert_eq!(
+            calendar_popup_logical_width_with_agenda(true, false),
+            CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W
+        );
+        assert_eq!(
+            calendar_popup_logical_width_with_agenda(false, true),
+            CALENDAR_POPUP_LOGICAL_W + CALENDAR_POPUP_AGENDA_EXTRA_W
+        );
+        assert_eq!(
+            calendar_popup_logical_width_with_agenda(true, true),
+            CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W + CALENDAR_POPUP_AGENDA_EXTRA_W
+        );
+
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let today = d(2026, 4, 20);
+
+        // Configured `ics_paths` opens the side-by-side Day Agenda panel even when empty.
+        let mut view = CalendarPopupView::new(
+            today,
+            CalendarConfig {
+                ics_paths: vec!["/tmp/test.ics".to_string()],
+                ..CalendarConfig::default()
+            },
+        );
+        let w = calendar_popup_logical_width_with_agenda(false, true) as f32;
+        let h = CALENDAR_POPUP_LOGICAL_H as f32;
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h);
+            let dot_count = layout
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if (rect.width - 4.0).abs() < 0.1
+                                && (rect.height - 4.0).abs() < 0.1
+                                && (style.radius - 2.0).abs() < 0.1
+                    )
+                })
+                .count();
+            assert_eq!(dot_count, 0);
+        }
+
+        // Populate events for today (10 events -> capped at 3 dots, 5 rows without weather),
+        // another in-month date (2 events -> 2 dots), and an adjacent-month date (1 event -> 1 dot).
+        let make_event =
+            |uid: &str, date: CalendarDate, start_minute: Option<u16>, summary: &str| AgendaEvent {
+                uid: uid.to_string(),
+                summary: summary.to_string(),
+                location: None,
+                date,
+                start_minute,
+                end_minute: start_minute.map(|m| m + 30),
+                source_label: "work".to_string(),
+            };
+        let mut events_by_date = BTreeMap::new();
+        let mut today_events = vec![make_event(
+            "all-day",
+            today,
+            None,
+            "Company Offsite With An Extraordinarily Long Event Summary That Must Truncate",
+        )];
+        for i in 1..=9 {
+            today_events.push(make_event(
+                &format!("ev-{i}"),
+                today,
+                Some(9 * 60 + i * 30),
+                &format!("Meeting {i} with long agenda notes"),
+            ));
+        }
+        let apr_22 = d(2026, 4, 22);
+        let mar_30 = d(2026, 3, 30);
+        events_by_date.insert(today, today_events);
+        events_by_date.insert(
+            apr_22,
+            vec![
+                make_event("a1", apr_22, Some(10 * 60), "Design sync"),
+                make_event("a2", apr_22, Some(15 * 60 + 15), "1:1"),
+            ],
+        );
+        events_by_date.insert(mar_30, vec![make_event("m1", mar_30, None, "Adjacent month event")]);
+
+        view.set_agenda(Arc::new(AgendaSnapshot {
+            enabled: true,
+            window_year: 2026,
+            window_month: 4,
+            events_by_date,
+            last_error: None,
+        }));
+
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h);
+
+            let dots: Vec<Rgba> = layout
+                .draw_ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::RoundedRect { rect, style }
+                        if (rect.width - 4.0).abs() < 0.1
+                            && (rect.height - 4.0).abs() < 0.1
+                            && (style.radius - 2.0).abs() < 0.1 =>
+                    {
+                        Some(style.fill)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(dots.len(), 6);
+            assert_eq!(dots.iter().filter(|c| **c == theme.background).count(), 3);
+            assert_eq!(dots.iter().filter(|c| **c == theme.highlight).count(), 2);
+            assert_eq!(dots.iter().filter(|c| **c == theme.muted).count(), 1);
+
+            let row_count = layout
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if rect.width > 150.0
+                                && (rect.height - 34.0).abs() < 0.5
+                                && (style.radius - 8.0).abs() < 0.1
+                    )
+                })
+                .count();
+            assert_eq!(row_count, 5);
+        }
+
+        // Selecting Apr 22 updates the Day Agenda panel to show its 2 events.
+        assert!(view.apply_action(CalendarPopupAction::SelectDate(apr_22)));
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h);
+            let row_count = layout
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if rect.width > 150.0
+                                && (rect.height - 34.0).abs() < 0.5
+                                && (style.radius - 8.0).abs() < 0.1
+                    )
+                })
+                .count();
+            assert_eq!(row_count, 2);
+        }
+
+        // Selecting an empty date shows 0 event rows ("No events").
+        assert!(view.apply_action(CalendarPopupAction::SelectDate(d(2026, 4, 25))));
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h);
+            let row_count = layout
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if rect.width > 150.0
+                                && (rect.height - 34.0).abs() < 0.5
+                                && (style.radius - 8.0).abs() < 0.1
+                    )
+                })
+                .count();
+            assert_eq!(row_count, 0);
+        }
+
+        // With weather enabled + week numbers at 2.0x scale, today renders up to 8 event rows inside bounds.
+        assert!(view.apply_action(CalendarPopupAction::JumpToday));
+        view.set_config(CalendarConfig {
+            week_start: WeekStart::Monday,
+            show_week_numbers: true,
+            ics_paths: vec!["/tmp/test.ics".to_string()],
+        });
+        view.set_weather_config(WeatherConfig { enabled: true, ..Default::default() });
+        let w2 = calendar_popup_logical_width_with_agenda(true, true) as f32 * 2.0;
+        let h2 = calendar_popup_logical_height(true) as f32 * 2.0;
+        {
+            let layout = view.layout(&theme, BarPosition::Top, w2, h2, 2.0, &mut text);
+            assert_all_ops_in_bounds(layout, w2, h2);
+            let row_count = layout
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if rect.width > 300.0
+                                && (rect.height - 68.0).abs() < 1.0
+                                && (style.radius - 16.0).abs() < 0.2
+                    )
+                })
+                .count();
+            assert_eq!(row_count, 8);
+        }
+        let (rx, ry) = hit_center_for(&view, CalendarPopupAction::RefreshWeather);
+        assert_eq!(view.hit_test(rx, ry), Some(CalendarPopupAction::RefreshWeather));
+        let (nx, ny) = hit_center_for(&view, CalendarPopupAction::NextMonth);
+        assert_eq!(view.hit_test(nx, ny), Some(CalendarPopupAction::NextMonth));
     }
 }
