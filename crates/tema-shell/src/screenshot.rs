@@ -514,7 +514,8 @@ pub fn open_screenshot_file(path: &Path) {
     }
 }
 
-fn spawn_wl_copy_png(png: Vec<u8>) {
+/// Best-effort copy an encoded PNG byte buffer to the Wayland clipboard via `wl-copy`.
+pub fn spawn_wl_copy_png(png: Vec<u8>) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-wl-copy".into())
         .spawn(move || {
