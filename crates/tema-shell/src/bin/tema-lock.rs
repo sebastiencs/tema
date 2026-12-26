@@ -254,18 +254,31 @@ fn signal_wakeup_pipe(fd: &OwnedFd) {
         if err.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::BrokenPipe) {
-            break;
-        }
         break;
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct LockNotificationsSnapshot {
     total_count: usize,
     items: Vec<LockNotificationItem>,
 }
+
+impl PartialEq for LockNotificationsSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.total_count == other.total_count
+            && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| {
+                a.app_name == b.app_name
+                    && a.summary == b.summary
+                    && a.body == b.body
+                    && a.urgency == b.urgency
+                    && format_relative_age(a.age_secs) == format_relative_age(b.age_secs)
+            })
+    }
+}
+
+impl Eq for LockNotificationsSnapshot {}
 
 struct LockNotifPoller {
     shared: Arc<Mutex<LockNotificationsSnapshot>>,
@@ -1981,5 +1994,22 @@ mod tests {
         // Off mode returns None immediately from LockNotifPoller::start.
         let (_r, w) = create_wakeup_pipe().expect("wakeup pipe");
         assert!(LockNotifPoller::start(LockScreenNotificationMode::Off, &w).is_none());
+    }
+
+    #[test]
+    fn lock_notifications_snapshot_eq_uses_coarse_age_buckets() {
+        let make_snapshot = |age_secs| LockNotificationsSnapshot {
+            total_count: 1,
+            items: vec![LockNotificationItem {
+                app_name: "Signal".to_string(),
+                summary: "New message".to_string(),
+                body: Some("Hello".to_string()),
+                urgency: 1,
+                age_secs,
+            }],
+        };
+
+        assert_eq!(make_snapshot(5), make_snapshot(45));
+        assert_ne!(make_snapshot(59), make_snapshot(60));
     }
 }
