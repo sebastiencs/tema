@@ -42,6 +42,26 @@ pub use polkit::{
     PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
 };
 
+/// Battery info for a UPower peripheral gaming input device.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeripheralBattery {
+    pub model: String,
+    pub percentage: u8,
+}
+
+/// Lightweight `Clone + Send` handle for waking the shell's `poll()` loop via the D-Bus wakeup pipe.
+#[derive(Clone, Default)]
+pub struct DbusWakeupHandle {
+    write_fd: Option<std::sync::Weak<OwnedFd>>,
+}
+
+impl DbusWakeupHandle {
+    pub fn wake(&self) {
+        let fd = self.write_fd.as_ref().and_then(std::sync::Weak::upgrade);
+        notify_wakeup(fd.as_deref());
+    }
+}
+
 /// Combined snapshot of D-Bus-backed shell state published to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DbusSnapshot {
@@ -56,6 +76,7 @@ pub struct DbusSnapshot {
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
     pub storage: StorageState,
+    pub gaming_batteries: Vec<PeripheralBattery>,
 }
 
 enum RuntimeCommand {
@@ -81,6 +102,8 @@ enum LoopEvent {
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
+    BtProps(Option<Result<zbus::Message, zbus::Error>>),
+    UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Storage(Option<storage::StorageLoopEvent>),
 }
@@ -179,6 +202,11 @@ impl DbusRuntime {
         self.wakeup_read_fd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
+    /// Return a lightweight handle for waking the `poll()` loop from background threads.
+    pub fn wakeup_handle(&self) -> DbusWakeupHandle {
+        DbusWakeupHandle { write_fd: self.wakeup_write_fd.clone() }
+    }
+
     /// Drain any pending wakeup bytes, returning `true` if at least one byte was read.
     pub fn drain_wakeup(&self) -> bool {
         if self.wakeup_closed.load(Ordering::Acquire) {
@@ -238,10 +266,6 @@ impl DbusRuntime {
         spec: InternalNotificationSpec,
         session_locked: bool,
     ) -> Option<u32> {
-        let fd = self
-            .wakeup_write_fd
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
         let id = {
             let mut snap = self
                 .snapshot
@@ -251,7 +275,7 @@ impl DbusRuntime {
                 .push_internal(spec, session_locked, Instant::now())
         };
         if id.is_some() {
-            notify_wakeup(fd.as_deref());
+            self.wakeup_handle().wake();
         }
         id
     }
@@ -269,11 +293,7 @@ impl DbusRuntime {
             snap.notifications.dismiss(id)
         };
         if removed {
-            let fd = self
-                .wakeup_write_fd
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade);
-            notify_wakeup(fd.as_deref());
+            self.wakeup_handle().wake();
         }
         removed
     }
@@ -459,6 +479,18 @@ async fn run_dbus_loop(
         Some(conn) => bluetooth::setup_bluetooth_streams(conn).await,
         None => (None, None),
     };
+    let mut bt_props_stream = match system_conn.as_ref() {
+        Some(conn) => bluetooth::setup_bluetooth_props_stream(conn).await,
+        None => None,
+    };
+    let mut upower_devices_stream = if daemon {
+        match system_conn.as_ref() {
+            Some(conn) => system::setup_upower_devices_stream(conn).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut ppd_stream = match system_conn.as_ref() {
         Some(conn) => {
             system::setup_power_profiles(conn, &snapshot, wakeup_write_fd.as_deref()).await
@@ -529,6 +561,14 @@ async fn run_dbus_loop(
         _ => None,
     };
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    if daemon {
+        system::refresh_gaming_batteries(
+            system_conn.as_ref(),
+            &snapshot,
+            wakeup_write_fd.as_deref(),
+        )
+        .await;
+    }
 
     let (storage_tx, mut storage_rx) = if daemon {
         if let Some(sys) = system_conn.as_ref() {
@@ -722,15 +762,32 @@ async fn run_dbus_loop(
                                                 },
                                                 future::or(
                                                     async {
-                                                        LoopEvent::PowerProfiles(
-                                                            next_opt(&mut ppd_stream).await,
+                                                        LoopEvent::BtProps(
+                                                            next_opt(&mut bt_props_stream).await,
                                                         )
                                                     },
-                                                    async {
-                                                        LoopEvent::Storage(
-                                                            recv_opt(&storage_rx).await,
-                                                        )
-                                                    },
+                                                    future::or(
+                                                        async {
+                                                            LoopEvent::UpowerDevices(
+                                                                next_opt(
+                                                                    &mut upower_devices_stream,
+                                                                )
+                                                                .await,
+                                                            )
+                                                        },
+                                                        future::or(
+                                                            async {
+                                                                LoopEvent::PowerProfiles(
+                                                                    next_opt(&mut ppd_stream).await,
+                                                                )
+                                                            },
+                                                            async {
+                                                                LoopEvent::Storage(
+                                                                    recv_opt(&storage_rx).await,
+                                                                )
+                                                            },
+                                                        ),
+                                                    ),
                                                 ),
                                             ),
                                         ),
@@ -1052,6 +1109,44 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::BtProps(None) => {
+                bt_props_stream = None;
+            }
+            LoopEvent::BtProps(Some(Err(err))) => {
+                log::debug!("bluez properties stream error: {err}");
+            }
+            LoopEvent::BtProps(Some(Ok(msg))) => {
+                if bluetooth::should_refresh_bluetooth_for_props_msg(&msg) {
+                    bluetooth::refresh_bluetooth(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                    )
+                    .await;
+                    if daemon {
+                        system::refresh_gaming_batteries(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            LoopEvent::UpowerDevices(None) => {
+                upower_devices_stream = None;
+            }
+            LoopEvent::UpowerDevices(Some(Err(err))) => {
+                log::debug!("upower devices stream error: {err}");
+            }
+            LoopEvent::UpowerDevices(Some(Ok(_))) => {
+                system::refresh_gaming_batteries(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                )
+                .await;
+            }
             LoopEvent::PowerProfiles(None) => {
                 ppd_stream = None;
             }
@@ -1252,6 +1347,7 @@ mod tests {
         assert!(snap.storage.drives.is_empty());
         assert!(snap.storage.volumes.is_empty());
         assert!(snap.storage.recent_feedback.is_empty());
+        assert!(snap.gaming_batteries.is_empty());
     }
 
     #[test]
