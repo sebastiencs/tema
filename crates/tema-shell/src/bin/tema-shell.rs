@@ -19311,6 +19311,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                         }
                                     }
+                                } else if ap.view.scroll_by((value as f32) * 2.5 * scale) {
+                                    ap.dirty = true;
+                                    if !ap.frame_pending {
+                                        if let Some((w, h)) = ap.configured {
+                                            let audio_state = audio.state();
+                                            present_audio_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                ap,
+                                                &config,
+                                                &audio_state,
+                                                None,
+                                                w,
+                                                h,
+                                                ap.view.has_active_animations(),
+                                            )?;
+                                        }
+                                    }
                                 }
                             }
                         }

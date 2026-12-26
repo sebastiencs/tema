@@ -20,19 +20,15 @@ use crate::{
 };
 
 pub const AUDIO_POPUP_LOGICAL_W: u32 = 332;
-pub const AUDIO_POPUP_MIN_LOGICAL_H: u32 = 176;
-pub const AUDIO_POPUP_MAX_LOGICAL_H: u32 = 380;
+pub const AUDIO_POPUP_LOGICAL_H: u32 = 340;
+pub const AUDIO_POPUP_MIN_LOGICAL_H: u32 = AUDIO_POPUP_LOGICAL_H;
+pub const AUDIO_POPUP_MAX_LOGICAL_H: u32 = AUDIO_POPUP_LOGICAL_H;
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
 
-const BASE_CHROME_LOGICAL_H: u32 = 132;
-const SLIDER_CARD_BUDGET_H: u32 = 74;
-const DEVICE_ROW_BUDGET_H: u32 = 32;
-const MAX_VISIBLE_DEVICES: usize = 5;
-const APPS_EMPTY_BUDGET_H: u32 = 56;
-const STREAM_CARD_BUDGET_H: u32 = 62;
-const MAX_VISIBLE_STREAMS: usize = 4;
+const HIT_BODY_SLOT: HitId = HitId(u64::MAX - 1);
+const BODY_UNBOUNDED_HEIGHT_LOGICAL: f32 = 4096.0;
 
 const GLYPH_SPEAKER: &str = "\u{f057e}";
 const GLYPH_SPEAKER_MUTED: &str = "\u{f0581}";
@@ -87,6 +83,11 @@ pub struct AudioPopupView {
     open_anim: MotionFloat,
     active_tab: AudioPopupTab,
     last_layout: LayoutOutput,
+    body_layout: LayoutOutput,
+    body_rect: Option<RectF>,
+    scroll_offset: f32,
+    max_scroll: f32,
+    last_scale: f32,
     hit_actions: HashMap<HitId, AudioPopupAction>,
     slider_hits: HashMap<HitId, AudioPopupSlider>,
     slider_tracks: Vec<(AudioPopupSlider, RectF)>,
@@ -107,6 +108,11 @@ impl AudioPopupView {
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             active_tab: AudioPopupTab::default(),
             last_layout: LayoutOutput::default(),
+            body_layout: LayoutOutput::default(),
+            body_rect: None,
+            scroll_offset: 0.0,
+            max_scroll: 0.0,
+            last_scale: 1.0,
             hit_actions: HashMap::new(),
             slider_hits: HashMap::new(),
             slider_tracks: Vec::new(),
@@ -119,31 +125,30 @@ impl AudioPopupView {
         self.active_tab
     }
 
-    /// Switch the active mixer tab.
+    /// Switch the active mixer tab, resetting inner body scroll to the top.
     pub fn set_active_tab(&mut self, tab: AudioPopupTab) {
-        self.active_tab = tab;
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.scroll_offset = 0.0;
+        }
     }
 
-    /// Adaptive logical height for the current tab and `audio` state.
-    pub fn preferred_logical_height(&self, audio: &AudioState) -> u32 {
-        let body_h = match self.active_tab {
-            AudioPopupTab::Output => {
-                let rows = audio.sinks.len().max(1).min(MAX_VISIBLE_DEVICES) as u32;
-                SLIDER_CARD_BUDGET_H + rows * DEVICE_ROW_BUDGET_H
-            }
-            AudioPopupTab::Input => {
-                let rows = audio.sources.len().max(1).min(MAX_VISIBLE_DEVICES) as u32;
-                SLIDER_CARD_BUDGET_H + rows * DEVICE_ROW_BUDGET_H
-            }
-            AudioPopupTab::Apps => {
-                if audio.streams.is_empty() {
-                    APPS_EMPTY_BUDGET_H
-                } else {
-                    (audio.streams.len().min(MAX_VISIBLE_STREAMS) as u32) * STREAM_CARD_BUDGET_H
-                }
-            }
-        };
-        (BASE_CHROME_LOGICAL_H + body_h).clamp(AUDIO_POPUP_MIN_LOGICAL_H, AUDIO_POPUP_MAX_LOGICAL_H)
+    /// Fixed logical height across all tabs so the popup never jumps on tab switch.
+    pub fn preferred_logical_height(&self, _audio: &AudioState) -> u32 {
+        AUDIO_POPUP_LOGICAL_H
+    }
+
+    /// Scroll the inner tab body by `delta_px` physical pixels, returning `true` if offset changed.
+    pub fn scroll_by(&mut self, delta_px: f32) -> bool {
+        if !delta_px.is_finite() || self.max_scroll <= 0.0 {
+            return false;
+        }
+        let next = (self.scroll_offset + delta_px).clamp(0.0, self.max_scroll);
+        if (next - self.scroll_offset).abs() <= 0.01 {
+            return false;
+        }
+        self.scroll_offset = next;
+        true
     }
 
     /// Begin or reverse the open/close transition using `style` at `now`.
@@ -191,7 +196,11 @@ impl AudioPopupView {
 
     /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<AudioPopupAction> {
-        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        let id = self
+            .body_rect
+            .filter(|clip| rect_contains(*clip, phys_x, phys_y))
+            .and_then(|_| self.body_layout.hit_test(phys_x, phys_y))
+            .or_else(|| self.last_layout.hit_test(phys_x, phys_y))?;
         if let Some(&slider) = self.slider_hits.get(&id) {
             let rect = self.track_rect_for(slider)?;
             let pct = slider_pct_for_x(rect, phys_x)?;
@@ -208,7 +217,11 @@ impl AudioPopupView {
 
     /// Identify which slider track contains physical coordinates `(phys_x, phys_y)`, if any.
     pub fn slider_at(&self, phys_x: f32, phys_y: f32) -> Option<AudioPopupSlider> {
-        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        let id = self
+            .body_rect
+            .filter(|clip| rect_contains(*clip, phys_x, phys_y))
+            .and_then(|_| self.body_layout.hit_test(phys_x, phys_y))
+            .or_else(|| self.last_layout.hit_test(phys_x, phys_y))?;
         self.slider_hits.get(&id).copied()
     }
 
@@ -319,9 +332,13 @@ impl AudioPopupView {
         self.hit_actions.clear();
         self.slider_hits.clear();
         self.slider_tracks.clear();
+        self.body_layout = LayoutOutput::default();
+        self.body_rect = None;
+        self.max_scroll = 0.0;
 
         let theme = &config.theme;
         let s = scale.max(0.5);
+        self.last_scale = s;
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
         let pad = 12.0 * s;
@@ -347,69 +364,18 @@ impl AudioPopupView {
             s,
             border_w,
         );
-        let body = match self.active_tab {
-            AudioPopupTab::Output => {
-                let default_sink = audio.default_sink();
-                let pct = default_sink
-                    .map(|d| self.displayed_slider_pct(AudioPopupSlider::Output, d.volume_pct))
-                    .unwrap_or(0);
-                build_device_tab_body(
-                    theme,
-                    "Output",
-                    AudioPopupSlider::Output,
-                    default_sink,
-                    pct,
-                    &audio.sinks,
-                    GLYPH_SPEAKER,
-                    GLYPH_SPEAKER_MUTED,
-                    "No output devices",
-                    AudioPopupAction::SelectSink,
-                    &mut next_hit_id,
-                    &mut self.hit_actions,
-                    &mut self.slider_hits,
-                    s,
-                    border_w,
-                )
-            }
-            AudioPopupTab::Input => {
-                let default_source = audio.default_source();
-                let pct = default_source
-                    .map(|d| self.displayed_slider_pct(AudioPopupSlider::Input, d.volume_pct))
-                    .unwrap_or(0);
-                build_device_tab_body(
-                    theme,
-                    "Input",
-                    AudioPopupSlider::Input,
-                    default_source,
-                    pct,
-                    &audio.sources,
-                    GLYPH_MIC,
-                    GLYPH_MIC_MUTED,
-                    "No input devices",
-                    AudioPopupAction::SelectSource,
-                    &mut next_hit_id,
-                    &mut self.hit_actions,
-                    &mut self.slider_hits,
-                    s,
-                    border_w,
-                )
-            }
-            AudioPopupTab::Apps => {
-                let slider_override = self.slider_override;
-                build_apps_tab_body(
-                    theme,
-                    audio,
-                    |id, actual| match slider_override {
-                        Some(ov) if ov.slider == AudioPopupSlider::Stream(id) => ov.pct,
-                        _ => actual.min(100),
-                    },
-                    &mut next_hit_id,
-                    &mut self.hit_actions,
-                    &mut self.slider_hits,
-                    s,
-                    border_w,
-                )
-            }
+        let body_slot = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: Some(HIT_BODY_SLOT),
+            content: UiContent::Container(Vec::new()),
         };
         let footer = build_footer(theme, &mut next_hit_id, &mut self.hit_actions, s, border_w);
 
@@ -434,30 +400,145 @@ impl AudioPopupView {
                 theme.accent,
             )),
             hit_id: None,
-            content: UiContent::Container(vec![header, tabs, body, footer]),
+            content: UiContent::Container(vec![header, tabs, body_slot, footer]),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
+        let extracted_body_rect = self
+            .last_layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_BODY_SLOT)
+            .map(|idx| self.last_layout.hit_rects.remove(idx).rect);
 
-        let p = self.open_anim.value();
-        if (p - 1.0).abs() > 1e-4 {
-            let dir = match bar_pos {
-                BarPosition::Top => -1.0_f32,
-                BarPosition::Bottom => 1.0_f32,
+        if let Some(mut rect) = extracted_body_rect {
+            let body = match self.active_tab {
+                AudioPopupTab::Output => {
+                    let default_sink = audio.default_sink();
+                    let pct = default_sink
+                        .map(|d| self.displayed_slider_pct(AudioPopupSlider::Output, d.volume_pct))
+                        .unwrap_or(0);
+                    build_device_tab_body(
+                        theme,
+                        "Output",
+                        AudioPopupSlider::Output,
+                        default_sink,
+                        pct,
+                        &audio.sinks,
+                        GLYPH_SPEAKER,
+                        GLYPH_SPEAKER_MUTED,
+                        "No output devices",
+                        AudioPopupAction::SelectSink,
+                        &mut next_hit_id,
+                        &mut self.hit_actions,
+                        &mut self.slider_hits,
+                        s,
+                        border_w,
+                    )
+                }
+                AudioPopupTab::Input => {
+                    let default_source = audio.default_source();
+                    let pct = default_source
+                        .map(|d| self.displayed_slider_pct(AudioPopupSlider::Input, d.volume_pct))
+                        .unwrap_or(0);
+                    build_device_tab_body(
+                        theme,
+                        "Input",
+                        AudioPopupSlider::Input,
+                        default_source,
+                        pct,
+                        &audio.sources,
+                        GLYPH_MIC,
+                        GLYPH_MIC_MUTED,
+                        "No input devices",
+                        AudioPopupAction::SelectSource,
+                        &mut next_hit_id,
+                        &mut self.hit_actions,
+                        &mut self.slider_hits,
+                        s,
+                        border_w,
+                    )
+                }
+                AudioPopupTab::Apps => {
+                    let slider_override = self.slider_override;
+                    build_apps_tab_body(
+                        theme,
+                        audio,
+                        rect.height,
+                        |id, actual| match slider_override {
+                            Some(ov) if ov.slider == AudioPopupSlider::Stream(id) => ov.pct,
+                            _ => actual.min(100),
+                        },
+                        &mut next_hit_id,
+                        &mut self.hit_actions,
+                        &mut self.slider_hits,
+                        s,
+                        border_w,
+                    )
+                }
             };
-            let offset_y = dir * 12.0 * s * (1.0 - p);
-            let scale_factor = 0.95 + 0.05 * p;
-            self.last_layout.apply_motion_transform(
-                w,
-                h,
+            let mut body_out =
+                compute_layout(&body, rect.width.max(1.0), BODY_UNBOUNDED_HEIGHT_LOGICAL * s, text);
+            let content_h = layout_content_bottom(&body_out);
+            self.max_scroll = (content_h - rect.height).max(0.0);
+            self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
+            body_out.apply_motion_transform(
                 0.0,
-                offset_y,
-                scale_factor,
-                p.clamp(0.0, 1.0),
+                0.0,
+                rect.x,
+                rect.y - self.scroll_offset,
+                1.0,
+                1.0,
             );
+            self.body_layout = body_out;
+
+            let p = self.open_anim.value();
+            if (p - 1.0).abs() > 1e-4 {
+                let dir = match bar_pos {
+                    BarPosition::Top => -1.0_f32,
+                    BarPosition::Bottom => 1.0_f32,
+                };
+                let offset_y = dir * 12.0 * s * (1.0 - p);
+                let scale_factor = 0.95 + 0.05 * p;
+                let opacity = p.clamp(0.0, 1.0);
+                self.last_layout
+                    .apply_motion_transform(w, h, 0.0, offset_y, scale_factor, opacity);
+                self.body_layout
+                    .apply_motion_transform(w, h, 0.0, offset_y, scale_factor, opacity);
+                let cx = w * 0.5;
+                let cy = h * 0.5;
+                rect.x = cx + (rect.x - cx) * scale_factor;
+                rect.y = cy + (rect.y - cy) * scale_factor + offset_y;
+                rect.width *= scale_factor;
+                rect.height *= scale_factor;
+            }
+            self.body_rect = Some(rect);
+        } else {
+            let p = self.open_anim.value();
+            if (p - 1.0).abs() > 1e-4 {
+                let dir = match bar_pos {
+                    BarPosition::Top => -1.0_f32,
+                    BarPosition::Bottom => 1.0_f32,
+                };
+                let offset_y = dir * 12.0 * s * (1.0 - p);
+                let scale_factor = 0.95 + 0.05 * p;
+                self.last_layout.apply_motion_transform(
+                    w,
+                    h,
+                    0.0,
+                    offset_y,
+                    scale_factor,
+                    p.clamp(0.0, 1.0),
+                );
+            }
         }
 
-        for hr in &self.last_layout.hit_rects {
+        for hr in self
+            .last_layout
+            .hit_rects
+            .iter()
+            .chain(self.body_layout.hit_rects.iter())
+        {
             if let Some(&slider) = self.slider_hits.get(&hr.id) {
                 self.slider_tracks.push((slider, hr.rect));
             }
@@ -479,6 +560,33 @@ impl AudioPopupView {
     ) {
         self.layout(config, audio, bar_pos, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
+        if let Some(clip) = self.body_rect {
+            renderer.set_clip(Some(clip));
+            self.body_layout.paint(renderer, text);
+            if self.max_scroll > 0.0 {
+                let s = self.last_scale.max(0.5);
+                let pad = 3.0 * s;
+                let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+                let total_h = (clip.height + self.max_scroll).max(1.0);
+                let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+                let thumb_h = (track_h * visible_frac).clamp((18.0 * s).min(track_h), track_h);
+                let frac = (self.scroll_offset / self.max_scroll).clamp(0.0, 1.0);
+                let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+                let thumb_w = 3.5 * s;
+                let thumb_x = clip.x + clip.width - thumb_w - 1.5 * s;
+                let alpha = (95.0 * self.open_anim.value().clamp(0.0, 1.0)).round() as u8;
+                renderer.draw_rounded_rect(
+                    RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h },
+                    rounded_style(
+                        with_alpha(config.theme.secondary_text, alpha),
+                        thumb_w * 0.5,
+                        0.0,
+                        Rgba::new(0, 0, 0, 0),
+                    ),
+                );
+            }
+            renderer.set_clip(None);
+        }
     }
 
     fn track_rect_for(&self, slider: AudioPopupSlider) -> Option<RectF> {
@@ -486,6 +594,33 @@ impl AudioPopupView {
             .iter()
             .find_map(|(s, rect)| (*s == slider).then_some(*rect))
     }
+}
+
+fn rect_contains(rect: RectF, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+fn layout_content_bottom(layout: &LayoutOutput) -> f32 {
+    use crate::ui::layout::DrawOp;
+    let mut bottom = 0.0_f32;
+    for op in &layout.draw_ops {
+        let op_bottom = match op {
+            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
+                rect.y + rect.height
+            }
+            DrawOp::Text { y, shaped, .. } => y + shaped.height,
+        };
+        if op_bottom > bottom {
+            bottom = op_bottom;
+        }
+    }
+    for hr in &layout.hit_rects {
+        let hr_bottom = hr.rect.y + hr.rect.height;
+        if hr_bottom > bottom {
+            bottom = hr_bottom;
+        }
+    }
+    bottom
 }
 
 fn slider_pct_for_x(rect: RectF, phys_x: f32) -> Option<u8> {
@@ -1101,7 +1236,7 @@ fn build_device_tab_body(
         content: UiContent::Container(vec![title_row, slider_node]),
     };
 
-    let mut list_rows = Vec::with_capacity(devices.len().min(MAX_VISIBLE_DEVICES).max(1));
+    let mut list_rows = Vec::with_capacity(devices.len().max(1));
     if devices.is_empty() {
         list_rows.push(UiNode {
             style: Style {
@@ -1133,7 +1268,7 @@ fn build_device_tab_body(
         });
     } else {
         let active_name = default_device.map(|d| d.name.as_str());
-        for dev in devices.iter().take(MAX_VISIBLE_DEVICES) {
+        for dev in devices.iter() {
             let is_active = active_name == Some(dev.name.as_str());
             let hit_id =
                 alloc_hit_id(next_hit_id, hit_actions, make_select_action(dev.name.clone()));
@@ -1226,6 +1361,7 @@ fn build_device_tab_body(
 fn build_apps_tab_body(
     theme: &ThemeConfig,
     audio: &AudioState,
+    slot_height: f32,
     displayed_pct_for: impl Fn(u32, u8) -> u8,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, AudioPopupAction>,
@@ -1240,11 +1376,9 @@ fn build_apps_tab_body(
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::CENTER,
                 justify_content: JustifyContent::CENTER,
-                flex_grow: 1.0,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                min_size: Size {
-                    width: LengthPercentageAuto::auto(),
-                    height: LengthPercentageAuto::length(48.0 * s),
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(slot_height.max(48.0 * s)),
                 },
                 ..Default::default()
             },
@@ -1263,7 +1397,6 @@ fn build_apps_tab_body(
     let cards = audio
         .streams
         .iter()
-        .take(MAX_VISIBLE_STREAMS)
         .map(|stream| {
             let pct = displayed_pct_for(stream.id, stream.volume_pct);
             let raw = if stream.description.is_empty() {
@@ -1522,7 +1655,12 @@ mod tests {
     }
 
     fn hit_center_for(view: &AudioPopupView, target: &AudioPopupAction) -> (f32, f32) {
-        for hr in &view.last_layout().hit_rects {
+        for hr in view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .chain(view.body_layout.hit_rects.iter())
+        {
             if view.hit_actions.get(&hr.id) == Some(target) {
                 return center_of(hr.rect);
             }
@@ -1764,11 +1902,11 @@ mod tests {
         let empty = AudioState::default();
         view.set_active_tab(AudioPopupTab::Output);
         let h_empty_out = view.preferred_logical_height(&empty);
-        assert!((AUDIO_POPUP_MIN_LOGICAL_H..=AUDIO_POPUP_MAX_LOGICAL_H).contains(&h_empty_out));
+        assert_eq!(h_empty_out, AUDIO_POPUP_LOGICAL_H);
 
         view.set_active_tab(AudioPopupTab::Apps);
         let h_empty_apps = view.preferred_logical_height(&empty);
-        assert_eq!(h_empty_apps, 188);
+        assert_eq!(h_empty_apps, AUDIO_POPUP_LOGICAL_H);
 
         let mut many = sample_audio();
         many.sinks = (0..8)
@@ -1801,18 +1939,32 @@ mod tests {
             })
             .collect();
 
-        // Output & Input cap at 5 rows, Apps caps at 4 cards == AUDIO_POPUP_MAX_LOGICAL_H.
+        // All tabs share a single fixed height regardless of item count; overflowing lists scroll.
         view.set_active_tab(AudioPopupTab::Output);
-        let h_out_many = view.preferred_logical_height(&many);
-        assert_eq!(h_out_many, 132 + 74 + 5 * 32);
+        assert_eq!(view.preferred_logical_height(&many), AUDIO_POPUP_LOGICAL_H);
 
         view.set_active_tab(AudioPopupTab::Input);
-        let h_in_many = view.preferred_logical_height(&many);
-        assert_eq!(h_in_many, 132 + 74 + 5 * 32);
+        assert_eq!(view.preferred_logical_height(&many), AUDIO_POPUP_LOGICAL_H);
 
         view.set_active_tab(AudioPopupTab::Apps);
-        let h_apps_many = view.preferred_logical_height(&many);
-        assert_eq!(h_apps_many, AUDIO_POPUP_MAX_LOGICAL_H);
+        assert_eq!(view.preferred_logical_height(&many), AUDIO_POPUP_LOGICAL_H);
+
+        // Verify overflowing lists scroll inside the fixed body and clip scrolled-out hits.
+        view.set_active_tab(AudioPopupTab::Output);
+        let w = AUDIO_POPUP_LOGICAL_W as f32;
+        let h = AUDIO_POPUP_LOGICAL_H as f32;
+        view.layout(&config, &many, BarPosition::Bottom, w, h, 1.0, &mut text);
+        assert!(view.max_scroll > 0.0, "expected 8 sinks to overflow fixed body");
+        assert!(view.scroll_by(120.0));
+        view.layout(&config, &many, BarPosition::Bottom, w, h, 1.0, &mut text);
+        let (last_x, last_y) =
+            hit_center_for(&view, &AudioPopupAction::SelectSink("sink.7".into()));
+        assert_eq!(
+            view.hit_test(last_x, last_y),
+            Some(AudioPopupAction::SelectSink("sink.7".into()))
+        );
+        view.set_active_tab(AudioPopupTab::Input);
+        assert_eq!(view.scroll_offset, 0.0);
 
         // Verify all tabs fit cleanly inside bounds at 1.0x and 2.0x scale (including >100% PipeWire vol).
         for tab in [AudioPopupTab::Output, AudioPopupTab::Input, AudioPopupTab::Apps] {
