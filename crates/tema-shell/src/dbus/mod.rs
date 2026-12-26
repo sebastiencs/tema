@@ -24,6 +24,7 @@ use crate::{
     network::{NetworkCommand, WifiState},
     notifications::{NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
+    printers::{PrinterCommand, PrintersState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
@@ -33,6 +34,7 @@ mod mpris;
 mod network;
 mod notifications;
 mod polkit;
+mod printers;
 mod system;
 mod tray;
 
@@ -53,6 +55,7 @@ pub struct DbusSnapshot {
     pub datetime: DateTimeState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
+    pub printers: PrintersState,
 }
 
 enum RuntimeCommand {
@@ -63,6 +66,7 @@ enum RuntimeCommand {
     System(SystemCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
+    Printers(PrinterCommand),
     Shutdown,
 }
 
@@ -96,6 +100,11 @@ impl DbusMode {
     /// (Notifications, StatusNotifierWatcher, Polkit agent, MPRIS).
     pub fn owns_daemon_services(self) -> bool {
         matches!(self, Self::Daemon)
+    }
+
+    /// Returns `true` when this mode runs the printers backend (`SettingsClient` only).
+    pub fn supports_printers(self) -> bool {
+        matches!(self, Self::SettingsClient)
     }
 }
 
@@ -247,6 +256,11 @@ impl DbusRuntime {
             return;
         }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
+    }
+
+    /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
+    pub fn send_printer(&self, cmd: PrinterCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Printers(cmd));
     }
 }
 
@@ -558,6 +572,18 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Printers(printer_cmd) => {
+                    if !mode.supports_printers() {
+                        log::debug!("ignoring printer command in daemon mode");
+                    } else {
+                        printers::spawn_printer_command(
+                            system_conn.clone(),
+                            Arc::clone(&snapshot),
+                            wakeup_write_fd.clone(),
+                            printer_cmd,
+                        );
+                    }
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -735,6 +761,18 @@ async fn run_dbus_loop(
                     bt_cmd,
                 )
                 .await;
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Printers(printer_cmd))) => {
+                if !mode.supports_printers() {
+                    log::debug!("ignoring printer command in daemon mode");
+                } else {
+                    printers::spawn_printer_command(
+                        system_conn.clone(),
+                        Arc::clone(&snapshot),
+                        wakeup_write_fd.clone(),
+                        printer_cmd,
+                    );
+                }
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
                 polkit::handle_polkit_helper_result(
@@ -1299,6 +1337,30 @@ mod tests {
         assert_ne!(DbusMode::Daemon, DbusMode::SettingsClient);
         assert!(DbusMode::Daemon.owns_daemon_services());
         assert!(!DbusMode::SettingsClient.owns_daemon_services());
+    }
+
+    #[test]
+    fn dbus_snapshot_default_printers_is_uninitialized() {
+        let snap = DbusSnapshot::default();
+        assert_eq!(snap.printers, PrintersState::default());
+        assert_eq!(
+            snap.printers.service_status,
+            crate::printers::PrintersServiceStatus::Uninitialized
+        );
+        assert_eq!(snap.printers.cups_pk_helper_available, None);
+        assert!(snap.printers.printers.is_empty());
+        assert!(snap.printers.jobs.is_empty());
+        assert!(!snap.printers.discovering);
+        assert!(!snap.printers.ppds_loading);
+        assert!(!snap.printers.busy);
+        assert_eq!(snap.printers.last_error, None);
+        assert_eq!(snap.printers.last_notice, None);
+    }
+
+    #[test]
+    fn dbus_mode_supports_printers_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_printers());
+        assert!(!DbusMode::Daemon.supports_printers());
     }
 
     #[test]
