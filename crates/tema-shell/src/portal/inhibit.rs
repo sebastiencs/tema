@@ -168,6 +168,42 @@ async fn login1_inhibit(what: &str, who: &str, why: &str) -> Result<zbus::OwnedF
     })
 }
 
+#[derive(Default)]
+struct IdleAcquireState {
+    acquired: bool,
+    closed: bool,
+}
+
+impl IdleAcquireState {
+    fn acquire_if_open(
+        state: &Mutex<Self>,
+        tx: &async_channel::Sender<InhibitWork>,
+        wakeup_fd: &OwnedFd,
+        token: String,
+    ) {
+        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed {
+            let _ = tx.try_send(InhibitWork::AcquireIdle { token });
+            write_wakeup_byte(wakeup_fd);
+            guard.acquired = true;
+        }
+    }
+
+    fn close(
+        state: &Mutex<Self>,
+        tx: &async_channel::Sender<InhibitWork>,
+        wakeup_fd: &OwnedFd,
+        token: String,
+    ) {
+        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.closed = true;
+        if guard.acquired {
+            let _ = tx.try_send(InhibitWork::ReleaseIdle { token });
+            write_wakeup_byte(wakeup_fd);
+        }
+    }
+}
+
 /// D-Bus implementation of `org.freedesktop.impl.portal.Inhibit` (backing frontend v3).
 #[derive(Clone)]
 pub struct InhibitPortal {
@@ -221,13 +257,14 @@ impl InhibitPortal {
         let idle_target =
             if (flags & INHIBIT_FLAG_IDLE) != 0 { self.idle_target.clone() } else { None };
         let token = handle.as_str().to_string();
+        let idle_state = Arc::new(Mutex::new(IdleAcquireState::default()));
+        let close_state = Arc::clone(&idle_state);
         let close_idle = idle_target.clone();
         let close_token = token.clone();
         let close_cb: CloseCallback = Box::new(move || {
             drop(login1_fd);
             if let Some((tx, wakeup_fd)) = close_idle {
-                let _ = tx.try_send(InhibitWork::ReleaseIdle { token: close_token });
-                write_wakeup_byte(&wakeup_fd);
+                IdleAcquireState::close(&close_state, &tx, &wakeup_fd, close_token);
             }
         });
 
@@ -237,8 +274,7 @@ impl InhibitPortal {
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
         if let Some((tx, wakeup_fd)) = idle_target {
-            let _ = tx.send(InhibitWork::AcquireIdle { token }).await;
-            write_wakeup_byte(&wakeup_fd);
+            IdleAcquireState::acquire_if_open(&idle_state, &tx, &wakeup_fd, token);
         }
 
         Ok(())
@@ -259,16 +295,17 @@ impl InhibitPortal {
             close_store.remove_session(&close_session);
         });
 
+        self.monitor_store.insert_session(session_handle.clone());
         if let Err(err) = self
             .registry
             .export_session(conn, session_handle.clone(), close_cb)
             .await
         {
+            self.monitor_store.remove_session(&session_handle);
             log::warn!("failed to export Inhibit monitor session at {session_handle}: {err}");
             return Ok(RESPONSE_OTHER);
         }
 
-        self.monitor_store.insert_session(session_handle.clone());
         let screensaver_active = self.monitor_store.screensaver_active();
         if let Err(err) = Self::state_changed(
             &emitter,
@@ -589,5 +626,57 @@ mod tests {
         watcher.join().unwrap();
         server_handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_wakeup_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
+        use std::os::fd::FromRawFd;
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn drain_wakeup_bytes(read_fd: &OwnedFd) -> usize {
+        let mut buf = [0u8; 16];
+        let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            0
+        } else {
+            n as usize
+        }
+    }
+
+    #[test]
+    fn idle_acquire_state_normal_acquire_then_close() {
+        let (tx, rx) = async_channel::unbounded();
+        let (read_fd, write_fd) = make_wakeup_pipe();
+        let state = Mutex::new(IdleAcquireState::default());
+
+        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::AcquireIdle { ref token }) if token == "req-1")
+        );
+        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
+
+        IdleAcquireState::close(&state, &tx, &write_fd, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::ReleaseIdle { ref token }) if token == "req-1")
+        );
+        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
+    }
+
+    #[test]
+    fn idle_acquire_state_close_before_acquire_drops_both_messages() {
+        let (tx, rx) = async_channel::unbounded();
+        let (read_fd, write_fd) = make_wakeup_pipe();
+        let state = Mutex::new(IdleAcquireState::default());
+
+        // Close arrives before acquire_if_open: neither ReleaseIdle nor AcquireIdle is sent.
+        IdleAcquireState::close(&state, &tx, &write_fd, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
+
+        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
     }
 }
