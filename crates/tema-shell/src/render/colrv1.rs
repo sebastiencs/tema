@@ -65,12 +65,12 @@ pub fn rasterize_colr_glyph(
     }
 
     // Clamp interior bounds to leave room for 1 px anti-aliasing padding within MAX_GLYPH_DIM.
-    let min_x = bbox.x_min.floor() as i32 - 1;
-    let max_x = bbox.x_max.ceil() as i32 + 1;
-    let min_y = bbox.y_min.floor() as i32 - 1;
-    let max_y = bbox.y_max.ceil() as i32 + 1;
-    let width = (max_x - min_x).clamp(0, MAX_GLYPH_DIM) as u32;
-    let height = (max_y - min_y).clamp(0, MAX_GLYPH_DIM) as u32;
+    let min_x = (bbox.x_min.floor() as i32).saturating_sub(1);
+    let max_x = (bbox.x_max.ceil() as i32).saturating_add(1);
+    let min_y = (bbox.y_min.floor() as i32).saturating_sub(1);
+    let max_y = (bbox.y_max.ceil() as i32).saturating_add(1);
+    let width = max_x.saturating_sub(min_x).clamp(0, MAX_GLYPH_DIM) as u32;
+    let height = max_y.saturating_sub(min_y).clamp(0, MAX_GLYPH_DIM) as u32;
     if width == 0 || height == 0 {
         return None;
     }
@@ -303,19 +303,7 @@ impl<'a> TinySkiaColorPainter<'a> {
                 // skrifa normalizes SweepGradient angles to clockwise degrees in Y-down space
                 // (360 - font_ccw_angle), which in Y-up brush coordinates is (-dy).atan2(dx).
                 let angle_deg = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
-                let t_raw = (angle_deg - start_angle) / span;
-                let t = match extend {
-                    Extend::Repeat => t_raw.rem_euclid(1.0),
-                    Extend::Reflect => {
-                        let m = t_raw.rem_euclid(2.0);
-                        if m > 1.0 {
-                            2.0 - m
-                        } else {
-                            m
-                        }
-                    }
-                    _ => t_raw.clamp(0.0, 1.0),
-                };
+                let t = sweep_gradient_t(angle_deg, start_angle, span, extend);
                 pixels[idx] = sample_premultiplied_stops(&stops, t);
             }
         }
@@ -534,6 +522,34 @@ fn premul_f32_to_u8(c: [f32; 4]) -> PremultipliedColorU8 {
     PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
+fn sweep_gradient_t(angle_deg: f32, start_angle: f32, span: f32, extend: Extend) -> f32 {
+    match extend {
+        Extend::Repeat => ((angle_deg - start_angle) / span).rem_euclid(1.0),
+        Extend::Reflect => {
+            let m = ((angle_deg - start_angle) / span).rem_euclid(2.0);
+            if m > 1.0 {
+                2.0 - m
+            } else {
+                m
+            }
+        }
+        _ => {
+            if span <= 360.0 {
+                let delta = (angle_deg - start_angle).rem_euclid(360.0);
+                if delta <= span {
+                    delta / span
+                } else if delta < 0.5 * (360.0 + span) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                ((angle_deg - start_angle) / span).clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
 fn map_extend(extend: Extend) -> SpreadMode {
     match extend {
         Extend::Pad => SpreadMode::Pad,
@@ -588,6 +604,22 @@ mod tests {
         assert!(rasterize_colr_glyph(&[], 0, 1, 24.0, [255; 4]).is_none());
         assert!(rasterize_colr_glyph(b"not a font", 0, 1, 0.0, [255; 4]).is_none());
         assert!(rasterize_colr_glyph(b"not a font", 0, 1, f32::NAN, [255; 4]).is_none());
+    }
+
+    #[test]
+    fn sweep_gradient_pad_handles_wrapped_angles() {
+        // start = -45°, end = 45° (span = 90°): 330° is -30°, i.e. 15° past -45°.
+        let t_inside = sweep_gradient_t(330.0, -45.0, 90.0, Extend::Pad);
+        assert!((t_inside - (15.0 / 90.0)).abs() < 1e-5);
+
+        // 100° is in the outside gap closer to end (45°) than start (315°).
+        assert_eq!(sweep_gradient_t(100.0, -45.0, 90.0, Extend::Pad), 1.0);
+        // 270° is in the outside gap closer to start (315°) than end (45°).
+        assert_eq!(sweep_gradient_t(270.0, -45.0, 90.0, Extend::Pad), 0.0);
+
+        // start = 30°, end = 390° (span = 360°): 15° wraps to 345° past 30°.
+        let t_full = sweep_gradient_t(15.0, 30.0, 360.0, Extend::Pad);
+        assert!((t_full - (345.0 / 360.0)).abs() < 1e-5);
     }
 
     #[test]
