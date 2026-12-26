@@ -16,7 +16,8 @@ use crate::{
     render::{
         blend::{create_regions, encode_from_linear, intersect_damage, retarget_elements},
         color_pipeline::{
-            color_uniforms, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL, YUV_BT709_LIMITED_10,
+            color_uniforms, shader_tf, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL,
+            YUV_BT709_LIMITED_10,
         },
         effective_alpha, AsyncShmError, AsyncShmEvent, AsyncShmStep, AsyncShmTransferId,
         AsyncShmUploadRequest, BoundedLruCache, FormatSupport, FrameElement, GraphicsApi,
@@ -59,7 +60,9 @@ use super::{
     },
     shaders_basic::{Basic3dContext, QuadVertexUniforms},
     shaders_color::{ColorShaderCache, ColorShaderKey, ColorTexturePsUniforms},
-    shaders_effects::EffectShaders,
+    shaders_effects::{
+        DownsamplePsUniforms, DownsampleShaderCache, DownsampleShaderKey, EffectShaders,
+    },
     submit::{PendingFrame, SubmitRequest},
     sync::{SyncObj, SyncPollStatus, SyncWaitError},
     va::VaZone,
@@ -111,7 +114,7 @@ struct RetainedSubmitResources {
     ib_bo: Option<GpuBo>,
     ubo_slabs: Vec<GpuBo>,
     blur_scratches: Vec<BlurScratchTriple>,
-    blend_target: Option<BlendTarget>,
+    blend_targets: Vec<BlendTarget>,
     _sampled_bos: Vec<Rc<GpuBo>>,
     _target_bo: Rc<GpuBo>,
     _wait_objs: Vec<SyncObj>,
@@ -200,7 +203,7 @@ struct CachedAmdShm {
 
 pub struct AmdGpuRenderer {
     // Field order matters for Drop! `pending_frames` and pools drop BEFORE `ctx`, `effect_shaders`,
-    // and `color_shaders` (and we also drain/clear in Drop::drop).
+    // `color_shaders`, and `downsample_shaders` (and we also drain/clear in Drop::drop).
     pending_frames: Vec<PendingFrame>,
     pending_acquires: Vec<SyncObj>,
     dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
@@ -216,6 +219,7 @@ pub struct AmdGpuRenderer {
     ctx: Basic3dContext,
     effect_shaders: EffectShaders,
     color_shaders: ColorShaderCache,
+    downsample_shaders: DownsampleShaderCache,
 }
 
 impl Drop for AmdGpuRenderer {
@@ -264,6 +268,7 @@ impl AmdGpuRenderer {
         let ctx = Basic3dContext::new(device)?;
         let effect_shaders = EffectShaders::compile_and_upload(&ctx.device)?;
         let color_shaders = ColorShaderCache::new(Rc::clone(&ctx.device));
+        let downsample_shaders = DownsampleShaderCache::new(Rc::clone(&ctx.device));
         let info = ctx.device.info();
         let sample_format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
             fourccs
@@ -304,7 +309,7 @@ impl AmdGpuRenderer {
             ]),
             explicit_sync: true,
             max_render_target_size: GFX11_MAX_DIM,
-            supports_gpu_supersample: false,
+            supports_gpu_supersample: true,
         };
 
         Ok(Self {
@@ -323,6 +328,7 @@ impl AmdGpuRenderer {
             ctx,
             effect_shaders,
             color_shaders,
+            downsample_shaders,
         })
     }
 
@@ -403,7 +409,7 @@ impl AmdGpuRenderer {
                 for triple in retained.blur_scratches {
                     self.blur_scratch_pool.put(triple);
                 }
-                if let Some(bt) = retained.blend_target {
+                for bt in retained.blend_targets {
                     self.blend_target_pool.put(bt);
                 }
             }
@@ -699,7 +705,7 @@ impl Renderer for AmdGpuRenderer {
         let clear_color = frame.clear_color.unwrap_or(target_view.default_clear_color);
 
         let mut resources = FrameResources::with_capacity(frame.recipe.elements.len());
-        let mut frame_blend_target: Option<BlendTarget> = None;
+        let mut frame_blend_targets: Vec<BlendTarget> = Vec::new();
         let mut pm4 = Pm4Builder::new();
         emit_3d_preamble(&mut pm4, &self.ctx.attr_ring);
 
@@ -707,7 +713,138 @@ impl Renderer for AmdGpuRenderer {
         let use_linear_blend =
             matches!(frame.linear_blend, Some(tf) if tf != TransferFunction::ExtLinear);
 
-        if use_linear_blend {
+        if let Some(ss) = frame.supersample {
+            let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
+                return Err(RendererError::RenderFailed);
+            };
+            let rw = ss.render_width as u32;
+            let rh = ss.render_height as u32;
+
+            let full_bt = self.checkout_blend_target(rw, rh)?;
+            let horiz_bt = self.checkout_blend_target(w, rh)?;
+            let full_view = TargetView {
+                bo: Rc::clone(&full_bt.bo),
+                surface: full_bt.surface,
+                format: LinearColorFormat::Abgr16161616F,
+                cb_regs: full_bt.cb_regs,
+                sample_img_rsrc: full_bt.img_rsrc,
+                default_clear_color: [0.0; 4],
+                dmabuf_fds: None,
+                is_external: false,
+            };
+            let full_img_rsrc = full_bt.img_rsrc;
+            let horiz_cb_regs = horiz_bt.cb_regs;
+            let horiz_img_rsrc = horiz_bt.img_rsrc;
+            frame_blend_targets.push(full_bt);
+            frame_blend_targets.push(horiz_bt);
+
+            let linear_clear = [
+                ss.output_tf.decode(f64::from(clear_color[0])) as f32,
+                ss.output_tf.decode(f64::from(clear_color[1])) as f32,
+                ss.output_tf.decode(f64::from(clear_color[2])) as f32,
+                clear_color[3],
+            ];
+            let retargeted = retarget_elements(&frame.recipe.elements, ss.output_tf);
+            let scene_recipe = OutputFrameRecipe { elements: retargeted };
+            let scene_damage = DamageRegion::from_rect(full_bounds);
+            let scene_clear_scissors = vec![ScissorRect { x: 0, y: 0, width: rw, height: rh }];
+            let scene_frame = RenderFrame {
+                recipe: &scene_recipe,
+                damage: &scene_damage,
+                preserve_contents: false,
+                presentation_transform: frame.presentation_transform,
+                sync_mode,
+                clear_color: Some(linear_clear),
+                blur_reference: frame.blur_reference,
+                linear_blend: Some(ss.output_tf),
+                supersample: None,
+            };
+            prepare_and_emit_pass(
+                &self.ctx,
+                &self.effect_shaders,
+                &mut self.color_shaders,
+                &mut pm4,
+                &full_view,
+                &scene_frame,
+                &scene_clear_scissors,
+                linear_clear,
+                &mut resources,
+                &mut self.ubo_pool,
+                &mut self.blur_scratch_pool,
+                false,
+            )?;
+            pm4.pws_cb_flush_and_wait(false, false);
+
+            let quad_ubo_va = upload_quad_ubo_with_va(
+                &self.ctx.device,
+                &mut resources.ubo_arena,
+                &mut self.ubo_pool,
+                &QuadVertexUniforms::fullscreen(),
+                "supersample quad",
+            )?;
+            let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
+            let samp_nearest = build_sq_img_samp_2d(SamplerFilter::Nearest);
+
+            let h_ps = self
+                .downsample_shaders
+                .get_or_compile(DownsampleShaderKey { filter: ss.filter, encode_tf: None })
+                .map_err(|e| {
+                    log::warn!("amdgpu downsample H shader failed: {e}");
+                    RendererError::RenderFailed
+                })?;
+            let h_ubo = DownsamplePsUniforms {
+                src_size: [rw as f32, rh as f32],
+                dst_size: [w as f32, rh as f32],
+                axis: [1.0, 0.0],
+                dst_bt1886_lb_over_lw: 0.0,
+                dst_power_exponent: 1.0,
+            };
+            let h_ubo_va = upload_ubo_bytes_with_va(
+                &self.ctx.device,
+                &mut resources.ubo_arena,
+                &mut self.ubo_pool,
+                &h_ubo.to_le_bytes(),
+                "supersample H ps",
+            )?;
+            emit_bind_color_target(&mut pm4, &horiz_cb_regs, w, rh);
+            emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &h_ps);
+            emit_blend_mode(&mut pm4, BlendMode::None);
+            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
+            emit_ps_img_ubo_user_data(&mut pm4, &full_img_rsrc, &samp_nearest, h_ubo_va);
+            emit_draw_quad(&mut pm4);
+            pm4.pws_cb_flush_and_wait(false, false);
+
+            let tf_id = shader_tf(ss.output_tf);
+            let encode_xform = encode_from_linear(ss.output_tf);
+            let color_u = color_uniforms(Some(&encode_xform));
+            let v_ps = self
+                .downsample_shaders
+                .get_or_compile(DownsampleShaderKey { filter: ss.filter, encode_tf: Some(tf_id) })
+                .map_err(|e| {
+                    log::warn!("amdgpu downsample V shader failed: {e}");
+                    RendererError::RenderFailed
+                })?;
+            let v_ubo = DownsamplePsUniforms {
+                src_size: [w as f32, rh as f32],
+                dst_size: [w as f32, h as f32],
+                axis: [0.0, 1.0],
+                dst_bt1886_lb_over_lw: color_u.dst_bt1886_lb_over_lw,
+                dst_power_exponent: color_u.dst_power_exponent,
+            };
+            let v_ubo_va = upload_ubo_bytes_with_va(
+                &self.ctx.device,
+                &mut resources.ubo_arena,
+                &mut self.ubo_pool,
+                &v_ubo.to_le_bytes(),
+                "supersample V ps",
+            )?;
+            emit_bind_color_target(&mut pm4, &target_view.cb_regs, w, h);
+            emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &v_ps);
+            emit_blend_mode(&mut pm4, BlendMode::None);
+            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
+            emit_ps_img_ubo_user_data(&mut pm4, &horiz_img_rsrc, &samp_nearest, v_ubo_va);
+            emit_draw_quad(&mut pm4);
+        } else if use_linear_blend {
             let output_tf = frame.linear_blend.unwrap();
             let regions = create_regions(&frame.recipe.elements, output_bounds, true);
             let blend_damage = intersect_damage(&regions.blend, &effective_damage);
@@ -725,7 +862,7 @@ impl Renderer for AmdGpuRenderer {
                     is_external: false,
                 };
                 let blend_img_rsrc = bt.img_rsrc;
-                frame_blend_target = Some(bt);
+                frame_blend_targets.push(bt);
 
                 let mut blend_clipped = blend_damage.clone();
                 blend_clipped.intersect_rect(output_bounds);
@@ -913,7 +1050,7 @@ impl Renderer for AmdGpuRenderer {
                 ib_bo: None,
                 ubo_slabs: resources.ubo_arena.into_slabs(),
                 blur_scratches: resources.blur_scratches,
-                blend_target: frame_blend_target,
+                blend_targets: frame_blend_targets,
                 _sampled_bos: resources.sampled_bos,
                 _target_bo: target_view.bo,
                 _wait_objs: wait_objs,
@@ -1143,7 +1280,7 @@ impl Renderer for AmdGpuRenderer {
                 ib_bo: None,
                 ubo_slabs: readback_ubo_arena.into_slabs(),
                 blur_scratches: Vec::new(),
-                blend_target: None,
+                blend_targets: Vec::new(),
                 _sampled_bos: Vec::new(),
                 _target_bo: Rc::clone(&target_view.bo),
                 _wait_objs: wait_objs,
@@ -1809,6 +1946,7 @@ mod tests {
 
         let caps = renderer.capabilities().clone();
         assert!(caps.explicit_sync);
+        assert!(caps.supports_gpu_supersample);
         let pipe_xor_bits = renderer.ctx.device.info().pipe_xor_bits;
         let packers = renderer.ctx.device.info().packers;
         let linear = Modifier::LINEAR.as_u64();
