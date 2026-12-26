@@ -8,6 +8,7 @@ use std::{
 use {
     super::{update_snapshot, DbusSnapshot},
     crate::vpn::{
+        mullvad,
         tailscale::{self, TailscaleError},
         TailscaleState, VpnCommand, TAILSCALE_SOCKET_PATH,
     },
@@ -45,7 +46,10 @@ pub(super) fn execute_vpn_command(
     cmd: VpnCommand,
 ) {
     match cmd {
-        VpnCommand::RefreshAll => refresh_tailscale(socket_path, snapshot, wakeup_write_fd),
+        VpnCommand::RefreshAll => {
+            refresh_tailscale(socket_path, snapshot, wakeup_write_fd);
+            refresh_mullvad(snapshot, wakeup_write_fd);
+        }
         VpnCommand::TailscaleSetRunning(running) => {
             let res = tailscale::set_want_running(socket_path, running);
             handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
@@ -53,6 +57,26 @@ pub(super) fn execute_vpn_command(
         VpnCommand::TailscaleLoginInteractive => {
             let res = tailscale::login_interactive(socket_path);
             handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::MullvadConnect => {
+            let res = mullvad::connect();
+            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::MullvadDisconnect => {
+            let res = mullvad::disconnect();
+            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::MullvadSetCountry(code) => {
+            let res = mullvad::set_country(&code);
+            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::MullvadSetLockdown(enabled) => {
+            let res = mullvad::set_lockdown(enabled);
+            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::MullvadSetQuantum(mode) => {
+            let res = mullvad::set_quantum(mode);
+            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
         }
     }
 }
@@ -143,6 +167,36 @@ fn handle_tailscale_mutation(
                 let prev = snap.vpn.tailscale.clone();
                 snap.vpn.tailscale.last_error = Some(err.to_string());
                 snap.vpn.tailscale != prev
+            });
+        }
+    }
+}
+
+fn refresh_mullvad(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+    let next = mullvad::fetch_state();
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.vpn.mullvad != next {
+            snap.vpn.mullvad = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn handle_mullvad_mutation(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    result: Result<(), String>,
+) {
+    match result {
+        Ok(()) => refresh_mullvad(snapshot, wakeup_write_fd),
+        Err(err) => {
+            log::debug!("mullvad command failed: {err}");
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let prev = snap.vpn.mullvad.clone();
+                snap.vpn.mullvad.last_error = Some(err);
+                snap.vpn.mullvad != prev
             });
         }
     }
@@ -284,5 +338,26 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn mullvad_mutation_error_sets_last_error_and_wakes_pipe() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.mullvad.installed = true;
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        handle_mullvad_mutation(
+            &snapshot,
+            Some(&write_fd),
+            Err("mullvad daemon unreachable".to_string()),
+        );
+
+        let snap = snapshot.lock().unwrap();
+        assert!(snap.vpn.mullvad.installed);
+        assert_eq!(snap.vpn.mullvad.last_error.as_deref(), Some("mullvad daemon unreachable"));
+        assert!(drain_fd(&read_fd) > 0);
     }
 }

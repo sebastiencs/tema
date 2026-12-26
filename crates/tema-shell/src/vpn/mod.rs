@@ -1,3 +1,4 @@
+pub mod mullvad;
 pub mod tailscale;
 
 pub const TAILSCALE_SOCKET_PATH: &str = "/run/tailscale/tailscaled.sock";
@@ -89,9 +90,68 @@ pub struct TailscaleState {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MullvadConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+    Blocked,
+}
+
+impl MullvadConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Disconnecting => "Disconnecting",
+            Self::Blocked => "Blocked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MullvadQuantumMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl MullvadQuantumMode {
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MullvadCountry {
+    pub code: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MullvadState {
+    pub installed: bool,
+    pub state: MullvadConnectionState,
+    pub relay_location: Option<String>,
+    pub selected_country: Option<String>,
+    pub countries: Vec<MullvadCountry>,
+    pub lockdown_mode: bool,
+    pub quantum_resistant: MullvadQuantumMode,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VpnServicesState {
     pub tailscale: TailscaleState,
+    pub mullvad: MullvadState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,4 +159,9 @@ pub enum VpnCommand {
     RefreshAll,
     TailscaleSetRunning(bool),
     TailscaleLoginInteractive,
+    MullvadConnect,
+    MullvadDisconnect,
+    MullvadSetCountry(String),
+    MullvadSetLockdown(bool),
+    MullvadSetQuantum(MullvadQuantumMode),
 }
