@@ -9981,6 +9981,7 @@ enum ShellNotificationAction {
     MonitorMirror { output: String, source: String },
     MonitorExternalOnly { disable_output: String, keep_output: String },
     OpenSettingsPage { page: String },
+    AudioSwitchSink { sink_name: String },
 }
 
 fn is_physical_output(o: &tema_ipc::Output) -> bool {
@@ -10459,6 +10460,105 @@ fn sync_storage_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sync_usb_audio_hotplug_toasts(
+    audio: &AudioBackend,
+    state: &tema_shell::audio::AudioState,
+    config: &ShellConfig,
+    session_locked: bool,
+    audio_baseline_initialized: &mut bool,
+    known_usb_audio_sinks: &mut HashSet<String>,
+    dbus: &DbusRuntime,
+    dbus_snap: &mut DbusSnapshot,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    notif_surface: &mut Option<NotificationSurface>,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+) -> Result<(), String> {
+    if !state.initial_sync_done {
+        return Ok(());
+    }
+    if !*audio_baseline_initialized {
+        *known_usb_audio_sinks = state
+            .sinks
+            .iter()
+            .filter(|s| s.is_usb())
+            .map(|s| s.name.clone())
+            .collect();
+        *audio_baseline_initialized = true;
+        return Ok(());
+    }
+
+    let mut current_usb_sinks = HashSet::new();
+    let mut pushed_toast = false;
+    for s in &state.sinks {
+        if !s.is_usb() {
+            continue;
+        }
+        current_usb_sinks.insert(s.name.clone());
+        if known_usb_audio_sinks.contains(&s.name) {
+            continue;
+        }
+        let label =
+            if !s.description.is_empty() { s.description.as_str() } else { s.name.as_str() };
+        let already_default = state.default_sink_name.as_deref() == Some(s.name.as_str());
+        if config.devices.auto_switch_usb_audio && !already_default && !session_locked {
+            audio.send(AudioCommand::SetDefaultSink { name: s.name.clone() });
+            if config.devices.notify_usb_audio {
+                pushed_toast |= push_internal_toast(
+                    dbus,
+                    session_locked,
+                    "USB Audio Connected",
+                    format!("Switched output to {label}"),
+                    Vec::new(),
+                    -1,
+                    internal_toast_actions,
+                );
+            }
+        } else if config.devices.notify_usb_audio && !already_default {
+            pushed_toast |= push_internal_toast(
+                dbus,
+                session_locked,
+                "USB Audio Connected",
+                label,
+                vec![(
+                    "switch",
+                    "Switch Output",
+                    ShellNotificationAction::AudioSwitchSink { sink_name: s.name.clone() },
+                )],
+                -1,
+                internal_toast_actions,
+            );
+        } else if config.devices.notify_usb_audio {
+            pushed_toast |= push_internal_toast(
+                dbus,
+                session_locked,
+                "USB Audio Connected",
+                label,
+                Vec::new(),
+                -1,
+                internal_toast_actions,
+            );
+        }
+    }
+
+    *known_usb_audio_sinks = current_usb_sinks;
+    if pushed_toast {
+        *dbus_snap = dbus.snapshot();
+        sync_notification_surface(
+            notif_surface,
+            &dbus_snap.notifications,
+            config,
+            bars,
+            client,
+            gpu,
+            Instant::now(),
+        )?;
+    }
+    Ok(())
+}
+
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     init_logger();
     install_signal_handlers()?;
@@ -10499,6 +10599,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut storage_baseline_initialized = false;
     let mut known_storage_volumes: HashSet<String> = HashSet::new();
     let mut last_storage_feedback_seq: u64 = 0;
+    let mut audio_baseline_initialized = false;
+    let mut known_usb_audio_sinks: HashSet<String> = HashSet::new();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -16764,6 +16866,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                             } => {
                                                                 spawn_settings(Some(&page));
                                                             }
+                                                            ShellNotificationAction::AudioSwitchSink {
+                                                                sink_name,
+                                                            } => {
+                                                                audio.send(
+                                                                    AudioCommand::SetDefaultSink {
+                                                                        name: sink_name,
+                                                                    },
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                 } else {
@@ -18988,6 +19099,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
             }
+            sync_usb_audio_hotplug_toasts(
+                &audio,
+                &state,
+                &config,
+                tema_ipc.state().session_locked,
+                &mut audio_baseline_initialized,
+                &mut known_usb_audio_sinks,
+                &dbus,
+                &mut dbus_snap,
+                &mut internal_toast_actions,
+                &mut notif_surface,
+                &bars,
+                &mut client,
+                gpu.as_mut(),
+            )?;
         }
 
         if dbus.drain_wakeup() {
