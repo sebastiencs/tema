@@ -95,7 +95,10 @@ pub use {
         FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackView, COUNTDOWN_HIDE_LEAD,
         COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
     },
-    screenshot_overlay::{ScreenshotOverlayView, WindowPickTarget},
+    screenshot_overlay::{
+        RecordingOverlayOptions, RecordingOverlayPressOutcome, RecordingPickMode,
+        ScreenshotOverlayView, WindowPickTarget,
+    },
     settings::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsModal, SettingsPage,
         SettingsSlider, SettingsStatus, SettingsView,
