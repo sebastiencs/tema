@@ -71,7 +71,9 @@ use tema_shell::{
         is_overlay_suppressed_by_lock, route_backdrop_click, BackdropClickAction,
         OverlaySurfaceConfig, OverlaySurfaceHost, PresentOutcome,
     },
-    pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
+    pinentry::{
+        self, PendingPinentryClient, PinentryKind, PinentryReply, PinentryRequest, PinentryServer,
+    },
     polkit::{PolkitCommand, PolkitPrompt, PolkitRequest, PolkitState},
     power::{BatteryAlertKind, PowerEffect, PowerPolicyEngine},
     recorder::{
@@ -729,6 +731,7 @@ struct PolkitModalSurface {
     last_prompt_seq: u64,
     last_error_seq: u64,
     last_frame_at: Instant,
+    caret_blink_next: Instant,
 }
 
 struct LuksModalSurface {
@@ -737,6 +740,7 @@ struct LuksModalSurface {
     view: LuksModalView,
     password: PasswordInput,
     last_frame_at: Instant,
+    caret_blink_next: Instant,
 }
 
 enum LuksFeedbackOutcome {
@@ -753,6 +757,7 @@ struct PinentryModalSurface {
     view: PinentryModalView,
     state: PinentryModalState,
     last_frame_at: Instant,
+    caret_blink_next: Instant,
 }
 
 struct AnrModalSurface {
@@ -8331,6 +8336,7 @@ fn open_pinentry_modal(
         view,
         state,
         last_frame_at: open_now,
+        caret_blink_next: open_now + POPUP_CARET_BLINK_INTERVAL,
     });
     log::info!("opened GPG pinentry modal kind={kind:?} {PINENTRY_LOGICAL_W}x{logical_h}");
     Ok(())
@@ -8397,6 +8403,8 @@ fn handle_pinentry_submit(
                     modal.host.configured = modal.host.configured.map(|(w, _)| (w, new_h));
                 }
                 modal.last_frame_at = now;
+                modal.view.set_caret_visible(true);
+                modal.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
                 if let Some((w, h)) = modal.host.configured {
                     present_pinentry_modal(
                         client,
@@ -8634,21 +8642,77 @@ fn apply_polkit_prompt(
     }
 }
 
-fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f32) -> bool {
-    match modal.view.hit_test(phys_x, phys_y) {
+fn polkit_hit_is_interactive(
+    view: &PolkitModalView,
+    password: &PasswordInput,
+    phys_x: f32,
+    phys_y: f32,
+) -> bool {
+    match view.hit_test(phys_x, phys_y) {
         Some(PolkitModalAction::Cancel | PolkitModalAction::ToggleReveal) => true,
-        Some(PolkitModalAction::Submit) => polkit_can_submit(&modal.password),
+        Some(PolkitModalAction::Submit) => polkit_can_submit(password),
         None => false,
     }
 }
 
-fn luks_hit_is_interactive(modal: &LuksModalSurface, phys_x: f32, phys_y: f32) -> bool {
-    match modal.view.hit_test(phys_x, phys_y) {
+fn polkit_cursor_shape(
+    view: &PolkitModalView,
+    password: &PasswordInput,
+    phys_x: f32,
+    phys_y: f32,
+) -> u32 {
+    if polkit_hit_is_interactive(view, password, phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else if view.is_over_input(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
+fn pinentry_cursor_shape(view: &PinentryModalView, phys_x: f32, phys_y: f32) -> u32 {
+    if matches!(
+        view.hit_test(phys_x, phys_y),
+        Some(
+            PinentryModalAction::Cancel
+                | PinentryModalAction::NotOk
+                | PinentryModalAction::Submit
+                | PinentryModalAction::ToggleReveal
+        )
+    ) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else if view.is_over_input(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
+fn luks_hit_is_interactive(
+    view: &LuksModalView,
+    password: &PasswordInput,
+    phys_x: f32,
+    phys_y: f32,
+) -> bool {
+    match view.hit_test(phys_x, phys_y) {
         Some(LuksModalAction::Cancel | LuksModalAction::ToggleReveal) => true,
-        Some(LuksModalAction::Submit) => {
-            !modal.password.is_submitting() && !modal.password.is_empty()
-        }
+        Some(LuksModalAction::Submit) => !password.is_submitting() && !password.is_empty(),
         None => false,
+    }
+}
+
+fn luks_cursor_shape(
+    view: &LuksModalView,
+    password: &PasswordInput,
+    phys_x: f32,
+    phys_y: f32,
+) -> u32 {
+    if luks_hit_is_interactive(view, password, phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else if view.is_over_input(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
     }
 }
 
@@ -8947,6 +9011,7 @@ fn open_luks_modal(
         view,
         password: PasswordInput::new(),
         last_frame_at: open_now,
+        caret_blink_next: open_now + POPUP_CARET_BLINK_INTERVAL,
     });
     log::info!("opened LUKS unlock modal object={object_path} label={label}");
     Ok(())
@@ -9234,6 +9299,7 @@ fn sync_polkit_modal(
             last_prompt_seq: polkit.prompt_seq,
             last_error_seq: polkit.error_seq,
             last_frame_at: open_now,
+            caret_blink_next: open_now + POPUP_CARET_BLINK_INTERVAL,
         });
         log::info!(
             "opened Polkit authentication modal for action={} user={}",
@@ -15952,6 +16018,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
             }
         }
+        if let Some(modal) = polkit_modal
+            .as_ref()
+            .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+        }
+        if let Some(modal) = pinentry_modal
+            .as_ref()
+            .filter(|m| !m.view.is_closing() && m.request.kind == PinentryKind::GetPin)
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+        }
+        if let Some(modal) = luks_modal
+            .as_ref()
+            .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+        }
         if let Some(deadline) = osd.next_deadline() {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
@@ -16667,6 +16751,72 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         } else if key_repeat.active.is_some() {
             key_repeat.clear();
+        }
+        if let Some(modal) = polkit_modal
+            .as_mut()
+            .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
+        {
+            if now >= modal.caret_blink_next {
+                let next = !modal.view.caret_visible();
+                modal.view.set_caret_visible(next);
+                modal.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
+                if let Some((w, h)) = modal.host.configured {
+                    present_polkit_modal(
+                        &mut client,
+                        gpu.as_mut(),
+                        modal,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        modal.view.is_animating() || modal.password.is_animating(),
+                    )?;
+                }
+            }
+        }
+        if let Some(modal) = pinentry_modal
+            .as_mut()
+            .filter(|m| !m.view.is_closing() && m.request.kind == PinentryKind::GetPin)
+        {
+            if now >= modal.caret_blink_next {
+                let next = !modal.view.caret_visible();
+                modal.view.set_caret_visible(next);
+                modal.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
+                if let Some((w, h)) = modal.host.configured {
+                    present_pinentry_modal(
+                        &mut client,
+                        gpu.as_mut(),
+                        modal,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        modal.view.is_animating() || modal.state.is_animating(),
+                    )?;
+                }
+            }
+        }
+        if let Some(modal) = luks_modal
+            .as_mut()
+            .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
+        {
+            if now >= modal.caret_blink_next {
+                let next = !modal.view.caret_visible();
+                modal.view.set_caret_visible(next);
+                modal.caret_blink_next = now + POPUP_CARET_BLINK_INTERVAL;
+                if let Some((w, h)) = modal.host.configured {
+                    present_luks_modal(
+                        &mut client,
+                        gpu.as_mut(),
+                        modal,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        modal.view.is_animating() || modal.password.is_animating(),
+                    )?;
+                }
+            }
         }
         if now >= next_clock_tick {
             next_clock_tick =
@@ -20181,17 +20331,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = Some(serial);
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        let shape = if polkit_hit_is_interactive(
-                            modal,
-                            (x as f32) * scale,
-                            (y as f32) * scale,
-                        ) {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape =
+                            polkit_cursor_shape(&modal.view, &modal.password, phys_x, phys_y);
                         client.set_cursor_shape(serial, shape);
                         modal.host.last_cursor_shape = Some(shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = pinentry_modal
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -20199,17 +20358,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = Some(serial);
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        let shape = if modal
-                            .view
-                            .hit_test((x as f32) * scale, (y as f32) * scale)
-                            .is_some()
-                        {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = pinentry_cursor_shape(&modal.view, phys_x, phys_y);
                         client.set_cursor_shape(serial, shape);
                         modal.host.last_cursor_shape = Some(shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_pinentry_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.state.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = anr_modal
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -20235,17 +20402,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = Some(serial);
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        let shape = if luks_hit_is_interactive(
-                            modal,
-                            (x as f32) * scale,
-                            (y as f32) * scale,
-                        ) {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = luks_cursor_shape(&modal.view, &modal.password, phys_x, phys_y);
                         client.set_cursor_shape(serial, shape);
                         modal.host.last_cursor_shape = Some(shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_luks_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.host.surface_id() == surface_id)
@@ -20678,6 +20853,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = None;
                         modal.host.last_cursor_shape = None;
                         modal.host.pointer_pos = None;
+                        if modal.view.clear_hover() {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = pinentry_modal
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -20685,6 +20874,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = None;
                         modal.host.last_cursor_shape = None;
                         modal.host.pointer_pos = None;
+                        if modal.view.clear_hover() {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_pinentry_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.state.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = anr_modal
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -20699,6 +20902,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.host.pointer_enter_serial = None;
                         modal.host.last_cursor_shape = None;
                         modal.host.pointer_pos = None;
+                        if modal.view.clear_hover() {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_luks_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
+                            }
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.host.surface_id() == surface_id)
@@ -21302,19 +21519,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        if let Some(serial) = modal.host.pointer_enter_serial {
-                            let shape = if polkit_hit_is_interactive(
-                                modal,
-                                (x as f32) * scale,
-                                (y as f32) * scale,
-                            ) {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if modal.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                modal.host.last_cursor_shape = Some(shape);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape =
+                            polkit_cursor_shape(&modal.view, &modal.password, phys_x, phys_y);
+                        update_overlay_cursor_shape(&mut modal.host, &mut client, shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
                             }
                         }
                     } else if let Some(modal) = pinentry_modal
@@ -21323,19 +21544,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        if let Some(serial) = modal.host.pointer_enter_serial {
-                            let shape = if modal
-                                .view
-                                .hit_test((x as f32) * scale, (y as f32) * scale)
-                                .is_some()
-                            {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if modal.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                modal.host.last_cursor_shape = Some(shape);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = pinentry_cursor_shape(&modal.view, phys_x, phys_y);
+                        update_overlay_cursor_shape(&mut modal.host, &mut client, shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_pinentry_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.state.is_animating(),
+                                )?;
                             }
                         }
                     } else if let Some(modal) = anr_modal
@@ -21365,19 +21589,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         modal.host.pointer_pos = Some((x, y));
                         let scale = modal.host.effective_scale();
-                        if let Some(serial) = modal.host.pointer_enter_serial {
-                            let shape = if luks_hit_is_interactive(
-                                modal,
-                                (x as f32) * scale,
-                                (y as f32) * scale,
-                            ) {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if modal.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                modal.host.last_cursor_shape = Some(shape);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = luks_cursor_shape(&modal.view, &modal.password, phys_x, phys_y);
+                        update_overlay_cursor_shape(&mut modal.host, &mut client, shape);
+                        if !modal.view.is_closing() && modal.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = modal.host.configured {
+                                present_luks_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.view.is_animating() || modal.password.is_animating(),
+                                )?;
                             }
                         }
                     } else if let Some(launcher) = launcher_popup
@@ -22576,6 +22803,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     Some(PinentryModalAction::FocusPrimary) => {
                                         if let Some(modal) = pinentry_modal.as_mut() {
                                             modal.state.focus_repeat = false;
+                                            modal.view.set_caret_visible(true);
+                                            modal.caret_blink_next =
+                                                Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                                             if let Some((w, h)) = modal.host.configured {
                                                 present_pinentry_modal(
                                                     &mut client,
@@ -22594,6 +22824,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     Some(PinentryModalAction::FocusRepeat) => {
                                         if let Some(modal) = pinentry_modal.as_mut() {
                                             modal.state.focus_repeat = true;
+                                            modal.view.set_caret_visible(true);
+                                            modal.caret_blink_next =
+                                                Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                                             if let Some((w, h)) = modal.host.configured {
                                                 present_pinentry_modal(
                                                     &mut client,
@@ -25116,6 +25349,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                         match modal.password.handle_key(keysym, &utf8, pressed) {
                             PasswordEvent::Changed | PasswordEvent::Cleared => {
+                                modal.view.set_caret_visible(true);
+                                modal.caret_blink_next =
+                                    Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                                 if let Some((w, h)) = modal.host.configured {
                                     present_polkit_modal(
                                         &mut client,
@@ -25202,6 +25438,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                             PinentryKeyOutcome::Redraw => {
                                 if let Some(modal) = pinentry_modal.as_mut() {
+                                    modal.view.set_caret_visible(true);
+                                    modal.caret_blink_next =
+                                        Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                                     let new_h =
                                         modal.view.preferred_height(&modal.request, &modal.state);
                                     if new_h != modal.logical_h {
@@ -25288,6 +25527,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                         match modal.password.handle_key(keysym, &utf8, pressed) {
                             PasswordEvent::Changed | PasswordEvent::Cleared => {
+                                modal.view.set_caret_visible(true);
+                                modal.caret_blink_next =
+                                    Instant::now() + POPUP_CARET_BLINK_INTERVAL;
                                 if let Some((w, h)) = modal.host.configured {
                                     present_luks_modal(
                                         &mut client,
@@ -31448,5 +31690,220 @@ mod tests {
             );
         }
         assert!(em.end_scrollbar_drag());
+    }
+
+    #[test]
+    fn modal_cursor_shape_priority_matches_spec() {
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+
+        // PolkitModalView
+        let polkit_req = PolkitRequest {
+            cookie: "cookie-1".to_string(),
+            action_id: "org.freedesktop.systemd1.manage-units".to_string(),
+            message: "Authentication is required.".to_string(),
+            username: "sebastien".to_string(),
+        };
+        let mut polkit_pw = PasswordInput::new();
+        let mut polkit_view = PolkitModalView::new();
+        polkit_view.layout(
+            &config,
+            &polkit_req,
+            &polkit_pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+
+        let pk_cancel = find_point(POLKIT_LOGICAL_W, POLKIT_LOGICAL_H, |x, y| {
+            polkit_view.hit_test(x, y) == Some(PolkitModalAction::Cancel)
+        })
+        .expect("polkit cancel point");
+        let pk_submit = find_point(POLKIT_LOGICAL_W, POLKIT_LOGICAL_H, |x, y| {
+            polkit_view.hit_test(x, y) == Some(PolkitModalAction::Submit)
+        })
+        .expect("polkit submit point");
+        let pk_eye = find_point(POLKIT_LOGICAL_W, POLKIT_LOGICAL_H, |x, y| {
+            polkit_view.hit_test(x, y) == Some(PolkitModalAction::ToggleReveal)
+        })
+        .expect("polkit eye point");
+        let pk_input =
+            find_point(POLKIT_LOGICAL_W, POLKIT_LOGICAL_H, |x, y| polkit_view.is_over_input(x, y))
+                .expect("polkit input point");
+        let pk_default = find_point(POLKIT_LOGICAL_W, POLKIT_LOGICAL_H, |x, y| {
+            polkit_view.hit_test(x, y).is_none() && !polkit_view.is_over_input(x, y)
+        })
+        .expect("polkit default point");
+
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_cancel.0, pk_cancel.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        // Empty password disables Submit button -> default cursor until typed.
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_submit.0, pk_submit.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+        polkit_pw.handle_key(0x0061, "a", true);
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_submit.0, pk_submit.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_eye.0, pk_eye.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_input.0, pk_input.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            polkit_cursor_shape(&polkit_view, &polkit_pw, pk_default.0, pk_default.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+
+        // PinentryModalView (GetPin with repeat field)
+        let pin_req = PinentryRequest {
+            kind: PinentryKind::GetPin,
+            title: "Unlock GPG Key".to_string(),
+            description: "Enter passphrase.".to_string(),
+            prompt: "Passphrase:".to_string(),
+            error: None,
+            ok_label: "OK".to_string(),
+            cancel_label: "Cancel".to_string(),
+            not_ok_label: None,
+            repeat_prompt: Some("Repeat:".to_string()),
+            repeat_error: "Mismatch".to_string(),
+            one_button: false,
+        };
+        let pin_state = PinentryModalState::from_request(&pin_req);
+        let mut pin_view = PinentryModalView::new();
+        let pin_h = pin_view.preferred_height(&pin_req, &pin_state);
+        pin_view.layout(
+            &config,
+            &pin_req,
+            &pin_state,
+            PINENTRY_LOGICAL_W as f32,
+            pin_h as f32,
+            1.0,
+            &mut text,
+        );
+
+        let pin_cancel = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y) == Some(PinentryModalAction::Cancel)
+        })
+        .expect("pinentry cancel point");
+        let pin_submit = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y) == Some(PinentryModalAction::Submit)
+        })
+        .expect("pinentry submit point");
+        let pin_eye = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y) == Some(PinentryModalAction::ToggleReveal)
+        })
+        .expect("pinentry eye point");
+        let pin_primary = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y) == Some(PinentryModalAction::FocusPrimary)
+        })
+        .expect("pinentry primary input point");
+        let pin_repeat = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y) == Some(PinentryModalAction::FocusRepeat)
+        })
+        .expect("pinentry repeat input point");
+        let pin_default = find_point(PINENTRY_LOGICAL_W, pin_h, |x, y| {
+            pin_view.hit_test(x, y).is_none() && !pin_view.is_over_input(x, y)
+        })
+        .expect("pinentry default point");
+
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_cancel.0, pin_cancel.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_submit.0, pin_submit.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_eye.0, pin_eye.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_primary.0, pin_primary.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_repeat.0, pin_repeat.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            pinentry_cursor_shape(&pin_view, pin_default.0, pin_default.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+
+        // LuksModalView
+        let luks_req = LuksUnlockRequest {
+            object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+            drive_path: "/org/freedesktop/UDisks2/drives/SanDisk".to_string(),
+            label: "Backup".to_string(),
+            size_label: "64 GB".to_string(),
+            open_after: true,
+        };
+        let mut luks_pw = PasswordInput::new();
+        let mut luks_view = LuksModalView::new();
+        luks_view.layout(
+            &config,
+            &luks_req,
+            &luks_pw,
+            LUKS_LOGICAL_W as f32,
+            LUKS_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+
+        let lk_cancel = find_point(LUKS_LOGICAL_W, LUKS_LOGICAL_H, |x, y| {
+            luks_view.hit_test(x, y) == Some(LuksModalAction::Cancel)
+        })
+        .expect("luks cancel point");
+        let lk_submit = find_point(LUKS_LOGICAL_W, LUKS_LOGICAL_H, |x, y| {
+            luks_view.hit_test(x, y) == Some(LuksModalAction::Submit)
+        })
+        .expect("luks submit point");
+        let lk_eye = find_point(LUKS_LOGICAL_W, LUKS_LOGICAL_H, |x, y| {
+            luks_view.hit_test(x, y) == Some(LuksModalAction::ToggleReveal)
+        })
+        .expect("luks eye point");
+        let lk_input =
+            find_point(LUKS_LOGICAL_W, LUKS_LOGICAL_H, |x, y| luks_view.is_over_input(x, y))
+                .expect("luks input point");
+        let lk_default = find_point(LUKS_LOGICAL_W, LUKS_LOGICAL_H, |x, y| {
+            luks_view.hit_test(x, y).is_none() && !luks_view.is_over_input(x, y)
+        })
+        .expect("luks default point");
+
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_cancel.0, lk_cancel.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_submit.0, lk_submit.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+        luks_pw.handle_key(0x0061, "a", true);
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_submit.0, lk_submit.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_eye.0, lk_eye.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_input.0, lk_input.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+        assert_eq!(
+            luks_cursor_shape(&luks_view, &luks_pw, lk_default.0, lk_default.1),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
     }
 }
