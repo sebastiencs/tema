@@ -24,6 +24,7 @@ pub mod pam;
 pub mod pinentry;
 pub mod polkit;
 pub mod portal;
+pub mod power;
 pub mod printers;
 pub mod process_ctl;
 pub mod render;
