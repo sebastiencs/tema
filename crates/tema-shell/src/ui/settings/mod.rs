@@ -41,6 +41,7 @@ mod input;
 mod keyboard;
 mod pages;
 mod power;
+mod printers;
 mod sound;
 mod widgets;
 mod wifi;
@@ -331,6 +332,32 @@ pub enum SettingsAction {
     SetNtp(bool),
     SetTimezone(String),
     SetBarClockFormat(String),
+    RefreshPrinters,
+    OpenAddPrinterModal,
+    DiscoverPrinters,
+    SelectDiscoveredPrinter { uri: String, info: String, location: String },
+    FocusAddPrinterField(AddPrinterField),
+    SubmitAddPrinter,
+    SetDefaultPrinter(String),
+    SetPrinterEnabled { name: String, enabled: bool },
+    PrintTestPage(String),
+    RequestRemovePrinter(String),
+    CancelRemovePrinter,
+    ConfirmRemovePrinter(String),
+    CancelPrintJob(i32),
+    HoldPrintJob(i32),
+    ResumePrintJob(i32),
+    RestartPrintJob(i32),
+    DismissPrinterFeedback,
+}
+
+/// Focusable text input fields in the Add Printer modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AddPrinterField {
+    #[default]
+    Uri,
+    Name,
+    Location,
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -387,6 +414,7 @@ pub struct SettingsView {
     modal_scroll: f32,
     modal_max_scroll: f32,
     laid_out_modal_scroll: f32,
+    confirming_remove_printer: Option<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -441,6 +469,7 @@ impl SettingsView {
             modal_scroll: 0.0,
             modal_max_scroll: 0.0,
             laid_out_modal_scroll: 0.0,
+            confirming_remove_printer: None,
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -681,9 +710,16 @@ impl SettingsView {
         self.active_page
     }
 
-    /// Update the animated spinner frame used while Wi-Fi or Bluetooth is scanning.
+    /// Update the animated spinner frame used while Wi-Fi, Bluetooth, or Printers is busy.
     pub fn set_spinner_frame(&mut self, frame: u8) {
         self.spinner_frame = frame;
+        self.layout_valid = false;
+    }
+
+    /// Set or clear the printer name awaiting inline two-step remove confirmation.
+    pub fn set_confirming_remove_printer(&mut self, name: Option<String>) {
+        self.confirming_remove_printer = name;
+        self.hovered = None;
         self.layout_valid = false;
     }
 
@@ -695,6 +731,7 @@ impl SettingsView {
         self.scrollbar_drag_grab_y = None;
         self.wifi_list_scroll = 0.0;
         self.wifi_list_drag_grab_y = None;
+        self.confirming_remove_printer = None;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -1223,6 +1260,7 @@ impl SettingsView {
             border_w,
             wifi_list_height_px,
             self.spinner_frame,
+            self.confirming_remove_printer.as_deref(),
             &mut self.content_hits,
         );
         let content_column = UiNode {

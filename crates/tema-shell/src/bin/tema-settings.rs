@@ -492,7 +492,24 @@ fn apply_shell_action(
         | SettingsAction::SetDnd(_)
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
-        | SettingsAction::SetTimezone(_) => return false,
+        | SettingsAction::SetTimezone(_)
+        | SettingsAction::RefreshPrinters
+        | SettingsAction::OpenAddPrinterModal
+        | SettingsAction::DiscoverPrinters
+        | SettingsAction::SelectDiscoveredPrinter { .. }
+        | SettingsAction::FocusAddPrinterField(_)
+        | SettingsAction::SubmitAddPrinter
+        | SettingsAction::SetDefaultPrinter(_)
+        | SettingsAction::SetPrinterEnabled { .. }
+        | SettingsAction::PrintTestPage(_)
+        | SettingsAction::RequestRemovePrinter(_)
+        | SettingsAction::CancelRemovePrinter
+        | SettingsAction::ConfirmRemovePrinter(_)
+        | SettingsAction::CancelPrintJob(_)
+        | SettingsAction::HoldPrintJob(_)
+        | SettingsAction::ResumePrintJob(_)
+        | SettingsAction::RestartPrintJob(_)
+        | SettingsAction::DismissPrinterFeedback => return false,
     };
 
     let edit_res = if unified {
@@ -912,7 +929,24 @@ fn apply_compositor_action(
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
         | SettingsAction::SetBarClockFormat(_)
-        | SettingsAction::OpenShortcutCapture { .. } => return false,
+        | SettingsAction::OpenShortcutCapture { .. }
+        | SettingsAction::RefreshPrinters
+        | SettingsAction::OpenAddPrinterModal
+        | SettingsAction::DiscoverPrinters
+        | SettingsAction::SelectDiscoveredPrinter { .. }
+        | SettingsAction::FocusAddPrinterField(_)
+        | SettingsAction::SubmitAddPrinter
+        | SettingsAction::SetDefaultPrinter(_)
+        | SettingsAction::SetPrinterEnabled { .. }
+        | SettingsAction::PrintTestPage(_)
+        | SettingsAction::RequestRemovePrinter(_)
+        | SettingsAction::CancelRemovePrinter
+        | SettingsAction::ConfirmRemovePrinter(_)
+        | SettingsAction::CancelPrintJob(_)
+        | SettingsAction::HoldPrintJob(_)
+        | SettingsAction::ResumePrintJob(_)
+        | SettingsAction::RestartPrintJob(_)
+        | SettingsAction::DismissPrinterFeedback => return false,
     }
 
     if patch.night_light_enabled.is_some()
