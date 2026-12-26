@@ -104,11 +104,65 @@ impl BrightnessState {
     }
 }
 
+/// Snapshot of root `/org/freedesktop/UPower` lid and AC/battery power state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UpowerRootState {
+    /// True once the initial GetAll on `/org/freedesktop/UPower` has succeeded.
+    pub synced: bool,
+    pub lid_is_present: bool,
+    pub lid_is_closed: bool,
+    pub on_battery: bool,
+}
+
+/// Apply root `/org/freedesktop/UPower` properties into `state`, returning `true` if `state` changed.
+pub fn apply_upower_root_properties<'a, I>(state: &mut UpowerRootState, props: I) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a zbus::Variant<'a>)>,
+{
+    let before = *state;
+    state.synced = true;
+    for (key, value) in props {
+        match key {
+            "LidIsPresent" => {
+                if let Ok(present) = bool::try_from(value) {
+                    state.lid_is_present = present;
+                }
+            }
+            "LidIsClosed" => {
+                if let Ok(closed) = bool::try_from(value) {
+                    state.lid_is_closed = closed;
+                }
+            }
+            "OnBattery" => {
+                if let Ok(on_battery) = bool::try_from(value) {
+                    state.on_battery = on_battery;
+                }
+            }
+            _ => {}
+        }
+    }
+    *state != before
+}
+
+/// systemd-logind `SuspendWithFlags` / `HibernateWithFlags` / `HybridSleepWithFlags` flag:
+/// bypasses active `"block"` / `"block-weak"` inhibitors when Polkit allows.
+pub const SD_LOGIND_SKIP_INHIBITORS: u64 = 0x10;
+
+/// Supported `org.freedesktop.login1.Manager` sleep capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PowerCapabilities {
+    pub can_suspend: bool,
+    pub can_hibernate: bool,
+    pub can_hybrid_sleep: bool,
+}
+
 /// Power action triggered from the Control Center or greeter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerAction {
     Lock,
     Suspend,
+    Hibernate,
+    HybridSleep,
     Reboot,
     PowerOff,
 }
@@ -119,8 +173,22 @@ impl PowerAction {
         match self {
             Self::Lock => None,
             Self::Suspend => Some("Suspend"),
+            Self::Hibernate => Some("Hibernate"),
+            Self::HybridSleep => Some("HybridSleep"),
             Self::Reboot => Some("Reboot"),
             Self::PowerOff => Some("PowerOff"),
+        }
+    }
+
+    /// Corresponding `org.freedesktop.login1.Manager` `*WithFlags` method name, or `None` for `Lock`.
+    pub fn login1_with_flags_method(self) -> Option<&'static str> {
+        match self {
+            Self::Lock => None,
+            Self::Suspend => Some("SuspendWithFlags"),
+            Self::Hibernate => Some("HibernateWithFlags"),
+            Self::HybridSleep => Some("HybridSleepWithFlags"),
+            Self::Reboot => Some("RebootWithFlags"),
+            Self::PowerOff => Some("PowerOffWithFlags"),
         }
     }
 }
@@ -136,6 +204,8 @@ pub enum SystemCommand {
     SetNtp(bool),
     SetTimezone(String),
     Power(PowerAction),
+    PowerWithFlags { action: PowerAction, skip_inhibitors: bool },
+    SetLidInhibit(bool),
 }
 
 fn read_u32_sysfs(path: &Path) -> Option<u32> {
@@ -274,5 +344,115 @@ mod tests {
         assert_eq!(format_duration_hm(90), Some("2m".to_string()));
         assert_eq!(format_duration_hm(3600), Some("1h 0m".to_string()));
         assert_eq!(format_duration_hm(3690), Some("1h 2m".to_string()));
+    }
+
+    #[test]
+    fn apply_upower_root_properties_parses_lid_and_battery_flags() {
+        let mut state = UpowerRootState::default();
+        assert!(!state.synced);
+
+        let v_present = zbus::Variant::from(true);
+        let v_closed = zbus::Variant::from(true);
+        let v_battery = zbus::Variant::from(true);
+        let v_other = zbus::Variant::from("1.90.4");
+
+        let changed = apply_upower_root_properties(
+            &mut state,
+            [
+                ("LidIsPresent", &v_present),
+                ("LidIsClosed", &v_closed),
+                ("OnBattery", &v_battery),
+                ("DaemonVersion", &v_other),
+            ],
+        );
+        assert!(changed);
+        assert_eq!(
+            state,
+            UpowerRootState {
+                synced: true,
+                lid_is_present: true,
+                lid_is_closed: true,
+                on_battery: true,
+            }
+        );
+
+        // Even on a desktop where all flags are false, the initial sync transitions `synced: false -> true`.
+        let mut desktop = UpowerRootState::default();
+        let v_false = zbus::Variant::from(false);
+        assert!(apply_upower_root_properties(
+            &mut desktop,
+            [("LidIsPresent", &v_false), ("LidIsClosed", &v_false), ("OnBattery", &v_false),],
+        ));
+        assert!(desktop.synced);
+        assert!(!desktop.lid_is_present);
+        assert!(!desktop.lid_is_closed);
+        assert!(!desktop.on_battery);
+    }
+
+    #[test]
+    fn apply_upower_root_properties_ignores_unknown_keys_when_already_synced() {
+        let mut state = UpowerRootState {
+            synced: true,
+            lid_is_present: true,
+            lid_is_closed: false,
+            on_battery: false,
+        };
+
+        let v_unknown = zbus::Variant::from("ignored");
+        let v_wrong_type = zbus::Variant::from("not-a-bool");
+        let v_same_closed = zbus::Variant::from(false);
+
+        let changed = apply_upower_root_properties(
+            &mut state,
+            [
+                ("DaemonVersion", &v_unknown),
+                ("LidIsPresent", &v_wrong_type),
+                ("LidIsClosed", &v_same_closed),
+            ],
+        );
+        assert!(!changed);
+        assert_eq!(
+            state,
+            UpowerRootState {
+                synced: true,
+                lid_is_present: true,
+                lid_is_closed: false,
+                on_battery: false,
+            }
+        );
+
+        let v_now_closed = zbus::Variant::from(true);
+        assert!(apply_upower_root_properties(&mut state, [("LidIsClosed", &v_now_closed)]));
+        assert!(state.lid_is_closed);
+    }
+
+    #[test]
+    fn power_action_login1_methods_include_hibernate_and_with_flags() {
+        assert_eq!(SD_LOGIND_SKIP_INHIBITORS, 0x10);
+        assert_eq!(
+            PowerCapabilities::default(),
+            PowerCapabilities {
+                can_suspend: false,
+                can_hibernate: false,
+                can_hybrid_sleep: false,
+            }
+        );
+
+        assert_eq!(PowerAction::Lock.login1_method(), None);
+        assert_eq!(PowerAction::Suspend.login1_method(), Some("Suspend"));
+        assert_eq!(PowerAction::Hibernate.login1_method(), Some("Hibernate"));
+        assert_eq!(PowerAction::HybridSleep.login1_method(), Some("HybridSleep"));
+        assert_eq!(PowerAction::Reboot.login1_method(), Some("Reboot"));
+        assert_eq!(PowerAction::PowerOff.login1_method(), Some("PowerOff"));
+
+        assert_eq!(PowerAction::Lock.login1_with_flags_method(), None);
+        assert_eq!(PowerAction::Suspend.login1_with_flags_method(), Some("SuspendWithFlags"));
+        assert_eq!(PowerAction::Hibernate.login1_with_flags_method(), Some("HibernateWithFlags"));
+        assert_eq!(
+            PowerAction::HybridSleep.login1_with_flags_method(),
+            Some("HybridSleepWithFlags")
+        );
+        assert_eq!(PowerAction::Reboot.login1_with_flags_method(), Some("RebootWithFlags"));
+        assert_eq!(PowerAction::PowerOff.login1_with_flags_method(), Some("PowerOffWithFlags"));
     }
 }

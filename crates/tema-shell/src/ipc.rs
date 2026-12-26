@@ -255,6 +255,15 @@ impl TemaIpcClient {
         }
     }
 
+    pub fn set_output_power(&self, output: Option<&str>, on: bool) -> Result<(), String> {
+        match self
+            .send_request(&Request::SetOutputPower { output: output.map(str::to_owned), on })?
+        {
+            Response::Done => Ok(()),
+            other => Err(format!("unexpected set_output_power reply: {other:?}")),
+        }
+    }
+
     fn connect_and_subscribe(&mut self) -> Result<UnixStream, String> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .map_err(|err| format!("connect failed: {err}"))?;
@@ -1224,6 +1233,60 @@ mod tests {
         assert!(client.drain_events(Instant::now()));
         assert!(!client.is_connected());
         assert_eq!(client.state().keyboard_state, None);
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_output_power_sends_expected_request() {
+        let dir = unique_temp_dir("ipc-set-output-power");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+        let (done_tx, done_rx) = mpsc::channel::<Request>();
+
+        let server = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept cmd");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = if idx < 2 {
+                    Reply::Ok(Response::Done)
+                } else {
+                    Reply::Ok(Response::Outputs(vec![]))
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write cmd reply");
+                cmd_stream.flush().expect("flush cmd reply");
+                done_tx.send(req).expect("send recorded request");
+            }
+        });
+
+        let client = TemaIpcClient::new(sock_path);
+        client
+            .set_output_power(Some("eDP-1"), false)
+            .expect("set_output_power single output off");
+        assert_eq!(
+            done_rx.recv().expect("recv req 1"),
+            Request::SetOutputPower { output: Some("eDP-1".to_string()), on: false }
+        );
+
+        client
+            .set_output_power(None, true)
+            .expect("set_output_power all outputs on");
+        assert_eq!(
+            done_rx.recv().expect("recv req 2"),
+            Request::SetOutputPower { output: None, on: true }
+        );
+
+        let err = client
+            .set_output_power(None, false)
+            .expect_err("unexpected reply must fail");
+        assert!(err.contains("unexpected set_output_power reply"), "unexpected error: {err}");
+        assert_eq!(
+            done_rx.recv().expect("recv req 3"),
+            Request::SetOutputPower { output: None, on: false }
+        );
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
