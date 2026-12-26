@@ -56,7 +56,7 @@ impl ColorShaderKey {
     }
 }
 
-fn is_admitted_tf(tf: u32) -> bool {
+pub(super) fn is_admitted_tf(tf: u32) -> bool {
     matches!(
         tf,
         TF_BT1886
@@ -319,7 +319,14 @@ fn emit_decode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -
     }
 }
 
-fn emit_encode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -> [VVal; 3] {
+pub(super) fn emit_encode_tf_at_offsets(
+    b: &mut IrBuilder,
+    tf: u32,
+    rgb: [VVal; 3],
+    ubo_ptr: SGroup,
+    lb_offset: i32,
+    power_offset: i32,
+) -> [VVal; 3] {
     match tf {
         TF_EXT_LINEAR => rgb,
         TF_GAMMA22 => {
@@ -339,7 +346,7 @@ fn emit_encode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -
             })
         }
         TF_POWER => {
-            let dst_exp = load_f32_from_ubo(b, ubo_ptr, 140);
+            let dst_exp = load_f32_from_ubo(b, ubo_ptr, power_offset);
             let one = b.vconst_f32(1.0);
             let eps = b.vconst_f32(1e-6);
             let safe_exp = b.vmax_f32(dst_exp, eps);
@@ -379,7 +386,7 @@ fn emit_encode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -
             })
         }
         TF_BT1886 => {
-            let lb = load_f32_from_ubo(b, ubo_ptr, 132);
+            let lb = load_f32_from_ubo(b, ubo_ptr, lb_offset);
             let zero = b.vconst_f32(0.0);
             let one = b.vconst_f32(1.0);
             let eps = b.vconst_f32(1e-6);
@@ -433,6 +440,10 @@ fn emit_encode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -
         TF_ST2084_PQ => rgb.map(|v| emit_encode_pq_channel(b, v)),
         _ => unreachable!("validated TF id"),
     }
+}
+
+fn emit_encode_tf(b: &mut IrBuilder, tf: u32, rgb: [VVal; 3], ubo_ptr: SGroup) -> [VVal; 3] {
+    emit_encode_tf_at_offsets(b, tf, rgb, ubo_ptr, 132, 140)
 }
 
 fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> [VVal; 3] {
@@ -1031,10 +1042,9 @@ mod tests {
                     );
                 }
                 if key.has_mask {
-                    assert!(
-                        disasm.contains("exp mrt0 off, off, off, off done"),
-                        "{name} missing discard epilogue:\n{disasm}"
-                    );
+                    let has_discard = disasm.contains("exp mrt0 off, off, off, off done")
+                        || disasm.contains("exp mrt0, off, off, off, off done");
+                    assert!(has_discard, "{name} missing discard epilogue:\n{disasm}");
                 }
             }
         }
