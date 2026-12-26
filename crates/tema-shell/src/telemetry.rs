@@ -1,7 +1,9 @@
 use std::{
-    collections::{HashMap, HashSet},
-    ffi::CString,
+    collections::{hash_map::Entry, HashMap, HashSet},
+    ffi::{CStr, CString},
+    fmt::Write as _,
     fs,
+    io::Read as _,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
@@ -65,6 +67,69 @@ pub struct MountMetrics {
     pub total_gb: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskDeviceMetrics {
+    pub name: String,
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub read_history: Vec<f32>,  // MiB/s, capped at HISTORY_LEN
+    pub write_history: Vec<f32>, // MiB/s, capped at HISTORY_LEN
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetIfaceMetrics {
+    pub name: String,
+    pub is_loopback: bool,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub rx_history: Vec<f32>, // bytes/s, capped at HISTORY_LEN
+    pub tx_history: Vec<f32>, // bytes/s, capped at HISTORY_LEN
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CpuPctMode {
+    #[default]
+    Solaris, // 0..=100% of total machine CPU
+    Irix, // 0..=(100% * num_cores)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MonitorProcessEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub user: String,
+    pub state: char,
+    pub starttime: u64,
+    pub name: String,
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+    pub rss_bytes: u64,
+    pub disk_read_bps: Option<u64>,
+    pub disk_write_bps: Option<u64>,
+    pub depth: u16, // 0 for flat view or tree roots
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MonitorMountMetrics {
+    pub device: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedPidStat {
+    pub comm: String,
+    pub state: char,
+    pub ppid: u32,
+    pub ticks: u64,
+    pub starttime: u64,
+    pub rss_pages: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub cpu_model: String,
@@ -94,6 +159,27 @@ pub struct TelemetrySnapshot {
     pub gpu_history: Vec<f32>,
     pub mounts: Vec<MountMetrics>,
     pub top_processes: Vec<ProcessEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessDetails {
+    pub pid: u32,
+    pub cmdline: String,
+    pub cgroup: String,
+    pub open_fds: Option<u32>,
+    pub rss_bytes: u64,
+    pub pss_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MonitorSnapshot {
+    pub base: TelemetrySnapshot,
+    pub per_core_history: Vec<Vec<f32>>,
+    pub disk_devices: Vec<DiskDeviceMetrics>,
+    pub net_ifaces: Vec<NetIfaceMetrics>,
+    pub processes: Vec<MonitorProcessEntry>,
+    pub mounts: Vec<MonitorMountMetrics>,
 }
 
 /// Parse `/proc/stat` into aggregate CPU ticks and per-logical-core ticks.
@@ -201,25 +287,15 @@ fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, f32, u64) {
     (used_gib, total_gib, cache_gib, ram_pct, swap_pct, mem_total)
 }
 
-/// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback interfaces.
-pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
-    let (rx_total, tx_total, _) = parse_proc_net_dev_with_iface(content);
-    (rx_total, tx_total)
-}
-
-/// Parse `/proc/net/dev` returning `(rx_total, tx_total, primary_iface)`.
-pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    let mut first_iface: Option<String> = None;
-    let mut best_iface: Option<(u64, String)> = None;
-
+/// Parse `/proc/net/dev` returning `(iface, rx_bytes, tx_bytes)` for every interface including `"lo"`.
+pub fn parse_proc_net_dev_all(content: &str) -> Vec<(String, u64, u64)> {
+    let mut ifaces = Vec::new();
     for line in content.lines() {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
         let iface = iface.trim();
-        if iface.is_empty() || iface == "lo" {
+        if iface.is_empty() {
             continue;
         }
         let mut cols = rest.split_whitespace();
@@ -229,15 +305,30 @@ pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
         let Some(tx) = cols.nth(7).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        ifaces.push((iface.to_string(), rx, tx));
+    }
+    ifaces
+}
+
+fn summarize_net_dev_ifaces(ifaces: &[(String, u64, u64)]) -> (u64, u64, String) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    let mut first_iface: Option<String> = None;
+    let mut best_iface: Option<(u64, String)> = None;
+
+    for (iface, rx, tx) in ifaces {
+        if iface == "lo" {
+            continue;
+        }
         if first_iface.is_none() {
-            first_iface = Some(iface.to_string());
+            first_iface = Some(iface.clone());
         }
-        let total = rx.saturating_add(tx);
+        let total = rx.saturating_add(*tx);
         if total > 0 && best_iface.as_ref().is_none_or(|(best, _)| total > *best) {
-            best_iface = Some((total, iface.to_string()));
+            best_iface = Some((total, iface.clone()));
         }
-        rx_total = rx_total.saturating_add(rx);
-        tx_total = tx_total.saturating_add(tx);
+        rx_total = rx_total.saturating_add(*rx);
+        tx_total = tx_total.saturating_add(*tx);
     }
 
     let primary = best_iface
@@ -247,8 +338,20 @@ pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
     (rx_total, tx_total, primary)
 }
 
-/// Parse `/proc/<pid>/stat` returning `(comm, utime + stime, rss_pages)`.
-pub fn parse_proc_pid_stat(content: &str) -> Option<(String, u64, u64)> {
+/// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback interfaces.
+pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
+    let (rx_total, tx_total, _) = parse_proc_net_dev_with_iface(content);
+    (rx_total, tx_total)
+}
+
+/// Parse `/proc/net/dev` returning `(rx_total, tx_total, primary_iface)`.
+pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
+    let ifaces = parse_proc_net_dev_all(content);
+    summarize_net_dev_ifaces(&ifaces)
+}
+
+/// Parse `/proc/<pid>/stat` into full process stat fields.
+pub fn parse_proc_pid_stat_full(content: &str) -> Option<ParsedPidStat> {
     let open = content.find('(')?;
     let close = content.rfind(')')?;
     if open >= close {
@@ -256,14 +359,150 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<(String, u64, u64)> {
     }
     let comm = content[open + 1..close].to_string();
     let after = content.get(close + 1..)?;
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    if fields.len() <= 21 {
-        return None;
+    let mut iter = after.split_whitespace();
+    let state = iter.next()?.chars().next()?;
+    let ppid = iter.next()?.parse::<u32>().ok()?;
+    let utime = iter.nth(9)?.parse::<u64>().ok()?;
+    let stime = iter.next()?.parse::<u64>().ok()?;
+    let starttime = iter.nth(6)?.parse::<u64>().ok()?;
+    let rss_pages = iter.nth(1)?.parse::<u64>().ok()?;
+    Some(ParsedPidStat {
+        comm,
+        state,
+        ppid,
+        ticks: utime.saturating_add(stime),
+        starttime,
+        rss_pages,
+    })
+}
+
+/// Parse `/proc/<pid>/stat` returning `(comm, utime + stime, rss_pages)`.
+pub fn parse_proc_pid_stat(content: &str) -> Option<(String, u64, u64)> {
+    let parsed = parse_proc_pid_stat_full(content)?;
+    Some((parsed.comm, parsed.ticks, parsed.rss_pages))
+}
+
+/// Parse `/proc/<pid>/io` returning `(read_bytes, write_bytes)`.
+pub fn parse_proc_pid_io(content: &str) -> Option<(u64, u64)> {
+    let mut read_bytes: Option<u64> = None;
+    let mut write_bytes: Option<u64> = None;
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "read_bytes" => read_bytes = val.trim().parse::<u64>().ok(),
+            "write_bytes" => write_bytes = val.trim().parse::<u64>().ok(),
+            _ => {}
+        }
     }
-    let utime = fields[11].parse::<u64>().ok()?;
-    let stime = fields[12].parse::<u64>().ok()?;
-    let rss_pages = fields[21].parse::<u64>().ok()?;
-    Some((comm, utime.saturating_add(stime), rss_pages))
+    Some((read_bytes?, write_bytes?))
+}
+
+/// Parse NUL-separated `/proc/<pid>/cmdline` bytes into a trimmed space-joined string.
+pub fn parse_proc_cmdline(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches(['\0', ' '])
+        .replace('\0', " ")
+}
+
+/// Parse `/proc/<pid>/smaps_rollup` returning `(rss_bytes, pss_bytes, shared_bytes)`.
+pub fn parse_proc_smaps_rollup(content: &str) -> (u64, Option<u64>, Option<u64>) {
+    let mut rss_kib: Option<u64> = None;
+    let mut pss_kib: Option<u64> = None;
+    let mut shared_clean_kib: Option<u64> = None;
+    let mut shared_dirty_kib: Option<u64> = None;
+
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(val) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key.trim() {
+            "Rss" => rss_kib = Some(val),
+            "Pss" => pss_kib = Some(val),
+            "Shared_Clean" => shared_clean_kib = Some(val),
+            "Shared_Dirty" => shared_dirty_kib = Some(val),
+            _ => {}
+        }
+    }
+
+    let rss_bytes = rss_kib.unwrap_or(0).saturating_mul(1024);
+    let pss_bytes = pss_kib.map(|v| v.saturating_mul(1024));
+    let shared_bytes = if shared_clean_kib.is_some() || shared_dirty_kib.is_some() {
+        Some(
+            shared_clean_kib
+                .unwrap_or(0)
+                .saturating_add(shared_dirty_kib.unwrap_or(0))
+                .saturating_mul(1024),
+        )
+    } else {
+        None
+    };
+
+    (rss_bytes, pss_bytes, shared_bytes)
+}
+
+/// Order process entries into a DFS-flattened parent->children hierarchy.
+pub fn build_process_tree(entries: &[MonitorProcessEntry]) -> Vec<MonitorProcessEntry> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let present_pids: HashSet<u32> = entries.iter().map(|e| e.pid).collect();
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        children.entry(entry.ppid).or_default().push(idx);
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    let mut visited = HashSet::with_capacity(entries.len());
+    let mut stack: Vec<(usize, u16)> = Vec::new();
+
+    let push_dfs = |start_idx: usize,
+                    visited: &mut HashSet<u32>,
+                    stack: &mut Vec<(usize, u16)>,
+                    out: &mut Vec<MonitorProcessEntry>| {
+        stack.push((start_idx, 0));
+        while let Some((idx, depth)) = stack.pop() {
+            let entry = &entries[idx];
+            if !visited.insert(entry.pid) {
+                continue;
+            }
+            let mut node = entry.clone();
+            node.depth = depth;
+            out.push(node);
+
+            if let Some(kids) = children.get(&entry.pid) {
+                let next_depth = depth.saturating_add(1);
+                for &kid_idx in kids.iter().rev() {
+                    if !visited.contains(&entries[kid_idx].pid) {
+                        stack.push((kid_idx, next_depth));
+                    }
+                }
+            }
+        }
+    };
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.ppid == 0 || !present_pids.contains(&entry.ppid) {
+            push_dfs(idx, &mut visited, &mut stack, &mut out);
+        }
+    }
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if !visited.contains(&entry.pid) {
+            push_dfs(idx, &mut visited, &mut stack, &mut out);
+        }
+    }
+
+    out
 }
 
 /// Parse `/proc/loadavg` returning `[1m, 5m, 15m]` load averages.
@@ -350,16 +589,137 @@ pub fn format_uptime(secs: u64) -> String {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ProcessSlot {
+    generation: u64,
+    ticks: u64,
+    starttime: u64,
+    disk_read_bytes: Option<u64>,
+    disk_write_bytes: Option<u64>,
+}
+
+fn read_file_into(path: &str, buf: &mut String) -> bool {
+    buf.clear();
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    file.read_to_string(buf).is_ok()
+}
+
+fn read_file_into_with_uid(path: &str, buf: &mut String) -> Option<u32> {
+    buf.clear();
+    let mut file = fs::File::open(path).ok()?;
+    let uid = file.metadata().ok()?.uid();
+    file.read_to_string(buf).ok()?;
+    Some(uid)
+}
+
+fn lookup_username(uid: u32) -> String {
+    let init_len = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buf_len = if init_len > 0 { init_len as usize } else { 1024 };
+    let mut buf = vec![0u8; buf_len];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            buf.resize(buf_len, 0);
+            continue;
+        }
+        if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+            let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        return uid.to_string();
+    }
+}
+
+fn sample_process_io_rates(
+    slot: &mut ProcessSlot,
+    pid: u32,
+    prev_io: Option<(u64, u64)>,
+    proc_dt: f64,
+    path_buf: &mut String,
+    read_buf: &mut String,
+) -> (Option<u64>, Option<u64>) {
+    path_buf.clear();
+    let _ = write!(path_buf, "/proc/{pid}/io");
+    if read_file_into(path_buf, read_buf) {
+        if let Some((r_bytes, w_bytes)) = parse_proc_pid_io(read_buf) {
+            slot.disk_read_bytes = Some(r_bytes);
+            slot.disk_write_bytes = Some(w_bytes);
+            if let (Some((prev_r, prev_w)), true) = (prev_io, proc_dt > 0.0) {
+                return (
+                    Some(((r_bytes.saturating_sub(prev_r) as f64) / proc_dt).round() as u64),
+                    Some(((w_bytes.saturating_sub(prev_w) as f64) / proc_dt).round() as u64),
+                );
+            }
+            return (None, None);
+        }
+    }
+    slot.disk_read_bytes = None;
+    slot.disk_write_bytes = None;
+    (None, None)
+}
+
+fn compute_process_cpu_pct(
+    d_proc: u64,
+    delta_total_cpu: u64,
+    mode: CpuPctMode,
+    num_cores: usize,
+) -> f32 {
+    if delta_total_cpu == 0 {
+        return 0.0;
+    }
+    let ratio = d_proc as f64 / delta_total_cpu as f64;
+    match mode {
+        CpuPctMode::Solaris => (ratio * 100.0).clamp(0.0, 100.0) as f32,
+        CpuPctMode::Irix => {
+            let cores = num_cores.max(1) as f64;
+            (ratio * 100.0 * cores).clamp(0.0, 100.0 * cores) as f32
+        }
+    }
+}
+
 /// Two-tier native `/proc` & `/sys` telemetry collector.
 pub struct TelemetryCollector {
     full_mode: bool,
+    monitor_mode: bool,
     process_sort: ProcessSort,
+    cpu_pct_mode: CpuPctMode,
+    sample_process_io: bool,
     page_size_bytes: u64,
     prev_cpu_agg: Option<CpuTicks>,
     prev_per_core: Vec<CpuTicks>,
     prev_net: Option<(Instant, u64, u64)>,
     prev_disk: Option<(Instant, u64, u64)>,
-    prev_proc_ticks: HashMap<u32, u64>,
+    prev_proc_time: Option<Instant>,
+    per_core_history: Vec<Vec<f32>>,
+    prev_disk_devs: HashMap<String, (u64, u64)>,
+    disk_devices: Vec<DiskDeviceMetrics>,
+    prev_net_ifaces: HashMap<String, (u64, u64)>,
+    net_ifaces: Vec<NetIfaceMetrics>,
+    uid_cache: HashMap<u32, String>,
+    monitor_processes: Vec<MonitorProcessEntry>,
+    monitor_mounts: Vec<MonitorMountMetrics>,
+    proc_buf: String,
+    proc_path_buf: String,
+    proc_slots: HashMap<u32, ProcessSlot>,
+    proc_generation: u64,
     snapshot: TelemetrySnapshot,
 }
 
@@ -375,35 +735,71 @@ impl TelemetryCollector {
         let snapshot = TelemetrySnapshot { cpu_model: detect_cpu_model(), ..Default::default() };
         Self {
             full_mode: false,
+            monitor_mode: false,
             process_sort: ProcessSort::default(),
+            cpu_pct_mode: CpuPctMode::default(),
+            sample_process_io: false,
             page_size_bytes: page_size,
             prev_cpu_agg: None,
             prev_per_core: Vec::new(),
             prev_net: None,
             prev_disk: None,
-            prev_proc_ticks: HashMap::new(),
+            prev_proc_time: None,
+            per_core_history: Vec::new(),
+            prev_disk_devs: HashMap::new(),
+            disk_devices: Vec::new(),
+            prev_net_ifaces: HashMap::new(),
+            net_ifaces: Vec::new(),
+            uid_cache: HashMap::new(),
+            monitor_processes: Vec::new(),
+            monitor_mounts: Vec::new(),
+            proc_buf: String::new(),
+            proc_path_buf: String::new(),
+            proc_slots: HashMap::new(),
+            proc_generation: 0,
             snapshot,
         }
     }
 
+    fn clear_full_tier(&mut self) {
+        self.prev_per_core.clear();
+        self.prev_disk = None;
+        self.prev_proc_time = None;
+        self.proc_slots.clear();
+        self.snapshot.cpu_freq_ghz = None;
+        self.snapshot.zram_used_gb = 0.0;
+        self.snapshot.zram_total_gb = 0.0;
+        self.snapshot.disk_read_mb_s = 0.0;
+        self.snapshot.disk_write_mb_s = 0.0;
+        self.snapshot.per_core_pct.clear();
+        self.snapshot.load_avg = [0.0; 3];
+        self.snapshot.uptime_secs = 0;
+        self.snapshot.gpu = None;
+        self.snapshot.gpu_history.clear();
+        self.snapshot.mounts.clear();
+        self.snapshot.top_processes.clear();
+    }
+
     pub fn set_full_mode(&mut self, full: bool) {
         self.full_mode = full;
-        if !full {
-            self.prev_per_core.clear();
-            self.prev_disk = None;
-            self.prev_proc_ticks.clear();
-            self.snapshot.cpu_freq_ghz = None;
-            self.snapshot.zram_used_gb = 0.0;
-            self.snapshot.zram_total_gb = 0.0;
-            self.snapshot.disk_read_mb_s = 0.0;
-            self.snapshot.disk_write_mb_s = 0.0;
-            self.snapshot.per_core_pct.clear();
-            self.snapshot.load_avg = [0.0; 3];
-            self.snapshot.uptime_secs = 0;
-            self.snapshot.gpu = None;
-            self.snapshot.gpu_history.clear();
-            self.snapshot.mounts.clear();
-            self.snapshot.top_processes.clear();
+        if !full && !self.monitor_mode {
+            self.clear_full_tier();
+        }
+    }
+
+    pub fn set_monitor_mode(&mut self, enabled: bool) {
+        self.monitor_mode = enabled;
+        if !enabled {
+            self.per_core_history.clear();
+            self.prev_disk_devs.clear();
+            self.disk_devices.clear();
+            self.prev_net_ifaces.clear();
+            self.net_ifaces.clear();
+            self.monitor_processes.clear();
+            self.monitor_mounts.clear();
+            if !self.full_mode {
+                self.clear_full_tier();
+            }
         }
     }
 
@@ -415,14 +811,54 @@ impl TelemetryCollector {
         self.process_sort
     }
 
+    pub fn set_cpu_pct_mode(&mut self, mode: CpuPctMode) {
+        self.cpu_pct_mode = mode;
+    }
+
+    pub fn set_sample_process_io(&mut self, enabled: bool) {
+        self.sample_process_io = enabled;
+    }
+
     pub fn snapshot(&self) -> &TelemetrySnapshot {
         &self.snapshot
     }
 
+    pub fn monitor_snapshot(&self) -> MonitorSnapshot {
+        MonitorSnapshot {
+            base: self.snapshot.clone(),
+            per_core_history: self.per_core_history.clone(),
+            disk_devices: self.disk_devices.clone(),
+            net_ifaces: self.net_ifaces.clone(),
+            processes: self.monitor_processes.clone(),
+            mounts: self.monitor_mounts.clone(),
+        }
+    }
+
+    pub fn per_core_history(&self) -> &[Vec<f32>] {
+        &self.per_core_history
+    }
+
+    pub fn disk_devices(&self) -> &[DiskDeviceMetrics] {
+        &self.disk_devices
+    }
+
+    pub fn net_ifaces(&self) -> &[NetIfaceMetrics] {
+        &self.net_ifaces
+    }
+
+    pub fn monitor_processes(&self) -> &[MonitorProcessEntry] {
+        &self.monitor_processes
+    }
+
+    pub fn monitor_mounts(&self) -> &[MonitorMountMetrics] {
+        &self.monitor_mounts
+    }
+
     pub fn sample(&mut self, now: Instant) {
+        let collect_full = self.full_mode || self.monitor_mode;
         let mut delta_total_cpu = 0u64;
-        if let Ok(stat) = fs::read_to_string("/proc/stat") {
-            if let Some((agg, per_core)) = parse_proc_stat_totals(&stat) {
+        if read_file_into("/proc/stat", &mut self.proc_buf) {
+            if let Some((agg, per_core)) = parse_proc_stat_totals(&self.proc_buf) {
                 self.snapshot.cpu_pct = self
                     .prev_cpu_agg
                     .map(|prev| agg.usage_pct_since(prev))
@@ -433,7 +869,7 @@ impl TelemetryCollector {
                     .unwrap_or(0);
                 self.prev_cpu_agg = Some(agg);
 
-                if self.full_mode {
+                if collect_full {
                     self.snapshot.per_core_pct = per_core
                         .iter()
                         .enumerate()
@@ -445,14 +881,25 @@ impl TelemetryCollector {
                         })
                         .collect();
                     self.prev_per_core = per_core;
+                    if self.monitor_mode {
+                        self.per_core_history
+                            .resize_with(self.snapshot.per_core_pct.len(), Vec::new);
+                        for (hist, &pct) in self
+                            .per_core_history
+                            .iter_mut()
+                            .zip(self.snapshot.per_core_pct.iter())
+                        {
+                            push_history(hist, pct);
+                        }
+                    }
                 }
             }
         }
 
         let mut mem_total_kib = 0u64;
-        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        if read_file_into("/proc/meminfo", &mut self.proc_buf) {
             let (used_gib, total_gib, cache_gib, ram_pct, swap_pct, total_kib) =
-                parse_proc_meminfo_raw(&meminfo);
+                parse_proc_meminfo_raw(&self.proc_buf);
             self.snapshot.ram_used_gb = used_gib;
             self.snapshot.ram_total_gb = total_gib;
             self.snapshot.ram_cache_gb = cache_gib;
@@ -463,22 +910,35 @@ impl TelemetryCollector {
 
         self.snapshot.temp_c = read_cpu_temp();
 
-        if let Ok(net_dev) = fs::read_to_string("/proc/net/dev") {
-            let (rx, tx, iface) = parse_proc_net_dev_with_iface(&net_dev);
+        if read_file_into("/proc/net/dev", &mut self.proc_buf) {
+            let net_dt = self
+                .prev_net
+                .map(|(prev_time, _, _)| now.saturating_duration_since(prev_time).as_secs_f64())
+                .unwrap_or(0.0);
+            let (rx, tx, iface, all_ifaces) = if self.monitor_mode {
+                let ifaces = parse_proc_net_dev_all(&self.proc_buf);
+                let (rx, tx, iface) = summarize_net_dev_ifaces(&ifaces);
+                (rx, tx, iface, Some(ifaces))
+            } else {
+                let (rx, tx, iface) = parse_proc_net_dev_with_iface(&self.proc_buf);
+                (rx, tx, iface, None)
+            };
             self.snapshot.net_iface = iface;
-            if let Some((prev_time, prev_rx, prev_tx)) = self.prev_net {
-                let dt = now.saturating_duration_since(prev_time).as_secs_f64();
-                if dt > 0.0 {
+            if let Some((_, prev_rx, prev_tx)) = self.prev_net {
+                if net_dt > 0.0 {
                     self.snapshot.net_rx_bps =
-                        ((rx.saturating_sub(prev_rx) as f64) / dt).round() as u64;
+                        ((rx.saturating_sub(prev_rx) as f64) / net_dt).round() as u64;
                     self.snapshot.net_tx_bps =
-                        ((tx.saturating_sub(prev_tx) as f64) / dt).round() as u64;
+                        ((tx.saturating_sub(prev_tx) as f64) / net_dt).round() as u64;
                 } else {
                     self.snapshot.net_rx_bps = 0;
                     self.snapshot.net_tx_bps = 0;
                 }
             }
             self.prev_net = Some((now, rx, tx));
+            if let Some(ifaces) = all_ifaces {
+                self.update_net_ifaces(ifaces, net_dt);
+            }
         }
 
         push_history(&mut self.snapshot.cpu_history, self.snapshot.cpu_pct);
@@ -490,35 +950,49 @@ impl TelemetryCollector {
             / 1024.0;
         push_history(&mut self.snapshot.net_history, net_kbps);
 
-        if self.full_mode {
+        if collect_full {
             self.snapshot.cpu_freq_ghz = read_cpu_freq_ghz();
             let (zram_used_gb, zram_total_gb) = read_zram_stats();
             self.snapshot.zram_used_gb = zram_used_gb;
             self.snapshot.zram_total_gb = zram_total_gb;
 
-            if let Ok(diskstats) = fs::read_to_string("/proc/diskstats") {
-                let (read_sectors, write_sectors) = parse_proc_diskstats(&diskstats);
-                if let Some((prev_time, prev_read, prev_write)) = self.prev_disk {
-                    let dt = now.saturating_duration_since(prev_time).as_secs_f64();
-                    if dt > 0.0 {
+            if read_file_into("/proc/diskstats", &mut self.proc_buf) {
+                let disk_dt = self
+                    .prev_disk
+                    .map(|(prev_time, _, _)| now.saturating_duration_since(prev_time).as_secs_f64())
+                    .unwrap_or(0.0);
+                let (read_sectors, write_sectors, all_devices) = if self.monitor_mode {
+                    let devices = parse_proc_diskstats_devices(&self.proc_buf);
+                    let (r, w) = summarize_diskstats_devices(&devices);
+                    (r, w, Some(devices))
+                } else {
+                    let (r, w) = parse_proc_diskstats(&self.proc_buf);
+                    (r, w, None)
+                };
+                if let Some((_, prev_read, prev_write)) = self.prev_disk {
+                    if disk_dt > 0.0 {
                         let read_bytes = read_sectors.saturating_sub(prev_read) as f64 * 512.0;
                         let write_bytes = write_sectors.saturating_sub(prev_write) as f64 * 512.0;
-                        self.snapshot.disk_read_mb_s = (read_bytes / dt / MIB_BYTES as f64) as f32;
+                        self.snapshot.disk_read_mb_s =
+                            (read_bytes / disk_dt / MIB_BYTES as f64) as f32;
                         self.snapshot.disk_write_mb_s =
-                            (write_bytes / dt / MIB_BYTES as f64) as f32;
+                            (write_bytes / disk_dt / MIB_BYTES as f64) as f32;
                     } else {
                         self.snapshot.disk_read_mb_s = 0.0;
                         self.snapshot.disk_write_mb_s = 0.0;
                     }
                 }
                 self.prev_disk = Some((now, read_sectors, write_sectors));
+                if let Some(devices) = all_devices {
+                    self.update_disk_devices(devices, disk_dt);
+                }
             }
 
-            if let Ok(loadavg) = fs::read_to_string("/proc/loadavg") {
-                self.snapshot.load_avg = parse_proc_loadavg(&loadavg);
+            if read_file_into("/proc/loadavg", &mut self.proc_buf) {
+                self.snapshot.load_avg = parse_proc_loadavg(&self.proc_buf);
             }
-            if let Ok(uptime) = fs::read_to_string("/proc/uptime") {
-                self.snapshot.uptime_secs = parse_proc_uptime(&uptime);
+            if read_file_into("/proc/uptime", &mut self.proc_buf) {
+                self.snapshot.uptime_secs = parse_proc_uptime(&self.proc_buf);
             }
             self.snapshot.gpu = read_gpu_metrics();
             let gpu_busy = self
@@ -529,21 +1003,149 @@ impl TelemetryCollector {
                 .unwrap_or(0.0);
             push_history(&mut self.snapshot.gpu_history, gpu_busy);
             self.snapshot.mounts = read_mounts();
-            self.snapshot.top_processes = self.sample_top_processes(delta_total_cpu, mem_total_kib);
+            if self.monitor_mode {
+                self.monitor_mounts = if read_file_into("/proc/self/mountinfo", &mut self.proc_buf)
+                {
+                    collect_monitor_mounts(&self.proc_buf)
+                } else {
+                    Vec::new()
+                };
+            }
+            self.snapshot.top_processes =
+                self.sample_top_processes(now, delta_total_cpu, mem_total_kib);
+        }
+    }
+
+    fn update_disk_devices(&mut self, devices: Vec<(String, u64, u64)>, dt: f64) {
+        self.disk_devices
+            .retain(|m| devices.iter().any(|(name, _, _)| name == &m.name));
+        self.prev_disk_devs
+            .retain(|name, _| devices.iter().any(|(d, _, _)| d == name));
+
+        for (name, r_sec, w_sec) in devices {
+            let (read_bps, write_bps, read_mib_s, write_mib_s) = if dt > 0.0 {
+                if let Some(&(prev_r, prev_w)) = self.prev_disk_devs.get(&name) {
+                    let read_bytes = r_sec.saturating_sub(prev_r) as f64 * 512.0;
+                    let write_bytes = w_sec.saturating_sub(prev_w) as f64 * 512.0;
+                    (
+                        (read_bytes / dt).round() as u64,
+                        (write_bytes / dt).round() as u64,
+                        (read_bytes / dt / MIB_BYTES as f64) as f32,
+                        (write_bytes / dt / MIB_BYTES as f64) as f32,
+                    )
+                } else {
+                    (0, 0, 0.0, 0.0)
+                }
+            } else {
+                (0, 0, 0.0, 0.0)
+            };
+            self.prev_disk_devs.insert(name.clone(), (r_sec, w_sec));
+
+            if let Some(existing) = self.disk_devices.iter_mut().find(|m| m.name == name) {
+                existing.read_bps = read_bps;
+                existing.write_bps = write_bps;
+                push_history(&mut existing.read_history, read_mib_s);
+                push_history(&mut existing.write_history, write_mib_s);
+            } else {
+                let mut entry = DiskDeviceMetrics {
+                    name,
+                    read_bps,
+                    write_bps,
+                    read_history: Vec::with_capacity(HISTORY_LEN),
+                    write_history: Vec::with_capacity(HISTORY_LEN),
+                };
+                push_history(&mut entry.read_history, read_mib_s);
+                push_history(&mut entry.write_history, write_mib_s);
+                self.disk_devices.push(entry);
+            }
+        }
+
+        self.disk_devices.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    fn update_net_ifaces(&mut self, ifaces: Vec<(String, u64, u64)>, dt: f64) {
+        self.net_ifaces
+            .retain(|m| ifaces.iter().any(|(name, _, _)| name == &m.name));
+        self.prev_net_ifaces
+            .retain(|name, _| ifaces.iter().any(|(n, _, _)| n == name));
+
+        for (name, rx, tx) in ifaces {
+            let (rx_bps, tx_bps) = if dt > 0.0 {
+                if let Some(&(prev_rx, prev_tx)) = self.prev_net_ifaces.get(&name) {
+                    (
+                        ((rx.saturating_sub(prev_rx) as f64) / dt).round() as u64,
+                        ((tx.saturating_sub(prev_tx) as f64) / dt).round() as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            self.prev_net_ifaces.insert(name.clone(), (rx, tx));
+            let is_loopback = name == "lo";
+
+            if let Some(existing) = self.net_ifaces.iter_mut().find(|m| m.name == name) {
+                existing.is_loopback = is_loopback;
+                existing.rx_bps = rx_bps;
+                existing.tx_bps = tx_bps;
+                push_history(&mut existing.rx_history, rx_bps as f32);
+                push_history(&mut existing.tx_history, tx_bps as f32);
+            } else {
+                let mut entry = NetIfaceMetrics {
+                    name,
+                    is_loopback,
+                    rx_bps,
+                    tx_bps,
+                    rx_history: Vec::with_capacity(HISTORY_LEN),
+                    tx_history: Vec::with_capacity(HISTORY_LEN),
+                };
+                push_history(&mut entry.rx_history, rx_bps as f32);
+                push_history(&mut entry.tx_history, tx_bps as f32);
+                self.net_ifaces.push(entry);
+            }
+        }
+
+        self.net_ifaces.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    fn resolve_user(&mut self, uid: u32) -> String {
+        match self.uid_cache.entry(uid) {
+            Entry::Occupied(e) => e.get().clone(),
+            Entry::Vacant(e) => {
+                let name = lookup_username(uid);
+                e.insert(name).clone()
+            }
         }
     }
 
     fn sample_top_processes(
         &mut self,
+        now: Instant,
         delta_total_cpu: u64,
         mem_total_kib: u64,
     ) -> Vec<ProcessEntry> {
-        let mut next_ticks = HashMap::new();
+        let proc_dt = self
+            .prev_proc_time
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(0.0);
+        self.prev_proc_time = Some(now);
+
+        self.proc_generation = self.proc_generation.wrapping_add(1);
+        let generation = self.proc_generation;
         let mut entries = Vec::new();
+        if self.monitor_mode {
+            self.monitor_processes.clear();
+        }
         let ram_total_bytes = mem_total_kib.saturating_mul(1024);
+        let num_cores = if !self.prev_per_core.is_empty() {
+            self.prev_per_core.len()
+        } else {
+            unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize
+        };
 
         let Ok(proc_dir) = fs::read_dir("/proc") else {
-            self.prev_proc_ticks.clear();
+            self.proc_slots.clear();
             return entries;
         };
 
@@ -555,38 +1157,138 @@ impl TelemetryCollector {
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            let stat_path = entry.path().join("stat");
-            let Ok(stat) = fs::read_to_string(stat_path) else {
-                continue;
-            };
-            let Some((name, ticks, rss_pages)) = parse_proc_pid_stat(&stat) else {
-                continue;
-            };
-
-            next_ticks.insert(pid, ticks);
-            let cpu_pct = if delta_total_cpu > 0 {
-                self.prev_proc_ticks
-                    .get(&pid)
-                    .map(|&prev| {
-                        let d_proc = ticks.saturating_sub(prev);
-                        ((d_proc as f64 / delta_total_cpu as f64) * 100.0).clamp(0.0, 100.0) as f32
-                    })
-                    .unwrap_or(0.0)
+            self.proc_path_buf.clear();
+            let _ = write!(&mut self.proc_path_buf, "/proc/{pid}/stat");
+            let uid = if self.monitor_mode {
+                let Some(uid) = read_file_into_with_uid(&self.proc_path_buf, &mut self.proc_buf)
+                else {
+                    continue;
+                };
+                uid
             } else {
-                0.0
+                if !read_file_into(&self.proc_path_buf, &mut self.proc_buf) {
+                    continue;
+                }
+                0
+            };
+            let Some(parsed) = parse_proc_pid_stat_full(&self.proc_buf) else {
+                continue;
             };
 
-            let rss_bytes = rss_pages.saturating_mul(self.page_size_bytes);
+            let (prev_ticks, prev_io) = match self.proc_slots.entry(pid) {
+                Entry::Occupied(mut occupied) => {
+                    let slot = occupied.get_mut();
+                    slot.generation = generation;
+                    if slot.starttime != parsed.starttime {
+                        slot.starttime = parsed.starttime;
+                        slot.ticks = parsed.ticks;
+                        slot.disk_read_bytes = None;
+                        slot.disk_write_bytes = None;
+                        (None, None)
+                    } else {
+                        let prev = slot.ticks;
+                        let prev_io = slot.disk_read_bytes.zip(slot.disk_write_bytes);
+                        slot.ticks = parsed.ticks;
+                        (Some(prev), prev_io)
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(ProcessSlot {
+                        generation,
+                        ticks: parsed.ticks,
+                        starttime: parsed.starttime,
+                        disk_read_bytes: None,
+                        disk_write_bytes: None,
+                    });
+                    (None, None)
+                }
+            };
+
+            let solaris_cpu_pct = prev_ticks
+                .map(|prev| {
+                    let d_proc = parsed.ticks.saturating_sub(prev);
+                    compute_process_cpu_pct(d_proc, delta_total_cpu, CpuPctMode::Solaris, num_cores)
+                })
+                .unwrap_or(0.0);
+
+            let rss_bytes = parsed.rss_pages.saturating_mul(self.page_size_bytes);
             let mem_pct = if ram_total_bytes > 0 {
                 ((rss_bytes as f64 / ram_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
 
-            entries.push(ProcessEntry { pid, name, cpu_pct, mem_pct, rss_bytes });
+            if self.monitor_mode {
+                let (disk_read_bps, disk_write_bps) =
+                    if let Some(slot) = self.proc_slots.get_mut(&pid) {
+                        if self.sample_process_io {
+                            sample_process_io_rates(
+                                slot,
+                                pid,
+                                prev_io,
+                                proc_dt,
+                                &mut self.proc_path_buf,
+                                &mut self.proc_buf,
+                            )
+                        } else {
+                            slot.disk_read_bytes = None;
+                            slot.disk_write_bytes = None;
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+
+                let monitor_cpu_pct = match self.cpu_pct_mode {
+                    CpuPctMode::Solaris => solaris_cpu_pct,
+                    CpuPctMode::Irix => prev_ticks
+                        .map(|prev| {
+                            let d_proc = parsed.ticks.saturating_sub(prev);
+                            compute_process_cpu_pct(
+                                d_proc,
+                                delta_total_cpu,
+                                CpuPctMode::Irix,
+                                num_cores,
+                            )
+                        })
+                        .unwrap_or(0.0),
+                };
+                let user = self.resolve_user(uid);
+                self.monitor_processes.push(MonitorProcessEntry {
+                    pid,
+                    ppid: parsed.ppid,
+                    uid,
+                    user,
+                    state: parsed.state,
+                    starttime: parsed.starttime,
+                    name: parsed.comm.clone(),
+                    cpu_pct: monitor_cpu_pct,
+                    mem_pct,
+                    rss_bytes,
+                    disk_read_bps,
+                    disk_write_bps,
+                    depth: 0,
+                });
+            } else if let Some(slot) = self.proc_slots.get_mut(&pid) {
+                slot.disk_read_bytes = None;
+                slot.disk_write_bytes = None;
+            }
+
+            entries.push(ProcessEntry {
+                pid,
+                name: parsed.comm,
+                cpu_pct: solaris_cpu_pct,
+                mem_pct,
+                rss_bytes,
+            });
         }
 
-        self.prev_proc_ticks = next_ticks;
+        self.proc_slots
+            .retain(|_, slot| slot.generation == generation);
+
+        if self.monitor_mode {
+            self.monitor_processes.sort_by_key(|p| p.pid);
+        }
 
         match self.process_sort {
             ProcessSort::Cpu => entries.sort_by(|a, b| {
@@ -736,13 +1438,15 @@ fn is_whole_disk_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("sd").or_else(|| name.strip_prefix("vd")) {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
     }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
     false
 }
 
-/// Parse `/proc/diskstats` summing `(read_sectors, write_sectors)` across whole-disk block devices.
-pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
-    let mut read_sectors = 0u64;
-    let mut write_sectors = 0u64;
+/// Parse `/proc/diskstats` returning `(dev_name, sectors_read, sectors_written)` for whole-disk block devices.
+pub fn parse_proc_diskstats_devices(content: &str) -> Vec<(String, u64, u64)> {
+    let mut devices = Vec::new();
     for line in content.lines() {
         let mut cols = line.split_whitespace();
         let Some(_major) = cols.next() else {
@@ -763,10 +1467,25 @@ pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
         let Some(w_sec) = cols.nth(3).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        devices.push((dev.to_string(), r_sec, w_sec));
+    }
+    devices
+}
+
+fn summarize_diskstats_devices(devices: &[(String, u64, u64)]) -> (u64, u64) {
+    let mut read_sectors = 0u64;
+    let mut write_sectors = 0u64;
+    for &(_, r_sec, w_sec) in devices {
         read_sectors = read_sectors.saturating_add(r_sec);
         write_sectors = write_sectors.saturating_add(w_sec);
     }
     (read_sectors, write_sectors)
+}
+
+/// Parse `/proc/diskstats` summing `(read_sectors, write_sectors)` across whole-disk block devices.
+pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
+    let devices = parse_proc_diskstats_devices(content);
+    summarize_diskstats_devices(&devices)
 }
 
 fn read_device_tree_model() -> Option<String> {
@@ -955,6 +1674,144 @@ fn read_uevent_driver(path: &Path) -> Option<String> {
     None
 }
 
+const PSEUDO_FS_TYPES: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "cgroup",
+    "cgroup2",
+    "pstore",
+    "bpf",
+    "tracefs",
+    "debugfs",
+    "securityfs",
+    "configfs",
+    "fusectl",
+    "mqueue",
+    "hugetlbfs",
+    "autofs",
+    "overlay",
+    "nsfs",
+    "ramfs",
+    "efivarfs",
+    "rpc_pipefs",
+];
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parse `/proc/self/mountinfo` returning `(device, mount_point, fs_type)`,
+/// filtering pseudo-filesystems and unescaping `\040` spaces.
+pub fn parse_mountinfo_full(content: &str) -> Vec<(String, String, String)> {
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point_raw) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mut right_parts = right.split_whitespace();
+        let Some(fs_type) = right_parts.next() else {
+            continue;
+        };
+        let Some(device_raw) = right_parts.next() else {
+            continue;
+        };
+        if mount_point_raw.is_empty() || device_raw.is_empty() || PSEUDO_FS_TYPES.contains(&fs_type)
+        {
+            continue;
+        }
+        mounts.push((
+            unescape_mountinfo_field(device_raw),
+            unescape_mountinfo_field(mount_point_raw),
+            fs_type.to_string(),
+        ));
+    }
+    mounts
+}
+
+fn collect_monitor_mounts(mountinfo_content: &str) -> Vec<MonitorMountMetrics> {
+    let parsed = parse_mountinfo_full(mountinfo_content);
+    let mut seen_mount_points = HashSet::new();
+    let mut mounts = Vec::new();
+
+    for (device, mount_point, fs_type) in parsed {
+        if seen_mount_points.contains(&mount_point) {
+            continue;
+        }
+        let Ok(c_path) = CString::new(mount_point.as_str()) else {
+            continue;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            continue;
+        }
+        let bsize = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
+        let total_blocks = st.f_blocks as u64;
+        let total_bytes = total_blocks.saturating_mul(bsize);
+        if total_bytes == 0 {
+            continue;
+        }
+        let avail_bytes = (st.f_bavail as u64).saturating_mul(bsize);
+        let used_bytes = total_blocks
+            .saturating_sub(st.f_bfree as u64)
+            .saturating_mul(bsize);
+
+        seen_mount_points.insert(mount_point.clone());
+        mounts.push(MonitorMountMetrics {
+            device,
+            mount_point,
+            fs_type,
+            total_bytes,
+            used_bytes,
+            avail_bytes,
+        });
+    }
+
+    mounts
+}
+
 /// Parse `/proc/self/mountinfo` mapping mount points to their mount source device.
 pub fn parse_mountinfo_sources(content: &str) -> HashMap<String, String> {
     let mut sources = HashMap::new();
@@ -1046,6 +1903,62 @@ fn read_mounts() -> Vec<MountMetrics> {
     }
 
     dedup_mounts_with_sources(raw)
+}
+
+fn read_proc_bytes_capped(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// On-demand single-PID detail reader for the process inspector drawer.
+pub fn read_process_details(pid: u32) -> Option<ProcessDetails> {
+    let proc_dir = format!("/proc/{pid}");
+    if !Path::new(&proc_dir).is_dir() {
+        return None;
+    }
+
+    let cmdline = read_proc_bytes_capped(&format!("{proc_dir}/cmdline"), 16 * 1024)
+        .map(|bytes| parse_proc_cmdline(&bytes))
+        .unwrap_or_default();
+
+    let cgroup = read_proc_bytes_capped(&format!("{proc_dir}/cgroup"), 4 * 1024)
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+
+    let open_fds = fs::read_dir(format!("{proc_dir}/fd")).ok().map(|rd| {
+        let mut count = 0u32;
+        for entry in rd {
+            if entry.is_ok() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    });
+
+    let (rss_bytes, pss_bytes, shared_bytes) =
+        match fs::read_to_string(format!("{proc_dir}/smaps_rollup")) {
+            Ok(content) => parse_proc_smaps_rollup(&content),
+            Err(_) => (0, None, None),
+        };
+
+    Some(ProcessDetails {
+        pid,
+        cmdline,
+        cgroup,
+        open_fds,
+        rss_bytes,
+        pss_bytes,
+        shared_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1340,5 +2253,471 @@ Inter-|   Receive                                                |  Transmit
             parse_zram_mm_stat_and_disksize("1073741824 0 0 0 0 0 0 0 0\n", "8589934592\n");
         assert!((zu - 1.0).abs() < 0.01);
         assert!((zt - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn read_file_into_reuses_buffer_capacity_and_returns_false_on_missing() {
+        let mut buf = String::with_capacity(16 * 1024);
+        let initial_cap = buf.capacity();
+
+        assert!(read_file_into("/proc/stat", &mut buf));
+        assert!(!buf.is_empty());
+        let cap_after_stat = buf.capacity();
+        assert!(cap_after_stat >= initial_cap);
+
+        assert!(read_file_into("/proc/uptime", &mut buf));
+        assert!(!buf.is_empty());
+        assert_eq!(buf.lines().count(), 1);
+        assert_eq!(buf.capacity(), cap_after_stat);
+
+        assert!(!read_file_into("/proc/nonexistent_tema_telemetry_test", &mut buf));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap_after_stat);
+    }
+
+    #[test]
+    fn process_slot_generation_sweeps_exited_pids() {
+        let mut collector = TelemetryCollector::new();
+        let self_pid = std::process::id();
+
+        collector.sample_top_processes(Instant::now(), 100, 16 * 1024 * 1024);
+        let gen1 = collector.proc_generation;
+        assert_eq!(gen1, 1);
+        let self_ticks_1 = collector
+            .proc_slots
+            .get(&self_pid)
+            .expect("self pid tracked")
+            .ticks;
+
+        // Inject a stale/dead PID slot from the prior generation and verify it is swept.
+        let dead_pid = u32::MAX;
+        collector
+            .proc_slots
+            .insert(dead_pid, ProcessSlot { generation: gen1, ticks: 1234, ..Default::default() });
+
+        collector.sample_top_processes(Instant::now(), 100, 16 * 1024 * 1024);
+        let gen2 = collector.proc_generation;
+        assert_eq!(gen2, 2);
+        assert!(!collector.proc_slots.contains_key(&dead_pid));
+
+        let self_slot = collector
+            .proc_slots
+            .get(&self_pid)
+            .expect("surviving self pid kept");
+        assert_eq!(self_slot.generation, gen2);
+        assert!(self_slot.ticks >= self_ticks_1);
+
+        // Verify surviving slots preserve prior tick counts for CPU delta computation.
+        if let Some((target_pid, prev_ticks)) = collector
+            .proc_slots
+            .iter()
+            .filter(|(_, slot)| slot.ticks >= 1_000)
+            .max_by_key(|(_, slot)| slot.ticks)
+            .map(|(&pid, slot)| (pid, slot.ticks))
+        {
+            collector.proc_slots.get_mut(&target_pid).unwrap().ticks = 0;
+            let entries =
+                collector.sample_top_processes(Instant::now(), prev_ticks, 16 * 1024 * 1024);
+            if collector.proc_slots.contains_key(&target_pid) {
+                assert!(entries
+                    .iter()
+                    .any(|e| e.pid == target_pid && e.cpu_pct >= 99.0));
+            }
+        }
+    }
+
+    #[test]
+    fn parse_proc_diskstats_devices_filters_partitions_and_keeps_whole_disks() {
+        let diskstats = "\
+ 259       0 nvme0n1 100 0 2048 10 50 0 4096 20 0 30 30 0 0 0 0 0 0
+ 259       1 nvme0n1p1 60 0 1024 5 25 0 2048 10 0 15 15 0 0 0 0 0 0
+   8       0 sda 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+   8       1 sda1 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+ 253       0 vda 2 0 50 1 1 0 100 1 0 2 2 0 0 0 0 0 0
+ 179       0 mmcblk0 3 0 300 1 2 0 600 1 0 2 2 0 0 0 0 0 0
+ 179       1 mmcblk0p1 3 0 300 1 2 0 600 1 0 2 2 0 0 0 0 0 0
+ 179       8 mmcblk0boot0 1 0 10 1 0 0 0 0 0 1 1 0 0 0 0 0 0
+ 251       0 zram0 500 0 8000 10 500 0 8000 10 0 20 20 0 0 0 0 0 0
+   7       0 loop0 50 0 400 1 0 0 0 0 0 1 1 0 0 0 0 0 0
+";
+        let devices = parse_proc_diskstats_devices(diskstats);
+        assert_eq!(
+            devices,
+            vec![
+                ("nvme0n1".to_string(), 2048, 4096),
+                ("sda".to_string(), 100, 200),
+                ("vda".to_string(), 50, 100),
+                ("mmcblk0".to_string(), 300, 600),
+            ]
+        );
+        assert_eq!(
+            parse_proc_diskstats(diskstats),
+            (2048 + 100 + 50 + 300, 4096 + 200 + 100 + 600)
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_dev_all_includes_loopback_and_preserves_non_lo_totals() {
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999     100    0    0    0     0          0         0  8888888     100    0    0    0     0       0          0
+  eth0: 1000         10    0    0    0     0          0         0     2000        20    0    0    0     0       0          0
+  wlan0: 3000        30    0    0    0     0          0         0     4000        40    0    0    0     0       0          0
+";
+        assert_eq!(
+            parse_proc_net_dev_all(net_dev),
+            vec![
+                ("lo".to_string(), 9_999_999, 8_888_888),
+                ("eth0".to_string(), 1000, 2000),
+                ("wlan0".to_string(), 3000, 4000),
+            ]
+        );
+        assert_eq!(parse_proc_net_dev_with_iface(net_dev), (4000, 6000, "wlan0".to_string()));
+    }
+
+    #[test]
+    fn monitor_mode_tracks_per_core_disk_and_net_histories_capped_at_history_len() {
+        let mut collector = TelemetryCollector::new();
+        assert!(!collector.full_mode);
+        assert!(!collector.monitor_mode);
+
+        collector.set_monitor_mode(true);
+        let base = Instant::now();
+        for i in 0..(HISTORY_LEN as u64 + 15) {
+            collector.sample(base + Duration::from_secs(i));
+        }
+
+        // Shared full-tier fields are populated in monitor mode even when full_mode == false.
+        let snap = collector.snapshot();
+        assert!(!snap.per_core_pct.is_empty());
+        assert!(!snap.mounts.is_empty());
+        assert_eq!(snap.gpu_history.len(), HISTORY_LEN);
+
+        // Per-core history is populated and capped at HISTORY_LEN.
+        let per_core_hist = collector.per_core_history();
+        assert_eq!(per_core_hist.len(), snap.per_core_pct.len());
+        for hist in per_core_hist {
+            assert_eq!(hist.len(), HISTORY_LEN);
+        }
+
+        // Network interfaces (at least loopback "lo") are populated and capped at HISTORY_LEN.
+        let net_ifaces = collector.net_ifaces();
+        assert!(!net_ifaces.is_empty());
+        let lo = net_ifaces.iter().find(|n| n.name == "lo");
+        if let Some(lo) = lo {
+            assert!(lo.is_loopback);
+        }
+        for iface in net_ifaces {
+            assert_eq!(iface.is_loopback, iface.name == "lo");
+            assert_eq!(iface.rx_history.len(), HISTORY_LEN);
+            assert_eq!(iface.tx_history.len(), HISTORY_LEN);
+        }
+
+        // Any present block devices have histories capped at HISTORY_LEN.
+        for dev in collector.disk_devices() {
+            assert_eq!(dev.read_history.len(), HISTORY_LEN);
+            assert_eq!(dev.write_history.len(), HISTORY_LEN);
+        }
+
+        // Synthetic disk and net update check: rates, sorting, pruning, and HISTORY_LEN cap.
+        collector.disk_devices.clear();
+        collector.prev_disk_devs.clear();
+        collector.net_ifaces.clear();
+        collector.prev_net_ifaces.clear();
+        for step in 0..(HISTORY_LEN + 5) {
+            let r_sec = (step as u64) * 2048; // +1 MiB/s
+            let w_sec = (step as u64) * 4096; // +2 MiB/s
+            let devs = if step == 0 {
+                vec![("sda".to_string(), r_sec, w_sec), ("vda".to_string(), 0, 0)]
+            } else {
+                vec![("sda".to_string(), r_sec, w_sec)]
+            };
+            collector.update_disk_devices(devs, 1.0);
+
+            let ifaces = if step == 0 {
+                vec![
+                    ("eth0".to_string(), (step as u64) * 1000, (step as u64) * 2000),
+                    ("lo".to_string(), (step as u64) * 500, (step as u64) * 500),
+                    ("wlan0".to_string(), 0, 0),
+                ]
+            } else {
+                vec![
+                    ("lo".to_string(), (step as u64) * 500, (step as u64) * 500),
+                    ("eth0".to_string(), (step as u64) * 1000, (step as u64) * 2000),
+                ]
+            };
+            collector.update_net_ifaces(ifaces, 1.0);
+        }
+        assert_eq!(collector.disk_devices().len(), 1);
+        let sda = &collector.disk_devices()[0];
+        assert_eq!(sda.name, "sda");
+        assert_eq!(sda.read_bps, MIB_BYTES);
+        assert_eq!(sda.write_bps, 2 * MIB_BYTES);
+        assert_eq!(sda.read_history.len(), HISTORY_LEN);
+        assert_eq!(sda.write_history.len(), HISTORY_LEN);
+        assert!((sda.read_history.last().copied().unwrap_or(0.0) - 1.0).abs() < 0.01);
+        assert!((sda.write_history.last().copied().unwrap_or(0.0) - 2.0).abs() < 0.01);
+
+        assert_eq!(collector.net_ifaces().len(), 2);
+        assert_eq!(collector.net_ifaces()[0].name, "eth0");
+        assert!(!collector.net_ifaces()[0].is_loopback);
+        assert_eq!(collector.net_ifaces()[0].rx_bps, 1000);
+        assert_eq!(collector.net_ifaces()[0].tx_bps, 2000);
+        assert_eq!(collector.net_ifaces()[0].rx_history.len(), HISTORY_LEN);
+        assert_eq!(collector.net_ifaces()[1].name, "lo");
+        assert!(collector.net_ifaces()[1].is_loopback);
+        assert_eq!(collector.net_ifaces()[1].rx_bps, 500);
+        assert_eq!(collector.net_ifaces()[1].tx_history.len(), HISTORY_LEN);
+
+        // Verify interaction between full_mode and monitor_mode on disable.
+        collector.set_full_mode(true);
+        collector.set_monitor_mode(false);
+        assert!(collector.per_core_history().is_empty());
+        assert!(collector.disk_devices().is_empty());
+        assert!(collector.net_ifaces().is_empty());
+        assert!(collector.prev_disk_devs.is_empty());
+        assert!(collector.prev_net_ifaces.is_empty());
+        assert!(!collector.snapshot().per_core_pct.is_empty());
+
+        collector.set_monitor_mode(true);
+        collector.sample(base + Duration::from_secs(HISTORY_LEN as u64 + 16));
+        collector.set_full_mode(false);
+        assert!(!collector.snapshot().per_core_pct.is_empty());
+        assert!(!collector.per_core_history().is_empty());
+
+        collector.set_monitor_mode(false);
+        assert!(collector.per_core_history().is_empty());
+        assert!(collector.disk_devices().is_empty());
+        assert!(collector.net_ifaces().is_empty());
+        assert!(collector.prev_disk_devs.is_empty());
+        assert!(collector.prev_net_ifaces.is_empty());
+        let cleared = collector.snapshot();
+        assert!(cleared.per_core_pct.is_empty());
+        assert!(cleared.top_processes.is_empty());
+        assert!(cleared.mounts.is_empty());
+        assert!(cleared.gpu.is_none());
+        assert!(cleared.gpu_history.is_empty());
+        assert!(cleared.cpu_freq_ghz.is_none());
+        assert_eq!(cleared.zram_used_gb, 0.0);
+        assert_eq!(cleared.zram_total_gb, 0.0);
+        assert_eq!(cleared.disk_read_mb_s, 0.0);
+        assert_eq!(cleared.disk_write_mb_s, 0.0);
+        assert_eq!(cleared.uptime_secs, 0);
+    }
+
+    #[test]
+    fn parse_proc_pid_stat_full_handles_spaces_parens_ppid_state_and_starttime() {
+        let pid_stat = "4210 (Web Content (foo)) Z 100 4210 4210 0 -1 4194304 10 0 0 0 120 80 0 0 20 0 4 0 987654 500000 256 18446744073709551615";
+        let parsed = parse_proc_pid_stat_full(pid_stat).expect("full stat");
+        assert_eq!(
+            parsed,
+            ParsedPidStat {
+                comm: "Web Content (foo)".to_string(),
+                state: 'Z',
+                ppid: 100,
+                ticks: 200,
+                starttime: 987654,
+                rss_pages: 256,
+            }
+        );
+        assert_eq!(
+            parse_proc_pid_stat(pid_stat),
+            Some(("Web Content (foo)".to_string(), 200, 256))
+        );
+        assert!(parse_proc_pid_stat_full("4210 (broken").is_none());
+        assert!(parse_proc_pid_stat_full("4210 (short) S 1 2 3").is_none());
+    }
+
+    #[test]
+    fn parse_proc_pid_io_extracts_read_and_write_bytes() {
+        let io_content = "\
+rchar: 999999
+wchar: 888888
+syscr: 42
+syscw: 17
+read_bytes: 1048576
+write_bytes: 2097152
+cancelled_write_bytes: 4096
+";
+        assert_eq!(parse_proc_pid_io(io_content), Some((1_048_576, 2_097_152)));
+        assert_eq!(parse_proc_pid_io("read_bytes: 123\n"), None);
+        assert_eq!(parse_proc_pid_io(""), None);
+    }
+
+    #[test]
+    fn build_process_tree_orders_hierarchy_and_handles_orphans_and_cycles() {
+        let mk = |pid: u32, ppid: u32, name: &str| MonitorProcessEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+            ..Default::default()
+        };
+
+        let entries = vec![
+            mk(1, 0, "systemd"),
+            mk(10, 1, "bash"),
+            mk(20, 10, "cargo"),
+            mk(30, 1, "tmux"),
+            // Orphan whose ppid 999 is not in entries
+            mk(40, 999, "orphan"),
+            mk(41, 40, "orphan-child"),
+            // Pure cycle 50 <-> 51
+            mk(50, 51, "cycle-a"),
+            mk(51, 50, "cycle-b"),
+        ];
+
+        let tree = build_process_tree(&entries);
+        let summary: Vec<(u32, u16)> = tree.iter().map(|e| (e.pid, e.depth)).collect();
+        assert_eq!(
+            summary,
+            vec![(1, 0), (10, 1), (20, 2), (30, 1), (40, 0), (41, 1), (50, 0), (51, 1),]
+        );
+    }
+
+    #[test]
+    fn parse_mountinfo_full_filters_pseudo_fs_and_unescapes_spaces() {
+        let mountinfo = "\
+22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+23 1 0:22 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+24 1 0:5 / /dev rw,nosuid - devtmpfs devtmpfs rw
+25 1 0:24 / /run rw,nosuid,nodev - tmpfs tmpfs rw
+26 1 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+48 1 259:2 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw
+49 48 259:1 / /boot\\040efi rw,relatime - vfat /dev/nvme0n1p1 rw
+50 48 8:16 / /mnt/My\\040Drive rw,relatime - ext4 /dev/sdb1 rw
+51 48 0:45 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw
+52 48 0:46 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
+";
+        let parsed = parse_mountinfo_full(mountinfo);
+        assert_eq!(
+            parsed,
+            vec![
+                ("/dev/nvme0n1p2".to_string(), "/".to_string(), "btrfs".to_string()),
+                ("/dev/nvme0n1p1".to_string(), "/boot efi".to_string(), "vfat".to_string()),
+                ("/dev/sdb1".to_string(), "/mnt/My Drive".to_string(), "ext4".to_string()),
+                (
+                    "gvfsd-fuse".to_string(),
+                    "/run/user/1000/gvfs".to_string(),
+                    "fuse.gvfsd-fuse".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn cpu_pct_irix_scales_by_core_count_vs_solaris() {
+        // 125 process ticks out of 1000 total ticks across 8 cores = 12.5% Solaris, 100.0% Irix.
+        let solaris = compute_process_cpu_pct(125, 1000, CpuPctMode::Solaris, 8);
+        let irix = compute_process_cpu_pct(125, 1000, CpuPctMode::Irix, 8);
+        assert!((solaris - 12.5).abs() < 0.01);
+        assert!((irix - 100.0).abs() < 0.01);
+
+        // 500 process ticks out of 1000 total ticks across 4 cores = 50.0% Solaris, 200.0% Irix.
+        let solaris_multi = compute_process_cpu_pct(500, 1000, CpuPctMode::Solaris, 4);
+        let irix_multi = compute_process_cpu_pct(500, 1000, CpuPctMode::Irix, 4);
+        assert!((solaris_multi - 50.0).abs() < 0.01);
+        assert!((irix_multi - 200.0).abs() < 0.01);
+
+        // Collector integration check: monitor_mode populates monitor_processes & monitor_mounts,
+        // and clears prev_proc_time on both set_monitor_mode(false) and set_full_mode(false).
+        let mut collector = TelemetryCollector::new();
+        collector.set_monitor_mode(true);
+        let t0 = Instant::now();
+        collector.sample(t0);
+        collector.sample(t0 + Duration::from_secs(1));
+        let self_pid = std::process::id();
+        let self_proc = collector
+            .monitor_processes()
+            .iter()
+            .find(|p| p.pid == self_pid)
+            .expect("self pid in monitor_processes");
+        assert!(!self_proc.user.is_empty());
+        assert!(self_proc.starttime > 0);
+        assert!(collector.prev_proc_time.is_some());
+        assert!(!collector.monitor_mounts().is_empty());
+
+        collector.set_monitor_mode(false);
+        assert!(collector.monitor_processes().is_empty());
+        assert!(collector.monitor_mounts().is_empty());
+        assert!(collector.prev_proc_time.is_none());
+
+        collector.set_full_mode(true);
+        collector.sample(t0 + Duration::from_secs(2));
+        assert!(collector.prev_proc_time.is_some());
+        collector.set_full_mode(false);
+        assert!(collector.prev_proc_time.is_none());
+    }
+
+    #[test]
+    fn parse_proc_cmdline_joins_nul_separated_args() {
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/rustc\0--edition\02021\0"),
+            "/usr/bin/rustc --edition 2021"
+        );
+        assert_eq!(parse_proc_cmdline(b""), "");
+        assert_eq!(parse_proc_cmdline(b"\0\0"), "");
+        assert_eq!(parse_proc_cmdline(b"foo\0bar \0 "), "foo bar");
+        assert_eq!(parse_proc_cmdline(b"cmd\0\xff\0"), "cmd \u{FFFD}");
+    }
+
+    #[test]
+    fn parse_proc_smaps_rollup_extracts_rss_pss_and_shared_bytes() {
+        let smaps = "\
+55930bcc4000-7ffea6706000 ---p 00000000 00:00 0                          [rollup]
+Rss:                2224 kB
+Pss:                 176 kB
+Pss_Dirty:           120 kB
+Shared_Clean:       2064 kB
+Shared_Dirty:         16 kB
+Private_Clean:        40 kB
+Private_Dirty:       120 kB
+";
+        assert_eq!(
+            parse_proc_smaps_rollup(smaps),
+            (2224 * 1024, Some(176 * 1024), Some((2064 + 16) * 1024))
+        );
+        assert_eq!(parse_proc_smaps_rollup(""), (0, None, None));
+        assert_eq!(parse_proc_smaps_rollup("Rss: 100 kB\n"), (100 * 1024, None, None));
+    }
+
+    #[test]
+    fn read_process_details_reads_current_process_and_returns_none_for_invalid_pid() {
+        assert_eq!(read_process_details(0), None);
+        assert_eq!(read_process_details(u32::MAX), None);
+
+        let self_pid = std::process::id();
+        let details = read_process_details(self_pid).expect("current process details");
+        assert_eq!(details.pid, self_pid);
+        assert!(!details.cmdline.is_empty());
+        assert!(details.open_fds.is_some_and(|n| n >= 3));
+        assert!(details.rss_bytes > 0);
+        assert!(details.pss_bytes.is_some());
+        assert!(details.shared_bytes.is_some());
+    }
+
+    #[test]
+    fn monitor_snapshot_populates_processes_and_mounts_in_monitor_mode() {
+        let mut collector = TelemetryCollector::new();
+        collector.set_monitor_mode(true);
+        let t0 = Instant::now();
+        collector.sample(t0);
+        collector.sample(t0 + Duration::from_secs(1));
+
+        let snap = collector.monitor_snapshot();
+        assert_eq!(snap.base.cpu_history.len(), 2);
+        assert!(!snap.per_core_history.is_empty());
+        assert!(!snap.net_ifaces.is_empty());
+        assert!(!snap.processes.is_empty());
+        assert!(snap.processes.iter().any(|p| p.pid == std::process::id()));
+        assert!(!snap.mounts.is_empty());
+
+        collector.set_monitor_mode(false);
+        let cleared = collector.monitor_snapshot();
+        assert!(cleared.per_core_history.is_empty());
+        assert!(cleared.disk_devices.is_empty());
+        assert!(cleared.net_ifaces.is_empty());
+        assert!(cleared.processes.is_empty());
+        assert!(cleared.mounts.is_empty());
     }
 }
