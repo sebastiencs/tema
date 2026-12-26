@@ -13,9 +13,9 @@ use {
         offscreen::{TextureBufferFormat, TextureFrameBuffer},
         readback::read_flip_y_framebuffer,
         resources::{
-            BlurProgram, BlurScratchKey, BlurScratchTriple, BorderProgram, EglFrameBuffer,
-            GlesPrograms, GlesTextureProgramKey, LinearBlendSlot, LinearBlendTarget, ShadowProgram,
-            TextureProgram,
+            BlurProgram, BlurScratchKey, BlurScratchTriple, BorderProgram, DownsampleProgram,
+            EglFrameBuffer, GlesPrograms, GlesTextureProgramKey, LinearBlendSlot,
+            LinearBlendTarget, ShadowProgram, SupersampleTargets, TextureProgram,
         },
         sync::EGL_SYNC_NATIVE_FENCE_ANDROID,
         RenderItemMask,
@@ -24,8 +24,9 @@ use {
         drm::{FormatKind, RenderSyncMode},
         region::{DamageRegion, RectI},
         render::{
-            shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, OutputFrameRecipe,
-            RenderCompletion, RenderDeviceId, RenderFrame, RendererError, Texture,
+            shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, GpuSupersampleFrame,
+            OutputFrameRecipe, RenderCompletion, RenderDeviceId, RenderFrame, RendererError,
+            Texture,
         },
         state::RootSurfaceClip,
         transform::{Mat3, OutputPresentationTransform},
@@ -108,6 +109,20 @@ pub(super) fn render_target_framebuffer(
     default_clear_color: [f32; 4],
     frame: &RenderFrame<'_>,
 ) -> Result<RenderCompletion, RendererError> {
+    if let Some(ss) = frame.supersample {
+        return render_supersample_framebuffer(
+            context,
+            programs,
+            device_id,
+            framebuffer_object,
+            width,
+            height,
+            default_clear_color,
+            frame,
+            ss,
+        );
+    }
+
     let Some(target_bounds) = RectI::new(0, 0, width, height) else {
         return Err(RendererError::RenderFailed);
     };
@@ -176,6 +191,233 @@ pub(super) fn render_target_framebuffer(
     );
 
     finish_render(context, frame.sync_mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_supersample_framebuffer(
+    context: &Rc<EglContextHandle>,
+    programs: &Rc<GlesPrograms>,
+    device_id: RenderDeviceId,
+    framebuffer_object: gl::GLuint,
+    width: i32,
+    height: i32,
+    default_clear_color: [f32; 4],
+    frame: &RenderFrame<'_>,
+    ss: GpuSupersampleFrame,
+) -> Result<RenderCompletion, RendererError> {
+    if RectI::new(0, 0, width, height).is_none() {
+        return Err(RendererError::RenderFailed);
+    }
+    let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
+        return Err(RendererError::RenderFailed);
+    };
+
+    let dst_tf_id = crate::render::color_pipeline::shader_tf(ss.output_tf);
+    let h_program = downsample_program(programs, 0).map_err(|error| {
+        log::error!("downsample H shader is unavailable: {error}");
+        RendererError::RenderFailed
+    })?;
+    let v_program = downsample_program(programs, dst_tf_id).map_err(|error| {
+        log::error!("downsample V shader is unavailable: {error}");
+        RendererError::RenderFailed
+    })?;
+    let Some(((full_fbo, full_tex), (horiz_fbo, horiz_tex))) =
+        acquire_supersample_targets(context, programs, ss.render_width, ss.render_height, width)
+    else {
+        log::error!(
+            "supersample FP16 targets unavailable ({}x{} -> {}x{})",
+            ss.render_width,
+            ss.render_height,
+            width,
+            height
+        );
+        return Err(RendererError::RenderFailed);
+    };
+
+    let full_damage = DamageRegion::from_rect(full_bounds);
+    let projection = crate::transform::output_projection(
+        ss.render_width as f32,
+        ss.render_height as f32,
+        frame.presentation_transform,
+    );
+    let [r, g, b, a] = frame.clear_color.unwrap_or(default_clear_color);
+    let linear_clear = [
+        ss.output_tf.decode(f64::from(r)) as f32,
+        ss.output_tf.decode(f64::from(g)) as f32,
+        ss.output_tf.decode(f64::from(b)) as f32,
+        a,
+    ];
+    clear_target_damage(
+        full_fbo,
+        ss.render_width,
+        ss.render_height,
+        full_bounds,
+        &full_damage,
+        false,
+        frame.presentation_transform,
+        linear_clear,
+    );
+
+    let (ref_w, ref_h) = frame
+        .blur_reference
+        .unwrap_or((ss.render_width, ss.render_height));
+    let draw = GlesDraw {
+        context: Rc::clone(context),
+        programs,
+        device_id,
+        width: ref_w,
+        height: ref_h,
+        linear_blend: Some(ss.output_tf),
+        blur_format: TextureBufferFormat::Rgba16f,
+        skip_effects: false,
+    };
+    if !frame.recipe.is_empty() {
+        draw.render_frame_elements_to_target(
+            full_fbo,
+            ss.render_width,
+            ss.render_height,
+            &frame.recipe.elements,
+            projection,
+            &full_damage,
+            frame.presentation_transform,
+        );
+    }
+
+    let filter_id = downsample_filter_id(ss.filter);
+    draw_downsample_pass(
+        horiz_fbo,
+        full_tex,
+        h_program,
+        ss.render_width,
+        ss.render_height,
+        width,
+        ss.render_height,
+        [1.0, 0.0],
+        filter_id,
+        false,
+        0.0,
+        1.0,
+    );
+
+    let encode_xform = crate::render::blend::encode_from_linear(ss.output_tf);
+    let color_u = crate::render::color_pipeline::color_uniforms(Some(&encode_xform));
+    draw_downsample_pass(
+        framebuffer_object,
+        horiz_tex,
+        v_program,
+        width,
+        ss.render_height,
+        width,
+        height,
+        [0.0, 1.0],
+        filter_id,
+        true,
+        color_u.dst_bt1886_lb_over_lw,
+        color_u.dst_power_exponent,
+    );
+
+    finish_render(context, frame.sync_mode)
+}
+
+fn acquire_supersample_targets(
+    context: &Rc<EglContextHandle>,
+    programs: &GlesPrograms,
+    src_width: i32,
+    src_height: i32,
+    dst_width: i32,
+) -> Option<((gl::GLuint, gl::GLuint), (gl::GLuint, gl::GLuint))> {
+    let mut slot = programs.supersample_targets.borrow_mut();
+    let matches = slot.as_ref().is_some_and(|targets| {
+        targets.full.width == src_width
+            && targets.full.height == src_height
+            && targets.horiz.width == dst_width
+            && targets.horiz.height == src_height
+    });
+    if !matches {
+        *slot = None;
+        let full = LinearBlendTarget::new(Rc::clone(context), src_width, src_height)?;
+        let horiz = LinearBlendTarget::new(Rc::clone(context), dst_width, src_height)?;
+        *slot = Some(SupersampleTargets { full, horiz });
+    }
+    let targets = slot.as_ref()?;
+    Some((
+        (targets.full.framebuffer_object, targets.full.texture),
+        (targets.horiz.framebuffer_object, targets.horiz.texture),
+    ))
+}
+
+fn downsample_program(
+    programs: &GlesPrograms,
+    dst_tf_id: u32,
+) -> Result<DownsampleProgram, String> {
+    if let Some(cached) = programs.downsample_programs.borrow().get(&dst_tf_id) {
+        return cached.clone();
+    }
+    let compiled = create_downsample_program(dst_tf_id);
+    programs
+        .downsample_programs
+        .borrow_mut()
+        .insert(dst_tf_id, compiled.clone());
+    compiled
+}
+
+fn downsample_filter_id(filter: crate::config::SupersampleFilter) -> gl::GLint {
+    match filter {
+        crate::config::SupersampleFilter::Catmull => 0,
+        crate::config::SupersampleFilter::Lanczos2 => 1,
+        crate::config::SupersampleFilter::Mitchell => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_downsample_pass(
+    target_fbo: gl::GLuint,
+    src_tex: gl::GLuint,
+    program: DownsampleProgram,
+    src_width: i32,
+    src_height: i32,
+    dst_width: i32,
+    dst_height: i32,
+    axis: [f32; 2],
+    filter_id: gl::GLint,
+    encode_tf: bool,
+    dst_bt1886_lb_over_lw: f32,
+    dst_power_exponent: f32,
+) {
+    let quad: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let stride = (2 * std::mem::size_of::<f32>()) as i32;
+    unsafe {
+        gl::BindFramebuffer(gl::FRAMEBUFFER as _, target_fbo);
+        gl::Disable(gl::BLEND as _);
+        gl::Disable(gl::SCISSOR_TEST as _);
+        gl::Viewport(0, 0, dst_width, dst_height);
+        gl::UseProgram(program.program);
+        gl::ActiveTexture(gl::TEXTURE0 as _);
+        gl::BindTexture(gl::TEXTURE_2D as _, src_tex);
+        gl::Uniform1i(program.tex_location, 0);
+        gl::Uniform2f(program.src_size_location, src_width as f32, src_height as f32);
+        gl::Uniform2f(program.dst_size_location, dst_width as f32, dst_height as f32);
+        gl::Uniform2f(program.axis_location, axis[0], axis[1]);
+        gl::Uniform1i(program.filter_location, filter_id);
+        gl::Uniform1i(program.encode_tf_location, i32::from(encode_tf));
+        if encode_tf {
+            gl::Uniform1f(program.dst_bt1886_lb_over_lw, dst_bt1886_lb_over_lw);
+            gl::Uniform1f(program.dst_power_exponent, dst_power_exponent);
+        }
+        gl::EnableVertexAttribArray(program.position_location);
+        gl::VertexAttribPointer(
+            program.position_location,
+            2,
+            gl::FLOAT as _,
+            0,
+            stride,
+            quad.as_ptr().cast(),
+        );
+        gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+        gl::BindTexture(gl::TEXTURE_2D as _, 0);
+        gl::DisableVertexAttribArray(program.position_location);
+        gl::UseProgram(0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1907,6 +2149,52 @@ fn set_output_clear_color() {
     }
 }
 
+fn create_downsample_program(dst_tf_id: u32) -> Result<DownsampleProgram, String> {
+    const COLOR_GLSL: &str = include_str!("../shaders_common/color.glsl");
+    const DOWNSAMPLE_VERT: &str = include_str!("../../shaders/downsample.vert");
+    const DOWNSAMPLE_FRAG: &str = include_str!("../../shaders/downsample.frag");
+
+    let body = DOWNSAMPLE_FRAG
+        .strip_prefix("precision highp float;\n")
+        .unwrap_or(DOWNSAMPLE_FRAG);
+    let fragment_source = format!(
+        "precision highp float;\n#define DST_TF {dst_tf_id}\n#define COLOR_LOOSE_UNIFORMS 1\n{COLOR_GLSL}{body}"
+    );
+    let vertex_shader = compile_shader(gl::VERTEX_SHADER as _, DOWNSAMPLE_VERT)?;
+    let fragment_shader = match compile_shader(gl::FRAGMENT_SHADER as _, &fragment_source) {
+        Ok(shader) => shader,
+        Err(error) => {
+            unsafe { gl::DeleteShader(vertex_shader) };
+            return Err(error);
+        }
+    };
+    let program = link_program(vertex_shader, fragment_shader, "downsample program")?;
+    Ok(DownsampleProgram {
+        program,
+        position_location: unsafe {
+            gl::GetAttribLocation(program, b"a_pos\0".as_ptr().cast()) as gl::Uint
+        },
+        tex_location: unsafe { gl::GetUniformLocation(program, b"u_tex\0".as_ptr().cast()) },
+        src_size_location: unsafe {
+            gl::GetUniformLocation(program, b"u_src_size\0".as_ptr().cast())
+        },
+        dst_size_location: unsafe {
+            gl::GetUniformLocation(program, b"u_dst_size\0".as_ptr().cast())
+        },
+        axis_location: unsafe { gl::GetUniformLocation(program, b"u_axis\0".as_ptr().cast()) },
+        filter_location: unsafe { gl::GetUniformLocation(program, b"u_filter\0".as_ptr().cast()) },
+        encode_tf_location: unsafe {
+            gl::GetUniformLocation(program, b"u_encode_tf\0".as_ptr().cast())
+        },
+        dst_bt1886_lb_over_lw: unsafe {
+            gl::GetUniformLocation(program, b"u_dst_bt1886_lb_over_lw\0".as_ptr().cast())
+        },
+        dst_power_exponent: unsafe {
+            gl::GetUniformLocation(program, b"u_dst_power_exponent\0".as_ptr().cast())
+        },
+    })
+}
+
 fn create_blur_program() -> Result<BlurProgram, String> {
     let vertex_source = include_str!("../../shaders/blur.vert");
     let fragment_source = include_str!("../../shaders/blur.frag");
@@ -2067,9 +2355,12 @@ fn shadow_color_with_alpha(color: crate::config::RgbaColor, alpha: u8) -> [f32; 
 #[cfg(test)]
 mod tests {
     use {
-        super::{blur_pass_draws, framebuffer_rect_for_target, shadow_color_with_alpha},
+        super::{
+            blur_pass_draws, downsample_filter_id, framebuffer_rect_for_target,
+            shadow_color_with_alpha,
+        },
         crate::{
-            config::RgbaColor,
+            config::{RgbaColor, SupersampleFilter},
             region::RectI,
             render::blur_source_transform,
             transform::{Mat3, OutputPresentationTransform},
@@ -2238,5 +2529,12 @@ mod tests {
         let expected = RectI::new(0, 0, 45, 35);
         assert_eq!(draw.blur_snapshot_bounds(45, 35, clip, style), expected);
         assert_eq!(draw.blur_snapshot_bounds_for_rect(45, 35, rect, style), expected);
+    }
+
+    #[test]
+    fn downsample_filter_id_maps_all_variants() {
+        assert_eq!(downsample_filter_id(SupersampleFilter::Catmull), 0);
+        assert_eq!(downsample_filter_id(SupersampleFilter::Lanczos2), 1);
+        assert_eq!(downsample_filter_id(SupersampleFilter::Mitchell), 2);
     }
 }
