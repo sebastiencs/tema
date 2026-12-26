@@ -98,6 +98,7 @@ pub enum ControlCenterAction {
     OpenDriveMount(String),
     OpenDriveTerminal(String),
     MountDriveVolume(String),
+    UnlockDriveVolume(String),
     EjectDrive(String),
 }
 
@@ -1869,45 +1870,6 @@ fn visible_drive_volumes<'a>(
     })
 }
 
-fn build_locked_badge(theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
-            flex_shrink: 0.0,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::auto(),
-                height: Dimension::length(18.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(7.0 * s),
-                right: LengthPercentage::length(7.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            6.0 * s,
-            border_w,
-            theme.accent,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            "Locked",
-            theme,
-            9.0 * s,
-            false,
-            theme.muted,
-        )]),
-    }
-}
-
 fn build_drives_drawer(
     theme: &ThemeConfig,
     dbus: &DbusSnapshot,
@@ -2012,7 +1974,14 @@ fn build_drives_drawer(
 
             let mut action_nodes = Vec::new();
             if vol.kind == VolumeKind::Encrypted && vol.locked {
-                action_nodes.push(build_locked_badge(theme, s, border_w));
+                let unlock_hit = alloc_hit_id(
+                    next_hit_id,
+                    hit_actions,
+                    ControlCenterAction::UnlockDriveVolume(vol.object_path.clone()),
+                );
+                action_nodes.push(build_small_action_button(
+                    theme, "Unlock", false, false, unlock_hit, s, border_w,
+                ));
             } else if let Some(mp) = vol.mount_points.first() {
                 let open_hit = alloc_hit_id(
                     next_hit_id,
@@ -3842,12 +3811,15 @@ mod tests {
             ControlCenterAction::MountDriveVolume(
                 "/org/freedesktop/UDisks2/block_devices/sdb2".to_string(),
             ),
+            ControlCenterAction::UnlockDriveVolume(
+                "/org/freedesktop/UDisks2/block_devices/sdb3".to_string(),
+            ),
         ] {
             let (cx, cy) = hit_center_for(&view, &expected);
             assert_eq!(view.hit_test(cx, cy), Some(expected));
         }
 
-        // Verify the locked volume displays a non-clickable "Locked" badge (no Mount/Open action).
+        // Verify the locked volume has no Mount action, and unlocked backing sdc1 emits neither Mount nor Unlock.
         assert!(!view.hit_actions.values().any(|a| {
             *a == ControlCenterAction::MountDriveVolume(
                 "/org/freedesktop/UDisks2/block_devices/sdb3".to_string(),
@@ -3855,6 +3827,10 @@ mod tests {
                 == ControlCenterAction::MountDriveVolume(
                     "/org/freedesktop/UDisks2/block_devices/sdc1".to_string(),
                 )
+                || *a
+                    == ControlCenterAction::UnlockDriveVolume(
+                        "/org/freedesktop/UDisks2/block_devices/sdc1".to_string(),
+                    )
         }));
         let mut drawer_texts = Vec::new();
         let mut dummy_hit_id = FIRST_BUTTON_HIT_ID;
@@ -3862,7 +3838,7 @@ mod tests {
         let drawer_node =
             build_drives_drawer(&config.theme, &dbus, &mut dummy_hit_id, &mut dummy_hits, 1.0, 1.0);
         collect_node_texts(&drawer_node, &mut drawer_texts);
-        assert!(drawer_texts.iter().any(|t| t == "Locked"), "expected Locked in {drawer_texts:?}");
+        assert!(drawer_texts.iter().any(|t| t == "Unlock"), "expected Unlock in {drawer_texts:?}");
         assert!(
             !drawer_texts.iter().any(|t| t.contains("LUKS_BACKING")),
             "unlocked LUKS backing volume should be hidden: {drawer_texts:?}"
