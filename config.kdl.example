@@ -7,7 +7,7 @@
 // include optional=#true "local.kdl"
 
 general {
-    cursor-theme "default"
+    cursor-theme "tema"
     cursor-size 24
 
     // Renderer used for each DRM device. Omitted means "opengl".
@@ -188,6 +188,7 @@ binds {
     "Super+Right" { focus-next; }
     "Super+Space" { toggle-floating; }
     "Super+F" { toggle-fullscreen; }
+    // "Super+M" { toggle-maximize; }
     // Restore (or give back) compositor shortcuts when a VM or remote desktop grabbed them.
     "Super+Shift+Escape" { toggle-shortcuts-inhibit; }
     // Turn every output off. A key press, click, scroll, touch or pointer motion
@@ -228,11 +229,12 @@ gestures {
 // Match properties (`app-id` and/or `title`) can be inline on `window-rule` or in a child `match` node.
 // Supports exact strings or glob wildcards (`*` for 0+ chars, `?` for 1 char); when both are specified, both must match.
 // Matching rules merge in file order; later rules override earlier fields.
-// Actions: `floating #true/#false`, `center #true/#false`, `size <w> <h>`, `workspace <index>`.
+// Actions: `mode "tiled"|"floating"|"maximized"|"fullscreen"`, `center #true/#false`, `size <w> <h>`, `workspace <index> [follow=#true]`.
 window-rule app-id="tema-settings" {
-    floating #true
+    mode "floating"
     // center #true
     // size 900 640
+    // workspace 2 follow=#true
 }
 
 // Optional per-output overrides. Connector names match wl_output.name and are case-sensitive.
