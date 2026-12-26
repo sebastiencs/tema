@@ -44,10 +44,12 @@ general {
     // where supported), and "gpu" forces GPU downsampling. A per-output `supersample-2x`
     // setting inside `output "<name>"` replaces this for that connector. Applies on reload.
     // The value must be a quoted string: "off", "auto" or "gpu".
-    supersample-2x "off"
+    supersample-2x "auto"
 
-    // Downsampling filter used when GPU supersampling is active: "catmull", "lanczos2",
-    // or "mitchell". Applies on reload.
+    // Downsampling filter used when GPU supersampling is active. Applies on reload.
+    // - "catmull": balanced sharpness and ringing (default)
+    // - "lanczos2": sharpest detail
+    // - "mitchell": smoothest / lowest ringing
     supersample-filter "catmull"
 
     // Hide Top-layer surfaces (such as panels and bars) behind a mapped fullscreen window

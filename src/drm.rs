@@ -725,6 +725,9 @@ pub struct DrmOutput {
     /// Last rejected `(mode, fourcc, (fb_w, fb_h))` `TEST_ONLY` probe for `hw-kms`
     /// supersampling, cleared when mode/fourcc/target changes or a probe succeeds.
     hw_kms_rejected_probe: Option<(Mode, DrmFourcc, (u32, u32))>,
+    /// Render dimensions (`2x` logical) when `gpu-2pass` supersampling is active on a
+    /// CRTC-sized scanout buffer; `None` for native or `hw-kms` scanout.
+    gpu_supersample_size: Option<(i32, i32)>,
     /// Previous live mode preserved across re-staging until its replacement modeset commits or rolls back.
     retired_mode: Option<RetiredOutputMode>,
     /// Previous mode's scanout buffers kept alive while a `NONBLOCK` modeset flip is in flight.
@@ -2245,8 +2248,12 @@ impl DrmOutput {
             .flatten()
     }
 
-    /// Physical framebuffer, at the origin. Layout rects are `State::output_bounds`.
+    /// Physical framebuffer (or 2x `gpu-2pass` render target), at the origin. Layout rects are `State::output_bounds`.
     fn output_bounds(&self) -> RectI {
+        if let Some((w, h)) = self.gpu_supersample_size {
+            return RectI::new(0, 0, w, h)
+                .expect("gpu supersample dimensions must be non-negative");
+        }
         let buffer = self.render_buffer();
         RectI::new(0, 0, buffer.width, buffer.height)
             .expect("framebuffer dimensions must be non-negative")
@@ -5261,6 +5268,7 @@ impl Drm {
                     }
                 });
             output.scanout_max_bpc = staged_scanout_max_bpc;
+            output.gpu_supersample_size = None;
             (to_drop, previous_blob)
         };
         if to_drop.is_some() {
@@ -5306,6 +5314,7 @@ impl Drm {
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
             output.scanout_max_bpc = retired.scanout_max_bpc;
+            output.gpu_supersample_size = None;
             output.scanout_backoff.clear();
             let pending_blob = output
                 .pending_modeset
@@ -5700,6 +5709,7 @@ impl Drm {
         preserve_contents: bool,
         clear_color: Option<[f32; 4]>,
         linear_blend: Option<crate::color::TransferFunction>,
+        supersample: Option<crate::render::GpuSupersampleFrame>,
     ) -> Result<crate::render::RenderCompletion, crate::render::RendererError> {
         let Drm { renderer, outputs, .. } = self;
         let output = outputs
@@ -5719,7 +5729,7 @@ impl Drm {
                 blur_reference: None,
                 clear_color,
                 linear_blend,
-                supersample: None,
+                supersample,
             },
         ) {
             Ok(completion) => Ok(completion),
@@ -6632,6 +6642,7 @@ impl Drm {
             staged_mode: None,
             tested_mode: None,
             hw_kms_rejected_probe: None,
+            gpu_supersample_size: None,
             retired_mode: None,
             retiring_mode_buffers: None,
             pending_modeset: Some(PendingModeset {
@@ -8791,6 +8802,27 @@ fn resolve_hw_kms_target_size(
     (w <= max_w && h <= max_h).then_some((w, h))
 }
 
+fn resolve_gpu_supersample_size(
+    mode_policy: crate::config::SupersampleMode,
+    candidate: Option<(i32, i32)>,
+    gpu_max: u32,
+    supports_gpu_supersample: bool,
+    hw_kms_active: bool,
+    hw_kms_deferred: bool,
+) -> Option<(i32, i32)> {
+    if hw_kms_active || hw_kms_deferred || !supports_gpu_supersample || gpu_max == 0 {
+        return None;
+    }
+    if mode_policy == crate::config::SupersampleMode::Off {
+        return None;
+    }
+    let (w, h) = candidate?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    ((w as u32) <= gpu_max && (h as u32) <= gpu_max).then_some((w, h))
+}
+
 fn scale_damage_rect_to_crtc(
     rect: RectI,
     buf_size: (i32, i32),
@@ -8919,39 +8951,52 @@ fn reconcile_output_supersample(
             state.config.output_supersample_2x(&output.name),
         )
     };
-    if !is_mirror && policy == crate::config::SupersampleMode::Gpu {
-        static LOGGED_GPU_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
-        LOGGED_GPU_UNAVAILABLE.call_once(|| {
-            log::info!(
-                "supersample-2x \"gpu\" requested on output {output_name}, but gpu-2pass is not yet implemented; using native fractional scaling"
-            );
-        });
-    }
 
-    {
+    let actual = {
         let drm = state.drm.get_mut(drm_id);
         let drm_max = drm.max_fb_size();
-        let gpu_max = drm.renderer.capabilities().max_render_target_size;
-        let desired = resolve_hw_kms_target_size(policy, candidate, drm_max, gpu_max);
-        let Some((drm_mode, crtc_size, cur_size, fourcc, desired_hdr, rejected_matches)) =
-            drm.output(drm_crtc_id).map(|output| {
-                let drm_mode = output.drm_mode;
-                let (crtc_w, crtc_h) = drm_mode.size();
-                let crtc_size = (u32::from(crtc_w), u32::from(crtc_h));
-                let cur_buf = output.render_buffer();
-                let cur_size = (cur_buf.width.max(0) as u32, cur_buf.height.max(0) as u32);
-                let fourcc = cur_buf
-                    .bo
-                    .dmabuf()
-                    .map(|d| d.format.drm)
-                    .unwrap_or(DrmFourcc::Xrgb8888);
-                let rejected_matches = desired.is_some_and(|d| {
-                    output.hw_kms_rejected_probe.is_some_and(|(m, f, s)| {
-                        same_drm_mode(&m, &drm_mode) && f == fourcc && s == d
-                    })
-                });
-                (drm_mode, crtc_size, cur_size, fourcc, output.desired_hdr, rejected_matches)
-            })
+        let caps = drm.renderer.capabilities();
+        let gpu_max = caps.max_render_target_size;
+        let supports_gpu_supersample = caps.supports_gpu_supersample;
+        let desired = if is_mirror {
+            None
+        } else {
+            resolve_hw_kms_target_size(policy, candidate, drm_max, gpu_max)
+        };
+        let Some((
+            drm_mode,
+            crtc_size,
+            cur_size,
+            fourcc,
+            desired_hdr,
+            rejected_matches,
+            prev_gpu_supersample_size,
+        )) = drm.output(drm_crtc_id).map(|output| {
+            let drm_mode = output.drm_mode;
+            let (crtc_w, crtc_h) = drm_mode.size();
+            let crtc_size = (u32::from(crtc_w), u32::from(crtc_h));
+            let cur_buf = output.render_buffer();
+            let cur_size = (cur_buf.width.max(0) as u32, cur_buf.height.max(0) as u32);
+            let fourcc = cur_buf
+                .bo
+                .dmabuf()
+                .map(|d| d.format.drm)
+                .unwrap_or(DrmFourcc::Xrgb8888);
+            let rejected_matches = desired.is_some_and(|d| {
+                output
+                    .hw_kms_rejected_probe
+                    .is_some_and(|(m, f, s)| same_drm_mode(&m, &drm_mode) && f == fourcc && s == d)
+            });
+            (
+                drm_mode,
+                crtc_size,
+                cur_size,
+                fourcc,
+                output.desired_hdr,
+                rejected_matches,
+                output.gpu_supersample_size,
+            )
+        })
         else {
             return;
         };
@@ -8962,6 +9007,7 @@ fn reconcile_output_supersample(
             }
         }
 
+        let mut hw_kms_deferred = false;
         let target = desired.unwrap_or(crtc_size);
         if target != cur_size && !rejected_matches {
             match drm.prepare_output_mode_with_fourcc(
@@ -8979,6 +9025,9 @@ fn reconcile_output_supersample(
                     drm.install_staged_mode(drm_crtc_id);
                 }
                 Err(PrepareModeError::PermissionDenied(err)) => {
+                    if desired.is_some() {
+                        hw_kms_deferred = true;
+                    }
                     log::debug!("hw-kms supersample probe deferred on {output_name}: {err}");
                 }
                 Err(PrepareModeError::Other(err)) => {
@@ -8990,8 +9039,15 @@ fn reconcile_output_supersample(
                                 });
                             output.hw_kms_rejected_probe = Some((drm_mode, fourcc, d));
                             if !already_logged {
+                                let fallback_target =
+                                    if supports_gpu_supersample && d.0 <= gpu_max && d.1 <= gpu_max
+                                    {
+                                        "gpu-2pass"
+                                    } else {
+                                        "native fractional scaling"
+                                    };
                                 log::warn!(
-                                    "hw-kms 2x supersampling ({}x{} -> {}x{}) rejected by KMS on {output_name}: {err}; falling back to native fractional scaling",
+                                    "hw-kms 2x supersampling ({}x{} -> {}x{}) rejected by KMS on {output_name}: {err}; falling back to {fallback_target}",
                                     d.0,
                                     d.1,
                                     crtc_size.0,
@@ -9029,11 +9085,8 @@ fn reconcile_output_supersample(
                 }
             }
         }
-    }
 
-    let actual = {
-        let drm = state.drm.get(drm_id);
-        let Some(output) = drm.output(drm_crtc_id) else {
+        let Some(output) = drm.output_mut(drm_crtc_id) else {
             return;
         };
         let cur_buf = output.render_buffer();
@@ -9042,14 +9095,37 @@ fn reconcile_output_supersample(
         let (crtc_w_u16, crtc_h_u16) = output.drm_mode.size();
         let crtc_w = u32::from(crtc_w_u16);
         let crtc_h = u32::from(crtc_h_u16);
-        if (cur_buf_w, cur_buf_h) != (crtc_w, crtc_h) {
+        let hw_kms_active = (cur_buf_w, cur_buf_h) != (crtc_w, crtc_h);
+        let new_gpu_supersample_size = if is_mirror {
+            None
+        } else {
+            resolve_gpu_supersample_size(
+                policy,
+                candidate,
+                gpu_max,
+                supports_gpu_supersample,
+                hw_kms_active,
+                hw_kms_deferred,
+            )
+        };
+        output.gpu_supersample_size = new_gpu_supersample_size;
+        if new_gpu_supersample_size != prev_gpu_supersample_size {
+            output.pipeline.set_force_full_redraw(true);
+        }
+        if hw_kms_active {
             Some(crate::state::ActiveSupersample {
                 mode: crate::state::ActiveSupersampleMode::HwKms,
                 render_width: cur_buf_w as i32,
                 render_height: cur_buf_h as i32,
             })
         } else {
-            None
+            new_gpu_supersample_size.map(|(render_width, render_height)| {
+                crate::state::ActiveSupersample {
+                    mode: crate::state::ActiveSupersampleMode::GpuTwoPass,
+                    render_width,
+                    render_height,
+                }
+            })
         }
     };
     if state.set_output_active_supersample(output_id, actual) {
@@ -9686,19 +9762,19 @@ fn service_drm_output_capture(
             (output.current_mode.width, output.current_mode.height, output.scale, output.transform)
         })
         .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
-    let buf_size = drm
+    let src_size = drm
         .output(drm_crtc_id)
         .map(|output| {
-            let buf = output.render_buffer();
-            (buf.width, buf.height)
+            let bounds = output.output_bounds();
+            (bounds.width, bounds.height)
         })
         .unwrap_or((mode_width, mode_height));
     let frame_damage: Vec<_> = damage
         .rects()
         .iter()
         .filter_map(|rect| {
-            let mapped = if buf_size != (mode_width, mode_height) {
-                scale_damage_rect_to_crtc(*rect, buf_size, (mode_width, mode_height))?
+            let mapped = if src_size != (mode_width, mode_height) {
+                scale_damage_rect_to_crtc(*rect, src_size, (mode_width, mode_height))?
             } else {
                 *rect
             };
@@ -9852,6 +9928,7 @@ impl DrmOutputModel {
                         false,
                         Some([0.0, 0.0, 0.0, 1.0]),
                         linear_blend,
+                        None,
                     );
                     (full_damage, render_started_at, res)
                 } else {
@@ -9868,6 +9945,7 @@ impl DrmOutputModel {
                         false,
                         Some([0.0, 0.0, 0.0, 1.0]),
                         linear_blend,
+                        None,
                     );
                     (full_damage, render_started_at, res)
                 }
@@ -9915,6 +9993,7 @@ impl DrmOutputModel {
                     false,
                     Some([0.0, 0.0, 0.0, 1.0]),
                     linear_blend,
+                    None,
                 );
                 (full_damage, render_started_at, res)
             }
@@ -10649,10 +10728,23 @@ impl DrmOutputModel {
                     &promoted_indices,
                 );
                 let render_started_at = Instant::now();
-                let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
-                    let tf = output.color_description.transfer_function();
-                    (tf == crate::color::TransferFunction::St2084Pq).then_some(tf)
-                });
+                let output_tf = state
+                    .outputs
+                    .try_get(self.output_id)
+                    .map_or(crate::color::TransferFunction::Gamma22, |output| {
+                        output.color_description.transfer_function()
+                    });
+                let linear_blend =
+                    (output_tf == crate::color::TransferFunction::St2084Pq).then_some(output_tf);
+                let supersample = drm
+                    .output(drm_crtc_id)
+                    .and_then(|output| output.gpu_supersample_size)
+                    .map(|(render_width, render_height)| crate::render::GpuSupersampleFrame {
+                        render_width,
+                        render_height,
+                        filter: state.config.general.supersample_filter,
+                        output_tf,
+                    });
                 let render_completion = match drm.render_output(
                     drm_crtc_id,
                     &recipe,
@@ -10660,6 +10752,7 @@ impl DrmOutputModel {
                     preserve_contents,
                     Some(output_clear_color(effect_color)),
                     linear_blend,
+                    supersample,
                 ) {
                     Ok(completion) => completion,
                     Err(error) => {
@@ -10800,6 +10893,7 @@ impl DrmOutputModel {
                                 fallback_plan.preserve_contents,
                                 Some(output_clear_color(effect_color)),
                                 linear_blend,
+                                supersample,
                             ) {
                                 Ok(completion) => completion,
                                 Err(error) => {
@@ -25781,6 +25875,205 @@ mod phase_tests {
         assert_eq!(
             bytes,
             vec![10, 20, 30, 255, 40, 80, 120, 255, 40, 80, 120, 255, 200, 100, 50, 255,]
+        );
+    }
+
+    #[test]
+    fn resolve_supersample_auto_falls_back_to_gpu_2pass_when_hw_kms_rejected() {
+        use crate::config::SupersampleMode;
+
+        // Auto with hw-kms ineligible (exceeds drm_max) -> gpu-2pass engages if supported & fits gpu_max.
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                (4096, 4096),
+                16384,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                16384,
+                true,
+                false,
+                false,
+            ),
+            Some((5120, 2880))
+        );
+
+        // Auto when hw-kms TEST_ONLY was rejected (hw_kms_active=false, hw_kms_deferred=false) -> gpu-2pass.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                16384,
+                true,
+                false,
+                false,
+            ),
+            Some((5120, 2880))
+        );
+
+        // Auto when hw-kms probe was deferred (VT inactive) -> do not engage gpu-2pass yet.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                16384,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Auto when hw-kms is active -> gpu-2pass stays off.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                16384,
+                true,
+                true,
+                false,
+            ),
+            None
+        );
+
+        // Auto when renderer does not support gpu-2pass (e.g. amdgpu / GLES 2) -> falls back to native.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Auto,
+                Some((5120, 2880)),
+                16384,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_supersample_gpu_mode_uses_gpu_2pass_and_skips_when_unsupported() {
+        use crate::config::SupersampleMode;
+
+        // Gpu mode never selects hw-kms.
+        assert_eq!(
+            super::resolve_hw_kms_target_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                (16384, 16384),
+                16384,
+            ),
+            None
+        );
+
+        // Gpu mode with supported renderer & CRTC-sized buffer -> Some((5120, 2880)).
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                16384,
+                true,
+                false,
+                false,
+            ),
+            Some((5120, 2880))
+        );
+
+        // Unsupported renderer (e.g. amdgpu / GLES 2) -> None (native fractional scaling).
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                16384,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Scanout buffer still at hw-kms size -> None until reverted to CRTC size.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                16384,
+                true,
+                true,
+                false,
+            ),
+            None
+        );
+
+        // Exceeds gpu_max or missing candidate -> None.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Gpu,
+                Some((5120, 2880)),
+                4096,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Gpu,
+                None,
+                16384,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Off mode -> always None.
+        assert_eq!(
+            super::resolve_gpu_supersample_size(
+                SupersampleMode::Off,
+                Some((5120, 2880)),
+                16384,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn gpu_2pass_scales_fb_damage_clips_to_crtc_buffer() {
+        use crate::region::{DamageRegion, RectI};
+
+        let output_bounds = RectI::new(0, 0, 5120, 2880).unwrap();
+        let buf_size = (3840, 2160);
+
+        let mut damage = DamageRegion::new();
+        damage.add_rect(RectI::new(2, 2, 3, 3).unwrap());
+        damage.add_rect(RectI::new(5119, 2879, 10, 10).unwrap());
+
+        let rects = super::kms_submit::fb_damage_clips_rects(&damage, output_bounds, buf_size);
+        assert_eq!(rects.len(), 2);
+        assert_eq!([rects[0].x1, rects[0].y1, rects[0].x2, rects[0].y2], [1, 1, 4, 4]);
+        assert_eq!([rects[1].x1, rects[1].y1, rects[1].x2, rects[1].y2], [3839, 2159, 3840, 2160]);
+
+        // Native 1:1 output_bounds == buf_size keeps rects unscaled.
+        let native_bounds = RectI::new(0, 0, 3840, 2160).unwrap();
+        let native_damage = DamageRegion::from_rect(RectI::new(10, 20, 100, 50).unwrap());
+        let native_rects =
+            super::kms_submit::fb_damage_clips_rects(&native_damage, native_bounds, buf_size);
+        assert_eq!(native_rects.len(), 1);
+        assert_eq!(
+            [native_rects[0].x1, native_rects[0].y1, native_rects[0].x2, native_rects[0].y2],
+            [10, 20, 110, 70]
         );
     }
 }

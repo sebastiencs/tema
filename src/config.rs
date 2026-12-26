@@ -55,8 +55,8 @@ pub enum VrrMode {
 /// `general.supersample-2x` and per-output `supersample-2x`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SupersampleMode {
-    #[default]
     Off,
+    #[default]
     Auto,
     Gpu,
 }
@@ -2660,7 +2660,7 @@ impl GeneralConfig {
     }
 
     pub fn default_supersample_2x() -> SupersampleMode {
-        SupersampleMode::Off
+        SupersampleMode::Auto
     }
 
     pub fn default_supersample_filter() -> SupersampleFilter {
@@ -6646,9 +6646,9 @@ mod tests {
     fn supersample_defaults_and_parses_all_modes_and_filters() {
         let xkb = Xkb::new();
         let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
-        assert_eq!(defaults.general.supersample_2x, SupersampleMode::Off);
+        assert_eq!(defaults.general.supersample_2x, SupersampleMode::Auto);
         assert_eq!(defaults.general.supersample_filter, SupersampleFilter::Catmull);
-        assert_eq!(defaults.output_supersample_2x("DP-1"), SupersampleMode::Off);
+        assert_eq!(defaults.output_supersample_2x("DP-1"), SupersampleMode::Auto);
         assert_eq!(defaults.output_supersample_2x_entry("DP-1"), None);
         assert_eq!(SupersampleMode::Off.to_string(), "off");
         assert_eq!(SupersampleMode::Auto.to_string(), "auto");
@@ -6733,7 +6733,7 @@ mod tests {
             .unwrap(),
             &xkb,
         );
-        assert_eq!(lenient.general.supersample_2x, SupersampleMode::Off);
+        assert_eq!(lenient.general.supersample_2x, SupersampleMode::Auto);
         assert_eq!(lenient.general.supersample_filter, SupersampleFilter::Catmull);
         assert_eq!(lenient.output_supersample_2x_entry("DP-1"), None);
         assert_eq!(errors.len(), 3);
