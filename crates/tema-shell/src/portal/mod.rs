@@ -1,4 +1,5 @@
 pub mod request;
+pub mod screenshot;
 pub mod settings;
 
 use {std::collections::HashMap, zbus::OwnedVariant};
