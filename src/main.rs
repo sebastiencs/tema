@@ -223,6 +223,7 @@ mod session_store;
 mod shm_sigbus;
 mod signals;
 mod state;
+pub(crate) mod svg_cursor;
 mod sync;
 #[cfg(test)]
 mod test_support;

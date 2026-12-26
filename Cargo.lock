@@ -1805,6 +1805,7 @@ dependencies = [
  "quick-xml 0.39.2",
  "rand",
  "reis",
+ "resvg",
  "serde",
  "serde_json",
  "shaderc-dyn",
