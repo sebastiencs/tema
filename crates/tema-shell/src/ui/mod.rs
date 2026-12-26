@@ -15,6 +15,7 @@ pub mod media;
 pub mod monitor;
 pub mod monitor_app;
 pub mod monitor_filesystems;
+pub mod monitor_services;
 pub mod notifications;
 pub mod osd;
 pub mod password;
