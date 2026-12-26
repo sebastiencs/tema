@@ -1847,6 +1847,7 @@ dependencies = [
  "taffy",
  "tema-ipc",
  "thiserror",
+ "udev",
  "xkbcommon",
  "zbus",
 ]
