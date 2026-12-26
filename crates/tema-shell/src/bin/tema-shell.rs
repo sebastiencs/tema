@@ -4045,6 +4045,7 @@ fn request_close_control_center(
     audio: &tema_shell::audio::AudioState,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     now: Instant,
 ) -> Result<(), String> {
@@ -4098,6 +4099,7 @@ fn request_close_control_center(
         config,
         audio,
         dbus_snap,
+        ddc_snap,
         tema,
         None,
         w,
@@ -5172,6 +5174,7 @@ fn request_close_backdrop_popups(
     audio: &tema_shell::audio::AudioState,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_icons: &mut LauncherIconCache,
@@ -5195,6 +5198,7 @@ fn request_close_backdrop_popups(
             audio,
             dbus,
             dbus_snap,
+            ddc_snap,
             tema,
             now,
         )?;
@@ -5894,6 +5898,7 @@ fn present_control_center(
     config: &ShellConfig,
     audio: &tema_shell::audio::AudioState,
     dbus: &tema_shell::dbus::DbusSnapshot,
+    ddc: &DdcSnapshot,
     tema: &TemaState,
     serial: Option<u32>,
     logical_w: u32,
@@ -5913,6 +5918,7 @@ fn present_control_center(
                 config,
                 audio,
                 dbus,
+                ddc,
                 tema,
                 phys_w as f32,
                 phys_h as f32,
@@ -5934,9 +5940,10 @@ fn sync_control_center_height(
     cc: &mut ControlCenterSurface,
     audio: &tema_shell::audio::AudioState,
     dbus: &tema_shell::dbus::DbusSnapshot,
+    ddc: &DdcSnapshot,
     client: &mut WaylandClient,
 ) {
-    let new_h = cc.view.preferred_height(audio, dbus);
+    let new_h = cc.view.preferred_height(audio, dbus, ddc);
     if new_h != cc.logical_h {
         cc.logical_h = new_h;
         client.set_layer_size(cc.host.ids.layer_surface_id, CC_LOGICAL_W, new_h);
@@ -9167,6 +9174,7 @@ fn toggle_control_center(
     audio: &tema_shell::audio::AudioState,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
@@ -9198,6 +9206,7 @@ fn toggle_control_center(
         audio,
         dbus,
         dbus_snap,
+        ddc_snap,
         tema,
         bars,
         target_output,
@@ -9233,6 +9242,7 @@ fn toggle_control_center_with_drawer(
     audio: &tema_shell::audio::AudioState,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
@@ -9255,7 +9265,7 @@ fn toggle_control_center_with_drawer(
                 if drawer == ControlCenterDrawer::Drives {
                     dbus.send_storage(StorageCommand::Refresh);
                 }
-                sync_control_center_height(cc, audio, dbus_snap, client);
+                sync_control_center_height(cc, audio, dbus_snap, ddc_snap, client);
                 if let Some((w, h)) = cc.host.configured {
                     present_control_center(
                         client,
@@ -9264,6 +9274,7 @@ fn toggle_control_center_with_drawer(
                         config,
                         audio,
                         dbus_snap,
+                        ddc_snap,
                         tema,
                         None,
                         w,
@@ -9291,6 +9302,7 @@ fn toggle_control_center_with_drawer(
             audio,
             dbus,
             dbus_snap,
+            ddc_snap,
             tema,
             now,
         );
@@ -9343,7 +9355,7 @@ fn toggle_control_center_with_drawer(
             dbus.send_storage(StorageCommand::Refresh);
         }
         cc.view.set_open(true, config.animations.style, now);
-        sync_control_center_height(cc, audio, dbus_snap, client);
+        sync_control_center_height(cc, audio, dbus_snap, ddc_snap, client);
         if let Some((w, h)) = cc.host.configured {
             present_control_center(
                 client,
@@ -9352,6 +9364,7 @@ fn toggle_control_center_with_drawer(
                 config,
                 audio,
                 dbus_snap,
+                ddc_snap,
                 tema,
                 None,
                 w,
@@ -9388,7 +9401,7 @@ fn toggle_control_center_with_drawer(
         view.set_expanded(Some(d));
     }
     view.set_open(true, config.animations.style, now);
-    let initial_h = view.preferred_height(audio, dbus_snap);
+    let initial_h = view.preferred_height(audio, dbus_snap, ddc_snap);
 
     let ids = match client.create_layer_surface(
         output_id,
@@ -10113,6 +10126,7 @@ fn reload_config(
     notif_hover_pause: &mut NotifHoverPause,
     audio: &AudioBackend,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
 ) -> Result<bool, String> {
     match config::load_from_path(config_path) {
@@ -10289,6 +10303,7 @@ fn reload_config(
                             config,
                             &audio_state,
                             dbus_snap,
+                            ddc_snap,
                             tema,
                             None,
                             w,
@@ -10759,6 +10774,7 @@ fn apply_reload_config(
     notif_hover_pause: &mut NotifHoverPause,
     audio: &AudioBackend,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     collector: &TelemetryCollector,
     next_clock_tick: &mut Instant,
@@ -10806,6 +10822,7 @@ fn apply_reload_config(
         notif_hover_pause,
         audio,
         dbus_snap,
+        ddc_snap,
         tema,
     )? {
         device_rule_engine.clear();
@@ -10934,6 +10951,7 @@ fn execute_launcher_activation(
     audio: &AudioBackend,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema_ipc: &TemaIpcClient,
     tray_icon_textures: &HashMap<String, GlesTexture>,
     media_art_tex: &MediaArtTextureCache,
@@ -11107,6 +11125,7 @@ fn execute_launcher_activation(
                     &audio_state,
                     dbus,
                     dbus_snap,
+                    ddc_snap,
                     tema_ipc.state(),
                     bars,
                     target_output,
@@ -11187,6 +11206,7 @@ fn execute_launcher_activation(
                     notif_hover_pause,
                     audio,
                     dbus_snap,
+                    ddc_snap,
                     tema_ipc.state(),
                     collector,
                     next_clock_tick,
@@ -11247,6 +11267,7 @@ fn handle_launcher_key_dispatch(
     audio: &AudioBackend,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    ddc_snap: &DdcSnapshot,
     tema_ipc: &TemaIpcClient,
     tray_icon_textures: &HashMap<String, GlesTexture>,
     media_art_tex: &MediaArtTextureCache,
@@ -11357,6 +11378,7 @@ fn handle_launcher_key_dispatch(
             audio,
             dbus,
             dbus_snap,
+            ddc_snap,
             tema_ipc,
             tray_icon_textures,
             media_art_tex,
@@ -13634,6 +13656,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         &audio_state,
                         &dbus_snap,
+                        &ddc_snap,
                         tema_ipc.state(),
                         None,
                         w,
@@ -13718,6 +13741,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &audio,
                     &dbus,
                     &dbus_snap,
+                    &ddc_snap,
                     &tema_ipc,
                     &tray_icon_textures,
                     &media_art_tex,
@@ -14256,6 +14280,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 &audio_state,
                                 &dbus_snap,
+                                &ddc_snap,
                                 tema_ipc.state(),
                                 Some(serial),
                                 w,
@@ -15147,6 +15172,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 &audio_state,
                                 &dbus_snap,
+                                &ddc_snap,
                                 tema_ipc.state(),
                                 None,
                                 w,
@@ -15992,6 +16018,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &config,
                                                 &audio_state,
                                                 &dbus_snap,
+                                                &ddc_snap,
                                                 tema_ipc.state(),
                                                 None,
                                                 w,
@@ -17633,6 +17660,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             cc.brightness_pending_pct = Some(pct);
                                         }
                                     }
+                                    ControlCenterSlider::DdcBrightness(idx) => {
+                                        if let Some(display) = ddc_snap.displays.get_mut(idx) {
+                                            display.percent = pct;
+                                            ddc.set_brightness_pct(display.connector.clone(), pct);
+                                        }
+                                    }
                                 }
                                 cc.dirty = true;
                                 if !cc.host.frame_pending {
@@ -17645,6 +17678,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &config,
                                             &audio_state,
                                             &dbus_snap,
+                                            &ddc_snap,
                                             tema_ipc.state(),
                                             None,
                                             w,
@@ -18600,6 +18634,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &audio_state,
                                     &dbus,
                                     &dbus_snap,
+                                    &ddc_snap,
                                     tema_ipc.state(),
                                     &mut pending_tray_menu_anchor,
                                     &mut launcher_icons,
@@ -19024,6 +19059,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &audio,
                                                 &dbus,
                                                 &dbus_snap,
+                                                &ddc_snap,
                                                 &tema_ipc,
                                                 &tray_icon_textures,
                                                 &media_art_tex,
@@ -19298,6 +19334,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         cc,
                                                         &audio_state,
                                                         &dbus_snap,
+                                                        &ddc_snap,
                                                         &mut client,
                                                     );
                                                     if let Some((w, h)) = cc.host.configured {
@@ -19308,6 +19345,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                             &config,
                                                             &audio_state,
                                                             &dbus_snap,
+                                                            &ddc_snap,
                                                             tema_ipc.state(),
                                                             None,
                                                             w,
@@ -19396,6 +19434,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 &config,
                                                                 &audio_state,
                                                                 &dbus_snap,
+                                                                &ddc_snap,
                                                                 tema_ipc.state(),
                                                                 None,
                                                                 w,
@@ -19434,6 +19473,48 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 &config,
                                                                 &audio_state,
                                                                 &dbus_snap,
+                                                                &ddc_snap,
+                                                                tema_ipc.state(),
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                true,
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ControlCenterAction::SetDdcBrightnessPct {
+                                                connector,
+                                                percent,
+                                            } => {
+                                                ddc.set_brightness_pct(connector.clone(), percent);
+                                                let idx = ddc_snap
+                                                    .displays
+                                                    .iter()
+                                                    .position(|d| d.connector == connector);
+                                                if let Some(i) = idx {
+                                                    ddc_snap.displays[i].percent = percent;
+                                                }
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    if let Some(i) = idx {
+                                                        cc.view.begin_slider_drag(
+                                                            ControlCenterSlider::DdcBrightness(i),
+                                                            percent,
+                                                        );
+                                                    }
+                                                    cc.dirty = true;
+                                                    if !cc.host.frame_pending {
+                                                        if let Some((w, h)) = cc.host.configured {
+                                                            let audio_state = audio.state();
+                                                            present_control_center(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                cc,
+                                                                &config,
+                                                                &audio_state,
+                                                                &dbus_snap,
+                                                                &ddc_snap,
                                                                 tema_ipc.state(),
                                                                 None,
                                                                 w,
@@ -19466,6 +19547,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 &config,
                                                                 &audio_state,
                                                                 &dbus_snap,
+                                                                &ddc_snap,
                                                                 tema_ipc.state(),
                                                                 None,
                                                                 w,
@@ -19521,6 +19603,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &audio_state,
                                                     &dbus,
                                                     &dbus_snap,
+                                                    &ddc_snap,
                                                     tema_ipc.state(),
                                                     click_now,
                                                 )?;
@@ -20483,6 +20566,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &audio_state,
                                                     &dbus,
                                                     &dbus_snap,
+                                                    &ddc_snap,
                                                     tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
@@ -20525,6 +20609,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &audio_state,
                                                     &dbus,
                                                     &dbus_snap,
+                                                    &ddc_snap,
                                                     tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
@@ -20610,11 +20695,74 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &config,
                                                     &audio_state,
                                                     &dbus_snap,
+                                                    &ddc_snap,
                                                     tema_ipc.state(),
                                                     None,
                                                     w,
                                                     h,
                                                     cc.view.has_active_animations(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    Some(ControlCenterSlider::DdcBrightness(idx)) => {
+                                        if let Some(display) = ddc_snap.displays.get_mut(idx) {
+                                            let scroll_now = Instant::now();
+                                            let cur = cc
+                                                .view
+                                                .displayed_ddc_brightness_pct(idx, display.percent);
+                                            let next = step_clamped_pct(cur, delta);
+                                            display.percent = next;
+                                            let connector = display.connector.clone();
+                                            let label = display.label.clone();
+                                            cc.view.set_slider_optimistic(
+                                                ControlCenterSlider::DdcBrightness(idx),
+                                                next,
+                                                scroll_now,
+                                            );
+                                            ddc.set_brightness_pct(connector, next);
+                                            cc.dirty = true;
+                                            if !cc.host.frame_pending {
+                                                if let Some((w, h)) = cc.host.configured {
+                                                    let audio_state = audio.state();
+                                                    present_control_center(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        cc,
+                                                        &config,
+                                                        &audio_state,
+                                                        &dbus_snap,
+                                                        &ddc_snap,
+                                                        tema_ipc.state(),
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        cc.view.has_active_animations(),
+                                                    )?;
+                                                }
+                                            }
+                                            if config.osd.enabled
+                                                && !is_overlay_suppressed_by_lock(
+                                                    tema_ipc.state().session_locked,
+                                                )
+                                            {
+                                                osd.show(
+                                                    OsdPayload::ExternalBrightness {
+                                                        label,
+                                                        percent: next,
+                                                    },
+                                                    scroll_now,
+                                                    config.osd.timeout_ms,
+                                                );
+                                                sync_osd_after_trigger(
+                                                    &mut osd,
+                                                    &mut osd_surface,
+                                                    &config,
+                                                    &bars,
+                                                    tema_ipc.state(),
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    scroll_now,
                                                 )?;
                                             }
                                         }
@@ -20994,6 +21142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &audio,
                             &dbus,
                             &dbus_snap,
+                            &ddc_snap,
                             &tema_ipc,
                             &tray_icon_textures,
                             &media_art_tex,
@@ -21067,6 +21216,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &audio_state,
                             &dbus,
                             &dbus_snap,
+                            &ddc_snap,
                             tema_ipc.state(),
                             &mut pending_tray_menu_anchor,
                             &mut launcher_icons,
@@ -21224,6 +21374,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &config,
                                         &audio_state,
                                         &dbus_snap,
+                                        &ddc_snap,
                                         tema_ipc.state(),
                                         None,
                                         w,
@@ -22678,10 +22829,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 .default_sink()
                 .map(|d| d.volume_pct)
                 .unwrap_or(0);
-            if cc
-                .view
-                .expire_slider_override(grace_now, actual_vol, dbus_snap.brightness.percent())
-            {
+            if cc.view.expire_slider_override(
+                grace_now,
+                actual_vol,
+                dbus_snap.brightness.percent(),
+                &ddc_snap,
+            ) {
                 cc.dirty = true;
                 if !cc.host.frame_pending {
                     if let Some((w, h)) = cc.host.configured {
@@ -22693,6 +22846,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             &audio_state,
                             &dbus_snap,
+                            &ddc_snap,
                             tema_ipc.state(),
                             None,
                             w,
@@ -22795,7 +22949,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
             if let Some(cc) = control_center.as_mut() {
-                sync_control_center_height(cc, &state, &dbus_snap, &mut client);
+                sync_control_center_height(cc, &state, &dbus_snap, &ddc_snap, &mut client);
                 if let Some((w, h)) = cc.host.configured {
                     present_control_center(
                         &mut client,
@@ -22804,6 +22958,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         &state,
                         &dbus_snap,
+                        &ddc_snap,
                         tema_ipc.state(),
                         None,
                         w,
@@ -23116,7 +23271,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
             if let Some(cc) = control_center.as_mut() {
                 let audio_state = audio.state();
-                sync_control_center_height(cc, &audio_state, &dbus_snap, &mut client);
+                sync_control_center_height(cc, &audio_state, &dbus_snap, &ddc_snap, &mut client);
                 if let Some((w, h)) = cc.host.configured {
                     present_control_center(
                         &mut client,
@@ -23125,6 +23280,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         &audio_state,
                         &dbus_snap,
+                        &ddc_snap,
                         tema_ipc.state(),
                         None,
                         w,
@@ -23137,6 +23293,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
 
         if ddc.drain_wakeup() {
             ddc_snap = ddc.snapshot();
+            if let Some(cc) = control_center.as_mut() {
+                let audio_state = audio.state();
+                sync_control_center_height(cc, &audio_state, &dbus_snap, &ddc_snap, &mut client);
+                if let Some((w, h)) = cc.host.configured {
+                    present_control_center(
+                        &mut client,
+                        gpu.as_mut(),
+                        cc,
+                        &config,
+                        &audio_state,
+                        &dbus_snap,
+                        &ddc_snap,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        cc.view.has_active_animations(),
+                    )?;
+                }
+            }
         }
 
         if udev_ready {
@@ -23316,6 +23492,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut notif_hover_pause,
                 &audio,
                 &dbus_snap,
+                &ddc_snap,
                 tema_ipc.state(),
                 &collector,
                 &mut next_clock_tick,
@@ -23437,6 +23614,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut notif_hover_pause,
                         &audio,
                         &dbus_snap,
+                        &ddc_snap,
                         tema_ipc.state(),
                         &collector,
                         &mut next_clock_tick,
@@ -23880,6 +24058,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &audio_state,
                         &dbus,
                         &dbus_snap,
+                        &ddc_snap,
                         tema_ipc.state(),
                         &bars,
                         target_output,
@@ -23930,6 +24109,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &audio_state,
                             &dbus,
                             &dbus_snap,
+                            &ddc_snap,
                             tema_ipc.state(),
                             &mut pending_tray_menu_anchor,
                             &mut launcher_icons,

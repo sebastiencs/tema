@@ -13,6 +13,7 @@ use crate::{
     bluetooth::{BluetoothDevice, BluetoothState},
     config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig, ThemePreset},
     dbus::DbusSnapshot,
+    ddc::DdcSnapshot,
     ipc::TemaState,
     network::WifiState,
     notifications::{Notification, Urgency},
@@ -31,6 +32,8 @@ pub const CC_LOGICAL_H: u32 = 380;
 
 const HIT_VOLUME_SLIDER: HitId = HitId(1);
 const HIT_BRIGHTNESS_SLIDER: HitId = HitId(2);
+const HIT_DDC_SLIDER_BASE: u64 = 3;
+const MAX_DDC_SLIDERS: usize = 6;
 const FIRST_BUTTON_HIT_ID: u64 = 10;
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
@@ -59,6 +62,7 @@ pub enum ControlCenterDrawer {
 pub enum ControlCenterSlider {
     Volume,
     Brightness,
+    DdcBrightness(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +93,7 @@ pub enum ControlCenterAction {
     SelectSink(String),
     SelectSource(String),
     SetBrightnessPct(u8),
+    SetDdcBrightnessPct { connector: String, percent: u8 },
     SetScreenshotDelay(u8),
     TakeScreenshot { mode: ScreenshotMode, delay_secs: u8 },
     InspectWindow,
@@ -107,6 +112,7 @@ struct ControlCenterLayoutCacheKey {
     theme: ThemeConfig,
     audio: AudioState,
     dbus: DbusSnapshot,
+    ddc: DdcSnapshot,
     tema: TemaState,
     expanded: Option<ControlCenterDrawer>,
     screenshot_delay_secs: u8,
@@ -127,6 +133,7 @@ pub struct ControlCenterView {
     hit_actions: HashMap<HitId, ControlCenterAction>,
     volume_track_rect: Option<RectF>,
     brightness_track_rect: Option<RectF>,
+    ddc_track_rects: Vec<(String, RectF)>,
     slider_override: Option<SliderOverride>,
     cache_key: Option<ControlCenterLayoutCacheKey>,
     base_layout: LayoutOutput,
@@ -153,6 +160,7 @@ impl ControlCenterView {
             hit_actions: HashMap::new(),
             volume_track_rect: None,
             brightness_track_rect: None,
+            ddc_track_rects: Vec::new(),
             slider_override: None,
             cache_key: None,
             base_layout: LayoutOutput::default(),
@@ -192,11 +200,17 @@ impl ControlCenterView {
     }
 
     /// Compute the preferred logical height for the current state, drawers, and sections.
-    pub fn preferred_height(&self, audio: &AudioState, dbus: &DbusSnapshot) -> u32 {
+    pub fn preferred_height(
+        &self,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+        ddc: &DdcSnapshot,
+    ) -> u32 {
         let mut h: u32 = 292;
         if dbus.brightness.device.is_some() {
             h += 56;
         }
+        h += 56 * ddc.displays.len().min(MAX_DDC_SLIDERS) as u32;
         match self.expanded {
             Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
                 let count = dbus.wifi.access_points.len().min(MAX_WIFI_APS).max(1) as u32;
@@ -295,6 +309,7 @@ impl ControlCenterView {
         config: &ShellConfig,
         audio: &AudioState,
         dbus: &DbusSnapshot,
+        ddc: &DdcSnapshot,
         tema: &TemaState,
         phys_w: f32,
         phys_h: f32,
@@ -309,6 +324,7 @@ impl ControlCenterView {
             theme: config.theme.clone(),
             audio: audio.clone(),
             dbus: dbus.clone(),
+            ddc: ddc.clone(),
             tema: tema.clone(),
             expanded: self.expanded,
             screenshot_delay_secs: self.screenshot_delay_secs,
@@ -398,6 +414,7 @@ impl ControlCenterView {
                 theme,
                 audio,
                 dbus,
+                ddc,
                 self.expanded == Some(ControlCenterDrawer::Audio),
                 self.slider_override.map(|o| (o.slider, o.pct)),
                 &mut next_hit_id,
@@ -477,6 +494,7 @@ impl ControlCenterView {
 
         self.volume_track_rect = None;
         self.brightness_track_rect = None;
+        self.ddc_track_rects.clear();
         for hr in &self.last_layout.hit_rects {
             if hr.id == HIT_VOLUME_SLIDER {
                 self.volume_track_rect = Some(hr.rect);
@@ -484,6 +502,20 @@ impl ControlCenterView {
                 self.brightness_track_rect = Some(hr.rect);
             }
         }
+        self.ddc_track_rects = ddc
+            .displays
+            .iter()
+            .take(MAX_DDC_SLIDERS)
+            .enumerate()
+            .filter_map(|(i, display)| {
+                let target = HitId(HIT_DDC_SLIDER_BASE + i as u64);
+                self.last_layout
+                    .hit_rects
+                    .iter()
+                    .find(|hr| hr.id == target)
+                    .map(|hr| (display.connector.clone(), hr.rect))
+            })
+            .collect();
     }
 
     /// Recompute layout and paint all Control Center sections via `renderer`.
@@ -493,6 +525,7 @@ impl ControlCenterView {
         config: &ShellConfig,
         audio: &AudioState,
         dbus: &DbusSnapshot,
+        ddc: &DdcSnapshot,
         tema: &TemaState,
         phys_w: f32,
         phys_h: f32,
@@ -500,7 +533,7 @@ impl ControlCenterView {
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
     ) {
-        self.layout(config, audio, dbus, tema, phys_w, phys_h, scale, text);
+        self.layout(config, audio, dbus, ddc, tema, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
     }
 
@@ -514,6 +547,12 @@ impl ControlCenterView {
         if id == HIT_BRIGHTNESS_SLIDER {
             let rect = self.brightness_track_rect?;
             return slider_pct_for_x(rect, phys_x).map(ControlCenterAction::SetBrightnessPct);
+        }
+        if let Some(idx) = ddc_slider_index_from_hit(id, self.ddc_track_rects.len()) {
+            let (connector, rect) = &self.ddc_track_rects[idx];
+            return slider_pct_for_x(*rect, phys_x).map(|percent| {
+                ControlCenterAction::SetDdcBrightnessPct { connector: connector.clone(), percent }
+            });
         }
         self.hit_actions.get(&id).cloned()
     }
@@ -533,6 +572,11 @@ impl ControlCenterView {
         self.brightness_track_rect
     }
 
+    /// Physical pixel rectangles of laid-out external DDC slider tracks paired with connector names.
+    pub fn ddc_track_rects(&self) -> &[(String, RectF)] {
+        &self.ddc_track_rects
+    }
+
     /// Begin dragging `slider` at initial clamped percentage `pct`.
     pub fn begin_slider_drag(&mut self, slider: ControlCenterSlider, pct: u8) {
         self.slider_override = Some(SliderOverride { slider, pct: pct.min(100), expires_at: None });
@@ -550,6 +594,7 @@ impl ControlCenterView {
         let track_rect = match ov.slider {
             ControlCenterSlider::Volume => self.volume_track_rect?,
             ControlCenterSlider::Brightness => self.brightness_track_rect?,
+            ControlCenterSlider::DdcBrightness(idx) => self.ddc_track_rects.get(idx)?.1,
         };
         let next_pct = slider_pct_for_x(track_rect, phys_x)?;
         if next_pct == ov.pct {
@@ -590,18 +635,22 @@ impl ControlCenterView {
     }
 
     /// Expire any post-release/scroll settle hold that has reached its deadline
-    /// (or already matches `actual_vol` / `actual_brightness`). Returns `true` if cleared.
+    /// (or already matches `actual_vol` / `actual_brightness` / `ddc`). Returns `true` if cleared.
     pub fn expire_slider_override(
         &mut self,
         now: Instant,
         actual_vol: u8,
         actual_brightness: u8,
+        ddc: &DdcSnapshot,
     ) -> bool {
         if let Some(ov) = self.slider_override {
             if let Some(exp) = ov.expires_at {
                 let confirmed = match ov.slider {
                     ControlCenterSlider::Volume => actual_vol == ov.pct,
                     ControlCenterSlider::Brightness => actual_brightness == ov.pct,
+                    ControlCenterSlider::DdcBrightness(idx) => {
+                        ddc.displays.get(idx).is_some_and(|d| d.percent == ov.pct)
+                    }
                 };
                 if confirmed || now >= exp {
                     self.slider_override = None;
@@ -625,6 +674,14 @@ impl ControlCenterView {
         }
     }
 
+    /// Displayed DDC brightness percentage for `idx` (optimistic override if active, else `actual`).
+    pub fn displayed_ddc_brightness_pct(&self, idx: usize, actual: u8) -> u8 {
+        match self.slider_override {
+            Some(ov) if ov.slider == ControlCenterSlider::DdcBrightness(idx) => ov.pct,
+            _ => actual,
+        }
+    }
+
     /// Currently dragged slider, if any (`expires_at.is_none()`).
     pub fn dragging_slider(&self) -> Option<ControlCenterSlider> {
         self.slider_override
@@ -639,9 +696,20 @@ impl ControlCenterView {
             Some(ControlCenterSlider::Volume)
         } else if id == HIT_BRIGHTNESS_SLIDER {
             Some(ControlCenterSlider::Brightness)
+        } else if let Some(idx) = ddc_slider_index_from_hit(id, self.ddc_track_rects.len()) {
+            Some(ControlCenterSlider::DdcBrightness(idx))
         } else {
             None
         }
+    }
+}
+
+fn ddc_slider_index_from_hit(id: HitId, count: usize) -> Option<usize> {
+    let limit = count.min(MAX_DDC_SLIDERS) as u64;
+    if id.0 >= HIT_DDC_SLIDER_BASE && id.0 < HIT_DDC_SLIDER_BASE + limit {
+        Some((id.0 - HIT_DDC_SLIDER_BASE) as usize)
+    } else {
+        None
     }
 }
 
@@ -2332,11 +2400,45 @@ fn build_audio_picker(
     }
 }
 
+fn push_brightness_slider_nodes(
+    children: &mut Vec<UiNode>,
+    theme: &ThemeConfig,
+    hit_id: HitId,
+    label: &str,
+    pct: u8,
+    s: f32,
+    border_w: f32,
+) {
+    let header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(18.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(sanitize_and_truncate(label, 28), theme, 11.0 * s, true, theme.text),
+            text_node(format!("{pct}%"), theme, 10.0 * s, false, theme.secondary_text),
+        ]),
+    };
+    let slider = build_pill_slider(theme, hit_id, pct, theme.success, "\u{f00e0}", s, border_w);
+    children.push(header);
+    children.push(slider);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sliders_card(
     theme: &ThemeConfig,
     audio: &AudioState,
     dbus: &DbusSnapshot,
+    ddc: &DdcSnapshot,
     audio_expanded: bool,
     slider_override: Option<(ControlCenterSlider, u8)>,
     next_hit_id: &mut u64,
@@ -2439,36 +2541,36 @@ fn build_sliders_card(
             Some((ControlCenterSlider::Brightness, pct)) => pct,
             _ => dbus.brightness.percent(),
         };
-        let display_header = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SPACE_BETWEEN,
-                align_items: AlignItems::CENTER,
-                size: Size {
-                    width: Dimension::percent(1.0),
-                    height: Dimension::length(18.0 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(vec![
-                text_node("Display", theme, 11.0 * s, true, theme.text),
-                text_node(format!("{pct}%"), theme, 10.0 * s, false, theme.secondary_text),
-            ]),
-        };
-        let display_slider = build_pill_slider(
+        push_brightness_slider_nodes(
+            &mut children,
             theme,
             HIT_BRIGHTNESS_SLIDER,
+            "Display",
             pct,
-            theme.success,
-            "\u{f00e0}",
             s,
             border_w,
         );
-        children.push(display_header);
-        children.push(display_slider);
+    }
+
+    for (i, display) in ddc.displays.iter().take(MAX_DDC_SLIDERS).enumerate() {
+        let pct = match slider_override {
+            Some((ControlCenterSlider::DdcBrightness(idx), pct)) if idx == i => pct,
+            _ => display.percent.min(100),
+        };
+        let label = if display.label.trim().is_empty() {
+            display.connector.as_str()
+        } else {
+            display.label.as_str()
+        };
+        push_brightness_slider_nodes(
+            &mut children,
+            theme,
+            HitId(HIT_DDC_SLIDER_BASE + i as u64),
+            label,
+            pct,
+            s,
+            border_w,
+        );
     }
 
     UiNode {
@@ -2762,8 +2864,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            battery::BatteryState, network::WifiAccessPoint, notifications::NotificationState,
-            storage::RemovableDrive, system::BrightnessState, ui::layout::DrawOp,
+            battery::BatteryState, ddc::DdcDisplay, network::WifiAccessPoint,
+            notifications::NotificationState, storage::RemovableDrive, system::BrightnessState,
+            ui::layout::DrawOp,
         },
     };
 
@@ -3006,9 +3109,10 @@ mod tests {
         assert_eq!(CC_LOGICAL_H, 380);
         assert_eq!(view.expanded_drawer(), None);
 
+        let ddc = DdcSnapshot::default();
         let phys_w = CC_LOGICAL_W as f32;
-        let phys_h = view.preferred_height(&audio, &dbus) as f32;
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, phys_h);
 
         // Thick 26px pill slider tracks extracted with positive widths.
@@ -3083,11 +3187,12 @@ mod tests {
 
         // When brightness.device is None, brightness slider is omitted.
         let no_bri_dbus = sample_dbus(false, false);
-        let compact_h = view.preferred_height(&AudioState::default(), &no_bri_dbus) as f32;
+        let compact_h = view.preferred_height(&AudioState::default(), &no_bri_dbus, &ddc) as f32;
         view.layout(
             &config,
             &AudioState::default(),
             &no_bri_dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             compact_h,
@@ -3129,17 +3234,19 @@ mod tests {
         });
 
         let mut dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
         let phys_w = CC_LOGICAL_W as f32;
 
         // Compact base height (brightness present, no notifications, collapsed).
-        let base_h = view.preferred_height(&audio, &dbus);
+        let base_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(base_h, 292 + 56 + 24);
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             base_h as f32,
@@ -3151,12 +3258,13 @@ mod tests {
         // Expand Wi-Fi drawer.
         view.toggle_drawer(ControlCenterDrawer::Wifi);
         assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Wifi));
-        let wifi_h = view.preferred_height(&audio, &dbus);
+        let wifi_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(wifi_h, base_h + 44 + 28 * 3);
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             wifi_h as f32,
@@ -3182,12 +3290,13 @@ mod tests {
         // Switch directly to Bluetooth drawer.
         view.toggle_drawer(ControlCenterDrawer::Bluetooth);
         assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Bluetooth));
-        let bt_h = view.preferred_height(&audio, &dbus);
+        let bt_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(bt_h, base_h + 44 + 28 * 3);
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             bt_h as f32,
@@ -3212,12 +3321,13 @@ mod tests {
         // Switch to Audio drawer (3 sinks, 2 sources capped).
         view.toggle_drawer(ControlCenterDrawer::Audio);
         assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Audio));
-        let audio_h = view.preferred_height(&audio, &dbus);
+        let audio_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(audio_h, base_h + 24 + (18 + 26 * 3) + (18 + 26 * 2));
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             audio_h as f32,
@@ -3242,12 +3352,13 @@ mod tests {
             .any(|a| *a == ControlCenterAction::SelectSource("src-cam".to_string())));
 
         // Empty audio drawer uses minimum 48px and fits cleanly.
-        let empty_audio_h = view.preferred_height(&AudioState::default(), &dbus);
+        let empty_audio_h = view.preferred_height(&AudioState::default(), &dbus, &ddc);
         assert_eq!(empty_audio_h, base_h + 48);
         view.layout(
             &config,
             &AudioState::default(),
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             empty_audio_h as f32,
@@ -3259,17 +3370,18 @@ mod tests {
         // Toggle same drawer again closes it.
         view.toggle_drawer(ControlCenterDrawer::Audio);
         assert_eq!(view.expanded_drawer(), None);
-        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+        assert_eq!(view.preferred_height(&audio, &dbus, &ddc), base_h);
 
         // Unavailable Wi-Fi and Bluetooth omit chevron/toggle actions and drawer height.
         dbus.wifi.available = false;
         dbus.bluetooth.available = false;
         view.toggle_drawer(ControlCenterDrawer::Wifi);
-        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+        assert_eq!(view.preferred_height(&audio, &dbus, &ddc), base_h);
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             base_h as f32,
@@ -3289,12 +3401,13 @@ mod tests {
         // Non-empty notifications + expanded drawer still fits inside preferred_height <= 720.
         let full_dbus = sample_dbus(true, true);
         view.toggle_drawer(ControlCenterDrawer::Audio);
-        let max_h = view.preferred_height(&audio, &full_dbus);
+        let max_h = view.preferred_height(&audio, &full_dbus, &ddc);
         assert!(max_h <= 720);
         view.layout(
             &config,
             &audio,
             &full_dbus,
+            &ddc,
             &TemaState::default(),
             phys_w,
             max_h as f32,
@@ -3309,18 +3422,19 @@ mod tests {
         let mut config = ShellConfig::default();
         let audio = sample_audio();
         let dbus = sample_dbus(true, true);
+        let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
         let phys_w = CC_LOGICAL_W as f32;
-        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
 
         // Default constructed view renders settled at 1.0.
         assert_eq!(view.open_progress(), 1.0);
         assert!(!view.has_active_animations());
         assert!(!view.is_fully_closed());
 
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         let settled_vol = view.volume_track_rect().expect("settled vol rect");
         let settled_bri = view.brightness_track_rect().expect("settled bri rect");
 
@@ -3331,7 +3445,7 @@ mod tests {
         assert!(view.has_active_animations());
 
         config.bar.position = BarPosition::Bottom;
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         let bottom_vol = view.volume_track_rect().expect("bottom vol rect");
         let bottom_bri = view.brightness_track_rect().expect("bottom bri rect");
         assert!(bottom_vol.width < settled_vol.width);
@@ -3351,7 +3465,7 @@ mod tests {
 
         // Top bar slides from negative Y.
         config.bar.position = BarPosition::Top;
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         let top_vol = view.volume_track_rect().expect("top vol rect");
         assert!(top_vol.y < bottom_vol.y);
 
@@ -3402,17 +3516,28 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
         let phys_w = CC_LOGICAL_W as f32;
 
         assert_eq!(view.screenshot_delay(), 0);
-        let collapsed_h = view.preferred_height(&audio, &dbus);
+        let collapsed_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(collapsed_h, 292 + 56 + 24);
 
         // Header inspect pill and camera pill are present while collapsed and add 0 px height.
-        view.layout(&config, &audio, &dbus, &tema, phys_w, collapsed_h as f32, 1.0, &mut text);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &ddc,
+            &tema,
+            phys_w,
+            collapsed_h as f32,
+            1.0,
+            &mut text,
+        );
         assert_all_ops_in_bounds(&view, phys_w, collapsed_h as f32);
         let (inspect_x, inspect_y) = hit_center_for(&view, &ControlCenterAction::InspectWindow);
         assert_eq!(view.hit_test(inspect_x, inspect_y), Some(ControlCenterAction::InspectWindow));
@@ -3433,13 +3558,13 @@ mod tests {
         // Expanding Screenshot drawer increases preferred_height by 92 px.
         view.toggle_drawer(ControlCenterDrawer::Screenshot);
         assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Screenshot));
-        let expanded_h = view.preferred_height(&audio, &dbus);
+        let expanded_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(expanded_h, collapsed_h + 92);
 
         view.set_screenshot_delay(5);
         assert_eq!(view.screenshot_delay(), 5);
 
-        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, expanded_h as f32);
 
         for secs in SCREENSHOT_DELAY_OPTIONS {
@@ -3459,6 +3584,7 @@ mod tests {
             &config,
             &audio,
             &dbus,
+            &ddc,
             &tema,
             phys_w * 2.0,
             (expanded_h * 2) as f32,
@@ -3484,6 +3610,7 @@ mod tests {
         config: &ShellConfig,
         audio: &AudioState,
         dbus: &DbusSnapshot,
+        ddc: &DdcSnapshot,
     ) -> Vec<String> {
         let mut next_hit_id = FIRST_BUTTON_HIT_ID;
         let mut hit_actions = HashMap::new();
@@ -3491,6 +3618,7 @@ mod tests {
             &config.theme,
             audio,
             dbus,
+            ddc,
             false,
             view.slider_override.map(|o| (o.slider, o.pct)),
             &mut next_hit_id,
@@ -3520,14 +3648,15 @@ mod tests {
         let mut audio = sample_audio();
         audio.sinks[0].volume_pct = 50;
         let dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
         assert_eq!(dbus.brightness.percent(), 40);
         let tema = TemaState::default();
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
 
         let phys_w = CC_LOGICAL_W as f32;
-        let phys_h = view.preferred_height(&audio, &dbus) as f32;
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
 
         let vol_rect = view.volume_track_rect().expect("volume track rect");
         let bri_rect = view.brightness_track_rect().expect("brightness track rect");
@@ -3567,15 +3696,25 @@ mod tests {
         );
 
         // Re-running layout while dragging at 73 renders "73%" even though AudioState is 50%.
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
-        let texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        let texts = sliders_card_texts(&view, &config, &audio, &dbus, &ddc);
         assert!(texts.iter().any(|t| t == "73%"), "expected 73% in {texts:?}");
         assert!(!texts.iter().any(|t| t == "50%"), "unexpected 50% in {texts:?}");
 
         let mut ref_audio_73 = audio.clone();
         ref_audio_73.sinks[0].volume_pct = 73;
         let mut ref_view_73 = ControlCenterView::new();
-        ref_view_73.layout(&config, &ref_audio_73, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        ref_view_73.layout(
+            &config,
+            &ref_audio_73,
+            &dbus,
+            &ddc,
+            &tema,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
         assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_73));
 
         // Ending drag enters SLIDER_SETTLE_HOLD without snapping back before deadline.
@@ -3583,24 +3722,24 @@ mod tests {
         assert_eq!(view.end_slider_drag(t0), Some((ControlCenterSlider::Volume, 73)));
         assert_eq!(view.dragging_slider(), None);
         assert_eq!(view.slider_override_deadline(), Some(t0 + SLIDER_SETTLE_HOLD));
-        assert!(!view.expire_slider_override(t0 + Duration::from_millis(50), 50, 40));
+        assert!(!view.expire_slider_override(t0 + Duration::from_millis(50), 50, 40, &ddc));
 
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
-        let hold_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        let hold_texts = sliders_card_texts(&view, &config, &audio, &dbus, &ddc);
         assert!(hold_texts.iter().any(|t| t == "73%"), "expected 73% hold in {hold_texts:?}");
         assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_73));
 
         // Deadline expiry reverts rendered value to 50%.
-        assert!(view.expire_slider_override(t0 + SLIDER_SETTLE_HOLD, 50, 40));
+        assert!(view.expire_slider_override(t0 + SLIDER_SETTLE_HOLD, 50, 40, &ddc));
         assert_eq!(view.slider_override_deadline(), None);
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
-        let reverted_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        let reverted_texts = sliders_card_texts(&view, &config, &audio, &dbus, &ddc);
         assert!(reverted_texts.iter().any(|t| t == "50%"), "expected 50% in {reverted_texts:?}");
 
         // Early confirmation clears override as soon as actual matches override pct.
         view.begin_slider_drag(ControlCenterSlider::Volume, 73);
         assert_eq!(view.end_slider_drag(t0), Some((ControlCenterSlider::Volume, 73)));
-        assert!(view.expire_slider_override(t0 + Duration::from_millis(10), 73, 40));
+        assert!(view.expire_slider_override(t0 + Duration::from_millis(10), 73, 40, &ddc));
         assert_eq!(view.slider_override_deadline(), None);
 
         // clear_slider_override only clears matching slider.
@@ -3613,15 +3752,25 @@ mod tests {
         // Optimistic Brightness override updates displayed_brightness_pct and renders "45%".
         view.set_slider_optimistic(ControlCenterSlider::Brightness, 45, t0);
         assert_eq!(view.displayed_brightness_pct(40), 45);
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
-        let bri_texts = sliders_card_texts(&view, &config, &audio, &dbus);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        let bri_texts = sliders_card_texts(&view, &config, &audio, &dbus, &ddc);
         assert!(bri_texts.iter().any(|t| t == "45%"), "expected 45% in {bri_texts:?}");
         assert!(!bri_texts.iter().any(|t| t == "40%"), "unexpected 40% in {bri_texts:?}");
 
         let mut ref_dbus_45 = sample_dbus(true, false);
         ref_dbus_45.brightness.current = 450;
         let mut ref_view_45 = ControlCenterView::new();
-        ref_view_45.layout(&config, &audio, &ref_dbus_45, &tema, phys_w, phys_h, 1.0, &mut text);
+        ref_view_45.layout(
+            &config,
+            &audio,
+            &ref_dbus_45,
+            &ddc,
+            &tema,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
         assert_eq!(rounded_rects(&view), rounded_rects(&ref_view_45));
     }
 
@@ -3630,28 +3779,29 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
         let phys_w = CC_LOGICAL_W as f32;
-        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
 
         let t0 = Instant::now();
         view.set_open(true, AnimationStyle::Smooth, t0);
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 1);
         assert!(view.volume_track_rect().is_some());
 
         for offset_ms in [45_u64, 90, 180] {
             assert!(view.step_animations(t0 + Duration::from_millis(offset_ms)));
-            view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+            view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
             assert_eq!(view.layout_recompute_count, 1);
             assert!(view.volume_track_rect().is_some());
         }
 
         view.toggle_drawer(ControlCenterDrawer::Wifi);
-        let expanded_h = view.preferred_height(&audio, &dbus) as f32;
-        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h, 1.0, &mut text);
+        let expanded_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, expanded_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 2);
         assert!(view.volume_track_rect().is_some());
     }
@@ -3711,9 +3861,20 @@ mod tests {
 
         // With no drives attached, header Drives pill is omitted and empty drawer shows hint.
         let empty_dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
         let mut view = ControlCenterView::new();
-        let base_h = view.preferred_height(&audio, &empty_dbus);
-        view.layout(&config, &audio, &empty_dbus, &tema, phys_w, base_h as f32, 1.0, &mut text);
+        let base_h = view.preferred_height(&audio, &empty_dbus, &ddc);
+        view.layout(
+            &config,
+            &audio,
+            &empty_dbus,
+            &ddc,
+            &tema,
+            phys_w,
+            base_h as f32,
+            1.0,
+            &mut text,
+        );
         assert!(!view
             .hit_actions
             .values()
@@ -3721,12 +3882,13 @@ mod tests {
 
         view.set_expanded(Some(ControlCenterDrawer::Drives));
         assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Drives));
-        let empty_drawer_h = view.preferred_height(&audio, &empty_dbus);
+        let empty_drawer_h = view.preferred_height(&audio, &empty_dbus, &ddc);
         assert_eq!(empty_drawer_h, base_h + 44 + 34);
         view.layout(
             &config,
             &audio,
             &empty_dbus,
+            &ddc,
             &tema,
             phys_w,
             empty_drawer_h as f32,
@@ -3793,12 +3955,12 @@ mod tests {
 
         // 2 drives + 3 visible volumes (sdc1 skipped) = 5 rows.
         view.set_expanded(None);
-        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+        assert_eq!(view.preferred_height(&audio, &dbus, &ddc), base_h);
         view.set_expanded(Some(ControlCenterDrawer::Drives));
-        let expanded_h = view.preferred_height(&audio, &dbus);
+        let expanded_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(expanded_h, base_h + 44 + 34 * 5);
 
-        view.layout(&config, &audio, &dbus, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, expanded_h as f32, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, expanded_h as f32);
 
         for expected in [
@@ -3856,12 +4018,13 @@ mod tests {
                 false,
             ));
         }
-        let capped_h = view.preferred_height(&audio, &dbus);
+        let capped_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(capped_h, base_h + 44 + 34 * 6);
         view.layout(
             &config,
             &audio,
             &dbus,
+            &ddc,
             &tema,
             phys_w * 2.0,
             (capped_h * 2) as f32,
@@ -3869,5 +4032,158 @@ mod tests {
             &mut text,
         );
         assert_all_ops_in_bounds(&view, phys_w * 2.0, (capped_h * 2) as f32);
+    }
+
+    #[test]
+    fn ddc_external_brightness_sliders_render_and_emit_actions() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let no_bri_dbus = sample_dbus(false, false);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+
+        let mut ddc = DdcSnapshot {
+            displays: vec![
+                DdcDisplay {
+                    connector: "DP-1".to_string(),
+                    label: "DELL U2723QE".to_string(),
+                    i2c_bus: 4,
+                    current: 40,
+                    max_value: 100,
+                    percent: 40,
+                },
+                DdcDisplay {
+                    connector: "HDMI-A-1".to_string(),
+                    label: "LG UltraFine".to_string(),
+                    i2c_bus: 5,
+                    current: 75,
+                    max_value: 100,
+                    percent: 75,
+                },
+            ],
+            permission_denied: false,
+            permission_hint: None,
+        };
+
+        let base_no_ddc = view.preferred_height(&audio, &no_bri_dbus, &DdcSnapshot::default());
+        let ddc_h = view.preferred_height(&audio, &no_bri_dbus, &ddc);
+        assert_eq!(ddc_h, base_no_ddc + 56 * 2);
+
+        view.layout(
+            &config,
+            &audio,
+            &no_bri_dbus,
+            &ddc,
+            &tema,
+            phys_w,
+            ddc_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, ddc_h as f32);
+        assert!(view.brightness_track_rect().is_none());
+        assert_eq!(view.ddc_track_rects().len(), 2);
+        assert_eq!(view.ddc_track_rects()[0].0, "DP-1");
+        assert_eq!(view.ddc_track_rects()[1].0, "HDMI-A-1");
+
+        let dp1_rect = view.ddc_track_rects()[0].1;
+        let hdmi_rect = view.ddc_track_rects()[1].1;
+        assert_eq!(
+            view.slider_at(dp1_rect.x + dp1_rect.width * 0.5, dp1_rect.y + dp1_rect.height * 0.5),
+            Some(ControlCenterSlider::DdcBrightness(0))
+        );
+        assert_eq!(
+            view.slider_at(
+                hdmi_rect.x + hdmi_rect.width * 0.5,
+                hdmi_rect.y + hdmi_rect.height * 0.5
+            ),
+            Some(ControlCenterSlider::DdcBrightness(1))
+        );
+        assert_eq!(
+            view.hit_test(dp1_rect.x + dp1_rect.width * 0.25, dp1_rect.y + dp1_rect.height * 0.5),
+            Some(ControlCenterAction::SetDdcBrightnessPct {
+                connector: "DP-1".to_string(),
+                percent: 25,
+            })
+        );
+        assert_eq!(
+            view.hit_test(
+                hdmi_rect.x + hdmi_rect.width * 0.75,
+                hdmi_rect.y + hdmi_rect.height * 0.5
+            ),
+            Some(ControlCenterAction::SetDdcBrightnessPct {
+                connector: "HDMI-A-1".to_string(),
+                percent: 75,
+            })
+        );
+
+        let texts = sliders_card_texts(&view, &config, &audio, &no_bri_dbus, &ddc);
+        assert!(texts.iter().any(|t| t == "DELL U2723QE"), "missing DELL label in {texts:?}");
+        assert!(texts.iter().any(|t| t == "LG UltraFine"), "missing LG label in {texts:?}");
+        assert!(texts.iter().any(|t| t == "40%"));
+        assert!(texts.iter().any(|t| t == "75%"));
+
+        // Dragging DP-1 overrides its displayed percentage and settles/confirms via expire_slider_override.
+        view.begin_slider_drag(ControlCenterSlider::DdcBrightness(0), 40);
+        assert_eq!(
+            view.update_slider_drag(dp1_rect.x + dp1_rect.width * 0.8),
+            Some((ControlCenterSlider::DdcBrightness(0), 80))
+        );
+        assert_eq!(view.displayed_ddc_brightness_pct(0, 40), 80);
+        view.layout(
+            &config,
+            &audio,
+            &no_bri_dbus,
+            &ddc,
+            &tema,
+            phys_w,
+            ddc_h as f32,
+            1.0,
+            &mut text,
+        );
+        let drag_texts = sliders_card_texts(&view, &config, &audio, &no_bri_dbus, &ddc);
+        assert!(drag_texts.iter().any(|t| t == "80%"), "expected 80% in {drag_texts:?}");
+
+        let t0 = Instant::now();
+        assert_eq!(view.end_slider_drag(t0), Some((ControlCenterSlider::DdcBrightness(0), 80)));
+        assert!(!view.expire_slider_override(t0 + Duration::from_millis(50), 60, 0, &ddc));
+        ddc.displays[0].percent = 80;
+        assert!(view.expire_slider_override(t0 + Duration::from_millis(50), 60, 0, &ddc));
+        assert_eq!(view.displayed_ddc_brightness_pct(0, 80), 80);
+
+        // Unified internal + external displays both render, and >6 DDC displays cap at 6 sliders.
+        let bri_dbus = sample_dbus(true, false);
+        let many_ddc = DdcSnapshot {
+            displays: (0..7)
+                .map(|i| DdcDisplay {
+                    connector: format!("DP-{i}"),
+                    label: format!("Ext-{i}"),
+                    i2c_bus: i as u32,
+                    current: 50,
+                    max_value: 100,
+                    percent: 50,
+                })
+                .collect(),
+            permission_denied: false,
+            permission_hint: None,
+        };
+        let capped_h = view.preferred_height(&audio, &bri_dbus, &many_ddc);
+        assert_eq!(capped_h, (292 + 56 + 56 * 6 + 24).min(720));
+        view.layout(
+            &config,
+            &audio,
+            &bri_dbus,
+            &many_ddc,
+            &tema,
+            phys_w,
+            capped_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert!(view.brightness_track_rect().is_some());
+        assert_eq!(view.ddc_track_rects().len(), 6);
+        assert_all_ops_in_bounds(&view, phys_w, capped_h as f32);
     }
 }
