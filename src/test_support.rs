@@ -204,6 +204,7 @@ pub fn test_output(
         color_description: crate::color::ColorManager::new().srgb_gamma22(),
         management: Default::default(),
         mirror_of: None,
+        active_supersample: None,
     }
 }
 

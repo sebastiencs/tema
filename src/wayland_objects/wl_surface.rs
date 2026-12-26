@@ -1667,7 +1667,7 @@ impl WlSurface {
         else {
             return;
         };
-        self.send_preferred_fractional_scale_for_output(output.scale, state, dispatcher);
+        self.send_preferred_fractional_scale_for_output(output.render_scale(), state, dispatcher);
     }
 
     pub fn send_preferred_fractional_scale_for_output(
@@ -3743,7 +3743,7 @@ impl Resolved<WlSurfaceId> {
         dispatcher: &mut ClientDispatcher,
     ) {
         let Some(scale) = preferred_output_id
-            .and_then(|output_id| state.outputs.try_get(output_id).map(|o| o.scale))
+            .and_then(|output_id| state.outputs.try_get(output_id).map(|o| o.render_scale()))
         else {
             return;
         };
@@ -9154,6 +9154,151 @@ mod tests {
         }
         assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 240));
         assert_eq!(surface.preferred_fractional_scale_sent, Some(240));
+    }
+
+    #[test]
+    fn preferred_fractional_scale_reports_240_when_output_supersampled() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_with_crtc_name(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            3840,
+            2160,
+        ));
+        state.outputs.try_get_mut(output_id).unwrap().scale = FractionalScale::ONE_POINT_FIVE;
+
+        // 1. Direct object path (`send_preferred_fractional_scale_with_output`).
+        let direct_surface_obj = insert_surface(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(SURFACE_ID), ClientId::from_raw(9), 6),
+        );
+        let direct_frac_obj = attach_fractional_scale_object(&mut state, direct_surface_obj);
+        let mut direct_surface =
+            WlSurface::new(WlSurfaceId::from(SURFACE_ID), ClientId::from_raw(9), 6);
+        direct_surface.fractional_scale_object = Some(Resolved::new(
+            ClientId::from_raw(1),
+            WpFractionalScaleV1Id::from(FRACTIONAL_ID),
+            direct_frac_obj,
+        ));
+
+        // 2. Resolved surface commit path (`send_preferred_fractional_scale_for_resolved`).
+        let resolved_surface_obj = insert_surface(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(SURFACE_ID + 1), ClientId::from_raw(9), 6),
+        );
+        let _resolved_frac_obj = attach_fractional_scale_object(&mut state, resolved_surface_obj);
+        let resolved_surface = Resolved::new(
+            ClientId::from_raw(9),
+            WlSurfaceId::from(SURFACE_ID + 1),
+            resolved_surface_obj,
+        );
+
+        let (client, mut dispatcher) = test_client_and_dispatcher(9);
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            direct_surface.send_preferred_fractional_scale_for_object(
+                &state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 180));
+        assert_eq!(direct_surface.preferred_fractional_scale_sent, Some(180));
+
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            resolved_surface.send_preferred_fractional_scale_for_resolved(
+                &mut state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 180));
+        assert_eq!(
+            resolved_surface
+                .rref(&state)
+                .preferred_fractional_scale_sent,
+            Some(180)
+        );
+
+        // Enable supersampling -> both paths advertise 240 (2.0x).
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .active_supersample = Some(crate::state::ActiveSupersample {
+            mode: crate::state::ActiveSupersampleMode::HwKms,
+            render_width: 5120,
+            render_height: 2880,
+        });
+
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            direct_surface.send_preferred_fractional_scale_for_object(
+                &state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 240));
+        assert_eq!(direct_surface.preferred_fractional_scale_sent, Some(240));
+
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            resolved_surface.send_preferred_fractional_scale_for_resolved(
+                &mut state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 240));
+        assert_eq!(
+            resolved_surface
+                .rref(&state)
+                .preferred_fractional_scale_sent,
+            Some(240)
+        );
+
+        // Disable supersampling -> both paths revert to 180 (1.5x).
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .active_supersample = None;
+
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            direct_surface.send_preferred_fractional_scale_for_object(
+                &state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 180));
+        assert_eq!(direct_surface.preferred_fractional_scale_sent, Some(180));
+
+        let mut dispatcher = Dispatcher::default();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            resolved_surface.send_preferred_fractional_scale_for_resolved(
+                &mut state,
+                Some(output_id),
+                &mut cd,
+            );
+        }
+        assert!(test_sent_arg(&dispatcher, FRACTIONAL_ID, 0, 180));
+        assert_eq!(
+            resolved_surface
+                .rref(&state)
+                .preferred_fractional_scale_sent,
+            Some(180)
+        );
     }
 
     /// An Xwayland client committing through the full `on_commit` path, like

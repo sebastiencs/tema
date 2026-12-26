@@ -341,6 +341,19 @@ impl ColorTransformMatrix {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActiveSupersampleMode {
+    HwKms,
+    GpuTwoPass,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveSupersample {
+    pub mode: ActiveSupersampleMode,
+    pub render_width: i32,
+    pub render_height: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Output {
     pub backend: OutputBackend,
@@ -377,6 +390,8 @@ pub struct Output {
     pub management: OutputManagementState,
     /// Source output name when this output logically mirrors another output.
     pub mirror_of: Option<String>,
+    /// Active Retina 2x supersampling state for this output.
+    pub active_supersample: Option<ActiveSupersample>,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -403,6 +418,7 @@ struct PublishedOutputState {
     vrr_enabled: bool,
     vrr_range: Option<VrrRange>,
     management: OutputManagementState,
+    active_supersample: Option<ActiveSupersample>,
 }
 
 /// Output-management (`zwlr_output_manager_v1`) data. Reporting fields are refreshed
@@ -484,6 +500,7 @@ impl Output {
             color_description: color_manager.srgb_gamma22(),
             management: OutputManagementState::default(),
             mirror_of: None,
+            active_supersample: None,
         };
         output.refresh_from_backend(drm);
         output
@@ -537,6 +554,7 @@ impl Output {
                 adaptive_sync: None,
             },
             mirror_of: None,
+            active_supersample: None,
         }
     }
 
@@ -704,6 +722,42 @@ impl Output {
         self.scale.ceil()
     }
 
+    pub fn render_scale(&self) -> FractionalScale {
+        if self.active_supersample.is_some() {
+            FractionalScale::TWO
+        } else {
+            self.scale
+        }
+    }
+
+    pub fn supersample_candidate_size(&self) -> Option<(i32, i32)> {
+        let v120 = self.scale.as_v120();
+        if v120 <= FractionalScale::ONE.as_v120() || v120 >= FractionalScale::TWO.as_v120() {
+            return None;
+        }
+        let width = self
+            .scale
+            .logical_length(self.current_mode.width)
+            .checked_mul(2)?;
+        let height = self
+            .scale
+            .logical_length(self.current_mode.height)
+            .checked_mul(2)?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    pub fn supersample_ipc_label(&self) -> Option<String> {
+        let ss = self.active_supersample?;
+        let tag = match ss.mode {
+            ActiveSupersampleMode::HwKms => "hw-kms",
+            ActiveSupersampleMode::GpuTwoPass => "gpu-2pass",
+        };
+        Some(format!(
+            "{tag} ({}x{} -> {}x{})",
+            ss.render_width, ss.render_height, self.current_mode.width, self.current_mode.height
+        ))
+    }
+
     pub fn logical_size(&self) -> (i32, i32) {
         let (width, height) = match self.transform {
             1 | 3 | 5 | 7 => (self.current_mode.height, self.current_mode.width),
@@ -739,6 +793,7 @@ impl Output {
             vrr_enabled: self.vrr_enabled,
             vrr_range: self.vrr_range,
             management: self.management.clone(),
+            active_supersample: self.active_supersample,
         }
     }
 }
@@ -7019,6 +7074,22 @@ impl State {
         }
     }
 
+    pub fn set_output_active_supersample(
+        &mut self,
+        output_id: OutputId,
+        active: Option<ActiveSupersample>,
+    ) -> bool {
+        let Some(output) = self.outputs.try_get_mut(output_id) else {
+            return false;
+        };
+        if output.active_supersample == active {
+            return false;
+        }
+        output.active_supersample = active;
+        self.force_output_redraw(output_id);
+        true
+    }
+
     pub fn output_ids_for_backend(&self, backend: BackendOutputRef) -> Vec<OutputId> {
         self.outputs
             .iter()
@@ -8463,6 +8534,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8493,6 +8565,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -8533,6 +8606,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let second_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8563,6 +8637,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -8603,6 +8678,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8633,6 +8709,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -8687,6 +8764,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let real_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
@@ -8717,6 +8795,7 @@ mod tests {
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
+            active_supersample: None,
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);
@@ -8738,6 +8817,112 @@ mod tests {
         assert_eq!(output.published_state(), before);
         output.current_mode.width += 1;
         assert_ne!(output.published_state(), before);
+    }
+
+    #[test]
+    fn output_supersample_candidate_size_only_for_fractional_between_one_and_two() {
+        let mut output = test_output_with_crtc_name(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            3840,
+            2160,
+        );
+        output.scale = FractionalScale::ONE;
+        assert_eq!(output.supersample_candidate_size(), None);
+
+        output.scale = FractionalScale::TWO;
+        assert_eq!(output.supersample_candidate_size(), None);
+
+        output.scale = FractionalScale::try_from_f64(2.5).unwrap();
+        assert_eq!(output.supersample_candidate_size(), None);
+
+        output.scale = FractionalScale::ONE_POINT_FIVE;
+        assert_eq!(output.supersample_candidate_size(), Some((5120, 2880)));
+
+        output.scale = FractionalScale::try_from_f64(1.25).unwrap();
+        assert_eq!(output.supersample_candidate_size(), Some((6144, 3456)));
+
+        // Uses unrotated panel orientation even when output transform rotates logical layout.
+        output.transform = 1;
+        assert_eq!(output.supersample_candidate_size(), Some((6144, 3456)));
+
+        output.current_mode.width = 0;
+        assert_eq!(output.supersample_candidate_size(), None);
+    }
+
+    #[test]
+    fn output_render_scale_reports_two_when_supersampled_and_preserves_logical_size() {
+        let mut state = state_for_tests();
+        let output = test_output_with_crtc_name(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            3840,
+            2160,
+        );
+        let output_id = state.insert_output(output);
+        state.outputs.try_get_mut(output_id).unwrap().scale = FractionalScale::ONE_POINT_FIVE;
+
+        let initial_published = state.outputs.try_get(output_id).unwrap().published_state();
+        assert_eq!(
+            state.outputs.try_get(output_id).unwrap().render_scale(),
+            FractionalScale::ONE_POINT_FIVE
+        );
+        assert_eq!(state.outputs.try_get(output_id).unwrap().logical_size(), (2560, 1440));
+
+        let active = ActiveSupersample {
+            mode: ActiveSupersampleMode::HwKms,
+            render_width: 5120,
+            render_height: 2880,
+        };
+        assert!(state.set_output_active_supersample(output_id, Some(active)));
+        assert!(!state.set_output_active_supersample(output_id, Some(active)));
+
+        let updated = state.outputs.try_get(output_id).unwrap();
+        assert_eq!(updated.render_scale(), FractionalScale::TWO);
+        assert_eq!(updated.logical_size(), (2560, 1440));
+        assert_ne!(updated.published_state(), initial_published);
+
+        assert!(state.set_output_active_supersample(output_id, None));
+        let reverted = state.outputs.try_get(output_id).unwrap();
+        assert_eq!(reverted.render_scale(), FractionalScale::ONE_POINT_FIVE);
+        assert_eq!(reverted.published_state(), initial_published);
+    }
+
+    #[test]
+    fn output_supersample_ipc_label_formats_hw_kms_and_gpu_2pass() {
+        let mut output = test_output_with_crtc_name(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            3840,
+            2160,
+        );
+        assert_eq!(output.supersample_ipc_label(), None);
+
+        output.active_supersample = Some(ActiveSupersample {
+            mode: ActiveSupersampleMode::HwKms,
+            render_width: 5120,
+            render_height: 2880,
+        });
+        assert_eq!(
+            output.supersample_ipc_label().as_deref(),
+            Some("hw-kms (5120x2880 -> 3840x2160)")
+        );
+
+        output.active_supersample = Some(ActiveSupersample {
+            mode: ActiveSupersampleMode::GpuTwoPass,
+            render_width: 5120,
+            render_height: 2880,
+        });
+        assert_eq!(
+            output.supersample_ipc_label().as_deref(),
+            Some("gpu-2pass (5120x2880 -> 3840x2160)")
+        );
     }
 
     #[test]
