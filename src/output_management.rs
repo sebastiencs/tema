@@ -699,6 +699,100 @@ pub(crate) fn apply_configuration(
     Ok(())
 }
 
+fn format_config_failure(failure: ConfigFailure) -> String {
+    match failure {
+        ConfigFailure::SessionInactive => "session is inactive".to_string(),
+        ConfigFailure::OutputGone => "output is no longer available".to_string(),
+        ConfigFailure::NoEnabledOutput => "cannot disable the last enabled output".to_string(),
+        ConfigFailure::UnsupportedTransform(transform) => {
+            format!("unsupported transform {transform}")
+        }
+        ConfigFailure::UnknownMode => "unknown mode".to_string(),
+        ConfigFailure::ScaleOutOfRange => "scale out of range".to_string(),
+        ConfigFailure::ScaleDoesNotFit => "scale does not fit mode".to_string(),
+        ConfigFailure::PositionOverflow => "position overflow".to_string(),
+        ConfigFailure::AdaptiveSyncUnsupported => "adaptive sync is unsupported".to_string(),
+        ConfigFailure::Drm(msg) => msg,
+    }
+}
+
+fn is_internal_connector_name(name: &str) -> bool {
+    ["edp-", "lvds-", "dsi-"].iter().any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Transiently enable or disable `output_name` via `apply_configuration` without touching `config.kdl`.
+pub(crate) fn set_output_enabled_transient(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let Some((output_id, current_enabled)) = state
+        .outputs
+        .iter()
+        .find(|(_, output)| output.name == output_name)
+        .map(|(output_id, output)| (output_id, output.enabled))
+    else {
+        return Err(format!("unknown output `{output_name}`"));
+    };
+    if current_enabled == enabled {
+        return Ok(());
+    }
+    let request = HeadRequest { output_id, enabled, settings: HeadSettings::default() };
+    match apply_configuration(state, dispatcher, &[request], ApplyKind::Apply) {
+        Ok(()) => {
+            dispatcher.dispatch(crate::clients::ClientManagerAction::OutputHeadsChanged);
+            dispatcher.dispatch(crate::ipc::IpcServerAction::Refresh);
+            Ok(())
+        }
+        Err(failure) => Err(format_config_failure(failure)),
+    }
+}
+
+/// If zero outputs are currently enabled and at least one output is transiently disabled
+/// (`management.disabled == true`), pick the best fallback (preferring `eDP-`, `LVDS-`, `DSI-`)
+/// and re-enable it transiently. Returns `true` if an output was re-enabled.
+pub(crate) fn restore_disabled_output_if_none_enabled(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+) -> bool {
+    if state.outputs.iter().any(|(_, output)| output.enabled) {
+        return false;
+    }
+    let mut disabled: Vec<(OutputId, String)> = state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.management.disabled)
+        .map(|(output_id, output)| (output_id, output.name.clone()))
+        .collect();
+    if disabled.is_empty() {
+        return false;
+    }
+    disabled.sort_by(|a, b| a.1.cmp(&b.1));
+    let (output_id, name) = disabled
+        .iter()
+        .find(|(_, name)| is_internal_connector_name(name))
+        .or_else(|| disabled.first())
+        .cloned()
+        .expect("non-empty disabled outputs");
+    let request = HeadRequest { output_id, enabled: true, settings: HeadSettings::default() };
+    match apply_configuration(state, dispatcher, &[request], ApplyKind::Apply) {
+        Ok(()) => {
+            dispatcher.dispatch(crate::clients::ClientManagerAction::OutputHeadsChanged);
+            dispatcher.dispatch(crate::ipc::IpcServerAction::Refresh);
+            log::info!("auto-restored disabled output {name} after last enabled output unplugged");
+            true
+        }
+        Err(err) => {
+            log::warn!("failed to auto-restore disabled output {name}: {err:?}");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -1249,5 +1343,94 @@ mod tests {
         assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::OutputStateChanged { .. })
         }));
+    }
+
+    #[test]
+    fn restore_disabled_output_if_none_enabled_prefers_internal_and_skips_when_enabled_exists() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+
+        let (hdmi_id, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("HDMI-A-1".to_string()),
+            1920,
+            1080,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let (dp_id, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("DP-1".to_string()),
+            2560,
+            1440,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let (edp_id, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("eDP-1".to_string()),
+            1920,
+            1200,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // While outputs are enabled, nothing is restored.
+        assert!(!restore_disabled_output_if_none_enabled(&mut state, &mut dispatcher));
+
+        // Disable both eDP-1 and HDMI-A-1 while DP-1 remains enabled.
+        set_output_enabled_transient(&mut state, &mut dispatcher, "eDP-1", false).unwrap();
+        set_output_enabled_transient(&mut state, &mut dispatcher, "HDMI-A-1", false).unwrap();
+        assert!(!restore_disabled_output_if_none_enabled(&mut state, &mut dispatcher));
+
+        // Unplug DP-1 via remove_virtual_output: publish_outputs_unplugged triggers auto-restore
+        // and prefers internal eDP-1 over HDMI-A-1.
+        let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
+        let _ = dispatcher.test_take_queued_actions::<crate::ipc::IpcServerAction>();
+        crate::virtual_output::remove_virtual_output(&mut state, &mut dispatcher, "DP-1").unwrap();
+        assert!(state.outputs.try_get(dp_id).is_none());
+        assert!(state.outputs[edp_id].enabled);
+        assert!(!state.outputs[edp_id].management.disabled);
+        assert!(!state.outputs[hdmi_id].enabled);
+        assert!(state.outputs[hdmi_id].management.disabled);
+
+        // Now test direct restore when no internal connector exists: add DP-2, disable HDMI-A-1
+        // and DP-2, remove eDP-1 directly without publish_outputs_unplugged, and call restore.
+        let (dp2_id, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("DP-2".to_string()),
+            1920,
+            1080,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+        set_output_enabled_transient(&mut state, &mut dispatcher, "DP-2", false).unwrap();
+        crate::udev::remove_output_node(edp_id, &mut state, &mut dispatcher);
+        let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
+        let _ = dispatcher.test_take_queued_actions::<crate::ipc::IpcServerAction>();
+
+        assert!(restore_disabled_output_if_none_enabled(&mut state, &mut dispatcher));
+        assert!(state.outputs[dp2_id].enabled);
+        assert!(!state.outputs[dp2_id].management.disabled);
+        assert!(!state.outputs[hdmi_id].enabled);
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputHeadsChanged)
+        }));
+        assert!(dispatcher.test_has_queued_action(|action: &crate::ipc::IpcServerAction| {
+            matches!(action, crate::ipc::IpcServerAction::Refresh)
+        }));
+        assert!(!restore_disabled_output_if_none_enabled(&mut state, &mut dispatcher));
     }
 }

@@ -111,6 +111,29 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    /// Parse a case-insensitive CLI page name (e.g. `"displays"`, `"sound"`, `"wifi"`).
+    pub fn from_cli_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "wifi" => Some(Self::Wifi),
+            "bluetooth" => Some(Self::Bluetooth),
+            "sound" | "audio" => Some(Self::Sound),
+            "power" => Some(Self::Power),
+            "appearance" | "theme" => Some(Self::Appearance),
+            "bar" => Some(Self::Bar),
+            "launcher" => Some(Self::Launcher),
+            "switcher" | "window_switcher" => Some(Self::WindowSwitcher),
+            "tiling" | "tiling_gaps" => Some(Self::TilingGaps),
+            "displays" | "monitors" => Some(Self::Displays),
+            "mouse" | "mouse_touchpad" => Some(Self::MouseTouchpad),
+            "keyboard" => Some(Self::Keyboard),
+            "notifications" | "notifications_apps" => Some(Self::NotificationsApps),
+            "datetime" | "date_time" => Some(Self::DateTime),
+            "about" | "users_about" => Some(Self::UsersAbout),
+            _ => None,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Wifi => "Wi-Fi & Network",

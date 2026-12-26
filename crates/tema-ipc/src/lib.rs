@@ -98,6 +98,11 @@ pub enum Request {
         #[serde(default)]
         source: Option<String>,
     },
+    /// Transiently enable or disable an output without modifying `config.kdl`.
+    SetOutputEnabled {
+        output: String,
+        enabled: bool,
+    },
 }
 
 fn default_icon_size() -> u32 {
@@ -786,6 +791,14 @@ mod tests {
             )
             .unwrap(),
             Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
+        );
+        assert_json(
+            &Request::SetOutputEnabled { output: "eDP-1".into(), enabled: false },
+            r#"{"request":"set_output_enabled","output":"eDP-1","enabled":false}"#,
+        );
+        assert_json(
+            &Request::SetOutputEnabled { output: "eDP-1".into(), enabled: true },
+            r#"{"request":"set_output_enabled","output":"eDP-1","enabled":true}"#,
         );
 
         let mut mirror_out = output();

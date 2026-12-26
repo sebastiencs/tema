@@ -233,6 +233,25 @@ impl TemaIpcClient {
             .map(|_| ())
     }
 
+    pub fn set_output_mirror(&self, output: &str, source: Option<&str>) -> Result<(), String> {
+        match self.send_request(&Request::SetOutputMirror {
+            output: output.to_string(),
+            source: source.map(str::to_string),
+        })? {
+            Response::Done => Ok(()),
+            other => Err(format!("unexpected set_output_mirror reply: {other:?}")),
+        }
+    }
+
+    pub fn set_output_enabled(&self, output: &str, enabled: bool) -> Result<(), String> {
+        match self
+            .send_request(&Request::SetOutputEnabled { output: output.to_string(), enabled })?
+        {
+            Response::Done => Ok(()),
+            other => Err(format!("unexpected set_output_enabled reply: {other:?}")),
+        }
+    }
+
     fn connect_and_subscribe(&mut self) -> Result<UnixStream, String> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .map_err(|err| format!("connect failed: {err}"))?;
@@ -604,8 +623,8 @@ mod tests {
                 .expect("write streamed events");
             event_stream.flush().expect("flush streamed events");
 
-            // 3. SwitchWorkspace, ToggleNightLight, SetNightLight command connections.
-            for _ in 0..3 {
+            // 3. SwitchWorkspace, ToggleNightLight, SetNightLight, SetOutputMirror, SetOutputEnabled command connections.
+            for _ in 0..5 {
                 let (mut cmd_stream, _) = listener.accept().expect("accept cmd");
                 let req = read_json_line(&mut cmd_stream);
                 let reply = match req {
@@ -680,6 +699,23 @@ mod tests {
                 temperature: Some(3_200),
                 brightness: Some(0.8),
             }
+        );
+        client
+            .set_output_mirror("HDMI-A-1", Some("eDP-1"))
+            .expect("set_output_mirror");
+        assert_eq!(
+            done_rx.recv().expect("set output mirror"),
+            Request::SetOutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: Some("eDP-1".to_string()),
+            }
+        );
+        client
+            .set_output_enabled("eDP-1", false)
+            .expect("set_output_enabled");
+        assert_eq!(
+            done_rx.recv().expect("set output enabled"),
+            Request::SetOutputEnabled { output: "eDP-1".to_string(), enabled: false }
         );
 
         server.join().expect("server thread");
