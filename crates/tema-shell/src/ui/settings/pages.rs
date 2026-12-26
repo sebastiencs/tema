@@ -655,8 +655,17 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
-        SettingsPage::NotificationsApps => super::desktop::build_notifications_apps_page(
-            theme,
+        SettingsPage::Notifications => super::desktop::build_notifications_page(
+            config,
+            desktop,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
+        SettingsPage::DefaultApps => super::desktop::build_default_apps_page(
+            &config.theme,
             desktop,
             hovered,
             s,

@@ -424,6 +424,111 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { switcher_card_width: Some(card_width), ..Default::default() }
         }
+        SettingsAction::SetNotificationsEnabled(enabled) => {
+            if config.notifications.enabled == enabled {
+                return false;
+            }
+            ShellSettingsPatch { notifications_enabled: Some(enabled), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsPosition(position) => {
+            if config.notifications.position == position {
+                return false;
+            }
+            ShellSettingsPatch { notifications_position: Some(position), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsMonitor(monitor) => {
+            if config.notifications.monitor == monitor {
+                return false;
+            }
+            ShellSettingsPatch { notifications_monitor: Some(monitor), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsWidth(width) => {
+            if config.notifications.width == width {
+                return false;
+            }
+            ShellSettingsPatch { notifications_width: Some(width), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsMaxVisible(max_visible) => {
+            if config.notifications.max_visible == max_visible {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_max_visible: Some(max_visible),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsHistoryLimit(history_limit) => {
+            if config.notifications.history_limit == history_limit {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_history_limit: Some(history_limit),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsTimeoutLowMs(timeout_low_ms) => {
+            if config.notifications.timeout_low_ms == timeout_low_ms {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_timeout_low_ms: Some(timeout_low_ms),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsTimeoutNormalMs(timeout_normal_ms) => {
+            if config.notifications.timeout_normal_ms == timeout_normal_ms {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_timeout_normal_ms: Some(timeout_normal_ms),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsCriticalBypassDnd(critical_bypass_dnd) => {
+            if config.notifications.critical_bypass_dnd == critical_bypass_dnd {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_critical_bypass_dnd: Some(critical_bypass_dnd),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSilenceInFullscreen(silence_in_fullscreen) => {
+            if config.notifications.silence_in_fullscreen == silence_in_fullscreen {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_silence_in_fullscreen: Some(silence_in_fullscreen),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsShowCountdown(show_countdown) => {
+            if config.notifications.show_countdown == show_countdown {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_show_countdown: Some(show_countdown),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsHideBody(hide_body) => {
+            if config.notifications.hide_body == hide_body {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_hide_body: Some(hide_body),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsPauseOnHover(pause_on_hover) => {
+            if config.notifications.pause_on_hover == pause_on_hover {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_pause_on_hover: Some(pause_on_hover),
+                ..Default::default()
+            }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -490,6 +595,7 @@ fn apply_shell_action(
         | SettingsAction::SetIdleLock(_)
         | SettingsAction::SetIdleSuspend(_)
         | SettingsAction::SetDnd(_)
+        | SettingsAction::SendTestNotification
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_) => return false,
@@ -908,6 +1014,20 @@ fn apply_compositor_action(
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetDnd(_)
+        | SettingsAction::SendTestNotification
+        | SettingsAction::SetNotificationsEnabled(_)
+        | SettingsAction::SetNotificationsPosition(_)
+        | SettingsAction::SetNotificationsMonitor(_)
+        | SettingsAction::SetNotificationsWidth(_)
+        | SettingsAction::SetNotificationsMaxVisible(_)
+        | SettingsAction::SetNotificationsHistoryLimit(_)
+        | SettingsAction::SetNotificationsTimeoutLowMs(_)
+        | SettingsAction::SetNotificationsTimeoutNormalMs(_)
+        | SettingsAction::SetNotificationsCriticalBypassDnd(_)
+        | SettingsAction::SetNotificationsSilenceInFullscreen(_)
+        | SettingsAction::SetNotificationsShowCountdown(_)
+        | SettingsAction::SetNotificationsHideBody(_)
+        | SettingsAction::SetNotificationsPauseOnHover(_)
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
@@ -1859,8 +1979,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
                                     } else if page == SettingsPage::DateTime {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
-                                    } else if page == SettingsPage::NotificationsApps {
+                                    } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
+                                    } else if page == SettingsPage::DefaultApps {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
                                     }
                                     window.dirty = true;
@@ -1944,6 +2065,44 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                             desktop_ui.dnd = Some(enabled);
                                             window.status = SettingsStatus {
                                                 message: Some("Saved".into()),
+                                                is_error: false,
+                                            };
+                                        }
+                                        Ok(CtlReply::Error { message }) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(message),
+                                                is_error: true,
+                                            };
+                                        }
+                                        Ok(_) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(
+                                                    "unexpected reply from tema-shell".into(),
+                                                ),
+                                                is_error: true,
+                                            };
+                                        }
+                                        Err(err) => {
+                                            desktop_ui.dnd = None;
+                                            window.status = SettingsStatus {
+                                                message: Some(err),
+                                                is_error: true,
+                                            };
+                                        }
+                                    }
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SendTestNotification => {
+                                    match send_ctl_request(
+                                        &default_ctl_socket_path(),
+                                        &CtlRequest::SendTestNotification,
+                                    ) {
+                                        Ok(CtlReply::Ok) => {
+                                            window.status = SettingsStatus {
+                                                message: Some("Test notification sent".into()),
                                                 is_error: false,
                                             };
                                         }

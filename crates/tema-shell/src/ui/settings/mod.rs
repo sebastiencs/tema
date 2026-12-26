@@ -10,8 +10,8 @@ use crate::{
     audio::AudioState,
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
-        SwitcherStyle, ThemePreset,
+        AnimationStyle, BarPosition, LauncherLayout, NotificationMonitor, NotificationPosition,
+        Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
     render::{GlesRenderer, RectF, TextEngine},
@@ -105,7 +105,8 @@ pub enum SettingsPage {
     Displays,
     MouseTouchpad,
     Keyboard,
-    NotificationsApps,
+    Notifications,
+    DefaultApps,
     DateTime,
     UsersAbout,
 }
@@ -125,7 +126,8 @@ impl SettingsPage {
             Self::Displays => "Displays",
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::Keyboard => "Keyboard & Shortcuts",
-            Self::NotificationsApps => "Notifications & Apps",
+            Self::Notifications => "Notifications",
+            Self::DefaultApps => "Default Applications",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
         }
@@ -320,6 +322,20 @@ pub enum SettingsAction {
     SetIdleLock(Option<u64>),
     SetIdleSuspend(Option<u64>),
     SetDnd(bool),
+    SendTestNotification,
+    SetNotificationsEnabled(bool),
+    SetNotificationsPosition(NotificationPosition),
+    SetNotificationsMonitor(NotificationMonitor),
+    SetNotificationsWidth(u32),
+    SetNotificationsMaxVisible(u32),
+    SetNotificationsHistoryLimit(u32),
+    SetNotificationsTimeoutLowMs(u32),
+    SetNotificationsTimeoutNormalMs(u32),
+    SetNotificationsCriticalBypassDnd(bool),
+    SetNotificationsSilenceInFullscreen(bool),
+    SetNotificationsShowCountdown(bool),
+    SetNotificationsHideBody(bool),
+    SetNotificationsPauseOnHover(bool),
     SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
     SetNtp(bool),
     SetTimezone(String),
@@ -2280,8 +2296,12 @@ mod tests {
             "missing Keyboard & Shortcuts nav pill: {labels:?}"
         );
         assert!(
-            labels.iter().any(|t| t == "Notifications & Apps"),
-            "missing Notifications & Apps nav pill: {labels:?}"
+            labels.iter().any(|t| t == "Notifications"),
+            "missing Notifications nav pill: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Default Applications"),
+            "missing Default Applications nav pill: {labels:?}"
         );
         assert!(
             labels.iter().any(|t| t == "Date & Time"),
@@ -2300,7 +2320,8 @@ mod tests {
             SettingsPage::Displays,
             SettingsPage::MouseTouchpad,
             SettingsPage::Keyboard,
-            SettingsPage::NotificationsApps,
+            SettingsPage::Notifications,
+            SettingsPage::DefaultApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
@@ -3082,22 +3103,17 @@ mod tests {
     }
 
     #[test]
-    fn notifications_apps_page_emits_dnd_and_default_app_actions() {
+    fn notifications_page_emits_dnd_action_and_degrades_gracefully_offline() {
         let mut view = SettingsView::new();
-        view.set_active_page(SettingsPage::NotificationsApps);
+        view.set_active_page(SettingsPage::Notifications);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let dbus = DbusSnapshot::default();
         let status = SettingsStatus::default();
 
-        // Offline DND + empty candidate list renders gracefully without SetDnd hits.
-        let offline = DesktopUiData {
-            dnd: None,
-            default_apps: DefaultAppsState {
-                categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
-            },
-        };
+        // Offline DND renders gracefully without SetDnd hits.
+        let offline = DesktopUiData { dnd: None, default_apps: DefaultAppsState::default() };
         view.layout(
             &mut text,
             &config,
@@ -3113,6 +3129,59 @@ mod tests {
         );
         assert!(hit_center(&view, &SettingsAction::SetDnd(true)).is_none());
         assert!(hit_center(&view, &SettingsAction::SetDnd(false)).is_none());
+
+        let online = DesktopUiData { dnd: Some(false), default_apps: DefaultAppsState::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let (cx, cy) = hit_center(&view, &SettingsAction::SetDnd(true))
+            .expect("missing hit rect for SetDnd(true)");
+        assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for SetDnd(true): {cx}");
+        assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for SetDnd(true): {cy}");
+        assert_eq!(view.hit_test(cx, cy), Some(SettingsAction::SetDnd(true)));
+    }
+
+    #[test]
+    fn default_apps_page_emits_default_app_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::DefaultApps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        // Empty candidate list renders gracefully without SetDefaultApp hits.
+        let empty = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState {
+                categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
+            },
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &empty,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.content_hits.is_empty());
 
         let desktop = DesktopUiData {
             dnd: Some(false),
@@ -3159,7 +3228,6 @@ mod tests {
         );
 
         for target in [
-            SettingsAction::SetDnd(true),
             SettingsAction::SetDefaultApp {
                 category: DefaultAppCategory::WebBrowser,
                 desktop_id: "chromium.desktop".to_string(),

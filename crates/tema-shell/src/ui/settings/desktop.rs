@@ -6,7 +6,7 @@ use taffy::{
 };
 
 use crate::{
-    config::ThemeConfig,
+    config::{ShellConfig, ThemeConfig},
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
@@ -19,8 +19,8 @@ use super::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_notifications_apps_page(
-    theme: &ThemeConfig,
+pub(super) fn build_notifications_page(
+    config: &ShellConfig,
     desktop: &DesktopUiData,
     hovered: Option<&HoverTarget>,
     s: f32,
@@ -28,6 +28,7 @@ pub(super) fn build_notifications_apps_page(
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
+    let theme = &config.theme;
     let notifications_card = if let Some(dnd) = desktop.dnd {
         let toggle = toggle_switch(
             theme,
@@ -79,6 +80,19 @@ pub(super) fn build_notifications_apps_page(
         grouped_card(theme, vec![row], s, border_w)
     };
 
+    vec![notifications_card]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_default_apps_page(
+    theme: &ThemeConfig,
+    desktop: &DesktopUiData,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
     let mut default_apps_rows = Vec::with_capacity(desktop.default_apps.categories.len());
 
     for (category, current_id, candidates) in &desktop.default_apps.categories {
@@ -153,5 +167,5 @@ pub(super) fn build_notifications_apps_page(
         grouped_card(theme, default_apps_rows, s, border_w),
         s,
     );
-    vec![notifications_card, default_apps_section]
+    vec![default_apps_section]
 }

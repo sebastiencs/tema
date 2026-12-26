@@ -103,8 +103,8 @@ pub(super) fn build_chrome_tree(
             padding: taffy::Rect {
                 left: LengthPercentage::length(12.0 * s),
                 right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::length(8.0 * s),
-                bottom: LengthPercentage::length(8.0 * s),
+                top: LengthPercentage::length(6.0 * s),
+                bottom: LengthPercentage::length(6.0 * s),
             },
             gap: Size {
                 width: LengthPercentage::ZERO,
@@ -160,7 +160,7 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
-            nav_section_label("HARDWARE", theme, 8.0 * s, s),
+            nav_section_label("HARDWARE", theme, 6.0 * s, s),
             nav_pill(
                 "\u{f0379}",
                 "Displays",
@@ -194,11 +194,22 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
-            nav_section_label("DESKTOP", theme, 8.0 * s, s),
+            nav_section_label("DESKTOP", theme, 6.0 * s, s),
             nav_pill(
                 "\u{f009a}",
-                "Notifications & Apps",
-                SettingsPage::NotificationsApps,
+                "Notifications",
+                SettingsPage::Notifications,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "\u{f003b}",
+                "Default Applications",
+                SettingsPage::DefaultApps,
                 active_page,
                 hovered,
                 theme,
@@ -228,7 +239,7 @@ pub(super) fn build_chrome_tree(
                 &mut next_hit_id,
                 hits,
             ),
-            nav_section_label("TEMA", theme, 8.0 * s, s),
+            nav_section_label("TEMA", theme, 6.0 * s, s),
             nav_pill(
                 "\u{f03d8}",
                 "Appearance",
@@ -651,7 +662,7 @@ fn nav_pill(
             box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::percent(1.0),
-                height: Dimension::length(28.0 * s),
+                height: Dimension::length(26.0 * s),
             },
             padding: taffy::Rect {
                 left: LengthPercentage::length(8.0 * s),
