@@ -123,6 +123,18 @@ pub trait Toplevel {
     }
     /// Ask the client to close this window.
     fn request_close(&self, dispatcher: &mut Dispatcher);
+    /// Whether this toplevel is backed by an XWayland window.
+    fn is_xwayland(&self) -> bool {
+        false
+    }
+    /// X11 client PID reported via X-Resource for XWayland windows.
+    fn xwayland_pid(&self) -> Option<u32> {
+        None
+    }
+    /// Send an X11 `_NET_WM_PING` to this window if supported.
+    fn request_xwayland_ping(&self, _serial: u32, _dispatcher: &mut Dispatcher) {}
+    /// Force-kill this X11 client via X11 `KillClient`.
+    fn request_xwayland_kill(&self, _dispatcher: &mut Dispatcher) {}
     /// Send the size for an interactive resize.
     fn interactive_resize(&self, dispatcher: &mut Dispatcher, size: (i32, i32), resizing: bool);
     /// The compositor moved this window's root. X windows reconfigure from the new position.
@@ -161,6 +173,7 @@ impl State {
     /// Drops the window from both maps. An id that is already gone leaves the maps unchanged.
     pub(crate) fn destroy_window(&mut self, id: WindowId) {
         self.bell_last.remove(&Some(id));
+        crate::anr::remove_window(self, id);
         let Some(entry) = self.windows.remove(&id) else {
             return;
         };
@@ -231,7 +244,7 @@ impl State {
     ///
     /// Returns false when `window` has no toplevel.
     pub(crate) fn request_window_close(
-        &self,
+        &mut self,
         window: WindowId,
         dispatcher: &mut Dispatcher,
     ) -> bool {
@@ -239,6 +252,7 @@ impl State {
             return false;
         };
         toplevel.request_close(dispatcher);
+        crate::anr::ping_window(self, window, std::time::Instant::now(), dispatcher);
         true
     }
 }

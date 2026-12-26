@@ -9,8 +9,8 @@ use std::{
 };
 
 use tema_ipc::{
-    encode_line, socket_path, Event, LineBuffer, LineError, NightLightInfo, Output, Reply, Request,
-    Response, Topic, Window, WindowSwitcherState, Workspace, MAX_LINE,
+    encode_line, socket_path, AnrWindow, Event, LineBuffer, LineError, NightLightInfo, Output,
+    Reply, Request, Response, Topic, Window, WindowSwitcherState, Workspace, MAX_LINE,
 };
 
 const INITIAL_BACKOFF_MS: u64 = 250;
@@ -18,7 +18,7 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-const SUBSCRIBED_TOPICS: [Topic; 7] = [
+const SUBSCRIBED_TOPICS: [Topic; 8] = [
     Topic::Workspaces,
     Topic::FocusedWindow,
     Topic::Windows,
@@ -26,6 +26,7 @@ const SUBSCRIBED_TOPICS: [Topic; 7] = [
     Topic::NightLight,
     Topic::WindowSwitcher,
     Topic::ConfigErrors,
+    Topic::Anr,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +38,7 @@ pub struct TemaState {
     pub night_light: NightLightInfo,
     pub window_switcher: WindowSwitcherState,
     pub config_errors: Vec<String>,
+    pub anr_windows: Vec<AnrWindow>,
 }
 
 pub struct TemaIpcClient {
@@ -325,8 +327,10 @@ impl TemaIpcClient {
         self.read_buf = LineBuffer::default();
         self.backoff_ms = INITIAL_BACKOFF_MS;
         self.next_reconnect = Some(now + Duration::from_millis(INITIAL_BACKOFF_MS));
-        let cleared = self.state.window_switcher != WindowSwitcherState::default();
+        let cleared = self.state.window_switcher != WindowSwitcherState::default()
+            || !self.state.anr_windows.is_empty();
         self.state.window_switcher = WindowSwitcherState::default();
+        self.state.anr_windows.clear();
         cleared
     }
 }
@@ -408,6 +412,14 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
                 false
             }
         }
+        Event::Anr { windows } => {
+            if state.anr_windows != windows {
+                state.anr_windows = windows;
+                true
+            } else {
+                false
+            }
+        }
         Event::Bell { .. } => false,
     }
 }
@@ -451,6 +463,7 @@ mod tests {
             active_workspace: Some("ws-1".to_string()),
             powered: true,
             modes: Vec::new(),
+            mirror_of: None,
         }
     }
 
@@ -920,6 +933,82 @@ mod tests {
         wait_readable(client.as_raw_fd().expect("connected fd"));
         assert!(client.drain_events(Instant::now()));
         assert!(client.state().config_errors.is_empty());
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_event_updates_anr_windows_and_disconnect_clears_it() {
+        let mut state = TemaState::default();
+        let anr = vec![AnrWindow {
+            window_id: 42,
+            app_id: "org.example.App".to_string(),
+            title: "Hung".to_string(),
+            pid: Some(1234),
+            xwayland: false,
+        }];
+        assert!(apply_event(&mut state, Event::Anr { windows: anr.clone() }));
+        assert_eq!(state.anr_windows, anr);
+        assert!(!apply_event(&mut state, Event::Anr { windows: anr.clone() }));
+
+        let dir = unique_temp_dir("ipc-anr");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+
+        let (eof_tx, eof_rx) = mpsc::channel::<()>();
+        let server_anr = anr.clone();
+        let server = std::thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept subscribe");
+            let sub_req = read_json_line(&mut event_stream);
+            assert_eq!(sub_req, Request::Subscribe { events: SUBSCRIBED_TOPICS.to_vec() });
+
+            event_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .expect("write subscribed");
+            event_stream.flush().expect("flush subscribed");
+
+            for _ in 0..6 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept snapshot");
+                let req = read_json_line(&mut cmd_stream);
+                let reply = match req {
+                    Request::Workspaces => Reply::Ok(Response::Workspaces(vec![])),
+                    Request::Windows => Reply::Ok(Response::Windows(vec![])),
+                    Request::FocusedWindow { .. } => Reply::Ok(Response::FocusedWindow(None)),
+                    Request::Outputs => Reply::Ok(Response::Outputs(vec![])),
+                    Request::GetNightLight => {
+                        Reply::Ok(Response::NightLight(NightLightInfo::default()))
+                    }
+                    Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(Vec::new())),
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                cmd_stream
+                    .write_all(&encode_line(&reply))
+                    .expect("write reply");
+                cmd_stream.flush().expect("flush reply");
+            }
+
+            event_stream
+                .write_all(&encode_line(&Event::Anr { windows: server_anr }))
+                .expect("write anr event");
+            event_stream.flush().expect("flush anr event");
+
+            eof_rx.recv().expect("wait for eof signal");
+            drop(event_stream);
+        });
+
+        let mut client = TemaIpcClient::new(sock_path);
+        assert!(client.try_connect(Instant::now()));
+
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert_eq!(client.state().anr_windows, anr);
+
+        eof_tx.send(()).expect("trigger eof");
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert!(!client.is_connected());
+        assert!(client.state().anr_windows.is_empty());
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);

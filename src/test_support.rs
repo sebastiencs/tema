@@ -10,7 +10,10 @@ use crate::{
         WlBufferId, WlSubsurfaceId, WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId,
     },
     runner::Dispatcher,
-    state::{BackendOutputRef, DrmId, FractionalScale, ObjectId, Output, OutputMode, State},
+    state::{
+        BackendOutputRef, DrmId, FractionalScale, ObjectId, Output, OutputBackend, OutputMode,
+        State,
+    },
     wayland_objects::{
         wl_buffer::{NewWlBufferParams, WlBuffer},
         wl_shm_pool::shared_memory_from_bytes,
@@ -173,8 +176,7 @@ pub fn test_output(
     name: impl Into<String>,
 ) -> Output {
     Output {
-        backend,
-        drm_crtc_id,
+        backend: OutputBackend::Drm { drm_id: backend.drm_id, crtc_id: drm_crtc_id },
         global_name: None,
         gamma_lut_size: 0,
         ctm_supported: false,
@@ -201,6 +203,7 @@ pub fn test_output(
         preferred_mode: None,
         color_description: crate::color::ColorManager::new().srgb_gamma22(),
         management: Default::default(),
+        mirror_of: None,
     }
 }
 

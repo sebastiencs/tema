@@ -25,7 +25,7 @@ use crate::{
         WpContentTypeV1Id, WpFifoV1Id, WpFractionalScaleV1Id, WpLinuxDrmSyncobjSurfaceV1Id,
         WpPresentationFeedbackId, WpTearingControlV1Id, WpViewportId, XdgSurfaceId,
         XwaylandSurfaceV1Id, ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id, ZwpInputPopupSurfaceV2Id,
-        ZwpKeyboardShortcutsInhibitorV1Id,
+        ZwpKeyboardShortcutsInhibitorV1Id, ZwpXwaylandKeyboardGrabV1Id,
     },
     region::{DamageRegion, RectI, RegionValue},
     scene::visibility::root_participates_in_input,
@@ -502,6 +502,8 @@ pub struct WlSurface {
     /// At most one inhibitor per seat.
     shortcuts_inhibitors:
         BTreeMap<crate::seats::SeatId, Resolved<ZwpKeyboardShortcutsInhibitorV1Id>>,
+    /// At most one XWayland keyboard grab per seat.
+    xwayland_keyboard_grabs: BTreeMap<crate::seats::SeatId, Resolved<ZwpXwaylandKeyboardGrabV1Id>>,
     /// Seats whose user toggled shortcuts back on for this surface; a re-created
     /// inhibitor of that seat starts disabled until the user grants it again.
     shortcuts_inhibit_denied: BTreeSet<crate::seats::SeatId>,
@@ -992,6 +994,7 @@ impl WlSurface {
             pointer_constraints: BTreeMap::new(),
             idle_inhibitors: Vec::new(),
             shortcuts_inhibitors: BTreeMap::new(),
+            xwayland_keyboard_grabs: BTreeMap::new(),
             shortcuts_inhibit_denied: BTreeSet::new(),
             lock_surface: None,
             xwayland_surface_object: None,
@@ -1070,6 +1073,31 @@ impl WlSurface {
     ) {
         self.shortcuts_inhibitors
             .retain(|_, attached| *attached != inhibitor);
+    }
+
+    /// The XWayland keyboard grab `seat` holds on this surface.
+    pub(crate) fn xwayland_keyboard_grab(
+        &self,
+        seat: crate::seats::SeatId,
+    ) -> Option<Resolved<ZwpXwaylandKeyboardGrabV1Id>> {
+        self.xwayland_keyboard_grabs.get(&seat).copied()
+    }
+
+    pub(crate) fn set_xwayland_keyboard_grab(
+        &mut self,
+        seat: crate::seats::SeatId,
+        grab: Resolved<ZwpXwaylandKeyboardGrabV1Id>,
+    ) -> Option<Resolved<ZwpXwaylandKeyboardGrabV1Id>> {
+        self.xwayland_keyboard_grabs.insert(seat, grab)
+    }
+
+    /// Only clears when `grab` is the attached one.
+    pub(crate) fn clear_xwayland_keyboard_grab(
+        &mut self,
+        grab: Resolved<ZwpXwaylandKeyboardGrabV1Id>,
+    ) {
+        self.xwayland_keyboard_grabs
+            .retain(|_, attached| *attached != grab);
     }
 
     /// The lock or confine `seat` holds on this surface.
@@ -3671,6 +3699,16 @@ impl Resolved<WlSurfaceId> {
         }
     }
 
+    fn release_xwayland_keyboard_grabs(self, state: &mut State) {
+        let grabs = std::mem::take(&mut self.ref_mut(state).xwayland_keyboard_grabs);
+        for grab in grabs.into_values() {
+            crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::detach_destroyed_surface(
+                Some(grab),
+                state,
+            );
+        }
+    }
+
     /// Detaches the `wp_fifo_v1` and `wp_commit_timer_v1` objects from this surface,
     /// which is being deleted. They stay alive and report `surface_destroyed` on their
     /// requests.
@@ -5124,6 +5162,7 @@ impl Resolved<WlSurfaceId> {
         }
         self.release_idle_inhibitors(state);
         self.release_shortcuts_inhibitor(state);
+        self.release_xwayland_keyboard_grabs(state);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, self);
         self.discard_all_presentation_feedbacks(client, state, dispatcher);
         state.presentation.remove_surface(self);
@@ -5352,6 +5391,7 @@ impl WaylandObject for WlSurface {
         }
         this.release_idle_inhibitors(state);
         this.release_shortcuts_inhibitor(state);
+        this.release_xwayland_keyboard_grabs(state);
         if let Some(waiter) = this.ref_mut(state).acquire_waiter.take() {
             dispatcher.stop_model(waiter);
         }

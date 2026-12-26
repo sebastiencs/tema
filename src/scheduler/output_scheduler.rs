@@ -16,10 +16,9 @@ fn frame_timing_log_enabled() -> bool {
 use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
 
 use crate::{
-    drm::DrmAction,
     io_uring::{model::IoUringAction, ring::RingId},
     runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Phase},
-    state::{DrmId, OutputId, State},
+    state::{OutputId, State},
 };
 
 use super::{
@@ -79,7 +78,6 @@ impl ModelInstanceId for OutputSchedulerId {
 
 #[derive(Debug)]
 pub struct OutputScheduler {
-    drm_id: DrmId,
     output_id: OutputId,
     clock: FrameClock,
     timer_fd: TimerFd,
@@ -169,14 +167,13 @@ pub fn output_scheduler_id(output_id: OutputId) -> OutputSchedulerId {
 }
 
 impl OutputScheduler {
-    pub fn new(drm_id: DrmId, output_id: OutputId) -> Self {
+    pub fn new(output_id: OutputId) -> Self {
         let timer_fd = TimerFd::new(
             timerfd::ClockId::CLOCK_MONOTONIC,
             TimerFlags::TFD_CLOEXEC | TimerFlags::TFD_NONBLOCK,
         )
         .expect("failed to create output scheduler timerfd");
         Self {
-            drm_id,
             output_id,
             clock: FrameClock::new(),
             timer_fd,
@@ -296,7 +293,7 @@ impl OutputScheduler {
     ) {
         self.sync_mode_from_state(state);
         self.clock.request_frame(reason);
-        self.try_dispatch_render(dispatcher);
+        self.try_dispatch_render(state, dispatcher);
         self.arm_from_clock(dispatcher);
     }
 
@@ -386,7 +383,7 @@ impl OutputScheduler {
             || !self.restore_confirmed
             || !state.session_active
             || self.session_active
-            || !state.output_wants_crtc(self.output_id)
+            || !state.output_is_active(self.output_id)
         {
             return;
         }
@@ -395,11 +392,11 @@ impl OutputScheduler {
         self.flip_watchdog_deadline = None;
         self.sync_mode_from_state(state);
         self.clock.request_frame(RequestFrameReason::ModeChange);
-        self.try_dispatch_render(dispatcher);
+        self.try_dispatch_render(state, dispatcher);
         self.arm_from_clock(dispatcher);
     }
 
-    fn try_dispatch_render(&mut self, dispatcher: &mut Dispatcher) {
+    fn try_dispatch_render(&mut self, state: &State, dispatcher: &mut Dispatcher) {
         if self
             .retry_backoff_until
             .is_some_and(|until| Instant::now() >= until)
@@ -429,7 +426,12 @@ impl OutputScheduler {
                 }
                 self.render_dispatched = true;
                 self.last_predicted_present = decision.target_present;
-                dispatcher.dispatch_to(self.output_id, DrmAction::RenderFrame { decision });
+                crate::drm::dispatch_output_render_frame(
+                    state,
+                    self.output_id,
+                    decision,
+                    dispatcher,
+                );
             }
             ClockDisposition::WaitUntil(_) | ClockDisposition::Skip => {}
         }
@@ -573,7 +575,7 @@ impl OutputScheduler {
             output_id: self.output_id,
             sample_at,
         });
-        self.try_dispatch_render(dispatcher);
+        self.try_dispatch_render(state, dispatcher);
         self.arm_from_clock(dispatcher);
     }
 
@@ -630,7 +632,7 @@ impl Model for OutputScheduler {
             }
             OutputSchedulerAction::Arm | OutputSchedulerAction::ModeUpdated => {
                 self.sync_mode_from_state(state);
-                self.try_dispatch_render(dispatcher);
+                self.try_dispatch_render(state, dispatcher);
                 self.arm_from_clock(dispatcher);
             }
             OutputSchedulerAction::RenderAttempted { outcome } => {
@@ -646,7 +648,12 @@ impl Model for OutputScheduler {
                 self.on_frame_completed(state, dispatcher, outcome);
             }
             OutputSchedulerAction::SessionChanged { active } => {
-                dispatcher.dispatch_to(self.output_id, DrmAction::SessionChanged { active });
+                crate::drm::dispatch_output_session_changed(
+                    state,
+                    self.output_id,
+                    active,
+                    dispatcher,
+                );
                 if active {
                     self.maybe_resume_after_restore(state, dispatcher);
                 } else {
@@ -660,13 +667,7 @@ impl Model for OutputScheduler {
                 if !self.session_active {
                     self.maybe_resume_after_restore(state, dispatcher);
                 } else {
-                    let waiting_for_flip =
-                        state.output_crtc_id(self.output_id).is_some_and(|crtc| {
-                            state
-                                .drm
-                                .try_get(self.drm_id)
-                                .is_some_and(|drm| drm.output_is_waiting_for_flip(crtc))
-                        });
+                    let waiting_for_flip = state.output_is_waiting_for_flip(self.output_id);
                     let cleared_stale_block = self.blocked_on_pipeline && !waiting_for_flip;
                     if cleared_stale_block {
                         self.blocked_on_pipeline = false;
@@ -674,11 +675,11 @@ impl Model for OutputScheduler {
                     }
                     if !dispatcher.shutdown_requested()
                         && state.session_active
-                        && state.output_wants_crtc(self.output_id)
+                        && state.output_is_active(self.output_id)
                         && (cleared_stale_block || self.clock.pending_work())
                     {
                         self.sync_mode_from_state(state);
-                        self.try_dispatch_render(dispatcher);
+                        self.try_dispatch_render(state, dispatcher);
                         self.arm_from_clock(dispatcher);
                     }
                 }
@@ -697,7 +698,7 @@ impl Model for OutputScheduler {
                         self.output_id,
                         self.watchdog_timeouts
                     );
-                    dispatcher.dispatch_to(self.output_id, DrmAction::FlipWatchdog);
+                    crate::drm::dispatch_output_flip_watchdog(state, self.output_id, dispatcher);
                 } else {
                     if self
                         .retry_backoff_until
@@ -709,7 +710,7 @@ impl Model for OutputScheduler {
                         self.animation_wakeup = None;
                         self.clock.request_frame(RequestFrameReason::Animation);
                     }
-                    self.try_dispatch_render(dispatcher);
+                    self.try_dispatch_render(state, dispatcher);
                     self.arm_from_clock(dispatcher);
                 }
             }
@@ -768,7 +769,7 @@ mod tests {
             });
         }
 
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -817,7 +818,7 @@ mod tests {
     }
 
     fn request_frame_mode(state: &mut State, output_id: OutputId) -> FrameClockMode {
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -880,7 +881,7 @@ mod tests {
             "test-output",
         ));
 
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -912,7 +913,7 @@ mod tests {
             "test-output",
         ));
 
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -945,7 +946,7 @@ mod tests {
             "test-output",
         ));
 
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         let watchdog_deadline = Instant::now() + Duration::from_millis(10);
         scheduler
@@ -984,7 +985,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
 
         scheduler
@@ -1012,7 +1013,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -1050,7 +1051,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
@@ -1097,7 +1098,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
@@ -1133,7 +1134,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
@@ -1225,7 +1226,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         state.session_active = false;
         scheduler
@@ -1262,7 +1263,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
@@ -1290,7 +1291,7 @@ mod tests {
         ));
         state.outputs.try_get_mut(output_id).unwrap().tearing_active = true;
 
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler
             .process(
@@ -1360,7 +1361,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler.blocked_on_pipeline = true;
         scheduler.flip_watchdog_deadline = Some(Instant::now() - Duration::from_millis(10));
@@ -1388,7 +1389,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
         scheduler.session_active = false;
         scheduler.clock.request_frame(RequestFrameReason::Explicit);
@@ -1416,7 +1417,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
 
         scheduler
@@ -1483,7 +1484,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
 
         state.outputs.get_mut(output_id).powered = false;
@@ -1530,7 +1531,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
 
         scheduler
@@ -1566,7 +1567,7 @@ mod tests {
             1080,
             "test-output",
         ));
-        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut scheduler = OutputScheduler::new(output_id);
         let mut dispatcher = Dispatcher::default();
 
         scheduler.animation_wakeup = Some(Instant::now() - Duration::from_millis(1));

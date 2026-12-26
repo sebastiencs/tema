@@ -20,14 +20,16 @@ use crate::{
     clients::ClientManagerAction,
     dbus::DbusAction,
     drm::{
-        discard_backend_presentation_feedbacks, quiesce_backend, resume_drm_backend,
-        sync_output_nodes_for_backend, Drm, DrmReader,
+        discard_backend_presentation_feedbacks,
+        lease::{ConnectorDiff, LeaseableConnector},
+        quiesce_backend, resume_drm_backend, sync_output_nodes_for_backend, Drm, DrmReader,
     },
     globals::Global,
     io_uring::{
         model::IoUringAction,
         ring::{PollCompleted, RingId},
     },
+    kms::ConnectorId,
     libinput::LibinputAction,
     runner::{
         session_shutdown, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, SessionFault,
@@ -38,6 +40,11 @@ use crate::{
     wayland_objects::{
         hyprland_ctm_control_manager_v1::HyprlandCtmControlManagerV1Global,
         wl_output::WlOutputGlobal,
+        wp_drm_lease_device_v1::{
+            broadcast_lease_connector_diff, withdraw_all_lease_connectors_for_drm,
+            WpDrmLeaseDeviceV1Global,
+        },
+        wp_drm_lease_v1::{finish_all_leases_for_drm, finish_leases_by_ids},
         wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1Global,
         zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1Global,
     },
@@ -179,7 +186,25 @@ impl Model for Udev {
                         message: format!("device enumeration failed: {error}"),
                     }));
                 }
-                self.shutdown_if_no_output()?;
+                let configured_virtual_outputs = state.config.virtual_outputs.clone();
+                for vo in configured_virtual_outputs {
+                    if let Err(error) = crate::virtual_output::create_virtual_output(
+                        state,
+                        dispatcher,
+                        Some(vo.name.clone()),
+                        vo.width,
+                        vo.height,
+                        vo.refresh_millihz,
+                        vo.scale,
+                        vo.position,
+                    ) {
+                        log::warn!(
+                            "failed to create configured virtual output '{}': {error}",
+                            vo.name
+                        );
+                    }
+                }
+                self.shutdown_if_no_output(state)?;
             }
             UdevAction::Event => {
                 for event in self.udev_monitor.iter().collect::<Vec<_>>() {
@@ -463,6 +488,7 @@ impl Udev {
             return;
         };
         let retrain_crtcs = self.remove_unplugged_outputs(drm_id, devnum, true, state, dispatcher);
+        sync_drm_lease_hotplug(state, drm_id, dispatcher);
         self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
         Self::sync_and_notify_output_nodes(state, drm_id, dispatcher);
         for crtc_id in retrain_crtcs {
@@ -574,7 +600,7 @@ impl Udev {
         let backend = state
             .outputs
             .try_get(output_id)
-            .map(|output| output.backend);
+            .and_then(|output| output.backend_ref());
         self.remove_output_node(output_id, state, dispatcher);
         if backend.is_some_and(|backend| state.output_ids_for_backend(backend).is_empty()) {
             log::info!("DRM device {devnum} has no monitor left; waiting for one");
@@ -585,18 +611,7 @@ impl Udev {
     /// Windows and workspaces moved to the outputs that remain: relayout, clamp the
     /// pointers, republish the heads and paint.
     fn publish_outputs_unplugged(&self, state: &mut State, dispatcher: &mut Dispatcher) {
-        crate::output_management::publish_layout_after_disable(state, dispatcher);
-        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
-        sync_color_control_globals(state, dispatcher);
-        let remaining: Vec<OutputId> = state
-            .outputs
-            .iter()
-            .filter(|(_, output)| output.enabled)
-            .map(|(output_id, _)| output_id)
-            .collect();
-        for output_id in remaining {
-            crate::drm::request_output(state, output_id, dispatcher);
-        }
+        publish_outputs_unplugged(state, dispatcher);
     }
 
     /// Create an output for every connected connector of the backend that has none,
@@ -647,10 +662,7 @@ impl Udev {
             let output_id = state.insert_output(output);
             self.place_output_automatically(output_id, state);
             publish_output_global(state, dispatcher, output_id);
-            let output_scheduler = state
-                .drm
-                .get(drm_id)
-                .make_output_scheduler(drm_id, output_id);
+            let output_scheduler = state.drm.get(drm_id).make_output_scheduler(output_id);
             let drm_model = state.drm.get(drm_id).make_output_model(drm_id, output_id);
             dispatcher
                 .start_model(crate::scheduler::output_scheduler_id(output_id), output_scheduler);
@@ -729,6 +741,28 @@ impl Udev {
         state.release_closing_snapshots_for_drm(drm_id);
 
         if let Some(global_name) = state.backend_syncobj_globals.remove(&drm_id) {
+            let _ = state.remove_global(global_name);
+            dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved {
+                name: global_name.as_u32(),
+            });
+        }
+        let (available_connectors, revoked_ids) = if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            let available: Vec<ConnectorId> = drm
+                .available_lease_connectors()
+                .into_iter()
+                .map(|c| c.connector_id)
+                .collect();
+            let revoked = drm.revoke_all_leases();
+            (available, Some(revoked))
+        } else {
+            (Vec::new(), None)
+        };
+        match revoked_ids {
+            Some(ids) => finish_leases_by_ids(state, drm_id, &ids, dispatcher),
+            None => finish_all_leases_for_drm(state, drm_id, dispatcher),
+        }
+        withdraw_all_lease_connectors_for_drm(state, drm_id, &available_connectors, dispatcher);
+        if let Some(global_name) = state.backend_drm_lease_globals.remove(&drm_id) {
             let _ = state.remove_global(global_name);
             dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved {
                 name: global_name.as_u32(),
@@ -913,6 +947,7 @@ impl Udev {
             // A monitor unplugged while the session was away is a hotplug, not a
             // failed restore.
             let _ = self.remove_unplugged_outputs(drm_id, devnum, false, state, dispatcher);
+            sync_drm_lease_hotplug(state, drm_id, dispatcher);
             let failed = resume_drm_backend(state, dispatcher, drm_id);
             if !failed.is_empty() {
                 for crtc_id in failed {
@@ -981,9 +1016,9 @@ impl Udev {
             if !output.enabled {
                 continue;
             }
-            let waiting = state
-                .drm
-                .try_get(output.backend.drm_id)
+            let waiting = output
+                .drm_id()
+                .and_then(|drm_id| state.drm.try_get(drm_id))
                 .and_then(|drm| drm.devnum())
                 .is_some_and(|devnum| self.awaiting_drm_resume.contains(&devnum));
             if waiting {
@@ -1099,6 +1134,18 @@ impl Udev {
                 version,
             });
         }
+        let _ = state.drm.get_mut(drm_id).sync_lease_connectors();
+        {
+            let global = WpDrmLeaseDeviceV1Global::new(drm_id);
+            let (interface, version) = global.interface();
+            let name = state.insert_global(global);
+            state.backend_drm_lease_globals.insert(drm_id, name);
+            dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
+                name: name.as_u32(),
+                interface: interface.to_string(),
+                version,
+            });
+        }
         sync_color_control_globals(state, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             state, dispatcher,
@@ -1121,8 +1168,8 @@ impl Udev {
         }
     }
 
-    fn shutdown_if_no_output(&self) -> std::result::Result<(), ModelFailure> {
-        Self::fatal_when(Self::bringup_decision(0, self.initial_drm.len()))
+    fn shutdown_if_no_output(&self, state: &State) -> std::result::Result<(), ModelFailure> {
+        Self::fatal_when(Self::bringup_decision(usable_output_count(state), self.initial_drm.len()))
     }
 
     fn record_drm_startup_outputs(&mut self, devnum: libc::dev_t, has_outputs: bool) {
@@ -1165,52 +1212,91 @@ impl Udev {
         state: &mut State,
         dispatcher: &mut Dispatcher,
     ) {
-        dispatcher.stop_model(crate::scheduler::output_scheduler_id(output_id));
-        dispatcher.stop_model(output_id);
-        if let Some(control) = state.gamma_control_owner(output_id) {
-            dispatcher.dispatch(ClientManagerAction::InvalidateGammaControl { control });
-        }
-        dispatcher.dispatch(ClientManagerAction::OutputRemoved { output_id });
-        let global_name = state
-            .outputs
-            .try_get(output_id)
-            .and_then(|output| output.global_name);
-        if let Some(global_name) = global_name {
-            let _ = state.remove_global(global_name);
-            dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved {
-                name: global_name.as_u32(),
-            });
-        }
-        let _ = state.remove_output(output_id, dispatcher);
+        remove_output_node(output_id, state, dispatcher);
     }
 
     fn place_output_automatically(&self, output_id: OutputId, state: &mut State) {
-        let next_x = state
-            .outputs
-            .iter()
-            .filter(|(other_output_id, _)| *other_output_id != output_id)
-            .filter(|(_, output)| output.enabled)
-            .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
-            .max()
-            .unwrap_or(0);
-        let Some(output) = state.outputs.try_get_mut(output_id) else {
-            return;
-        };
-        let (dx, dy) = (next_x - output.x, -output.y);
-        output.x = next_x;
-        output.y = 0;
-        // Workspaces that returned to this output were placed against its old origin.
-        if dx == 0 && dy == 0 {
-            return;
+        place_output_automatically(output_id, state);
+    }
+}
+
+/// Windows and workspaces moved to the outputs that remain: relayout, clamp the
+/// pointers, republish the heads and paint.
+pub(crate) fn publish_outputs_unplugged(state: &mut State, dispatcher: &mut Dispatcher) {
+    crate::output_management::publish_layout_after_disable(state, dispatcher);
+    dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
+    sync_color_control_globals(state, dispatcher);
+    let remaining: Vec<OutputId> = state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.enabled)
+        .map(|(output_id, _)| output_id)
+        .collect();
+    for output_id in remaining {
+        crate::drm::request_output(state, output_id, dispatcher);
+    }
+}
+
+pub(crate) fn remove_output_node(
+    output_id: OutputId,
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+) {
+    dispatcher.stop_model(crate::scheduler::output_scheduler_id(output_id));
+    match state
+        .outputs
+        .try_get(output_id)
+        .map(|output| output.backend)
+    {
+        Some(crate::state::OutputBackend::Virtual { .. }) => {
+            dispatcher.stop_model(crate::virtual_output::virtual_output_model_id(output_id));
         }
-        let workspaces = state
-            .workspace_group_for_output(output_id)
-            .and_then(|group_id| state.workspace_groups.try_get(group_id))
-            .map(|group| group.workspaces.clone())
-            .unwrap_or_default();
-        for workspace_id in workspaces {
-            state.translate_workspace_floating_windows(workspace_id, dx, dy);
+        Some(crate::state::OutputBackend::Drm { .. }) | None => {
+            dispatcher.stop_model(output_id);
         }
+    }
+    if let Some(control) = state.gamma_control_owner(output_id) {
+        dispatcher.dispatch(ClientManagerAction::InvalidateGammaControl { control });
+    }
+    dispatcher.dispatch(ClientManagerAction::OutputRemoved { output_id });
+    let global_name = state
+        .outputs
+        .try_get(output_id)
+        .and_then(|output| output.global_name);
+    if let Some(global_name) = global_name {
+        let _ = state.remove_global(global_name);
+        dispatcher
+            .dispatch(ClientManagerAction::RegistryGlobalRemoved { name: global_name.as_u32() });
+    }
+    let _ = state.remove_output(output_id, dispatcher);
+}
+
+pub(crate) fn place_output_automatically(output_id: OutputId, state: &mut State) {
+    let next_x = state
+        .outputs
+        .iter()
+        .filter(|(other_output_id, _)| *other_output_id != output_id)
+        .filter(|(_, output)| output.enabled)
+        .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
+        .max()
+        .unwrap_or(0);
+    let Some(output) = state.outputs.try_get_mut(output_id) else {
+        return;
+    };
+    let (dx, dy) = (next_x - output.x, -output.y);
+    output.x = next_x;
+    output.y = 0;
+    // Workspaces that returned to this output were placed against its old origin.
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let workspaces = state
+        .workspace_group_for_output(output_id)
+        .and_then(|group_id| state.workspace_groups.try_get(group_id))
+        .map(|group| group.workspaces.clone())
+        .unwrap_or_default();
+    for workspace_id in workspaces {
+        state.translate_workspace_floating_windows(workspace_id, dx, dy);
     }
 }
 
@@ -1247,6 +1333,52 @@ fn sync_color_control_global(
         }
         _ => {}
     }
+}
+
+fn collect_lease_hotplug_updates(
+    mut diff: ConnectorDiff,
+    mut revoke_connector: impl FnMut(ConnectorId) -> (Vec<u64>, Vec<LeaseableConnector>),
+) -> (Vec<u64>, ConnectorDiff) {
+    let mut all_revoked_ids = Vec::new();
+    for &connector_id in &diff.removed {
+        let (revoked_ids, surviving) = revoke_connector(connector_id);
+        all_revoked_ids.extend(revoked_ids);
+        for connector in surviving {
+            if !diff
+                .added
+                .iter()
+                .any(|existing| existing.connector_id == connector.connector_id)
+            {
+                diff.added.push(connector);
+            }
+        }
+    }
+    (all_revoked_ids, diff)
+}
+
+fn dispatch_lease_hotplug_updates(
+    state: &State,
+    drm_id: DrmId,
+    revoked_ids: &[u64],
+    diff: ConnectorDiff,
+    dispatcher: &mut Dispatcher,
+) {
+    if !revoked_ids.is_empty() {
+        finish_leases_by_ids(state, drm_id, revoked_ids, dispatcher);
+    }
+    if !diff.added.is_empty() || !diff.removed.is_empty() {
+        broadcast_lease_connector_diff(state, drm_id, diff.added, diff.removed, dispatcher);
+    }
+}
+
+fn sync_drm_lease_hotplug(state: &mut State, drm_id: DrmId, dispatcher: &mut Dispatcher) {
+    let Some(drm) = state.drm.try_get_mut(drm_id) else {
+        return;
+    };
+    let diff = drm.sync_lease_connectors();
+    let (revoked_ids, diff) =
+        collect_lease_hotplug_updates(diff, |id| drm.revoke_leases_for_connector(id));
+    dispatch_lease_hotplug_updates(state, drm_id, &revoked_ids, diff, dispatcher);
 }
 
 #[cfg(test)]
@@ -2126,5 +2258,298 @@ mod tests {
             .expect("scan")
             .find(|device| device.devnum().is_some() && device.devnode().is_some())
             .unwrap_or_else(|| panic!("missing {subsystem} device"))
+    }
+
+    #[test]
+    fn drm_lease_hotplug_unplug_revokes_lease_and_withdraws_connectors() {
+        use {
+            crate::{
+                clients::{ClientAction, ClientId},
+                drm::lease::{ConnectorDiff, LeaseableConnector},
+                kms::ConnectorId,
+                protocol_generated::{WpDrmLeaseConnectorV1Id, WpDrmLeaseV1Id},
+                runner::Model,
+                test_support::test_client_and_dispatcher,
+                wayland_objects::{
+                    wp_drm_lease_device_v1::WpDrmLeaseDeviceV1, wp_drm_lease_v1::WpDrmLeaseV1,
+                },
+            },
+            std::collections::BTreeSet,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let drm_id = DrmId::from(0usize);
+        let other_drm_id = DrmId::from(1usize);
+        let device = WpDrmLeaseDeviceV1::insert_for_tests(&mut client, &mut state, drm_id, 10);
+
+        let conn_leased = ConnectorId::new(41).unwrap();
+        let conn_surviving = ConnectorId::new(42).unwrap();
+        let conn_unleased = ConnectorId::new(43).unwrap();
+        let make_conn = |connector_id: ConnectorId| LeaseableConnector {
+            connector_id,
+            name: format!("DP-{}", connector_id.raw()),
+            description: "Test HMD".to_string(),
+            possible_crtcs: BTreeSet::new(),
+        };
+
+        // Initially conn_unleased is announced on device (conn_leased & conn_surviving were
+        // withdrawn when the multi-connector lease was granted).
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            assert!(WpDrmLeaseDeviceV1::announce_connectors(
+                device,
+                &mut client,
+                &mut state,
+                &[make_conn(conn_unleased)],
+                &mut client_dispatcher,
+            ));
+        }
+
+        let (lease_obj, _) =
+            client.insert_object(&mut state, WpDrmLeaseV1::new(WpDrmLeaseV1Id::from(30), drm_id));
+        lease_obj.ref_mut(&mut state).set_lease_id(7);
+        state.drm_leases.push(lease_obj);
+
+        let (other_lease_obj, _) = client
+            .insert_object(&mut state, WpDrmLeaseV1::new(WpDrmLeaseV1Id::from(31), other_drm_id));
+        other_lease_obj.ref_mut(&mut state).set_lease_id(7);
+        state.drm_leases.push(other_lease_obj);
+
+        // Simulate unplugging both conn_leased (revoking lease 7 with conn_surviving remaining
+        // connected) and conn_unleased.
+        let diff = ConnectorDiff { added: Vec::new(), removed: vec![conn_leased, conn_unleased] };
+        let (revoked_ids, diff) = super::collect_lease_hotplug_updates(diff, |id| {
+            if id == conn_leased {
+                (vec![7], vec![make_conn(conn_surviving)])
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        });
+        super::dispatch_lease_hotplug_updates(&state, drm_id, &revoked_ids, diff, &mut dispatcher);
+
+        let actions =
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(1));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseFinished { lease } if *lease == lease_obj
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseFinished { lease } if *lease == other_lease_obj
+        )));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseDeviceSync { device: d, added, removed }
+                if *d == device
+                    && added.iter().any(|c| c.connector_id == conn_surviving)
+                    && removed.contains(&conn_unleased)
+        )));
+
+        // Deliver queued ClientActions through Client::process and verify wire events.
+        for action in actions {
+            client.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert_eq!(state.drm_leases, vec![other_lease_obj]);
+
+        let mut sent = Vec::new();
+        dispatcher.test_for_each_sent_event(|event| {
+            let words: Vec<u32> = event
+                .buffer
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut at = 0;
+            while at + 2 <= words.len() {
+                let obj = words[at];
+                let op = (words[at + 1] & 0xffff) as u16;
+                let len_words = ((words[at + 1] >> 16) as usize) / 4;
+                if len_words < 2 || at + len_words > words.len() {
+                    break;
+                }
+                sent.push((obj, op, words[at + 2..at + len_words].to_vec()));
+                at += len_words;
+            }
+        });
+        let announced_ids: Vec<u32> = sent
+            .iter()
+            .filter(|(obj, op, words)| *obj == 10 && *op == 1 && !words.is_empty())
+            .map(|(_, _, words)| words[0])
+            .collect();
+        assert_eq!(announced_ids.len(), 2);
+        let surviving_wire_id = WpDrmLeaseConnectorV1Id::from(announced_ids[1]);
+        assert!(client.contains_object(surviving_wire_id, &state));
+        assert_eq!(
+            client
+                .resolve(surviving_wire_id, &state)
+                .unwrap()
+                .rref(&state)
+                .connector_id(),
+            conn_surviving
+        );
+        // Lease 30 emitted Finished (opcode 1).
+        assert!(sent.iter().any(|(obj, op, _)| *obj == 30 && *op == 1));
+        // Unleased connector emitted Withdrawn (opcode 4), and device 10 emitted Done (opcode 2).
+        assert!(sent
+            .iter()
+            .any(|(obj, op, _)| *obj == announced_ids[0] && *op == 4));
+        assert!(sent.iter().any(|(obj, op, _)| *obj == 10 && *op == 2));
+    }
+
+    #[test]
+    fn remove_drm_backend_revokes_drm_leases_withdraws_connectors_and_removes_global() {
+        use {
+            crate::{
+                clients::{ClientAction, ClientId, ClientManagerAction},
+                drm::lease::LeaseableConnector,
+                kms::ConnectorId,
+                protocol_generated::WpDrmLeaseV1Id,
+                runner::Model,
+                test_support::test_client_and_dispatcher,
+                wayland_objects::{
+                    wp_drm_lease_device_v1::{WpDrmLeaseDeviceV1, WpDrmLeaseDeviceV1Global},
+                    wp_drm_lease_v1::WpDrmLeaseV1,
+                },
+            },
+            std::collections::BTreeSet,
+        };
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+
+        let lost = DrmId::from(0usize);
+        let surviving = DrmId::from(1usize);
+        let _lost_out = state.insert_output(test_output(
+            BackendOutputRef::new(lost),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+
+        let lost_global = state.insert_global(WpDrmLeaseDeviceV1Global::new(lost));
+        state.backend_drm_lease_globals.insert(lost, lost_global);
+        let surviving_global = state.insert_global(WpDrmLeaseDeviceV1Global::new(surviving));
+        state
+            .backend_drm_lease_globals
+            .insert(surviving, surviving_global);
+
+        let lost_device = WpDrmLeaseDeviceV1::insert_for_tests(&mut client, &mut state, lost, 10);
+        let conn_id = ConnectorId::new(55).unwrap();
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            assert!(WpDrmLeaseDeviceV1::announce_connectors(
+                lost_device,
+                &mut client,
+                &mut state,
+                &[LeaseableConnector {
+                    connector_id: conn_id,
+                    name: "DP-55".to_string(),
+                    description: "VR HMD".to_string(),
+                    possible_crtcs: BTreeSet::new(),
+                }],
+                &mut client_dispatcher,
+            ));
+        }
+
+        let (lost_lease, _) =
+            client.insert_object(&mut state, WpDrmLeaseV1::new(WpDrmLeaseV1Id::from(30), lost));
+        lost_lease.ref_mut(&mut state).set_lease_id(1);
+        state.drm_leases.push(lost_lease);
+
+        let (surviving_lease, _) = client
+            .insert_object(&mut state, WpDrmLeaseV1::new(WpDrmLeaseV1Id::from(31), surviving));
+        surviving_lease.ref_mut(&mut state).set_lease_id(2);
+        state.drm_leases.push(surviving_lease);
+
+        udev.remove_drm_backend(lost, &mut state, &mut dispatcher);
+
+        assert!(!state.backend_drm_lease_globals.contains_key(&lost));
+        assert_eq!(state.backend_drm_lease_globals.get(&surviving), Some(&surviving_global));
+        assert!(state.globals.get(lost_global.as_u32()).is_none());
+        assert!(state.globals.get(surviving_global.as_u32()).is_some());
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(
+                action,
+                ClientManagerAction::RegistryGlobalRemoved { name } if *name == lost_global.as_u32()
+            )
+        }));
+
+        let actions =
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(1));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseFinished { lease } if *lease == lost_lease
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseFinished { lease } if *lease == surviving_lease
+        )));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClientAction::DrmLeaseDeviceSync { device, removed, .. }
+                if *device == lost_device && removed == &[conn_id]
+        )));
+
+        for action in actions {
+            client.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert_eq!(state.drm_leases, vec![surviving_lease]);
+    }
+
+    #[test]
+    fn udev_start_with_configured_virtual_output_succeeds_without_drm_devices() {
+        use crate::{
+            config::VirtualOutputConfig,
+            runner::{Model, ModelFailure, ShutdownReason},
+        };
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        state.config.virtual_outputs.push(VirtualOutputConfig {
+            name: "HEADLESS-1".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 60_000,
+            scale: Some(1.5),
+            position: Some((100, 200)),
+            mirror: None,
+        });
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        udev.process(&mut state, super::UdevAction::Start, &mut dispatcher)
+            .expect("configured virtual output keeps startup alive");
+
+        // Ensure zero physical DRM devices still succeeds when a virtual output exists.
+        udev.initial_drm.clear();
+        udev.shutdown_if_no_output(&state)
+            .expect("0 DRM devices with 1 virtual output must not shut down");
+
+        assert_eq!(usable_output_count(&state), 1);
+        let (_, output) = state
+            .outputs
+            .iter()
+            .next()
+            .expect("configured virtual output created");
+        assert!(output.backend.is_virtual());
+        assert_eq!(output.name, "HEADLESS-1");
+        assert_eq!((output.x, output.y), (100, 200));
+        assert_eq!(output.current_mode.width, 1920);
+        assert_eq!(output.current_mode.height, 1080);
+        assert_eq!(output.current_mode.refresh_millihz, 60_000);
+
+        // Without any usable output and 0 DRM devices, startup must still fail cleanly.
+        let empty_state = state_for_tests();
+        let error = udev
+            .shutdown_if_no_output(&empty_state)
+            .expect_err("0 DRM devices and 0 virtual outputs must fail");
+        assert!(matches!(
+            error,
+            ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
+                if message == "no usable output"
+        ));
     }
 }

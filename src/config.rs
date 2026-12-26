@@ -163,6 +163,31 @@ fn optional_bits(value: Option<f64>) -> Option<u64> {
     value.map(f64::to_bits)
 }
 
+#[derive(Clone, Debug)]
+pub struct VirtualOutputConfig {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_millihz: i32,
+    pub scale: Option<f64>,
+    pub position: Option<(i32, i32)>,
+    pub mirror: Option<String>,
+}
+
+impl PartialEq for VirtualOutputConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.width == other.width
+            && self.height == other.height
+            && self.refresh_millihz == other.refresh_millihz
+            && optional_bits(self.scale) == optional_bits(other.scale)
+            && self.position == other.position
+            && self.mirror == other.mirror
+    }
+}
+
+impl Eq for VirtualOutputConfig {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     path: PathBuf,
@@ -185,12 +210,14 @@ pub struct RuntimeConfig {
     output_vrr: BTreeMap<String, VrrMode>,
     output_workspaces: BTreeMap<String, usize>,
     output_color: BTreeMap<String, OutputColorConfig>,
+    output_mirrors: BTreeMap<String, String>,
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
     pub idle: IdleConfig,
     pub input: InputConfig,
     pub seats: Vec<SeatConfig>,
     pub window_rules: Vec<WindowRule>,
+    pub virtual_outputs: Vec<VirtualOutputConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +525,7 @@ pub struct GeneralConfig {
     pub vrr: VrrMode,
     pub workspaces: usize,
     pub exec_once: Vec<String>,
+    pub anr_timeout_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -888,6 +916,16 @@ pub(crate) struct ConfigFile {
     pub(crate) input: InputConfigFile,
     pub(crate) seat: Vec<SeatConfigFile>,
     pub(crate) window_rules: Vec<WindowRuleFile>,
+    pub(crate) virtual_outputs: Vec<VirtualOutputConfigFile>,
+}
+
+#[derive(Debug)]
+pub(crate) struct VirtualOutputConfigFile {
+    pub(crate) name: String,
+    pub(crate) mode: Option<String>,
+    pub(crate) scale: Option<f64>,
+    pub(crate) position: Option<(i32, i32)>,
+    pub(crate) mirror: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1040,6 +1078,7 @@ pub(crate) struct OutputConfigFile {
     pub(crate) vrr: BTreeMap<String, String>,
     pub(crate) workspaces: BTreeMap<String, usize>,
     pub(crate) color: BTreeMap<String, OutputColorFile>,
+    pub(crate) mirrors: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -1236,6 +1275,64 @@ pub fn parse_output_mode_str(raw: &str) -> anyhow::Result<OutputModeConfig> {
     Ok(OutputModeConfig { width, height, refresh_mhz })
 }
 
+fn compile_virtual_output(entry: VirtualOutputConfigFile) -> anyhow::Result<VirtualOutputConfig> {
+    if entry.name.trim().is_empty() {
+        bail!("virtual-output name must not be empty");
+    }
+    let mode_str = entry.mode.as_deref().unwrap_or("1920x1080@60");
+    let mode = parse_output_mode_str(mode_str)
+        .with_context(|| format!("invalid virtual-output mode for `{}`", entry.name))?;
+    if mode.width > 16384 || mode.height > 16384 {
+        bail!(
+            "invalid virtual-output mode for `{}`: dimensions {}x{} exceed 16384",
+            entry.name,
+            mode.width,
+            mode.height
+        );
+    }
+    if let Some(scale) = entry.scale {
+        if FractionalScale::try_from_f64(scale).is_none() {
+            bail!("invalid virtual-output scale for `{}`: must be finite and positive", entry.name);
+        }
+    }
+    Ok(VirtualOutputConfig {
+        name: entry.name,
+        width: mode.width,
+        height: mode.height,
+        refresh_millihz: mode.refresh_mhz.unwrap_or(60_000),
+        scale: entry.scale,
+        position: entry.position,
+        mirror: entry.mirror,
+    })
+}
+
+/// Validates that logical output mirror edges contain no empty names,
+/// self-mirrors, cycles, or chains.
+pub fn validate_output_mirrors(mirrors: &BTreeMap<String, String>) -> Result<(), String> {
+    for (target, source) in mirrors {
+        if target.trim().is_empty() {
+            return Err("mirror target output name must not be empty".to_string());
+        }
+        if source.trim().is_empty() {
+            return Err(format!("mirror source for output `{target}` must not be empty"));
+        }
+        if target == source {
+            return Err(format!("output `{target}` cannot mirror itself"));
+        }
+        if let Some(upstream) = mirrors.get(source) {
+            if upstream == target {
+                return Err(format!(
+                    "mirror cycle between `{target}` and `{source}` is not allowed"
+                ));
+            }
+            return Err(format!(
+                "chained mirror `{target}` -> `{source}` -> `{upstream}` is not allowed"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct XwaylandConfigFile {
     pub(crate) enabled: bool,
@@ -1261,6 +1358,7 @@ pub(crate) struct GeneralConfigFile {
     pub(crate) vrr: String,
     pub(crate) workspaces: usize,
     pub(crate) exec_once: Vec<String>,
+    pub(crate) anr_timeout_ms: u32,
 }
 
 impl RuntimeConfig {
@@ -1552,6 +1650,31 @@ impl RuntimeConfig {
         for rule in parsed.window_rules {
             window_rules.push(compile_window_rule(rule)?);
         }
+        let mut virtual_outputs = Vec::with_capacity(parsed.virtual_outputs.len());
+        let mut seen_virtual_outputs = BTreeSet::new();
+        for entry in parsed.virtual_outputs {
+            if !seen_virtual_outputs.insert(entry.name.clone()) {
+                bail!("duplicate virtual-output `{}`", entry.name);
+            }
+            virtual_outputs.push(compile_virtual_output(entry)?);
+        }
+
+        let mut output_mirrors = parsed.output.mirrors;
+        for vo in &virtual_outputs {
+            if let Some(mirror) = &vo.mirror {
+                if let Some(existing) = output_mirrors.get(&vo.name) {
+                    if existing != mirror {
+                        bail!(
+                            "conflicting mirror configuration for `{}` (`{existing}` vs `{mirror}`)",
+                            vo.name
+                        );
+                    }
+                } else {
+                    output_mirrors.insert(vo.name.clone(), mirror.clone());
+                }
+            }
+        }
+        validate_output_mirrors(&output_mirrors).map_err(|err| anyhow!(err))?;
 
         Ok(Self {
             path,
@@ -1569,6 +1692,7 @@ impl RuntimeConfig {
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
                 workspaces: general_workspaces,
                 exec_once: parse_exec_once(parsed.general.exec_once)?,
+                anr_timeout_ms: parsed.general.anr_timeout_ms,
             },
             xwayland: XwaylandConfig {
                 enabled: parsed.xwayland.enabled,
@@ -1607,12 +1731,14 @@ impl RuntimeConfig {
             output_vrr,
             output_workspaces,
             output_color: output_colors_from_file(parsed.output.color)?,
+            output_mirrors,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
             input,
             seats,
             window_rules,
+            virtual_outputs,
         })
     }
 
@@ -2010,6 +2136,38 @@ impl RuntimeConfig {
                 Err(err) => errors.push(format!("{err:#}")),
             }
         }
+        let mut virtual_outputs = Vec::with_capacity(parsed.virtual_outputs.len());
+        let mut seen_virtual_outputs = BTreeSet::new();
+        for entry in parsed.virtual_outputs {
+            if !seen_virtual_outputs.insert(entry.name.clone()) {
+                errors.push(format!("duplicate virtual-output `{}`", entry.name));
+                continue;
+            }
+            match compile_virtual_output(entry) {
+                Ok(compiled) => virtual_outputs.push(compiled),
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let mut output_mirrors = parsed.output.mirrors;
+        for vo in &virtual_outputs {
+            if let Some(mirror) = &vo.mirror {
+                if let Some(existing) = output_mirrors.get(&vo.name) {
+                    if existing != mirror {
+                        errors.push(format!(
+                            "conflicting mirror configuration for `{}` (`{existing}` vs `{mirror}`)",
+                            vo.name
+                        ));
+                    }
+                } else {
+                    output_mirrors.insert(vo.name.clone(), mirror.clone());
+                }
+            }
+        }
+        if let Err(err) = validate_output_mirrors(&output_mirrors) {
+            errors.push(err);
+            output_mirrors.clear();
+        }
 
         let mut exec_once = Vec::with_capacity(parsed.general.exec_once.len());
         for command in parsed.general.exec_once {
@@ -2052,6 +2210,7 @@ impl RuntimeConfig {
                 vrr,
                 workspaces: general_workspaces,
                 exec_once,
+                anr_timeout_ms: parsed.general.anr_timeout_ms,
             },
             xwayland: XwaylandConfig { enabled: parsed.xwayland.enabled, scaling_mode },
             session_management: SessionManagementConfig {
@@ -2087,12 +2246,14 @@ impl RuntimeConfig {
             output_vrr,
             output_workspaces,
             output_color,
+            output_mirrors,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
             idle,
             input,
             seats,
             window_rules,
+            virtual_outputs,
         };
         (config, errors)
     }
@@ -2114,6 +2275,7 @@ impl RuntimeConfig {
                 vrr: GeneralConfig::default_vrr(),
                 workspaces: GeneralConfig::default_workspaces(),
                 exec_once: Vec::new(),
+                anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
             },
             xwayland: XwaylandConfig::default(),
             session_management: SessionManagementConfig::default(),
@@ -2132,12 +2294,14 @@ impl RuntimeConfig {
             output_vrr: BTreeMap::new(),
             output_workspaces: BTreeMap::new(),
             output_color: BTreeMap::new(),
+            output_mirrors: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
             idle: IdleConfig::default(),
             input: InputConfig::default(),
             seats: Vec::new(),
             window_rules: Vec::new(),
+            virtual_outputs: Vec::new(),
         }
     }
 
@@ -2190,6 +2354,11 @@ impl RuntimeConfig {
             .get(output_name)
             .copied()
             .unwrap_or(OutputColorConfig::DEFAULT)
+    }
+
+    /// Configured mirror source for `output_name`, if any.
+    pub fn output_mirror(&self, output_name: &str) -> Option<&str> {
+        self.output_mirrors.get(output_name).map(String::as_str)
     }
 
     /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.
@@ -2363,6 +2532,10 @@ impl GeneralConfig {
     pub fn default_workspaces() -> usize {
         DEFAULT_WORKSPACES_PER_OUTPUT
     }
+
+    pub fn default_anr_timeout_ms() -> u32 {
+        5000
+    }
 }
 
 impl Default for DecorationsConfig {
@@ -2489,6 +2662,7 @@ impl Default for GeneralConfigFile {
             vrr: "on".to_string(),
             workspaces: GeneralConfig::default_workspaces(),
             exec_once: Vec::new(),
+            anr_timeout_ms: GeneralConfig::default_anr_timeout_ms(),
         }
     }
 }
@@ -3238,13 +3412,34 @@ pub fn apply_output_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     state.refresh_output_colors();
     crate::drm::request_output_color_redraws(state, dispatcher);
     let changed_outputs = state.apply_output_scales_from_config();
-    if changed_outputs.is_empty() {
-        return;
+    if !changed_outputs.is_empty() {
+        request_outputs(state, changed_outputs.iter().copied(), dispatcher);
+        for output_id in changed_outputs {
+            dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+        }
     }
 
-    request_outputs(state, changed_outputs.iter().copied(), dispatcher);
-    for output_id in changed_outputs {
-        dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+    let mut to_unmirror = Vec::new();
+    let mut to_mirror = Vec::new();
+    for (_, output) in state.outputs.iter() {
+        let desired = state.config.output_mirror(&output.name).map(str::to_string);
+        if output.mirror_of == desired {
+            continue;
+        }
+        match desired {
+            None => to_unmirror.push(output.name.clone()),
+            Some(source) => to_mirror.push((output.name.clone(), source)),
+        }
+    }
+    for name in to_unmirror {
+        if let Err(err) = state.set_output_mirror(&name, None, dispatcher) {
+            log::warn!("failed to clear mirror on output `{name}`: {err}");
+        }
+    }
+    for (name, source) in to_mirror {
+        if let Err(err) = state.set_output_mirror(&name, Some(&source), dispatcher) {
+            log::warn!("failed to set mirror on output `{name}` -> `{source}`: {err}");
+        }
     }
 }
 
@@ -3383,6 +3578,7 @@ pub fn execute_action_with_mods(
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::toggle_focused(
                 state, dispatcher, seat,
             );
+            crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::toggle_focused(state, seat);
         }
         CompositorAction::PowerOffOutputs => {
             crate::output_power::set_all_outputs_power(state, dispatcher, false);
@@ -6144,6 +6340,32 @@ mod tests {
         assert!(changed);
         assert!(!state.config.general.fullscreen_hides_top_layer);
         assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn anr_timeout_ms_defaults_to_5000_and_parses_override() {
+        let xkb = Xkb::new();
+        assert_eq!(
+            RuntimeConfig::parse_for_test("", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            5000
+        );
+        assert_eq!(
+            RuntimeConfig::parse_for_test("general {\n    anr-timeout-ms 0\n}\n", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            0
+        );
+        assert_eq!(
+            RuntimeConfig::parse_for_test("general {\n    anr-timeout-ms 2500\n}\n", &xkb)
+                .unwrap()
+                .general
+                .anr_timeout_ms,
+            2500
+        );
     }
 
     #[test]

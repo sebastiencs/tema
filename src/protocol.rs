@@ -487,7 +487,7 @@ pub fn gen() -> std::io::Result<()> {
         "wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml",
         // "wayland-protocols/unstable/xdg-shell/xdg-shell-unstable-v5.xml",
         // "wayland-protocols/unstable/xdg-shell/xdg-shell-unstable-v6.xml",
-        // "wayland-protocols/unstable/xwayland-keyboard-grab/xwayland-keyboard-grab-unstable-v1.xml",
+        "wayland-protocols/unstable/xwayland-keyboard-grab/xwayland-keyboard-grab-unstable-v1.xml",
         "wayland-protocols/staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml",
         "wayland-protocols/staging/ext-workspace/ext-workspace-v1.xml",
 

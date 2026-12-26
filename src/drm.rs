@@ -19,7 +19,7 @@ use crate::{
         parse_event, AtomicCommitFlags, AtomicReq, BlobId, ClientCap, ColorCtm, ColorLut,
         ConnectorId, ConnectorState, CrtcId, DriverCap, DriverInfo, DrmEvent, DrmFourcc, EncoderId,
         FbCmd2Flags, FbId, FbParams, FormatModifierBlobHeader, FormatModifierEntry, GemHandle,
-        KmsObject, Mode, ModeRect, ModeTypeFlags, PlaneId, PlaneType, PropId, PropertyInfo,
+        KmsObject, Mode, ModeTypeFlags, PlaneId, PlaneType, PropId, PropertyInfo,
         PropertyValueType, ResourceHandles,
     },
     object::Object,
@@ -35,8 +35,8 @@ use crate::{
     },
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
     state::{
-        drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId,
-        OutputMode, RootSurfaceClip, State, WorkspaceId,
+        drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId,
+        OutputBackend, OutputId, OutputMode, RootSurfaceClip, State, WorkspaceId,
     },
     sync::BufferReleaseToken,
     transform::{self, OutputPresentationTransform},
@@ -63,10 +63,14 @@ use crate::{
     seats::SeatId,
 };
 
+mod color_pipeline;
 pub(crate) mod edid_cta;
 mod kms_submit;
+use kms_submit::*;
+pub(crate) mod lease;
 pub(crate) mod node;
 mod output_pipeline;
+mod overlay_alloc;
 mod render_planner;
 
 /// How a format is stored.
@@ -648,10 +652,12 @@ pub struct Drm {
     /// and cleared on `PauseDevice`, `SwitchTo` error, or in-place restore. Prevents
     /// new KMS frame commits during the `SwitchTo` → `PauseDevice` window.
     vt_switch_pending: bool,
+    leases: lease::DrmLeaseManager,
 }
 
 impl Drop for Drm {
     fn drop(&mut self) {
+        self.revoke_all_leases();
         // Output buffers drop while the renderer and GBM device are still alive:
         // GPU target, then DRM framebuffer, then GBM BO. Field order then drops
         // the renderer before `gbm`, so EGL terminates before the render-node
@@ -725,11 +731,15 @@ pub struct DrmOutput {
     pending_modeset: Option<PendingModeset>,
     /// Unset until a real commit succeeds. Startup only TEST_ONLY-commits geometry.
     committed_primary_geometry: Option<PrimaryPlaneGeometry>,
+    /// Whether the currently committed primary plane uses a non-bypass `COLOR_PIPELINE`.
+    committed_primary_color_pipeline: bool,
     /// `None` until a commit records it. `Some(Hidden)` is a committed cursor plane.
     committed_cursor: Option<RecordedCursor>,
     committed_vrr_enabled: Option<bool>,
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_overlay_planes: Vec<PlaneId>,
+    last_overlay_surface_keys: Vec<SurfaceKey>,
     async_flip_rejections: u64,
     scanout_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
@@ -1212,6 +1222,7 @@ struct SceneItem {
     opaque: bool,
     sync: crate::sync::SurfaceSyncState,
     scanout_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
+    overlay_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
     /// `None` keeps the identity shader, including an untagged surface on the
     /// default output. `Some` is the surface-to-output color transform.
     color: Option<Rc<ColorTransform>>,
@@ -1248,6 +1259,7 @@ struct PendingDirectScanout {
     sync: crate::sync::SurfaceSyncState,
     buffer: Rc<crate::buffer_content::BufferContent>,
     release_token: Option<BufferReleaseToken>,
+    color: Option<ColorTransform>,
 }
 
 #[derive(Debug)]
@@ -1256,6 +1268,7 @@ struct DirectScanoutCandidate {
     sync: crate::sync::SurfaceSyncState,
     framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
+    color_pipeline: Option<color_pipeline::PlannedColorPipeline>,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -1622,61 +1635,6 @@ fn rejected_explicit_kms_sync(want_in_fence: bool, use_in_fence: bool) -> bool {
     want_in_fence && !use_in_fence
 }
 
-/// CRTC and SRC rectangles for a primary plane. SRC is 16.16 fixed point.
-/// wlroots and Weston send the same eight properties on the commit that carries
-/// the rendered buffer (`backend/drm/atomic.c`, `libweston/backend-drm/kms.c`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PrimaryPlaneGeometry {
-    crtc_x: u64,
-    crtc_y: u64,
-    crtc_width: u64,
-    crtc_height: u64,
-    src_x: u64,
-    src_y: u64,
-    src_width: u64,
-    src_height: u64,
-}
-
-impl PrimaryPlaneGeometry {
-    fn values(self) -> [u64; 8] {
-        [
-            self.crtc_x,
-            self.crtc_y,
-            self.crtc_width,
-            self.crtc_height,
-            self.src_x,
-            self.src_y,
-            self.src_width,
-            self.src_height,
-        ]
-    }
-}
-
-fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
-    PrimaryPlaneGeometry {
-        crtc_x: 0,
-        crtc_y: 0,
-        crtc_width: width,
-        crtc_height: height,
-        src_x: 0,
-        src_y: 0,
-        src_width: width << 16,
-        src_height: height << 16,
-    }
-}
-
-/// Copyable primary-plane property handles used during atomic commit construction,
-/// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
-#[derive(Clone, Copy, Debug)]
-struct PrimaryPlaneProps {
-    handle: PlaneId,
-    fb_id: PropId,
-    crtc_id: PropId,
-    in_fence_fd: Option<PropId>,
-    fb_damage_clips: Option<PropId>,
-    geometry_props: [PropId; 8],
-}
-
 impl Plane {
     fn commit_props(&self) -> PrimaryPlaneProps {
         PrimaryPlaneProps {
@@ -1685,6 +1643,11 @@ impl Plane {
             crtc_id: self.crtc_id,
             in_fence_fd: self.in_fence_fd,
             fb_damage_clips: self.fb_damage_clips,
+            hotspot_x: self.hotspot_x,
+            hotspot_y: self.hotspot_y,
+            color_encoding: self.yuv.color_encoding,
+            color_range: self.yuv.color_range,
+            color_pipeline: self.color_pipelines.prop,
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -1843,221 +1806,6 @@ fn is_transient_scanout_error(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EBUSY))
 }
 
-#[derive(Debug)]
-enum DirectScanoutSubmitError {
-    /// Failed to export a sync file from a timeline acquire point (e.g. unmaterialized forced commit).
-    ExportFence(std::io::Error),
-    /// Atomic KMS commit (or pre-check) failed.
-    Commit(std::io::Error),
-}
-
-fn append_primary_plane_geometry(
-    changes: &mut AtomicReq,
-    plane: PrimaryPlaneProps,
-    geometry: PrimaryPlaneGeometry,
-) {
-    for (property, value) in plane.geometry_props.into_iter().zip(geometry.values()) {
-        changes.set(plane.handle, property, value);
-    }
-}
-
-fn render_buffer_commit_flags(pending_modeset: bool) -> AtomicCommitFlags {
-    let mut flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
-    if pending_modeset {
-        flags |= AtomicCommitFlags::ALLOW_MODESET;
-    }
-    flags
-}
-
-/// `PAGE_FLIP_EVENT | NONBLOCK | PAGE_FLIP_ASYNC`. The sync retry uses
-/// [`render_buffer_commit_flags`] and never sets `PAGE_FLIP_ASYNC`.
-fn async_page_flip_flags() -> AtomicCommitFlags {
-    AtomicCommitFlags::PAGE_FLIP_EVENT
-        | AtomicCommitFlags::NONBLOCK
-        | AtomicCommitFlags::PAGE_FLIP_ASYNC
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CommittedCursor {
-    slot: usize,
-    x: i32,
-    y: i32,
-    hotspot_x: i32,
-    hotspot_y: i32,
-}
-
-/// Cursor plane recorded after a successful commit. `None` on the output means
-/// no commit has recorded it yet, which is different from a hidden cursor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordedCursor {
-    Hidden,
-    Shown(CommittedCursor),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CommittedFramebufferKind {
-    RenderBuffer,
-    DirectScanout,
-}
-
-impl CommittedFramebufferKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::RenderBuffer => "a composited buffer",
-            Self::DirectScanout => "a client buffer",
-        }
-    }
-}
-
-/// Inputs for [`async_flip_is_allowed`]. Comparisons live here so tests can
-/// flip one condition without a DRM device.
-struct AsyncFlipGate {
-    supports_async_flip: bool,
-    pending_modeset: bool,
-    committed_geometry: Option<PrimaryPlaneGeometry>,
-    geometry: PrimaryPlaneGeometry,
-    committed_cursor: Option<RecordedCursor>,
-    cursor: RecordedCursor,
-    cursor_newly_uploaded: bool,
-    gamma_dirty: bool,
-    degamma_dirty: bool,
-    ctm_dirty: bool,
-    hdr_dirty: bool,
-    content_type_dirty: bool,
-    committed_vrr_enabled: Option<bool>,
-    vrr_enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFlipBlock {
-    Capability,
-    Modeset,
-    Geometry,
-    Cursor,
-    Color,
-    VariableRefresh,
-}
-
-fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipBlock> {
-    if !gate.supports_async_flip {
-        return Some(AsyncFlipBlock::Capability);
-    }
-    if gate.pending_modeset {
-        return Some(AsyncFlipBlock::Modeset);
-    }
-    if gate.committed_geometry != Some(gate.geometry) {
-        return Some(AsyncFlipBlock::Geometry);
-    }
-    if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
-        return Some(AsyncFlipBlock::Cursor);
-    }
-    if gate.gamma_dirty
-        || gate.degamma_dirty
-        || gate.ctm_dirty
-        || gate.hdr_dirty
-        || gate.content_type_dirty
-    {
-        return Some(AsyncFlipBlock::Color);
-    }
-    if gate.committed_vrr_enabled != Some(gate.vrr_enabled) {
-        return Some(AsyncFlipBlock::VariableRefresh);
-    }
-    None
-}
-
-fn async_flip_is_allowed(gate: &AsyncFlipGate) -> bool {
-    async_flip_block_reason(gate).is_none()
-}
-
-fn recorded_cursor(cursor: Option<&CursorPlaneCandidate>) -> RecordedCursor {
-    match cursor {
-        Some(cursor) => RecordedCursor::Shown(CommittedCursor {
-            slot: cursor.slot,
-            x: cursor.x,
-            y: cursor.y,
-            hotspot_x: cursor.hotspot_x,
-            hotspot_y: cursor.hotspot_y,
-        }),
-        None => RecordedCursor::Hidden,
-    }
-}
-
-/// Primary-plane properties an async commit is allowed to program. The request
-/// builder applies this list and nothing else.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFlipStep {
-    Framebuffer,
-    InFence,
-    DamageClips,
-}
-
-fn async_flip_steps(include_in_fence: bool, include_damage: bool) -> Vec<AsyncFlipStep> {
-    let mut steps = vec![AsyncFlipStep::Framebuffer];
-    if include_in_fence {
-        steps.push(AsyncFlipStep::InFence);
-    }
-    if include_damage {
-        steps.push(AsyncFlipStep::DamageClips);
-    }
-    steps
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncFencePlan {
-    None,
-    Program,
-    CpuWait,
-}
-
-fn async_fence_plan(fence_present: bool, can_program: bool) -> AsyncFencePlan {
-    match (fence_present, can_program) {
-        (false, _) => AsyncFencePlan::None,
-        (true, true) => AsyncFencePlan::Program,
-        (true, false) => AsyncFencePlan::CpuWait,
-    }
-}
-
-fn log_async_flip_rejection(count: u64) -> bool {
-    count == 1 || count % 32 == 0
-}
-
-fn build_async_flip_request(
-    plane: PrimaryPlaneProps,
-    fb: FbId,
-    in_fence: Option<RawFd>,
-    damage: Option<u64>,
-) -> AtomicReq {
-    let mut changes = AtomicReq::new();
-    let include_fence = in_fence.is_some() && plane.in_fence_fd.is_some();
-    let include_damage = damage.is_some() && plane.fb_damage_clips.is_some();
-    for step in async_flip_steps(include_fence, include_damage) {
-        match step {
-            AsyncFlipStep::Framebuffer => {
-                changes.set(plane.handle, plane.fb_id, Some(fb));
-            }
-            AsyncFlipStep::InFence => {
-                changes.set(
-                    plane.handle,
-                    plane
-                        .in_fence_fd
-                        .expect("IN_FENCE_FD step requires the property"),
-                    in_fence.expect("in-fence step requires a fence") as i64,
-                );
-            }
-            AsyncFlipStep::DamageClips => {
-                changes.set(
-                    plane.handle,
-                    plane
-                        .fb_damage_clips
-                        .expect("FB_DAMAGE_CLIPS step requires the property"),
-                    damage.expect("damage step requires a value"),
-                );
-            }
-        }
-    }
-    changes
-}
-
 fn direct_scanout_blocked(pending_modeset: bool, protected: bool) -> bool {
     pending_modeset || protected
 }
@@ -2067,49 +1815,6 @@ fn scanout_sync_is_supported(
     primary_allows_in_fence_fd: bool,
 ) -> bool {
     acquire.is_none() || primary_allows_in_fence_fd
-}
-
-enum ScanoutAcquireFence<'a> {
-    None,
-    Borrowed(&'a OwnedFd),
-    Owned(OwnedFd),
-}
-
-impl<'a> ScanoutAcquireFence<'a> {
-    fn as_fd(&self) -> Option<&OwnedFd> {
-        match self {
-            Self::None => None,
-            Self::Borrowed(fd) => Some(fd),
-            Self::Owned(fd) => Some(fd),
-        }
-    }
-}
-
-fn resolve_scanout_acquire_fence<'a>(
-    acquire: &'a crate::sync::AcquireSync,
-    primary_allows_in_fence_fd: bool,
-) -> std::io::Result<ScanoutAcquireFence<'a>> {
-    match acquire {
-        crate::sync::AcquireSync::None => Ok(ScanoutAcquireFence::None),
-        crate::sync::AcquireSync::SyncFile(sync_file) => {
-            if !primary_allows_in_fence_fd {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout sync-file acquire requires IN_FENCE_FD support",
-                ));
-            }
-            Ok(ScanoutAcquireFence::Borrowed(sync_file.as_ref()))
-        }
-        crate::sync::AcquireSync::TimelinePoint { .. } => {
-            if !primary_allows_in_fence_fd {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout timeline acquire requires IN_FENCE_FD support",
-                ));
-            }
-            acquire.export_sync_file().map(ScanoutAcquireFence::Owned)
-        }
-    }
 }
 
 /// Startup on a CRTC that is already lit for the connector commits plane geometry only.
@@ -2174,51 +1879,6 @@ fn take_retired_mode_for_rollback<M>(
         return None;
     }
     retired_mode.take()
-}
-
-#[derive(Clone, Copy)]
-struct PendingCrtcCommit {
-    crtc: CrtcId,
-    active_prop: Option<PropId>,
-    mode_id_prop: Option<PropId>,
-    connector: ConnectorId,
-    connector_crtc_prop: Option<PropId>,
-    mode_blob_id: u64,
-    link_status_good: Option<(PropId, u64)>,
-}
-
-fn append_pending_crtc_properties(changes: &mut AtomicReq, commit: PendingCrtcCommit) {
-    if let Some(active_prop) = commit.active_prop {
-        changes.set(commit.crtc, active_prop, 1u64);
-    }
-    if let Some(mode_id_prop) = commit.mode_id_prop {
-        changes.set(commit.crtc, mode_id_prop, commit.mode_blob_id);
-    }
-    if let Some(connector_crtc_prop) = commit.connector_crtc_prop {
-        changes.set(commit.connector, connector_crtc_prop, Some(commit.crtc));
-    }
-    if let Some((handle, good)) = commit.link_status_good {
-        changes.set(commit.connector, handle, good);
-    }
-}
-
-fn detach_plane(changes: &mut AtomicReq, handle: PlaneId, fb_id: PropId, crtc_id: PropId) {
-    changes.set(handle, fb_id, None::<FbId>);
-    changes.set(handle, crtc_id, None::<CrtcId>);
-}
-
-fn append_cursor_hotspot_properties(
-    changes: &mut AtomicReq,
-    plane: &Plane,
-    hotspot: Option<(i32, i32)>,
-) {
-    let (hx, hy) = hotspot.unwrap_or((0, 0));
-    if let Some(prop) = plane.hotspot_x {
-        changes.set(plane.handle, prop, i64::from(hx));
-    }
-    if let Some(prop) = plane.hotspot_y {
-        changes.set(plane.handle, prop, i64::from(hy));
-    }
 }
 
 fn cursor_fences_for_attempts(completion: &RenderCompletion, attempts: usize) -> Vec<i64> {
@@ -2348,6 +2008,7 @@ enum TearingStopReason {
     Color,
     Modeset,
     Capability,
+    Overlay,
     KernelRejection,
 }
 
@@ -2365,6 +2026,7 @@ impl TearingStopReason {
             Self::Color => "color",
             Self::Modeset => "modeset",
             Self::Capability => "capability",
+            Self::Overlay => "overlay",
             Self::KernelRejection => "kernel rejection",
         }
     }
@@ -2439,6 +2101,7 @@ fn sync_stop_reason(
         Some(AsyncFlipBlock::Color) => TearingStopReason::Color,
         Some(AsyncFlipBlock::Modeset) => TearingStopReason::Modeset,
         Some(AsyncFlipBlock::Capability) => TearingStopReason::Capability,
+        Some(AsyncFlipBlock::Overlay) => TearingStopReason::Overlay,
         None => TearingStopReason::KernelRejection,
     }
 }
@@ -2518,6 +2181,7 @@ enum SubmittedFrame {
         damage_blob: Option<u64>,
         cursor_slot: Option<usize>,
         release_tokens: Vec<BufferReleaseToken>,
+        overlay_fbs: Vec<ExternalScanoutFb>,
     },
     DirectScanout {
         submission: OutputSubmission,
@@ -2781,6 +2445,18 @@ impl DrmFd {
             .create_lease(&[], libc::O_CLOEXEC as u32)
             .map(DrmFd::from_owned)
     }
+
+    pub(crate) fn create_lease_with_objects(
+        &self,
+        objects: &[u32],
+    ) -> std::io::Result<crate::kms::device::CreatedLease> {
+        self.kms()
+            .create_lease_with_id(objects, libc::O_CLOEXEC as u32)
+    }
+
+    pub(crate) fn revoke_lease(&self, lessee_id: u32) -> std::io::Result<()> {
+        self.kms().revoke_lease(lessee_id)
+    }
 }
 
 fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -3028,6 +2704,43 @@ impl std::fmt::Debug for Geometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct YuvPlaneProps {
+    pub(super) color_encoding: Option<PropId>,
+    pub(super) encoding_bt601: Option<u64>,
+    pub(super) encoding_bt709: Option<u64>,
+    pub(super) encoding_bt2020: Option<u64>,
+    pub(super) color_range: Option<PropId>,
+    pub(super) range_limited: Option<u64>,
+    pub(super) range_full: Option<u64>,
+}
+
+impl YuvPlaneProps {
+    /// Resolve `(COLOR_ENCODING, COLOR_RANGE)` raw enum values for `rep`.
+    /// Uses `CoefficientKind::Bt709` + `VideoRange::Limited` defaults when unset.
+    /// Returns `None` if `rep` requests `Identity` or if the plane does not expose
+    /// the required encoding/range enum values.
+    pub(super) fn resolve(&self, rep: crate::color::ColorRepresentation) -> Option<(u64, u64)> {
+        self.color_encoding?;
+        self.color_range?;
+        let coeffs = rep.coefficients.unwrap_or(crate::color::yuv::Coefficients {
+            kind: crate::color::yuv::CoefficientKind::Bt709,
+            range: crate::color::yuv::VideoRange::Limited,
+        });
+        let encoding = match coeffs.kind {
+            crate::color::yuv::CoefficientKind::Identity => return None,
+            crate::color::yuv::CoefficientKind::Bt601 => self.encoding_bt601?,
+            crate::color::yuv::CoefficientKind::Bt709 => self.encoding_bt709?,
+            crate::color::yuv::CoefficientKind::Bt2020 => self.encoding_bt2020?,
+        };
+        let range = match coeffs.range {
+            crate::color::yuv::VideoRange::Limited => self.range_limited?,
+            crate::color::yuv::VideoRange::Full => self.range_full?,
+        };
+        Some((encoding, range))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub handle: PlaneId,
@@ -3045,6 +2758,9 @@ pub struct Plane {
     pub hotspot_x: Option<PropId>,
     pub hotspot_y: Option<PropId>,
     pub size_hints: Vec<(u32, u32)>,
+    pub(super) yuv: YuvPlaneProps,
+    pub(super) zpos: Option<u64>,
+    color_pipelines: color_pipeline::PlaneColorPipelines,
 }
 
 impl Plane {
@@ -3215,6 +2931,7 @@ pub struct ConnectorInUse {
     planes: Vec<Plane>,
     primary_plane_index: usize,
     cursor_plane_index: Option<usize>,
+    overlay_plane_indices: Vec<usize>,
 }
 
 impl ConnectorInUse {
@@ -3237,6 +2954,12 @@ impl ConnectorInUse {
 
     pub fn cursor_plane(&self) -> Option<&Plane> {
         self.cursor_plane_index.map(|index| &self.planes[index])
+    }
+
+    pub(super) fn overlay_planes(&self) -> impl Iterator<Item = &Plane> {
+        self.overlay_plane_indices
+            .iter()
+            .map(|&index| &self.planes[index])
     }
 
     /// The connector was already lit on this CRTC with its preferred mode when it was probed,
@@ -3489,6 +3212,9 @@ fn append_modeset_request(
         changes.set(plane.handle, property, -1i64);
     }
     if let Some(property) = plane.fb_damage_clips {
+        changes.set(plane.handle, property, 0u64);
+    }
+    if let Some(property) = plane.color_pipelines.prop {
         changes.set(plane.handle, property, 0u64);
     }
     for extra in &in_use.planes {
@@ -4374,6 +4100,15 @@ impl Drm {
                 log::warn!("Failed to enable DRM client capability CursorPlaneHotspot: {:?}", error)
             }
         }
+        match drm
+            .kms()
+            .set_client_cap(ClientCap::PlaneColorPipeline, true)
+        {
+            Ok(()) => log::info!("Enabled DRM client capability: PlaneColorPipeline"),
+            Err(error) => {
+                log::debug!("DRM client capability PlaneColorPipeline unsupported: {:?}", error)
+            }
+        }
 
         let driver: Driver = drm
             .kms()
@@ -4399,12 +4134,14 @@ impl Drm {
 
         let gbm = GbmDevice::new(&drm).map_err(|error| format!("gbm: {error}"))?;
         let mut renderer = create_renderer(selection, &gbm)?;
+        let leases = lease::DrmLeaseManager::default();
         let outputs = Self::init_drm_outputs(
             &drm,
             renderer.as_mut(),
             &gbm,
             &mut resources,
             &BTreeMap::new(),
+            &leases,
             &color,
         );
         if outputs.is_empty() {
@@ -4443,6 +4180,7 @@ impl Drm {
             scanout_feedback_dirty: false,
             device_lost: false,
             vt_switch_pending: false,
+            leases,
         };
         let drm_output_ids = drm_backend.outputs.keys().copied().collect::<Vec<_>>();
         for drm_output_id in drm_output_ids {
@@ -4455,12 +4193,105 @@ impl Drm {
         DrmOutputModel { drm_id, output_id }
     }
 
-    pub fn make_output_scheduler(&self, drm_id: DrmId, output_id: OutputId) -> OutputScheduler {
-        OutputScheduler::new(drm_id, output_id)
+    pub fn make_output_scheduler(&self, output_id: OutputId) -> OutputScheduler {
+        OutputScheduler::new(output_id)
     }
 
     pub fn fd(&self) -> DrmFd {
         self.fd.clone()
+    }
+
+    fn desktop_claimed_resources(&self) -> (BTreeSet<CrtcId>, BTreeSet<PlaneId>) {
+        let mut crtcs = BTreeSet::new();
+        let mut planes = BTreeSet::new();
+        for output in self.outputs.values() {
+            crtcs.insert(output.in_use.crtc.handle);
+            planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
+            if let Some(cursor) = output.in_use.cursor_plane() {
+                planes.insert(cursor.handle);
+            }
+        }
+        (crtcs, planes)
+    }
+
+    fn revoke_kms_lease(fd: &DrmFd, lessee_id: u32) {
+        if let Err(err) = fd.revoke_lease(lessee_id) {
+            match err.raw_os_error() {
+                Some(code)
+                    if code == libc::ENOENT || code == libc::EACCES || code == libc::ENODEV =>
+                {
+                    log::debug!("ignoring expected error revoking DRM lessee {lessee_id}: {err}");
+                }
+                _ => {
+                    log::warn!("failed to revoke DRM lessee {lessee_id}: {err}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_lease_connectors(&mut self) -> lease::ConnectorDiff {
+        self.leases.sync_connectors(&self.resources)
+    }
+
+    pub(crate) fn available_lease_connectors(&self) -> Vec<lease::LeaseableConnector> {
+        self.leases.available_connectors()
+    }
+
+    pub(crate) fn create_drm_lease(
+        &mut self,
+        requested: &[ConnectorId],
+    ) -> Result<(u64, OwnedFd, Vec<ConnectorId>), lease::LeaseAllocError> {
+        let (desktop_crtcs, desktop_planes) = self.desktop_claimed_resources();
+        let (crtcs, planes, objects) = self.leases.allocate_objects(
+            &self.resources,
+            &desktop_crtcs,
+            &desktop_planes,
+            requested,
+        )?;
+        let created = self.fd.create_lease_with_objects(&objects)?;
+        let connectors = requested.to_vec();
+        let lease_id =
+            self.leases
+                .record_lease(created.lessee_id, connectors.clone(), crtcs, planes);
+        Ok((lease_id, created.fd, connectors))
+    }
+
+    pub(crate) fn revoke_drm_lease(&mut self, lease_id: u64) -> Vec<lease::LeaseableConnector> {
+        let Some(lease) = self.leases.remove_lease(lease_id) else {
+            return Vec::new();
+        };
+        Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+        self.leases.reavailable_connectors(&lease.connectors)
+    }
+
+    pub(crate) fn revoke_leases_for_connector(
+        &mut self,
+        connector_id: ConnectorId,
+    ) -> (Vec<u64>, Vec<lease::LeaseableConnector>) {
+        let removed = self.leases.remove_leases_for_connector(connector_id);
+        let mut revoked_ids = Vec::with_capacity(removed.len());
+        let mut candidate_connectors = Vec::new();
+        for lease in removed {
+            Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+            revoked_ids.push(lease.lease_id);
+            for cid in lease.connectors {
+                if cid != connector_id && !candidate_connectors.contains(&cid) {
+                    candidate_connectors.push(cid);
+                }
+            }
+        }
+        let surviving = self.leases.reavailable_connectors(&candidate_connectors);
+        (revoked_ids, surviving)
+    }
+
+    pub(crate) fn revoke_all_leases(&mut self) -> Vec<u64> {
+        let removed = self.leases.drain_all_leases();
+        let mut revoked_ids = Vec::with_capacity(removed.len());
+        for lease in removed {
+            Self::revoke_kms_lease(&self.fd, lease.lessee_id);
+            revoked_ids.push(lease.lease_id);
+        }
+        revoked_ids
     }
 
     /// File description used for renderer timelines. This is the GBM allocator,
@@ -4649,6 +4480,7 @@ impl Drm {
             &self.gbm,
             &mut self.resources,
             &self.outputs,
+            &self.leases,
             &color,
         );
         let crtc_ids: Vec<u32> = added.keys().copied().collect();
@@ -4777,6 +4609,9 @@ impl Drm {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_primary_color_pipeline = false;
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
         }
         Ok(())
@@ -4804,6 +4639,9 @@ impl Drm {
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
+            output.committed_primary_color_pipeline = false;
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
             let pending = output
                 .pending_modeset
@@ -5462,6 +5300,9 @@ impl Drm {
             output.crtc_powered = true;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.committed_primary_color_pipeline = false;
+            output.committed_overlay_planes.clear();
+            output.last_overlay_surface_keys.clear();
             output.scanout_backoff.clear();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
@@ -5854,67 +5695,6 @@ impl Drm {
         })
     }
 
-    fn append_cursor_plane_changes(
-        &self,
-        drm_crtc_id: u32,
-        changes: &mut AtomicReq,
-        cursor: Option<&CursorPlaneCandidate>,
-    ) {
-        let Some(output) = self.output(drm_crtc_id) else {
-            return;
-        };
-        let Some(plane) = output.in_use.cursor_plane() else {
-            return;
-        };
-        let crtc = output.in_use.crtc.handle;
-        let (cursor_plane_width, cursor_plane_height, cursor_src_width, cursor_src_height) =
-            cursor_plane_commit_dimensions(self.cursor_plane_size_for_crtc(drm_crtc_id));
-        let (fb, crtc_value, x, y, width, height, src_width, src_height) = match cursor {
-            Some(cursor) => (
-                Some(
-                    output
-                        .cursor_slot(cursor.slot)
-                        .expect("cursor plane slot missing during atomic commit")
-                        .buffer
-                        .framebuffer
-                        .id(),
-                ),
-                Some(crtc),
-                cursor.x as u64,
-                cursor.y as u64,
-                cursor_plane_width,
-                cursor_plane_height,
-                cursor_src_width,
-                cursor_src_height,
-            ),
-            None => (None, None, 0, 0, 0, 0, 0, 0),
-        };
-        changes.set(plane.handle, plane.fb_id, fb);
-        changes.set(plane.handle, plane.crtc_id, crtc_value);
-        changes.set(plane.handle, plane.crtc.x.handle, x);
-        changes.set(plane.handle, plane.crtc.y.handle, y);
-        changes.set(plane.handle, plane.crtc.width.handle, width);
-        changes.set(plane.handle, plane.crtc.height.handle, height);
-        changes.set(plane.handle, plane.src.x.handle, 0u64);
-        changes.set(plane.handle, plane.src.y.handle, 0u64);
-        changes.set(plane.handle, plane.src.width.handle, src_width);
-        changes.set(plane.handle, plane.src.height.handle, src_height);
-        if let Some(property) = plane.in_fence_fd {
-            let fence = cursor
-                .map(|cursor| cursor_in_fence_value(&cursor.completion))
-                .unwrap_or(-1);
-            changes.set(plane.handle, property, fence);
-        }
-        if let Some(property) = plane.fb_damage_clips {
-            changes.set(plane.handle, property, 0u64);
-        }
-        append_cursor_hotspot_properties(
-            changes,
-            plane,
-            cursor.map(|cursor| (cursor.hotspot_x, cursor.hotspot_y)),
-        );
-    }
-
     fn wait_cursor_render_from(&mut self, cursor: Option<CursorPlaneCandidate>) {
         let Some(cursor) = cursor else {
             return;
@@ -5954,825 +5734,6 @@ impl Drm {
                     .is_some_and(|plane| plane.supports_explicit_sync())
         });
         cursor_render_sync_mode(self.renderer.capabilities().explicit_sync, plane_accepts_in_fence)
-    }
-
-    fn async_flip_gate(
-        &self,
-        drm_crtc_id: u32,
-        geometry: PrimaryPlaneGeometry,
-        cursor: Option<&CursorPlaneCandidate>,
-        now: Instant,
-    ) -> Option<AsyncFlipGate> {
-        let output = self.output(drm_crtc_id)?;
-        Some(AsyncFlipGate {
-            supports_async_flip: self.supports_async_flip,
-            pending_modeset: output.pending_modeset.is_some(),
-            committed_geometry: output.committed_primary_geometry,
-            geometry,
-            committed_cursor: output.committed_cursor,
-            cursor: recorded_cursor(cursor),
-            cursor_newly_uploaded: cursor
-                .is_some_and(|cursor| !cursor.completion.used_blocking_fallback),
-            gamma_dirty: output.color_state.gamma_dirty,
-            degamma_dirty: output.color_state.degamma_dirty,
-            ctm_dirty: output.color_state.ctm_dirty,
-            hdr_dirty: output.hdr_update().is_some(),
-            content_type_dirty: output.content_type_update(now).is_some(),
-            committed_vrr_enabled: output.committed_vrr_enabled,
-            vrr_enabled: output.in_use.crtc.vrr_enabled,
-        })
-    }
-
-    fn async_flip_block(
-        &self,
-        drm_crtc_id: u32,
-        geometry: PrimaryPlaneGeometry,
-        cursor: Option<&CursorPlaneCandidate>,
-        now: Instant,
-    ) -> Option<AsyncFlipBlock> {
-        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, now) else {
-            return Some(AsyncFlipBlock::Capability);
-        };
-        async_flip_block_reason(&gate)
-    }
-
-    fn async_flip_allowed(
-        &self,
-        drm_crtc_id: u32,
-        geometry: PrimaryPlaneGeometry,
-        cursor: Option<&CursorPlaneCandidate>,
-        now: Instant,
-    ) -> bool {
-        self.async_flip_block(drm_crtc_id, geometry, cursor, now)
-            .is_none()
-    }
-
-    fn requested_render_geometry(&self, drm_crtc_id: u32) -> PrimaryPlaneGeometry {
-        let output = self
-            .output(drm_crtc_id)
-            .expect("missing DRM output pipeline for submit");
-        if let Some(pending) = output.pending_modeset {
-            return pending.geometry;
-        }
-        if let Some(geometry) = output.committed_primary_geometry {
-            return geometry;
-        }
-        let buffer = output.render_buffer();
-        primary_plane_geometry(buffer.width as u64, buffer.height as u64)
-    }
-
-    fn commit_async_primary_plane(
-        &mut self,
-        drm_crtc_id: u32,
-        plane: PrimaryPlaneProps,
-        fb: FbId,
-        fence: Option<&OwnedFd>,
-        damage_rects: Option<&Vec<ModeRect>>,
-        submission_id: u64,
-    ) -> std::io::Result<Option<u64>> {
-        let can_program_fence = plane.in_fence_fd.is_some()
-            && self
-                .output(drm_crtc_id)
-                .is_some_and(|output| output.allow_in_fence_fd);
-        if async_fence_plan(fence.is_some(), can_program_fence) == AsyncFencePlan::CpuWait {
-            if let Some(fence) = fence {
-                self.wait_fence_dup(fence, "fence before an async page flip without IN_FENCE_FD");
-            }
-        }
-        let programmed_fence = match async_fence_plan(fence.is_some(), can_program_fence) {
-            AsyncFencePlan::Program => fence.map(|fence| fence.as_raw_fd()),
-            AsyncFencePlan::None | AsyncFencePlan::CpuWait => None,
-        };
-        let (damage, mut damage_blob_guard) = match damage_rects {
-            None => (None, None),
-            Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => (Some(0), None),
-            Some(rects) => {
-                match self
-                    .fd
-                    .kms()
-                    .create_blob_slice(rects)
-                    .map(|id| u64::from(id.raw()))
-                {
-                    Ok(blob_id) => {
-                        let guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                        (Some(blob_id), guard)
-                    }
-                    Err(error) => {
-                        log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
-                        (None, None)
-                    }
-                }
-            }
-        };
-        let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
-        self.fd
-            .kms()
-            .atomic_commit(&changes, async_page_flip_flags(), submission_id)?;
-        Ok(damage_blob_guard
-            .as_mut()
-            .and_then(PropertyBlobGuard::disarm))
-    }
-
-    fn note_async_flip_rejected(&mut self, drm_crtc_id: u32, error: &std::io::Error) {
-        let Some(output) = self.output_mut(drm_crtc_id) else {
-            return;
-        };
-        output.async_flip_rejections = output.async_flip_rejections.saturating_add(1);
-        let count = output.async_flip_rejections;
-        if log_async_flip_rejection(count) {
-            log::debug!(
-                "async page flip rejected on {} (attempt {count}): {error}",
-                output.output_name()
-            );
-        }
-    }
-
-    fn note_successful_commit(
-        &mut self,
-        drm_crtc_id: u32,
-        geometry: Option<PrimaryPlaneGeometry>,
-        cursor: Option<&CursorPlaneCandidate>,
-        kind: CommittedFramebufferKind,
-    ) {
-        let Some(output) = self.output_mut(drm_crtc_id) else {
-            return;
-        };
-        if geometry.is_some() {
-            output.committed_primary_geometry = geometry;
-        }
-        output.committed_cursor = Some(recorded_cursor(cursor));
-        output.committed_vrr_enabled = Some(output.in_use.crtc.vrr_enabled);
-        if output.committed_fb_kind != Some(kind) {
-            log::debug!("{}: primary plane now shows {}", output.output_name(), kind.label());
-            output.committed_fb_kind = Some(kind);
-        }
-    }
-
-    fn submit_render_buffer(
-        &mut self,
-        drm_crtc_id: u32,
-        render_completion: &crate::render::gles::RenderCompletion,
-        damage: &DamageRegion,
-        history_damage: &DamageRegion,
-        output_id: Option<OutputId>,
-        scene: Vec<SceneItemState>,
-        in_frame_surfaces: Vec<SurfaceKey>,
-        surface_revisions: Vec<(SurfaceKey, u64)>,
-        presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
-        mut cursor_plane: Option<CursorPlaneCandidate>,
-        release_tokens: Vec<BufferReleaseToken>,
-        effects: Vec<RecordedEffectState>,
-        scene_build_duration: Duration,
-        render_started_at: Instant,
-        protected: bool,
-        async_flip: bool,
-    ) -> std::io::Result<SubmittedFrameRegistration> {
-        // One clock read for every content-type decision of this submission: the async
-        // gate, the attempt loop and the colour changes must agree on whether a write is due.
-        let now = Instant::now();
-        let (primary_plane, fb, crtc) = {
-            let output = self
-                .output(drm_crtc_id)
-                .expect("missing DRM output pipeline for submit");
-            let (primary_plane, _) = output.in_use.primary_plane();
-            let fb = output.render_buffer().drm_fb.id();
-            (primary_plane.commit_props(), fb, output.in_use.crtc.handle)
-        };
-        let rects: Vec<ModeRect> = damage
-            .rects()
-            .iter()
-            .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
-            .collect();
-        let (want_damage_clips, want_in_fence, pending_modeset, crtc_commit, detached_planes) = {
-            let output = self.output(drm_crtc_id).unwrap();
-            let pending_modeset = output.pending_modeset;
-            let crtc_commit = pending_modeset
-                .and_then(|pending| pending.crtc)
-                .map(|crtc_state| PendingCrtcCommit {
-                    crtc: output.in_use.crtc.handle,
-                    active_prop: output.in_use.crtc.active_prop,
-                    mode_id_prop: output.in_use.crtc.mode_id_prop,
-                    connector: output.in_use.connector.handler,
-                    connector_crtc_prop: output.in_use.connector.crtc_id_prop,
-                    mode_blob_id: crtc_state.mode_blob_id,
-                    link_status_good: output.in_use.connector.link_status_reset(),
-                });
-            let detached_planes = if pending_modeset.is_some() {
-                stale_non_primary_planes(&output.in_use, crtc_commit.is_some())
-            } else {
-                Vec::new()
-            };
-            (
-                ENABLE_DAMAGE
-                    && output.allow_fb_damage_clips
-                    && primary_plane.fb_damage_clips.is_some()
-                    && !rects.is_empty(),
-                output.allow_in_fence_fd
-                    && primary_plane.in_fence_fd.is_some()
-                    && render_completion.in_fence_fd.is_some(),
-                pending_modeset,
-                crtc_commit,
-                detached_planes,
-            )
-        };
-        if async_flip {
-            let geometry = self.requested_render_geometry(drm_crtc_id);
-            if self.async_flip_allowed(drm_crtc_id, geometry, cursor_plane.as_ref(), now) {
-                let use_damage_rects = ENABLE_DAMAGE
-                    && self
-                        .output(drm_crtc_id)
-                        .is_some_and(|output| output.allow_fb_damage_clips)
-                    && !rects.is_empty();
-                let empty_damage = Vec::new();
-                let damage_rects = primary_plane
-                    .fb_damage_clips
-                    .is_some()
-                    .then_some(if use_damage_rects { &rects } else { &empty_damage });
-                let submission_id = self
-                    .output_mut(drm_crtc_id)
-                    .unwrap()
-                    .allocate_submission_id();
-                let commit_started_at = Instant::now();
-                match self.commit_async_primary_plane(
-                    drm_crtc_id,
-                    primary_plane,
-                    fb,
-                    render_completion.in_fence_fd.as_ref(),
-                    damage_rects,
-                    submission_id,
-                ) {
-                    Ok(damage_blob) => {
-                        self.note_successful_commit(
-                            drm_crtc_id,
-                            Some(geometry),
-                            cursor_plane.as_ref(),
-                            CommittedFramebufferKind::RenderBuffer,
-                        );
-                        let submitted_at = Instant::now();
-                        let render_submit_duration =
-                            commit_started_at.saturating_duration_since(render_started_at);
-                        let commit_duration =
-                            submitted_at.saturating_duration_since(commit_started_at);
-                        let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
-                        let submission = self.output(drm_crtc_id).unwrap().build_submission(
-                            submission_id,
-                            output_id,
-                            scene,
-                            in_frame_surfaces,
-                            surface_revisions,
-                            presentation_feedbacks.clone(),
-                            false,
-                            effects,
-                            scene_build_duration,
-                            render_submit_duration,
-                            commit_duration,
-                            submitted_at,
-                            protected,
-                            true,
-                        );
-                        let in_frame_surfaces = submission.in_frame_surfaces.clone();
-                        self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
-                            SubmittedFrame::Composited {
-                                buffer_index,
-                                damage: history_damage.clone(),
-                                submission,
-                                damage_blob,
-                                cursor_slot: cursor_plane.map(|cursor| cursor.slot),
-                                release_tokens,
-                            },
-                        );
-                        return Ok(SubmittedFrameRegistration {
-                            in_frame_surfaces,
-                            submission_id,
-                            output_id,
-                            zero_copy: false,
-                            presentation_feedbacks,
-                            async_flip: true,
-                            is_modeset: false,
-                            hdr_rejected: false,
-                        });
-                    }
-                    Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
-                }
-            }
-        }
-        let writes_content_type = self
-            .output(drm_crtc_id)
-            .is_some_and(|output| output.content_type_update(now).is_some());
-        let pending_hdr_update = self
-            .output(drm_crtc_id)
-            .and_then(|output| output.hdr_update());
-        let writes_hdr = pending_hdr_update.is_some();
-        let mut color_einval = OptionalColorEinval::default();
-        let mut last_error = None;
-
-        let render_fence_present = render_completion.in_fence_fd.is_some();
-        let cursor_fence_present = cursor_plane.as_ref().is_some_and(|cursor| {
-            !cursor.completion.used_blocking_fallback && cursor.completion.in_fence_fd.is_some()
-        });
-        let mut waited_dropped_fence = false;
-        for attempt in render_commit_attempts(
-            want_damage_clips,
-            want_in_fence,
-            writes_content_type,
-            writes_hdr,
-        ) {
-            let (wait_render, wait_cursor) =
-                dropped_in_fence_wait(attempt.in_fence, render_fence_present, cursor_fence_present);
-            if wait_render && !waited_dropped_fence {
-                waited_dropped_fence = true;
-                if let Some(fence) = render_completion.in_fence_fd.as_ref() {
-                    self.wait_fence_dup(
-                        fence,
-                        "render fence before a KMS commit without IN_FENCE_FD",
-                    );
-                }
-                if wait_cursor {
-                    if let Some(fence) = cursor_plane
-                        .as_ref()
-                        .and_then(|cursor| cursor.completion.in_fence_fd.as_ref())
-                    {
-                        self.wait_fence_dup(
-                            fence,
-                            "cursor render fence before a KMS commit without IN_FENCE_FD",
-                        );
-                    }
-                }
-            }
-            let mut changes = AtomicReq::new();
-            changes.set(primary_plane.handle, primary_plane.fb_id, Some(fb));
-            changes.set(primary_plane.handle, primary_plane.crtc_id, Some(crtc));
-            if let Some(pending) = pending_modeset {
-                append_primary_plane_geometry(&mut changes, primary_plane, pending.geometry);
-                if let Some(setting) = self
-                    .output(drm_crtc_id)
-                    .and_then(|output| output.scanout_max_bpc)
-                {
-                    changes.set(setting.connector, setting.property, setting.bits);
-                }
-                if pending_modeset_scope(pending.crtc.is_some())
-                    == PendingModesetScope::PlaneCrtcConnector
-                {
-                    if let Some(commit) = crtc_commit {
-                        append_pending_crtc_properties(&mut changes, commit);
-                    }
-                }
-                for (handle, fb_id, crtc_id) in &detached_planes {
-                    detach_plane(&mut changes, *handle, *fb_id, *crtc_id);
-                }
-            }
-            self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
-
-            if let Some(property) = primary_plane.in_fence_fd {
-                let fence_fd = if attempt.in_fence {
-                    render_completion
-                        .in_fence_fd
-                        .as_ref()
-                        .map(|fd| fd.as_raw_fd() as i64)
-                        .unwrap_or(-1)
-                } else {
-                    -1
-                };
-                changes.set(primary_plane.handle, property, fence_fd);
-            }
-
-            let mut damage_blob_guard = None;
-            if let Some(property) = primary_plane.fb_damage_clips {
-                if attempt.damage_clips {
-                    if let Ok(blob_id) = self
-                        .fd
-                        .kms()
-                        .create_blob_slice(&rects)
-                        .map(|id| u64::from(id.raw()))
-                    {
-                        changes.set(primary_plane.handle, property, blob_id);
-                        damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                    } else {
-                        log::warn!(
-                            "drm submit_render_buffer: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
-                        );
-                        changes.set(primary_plane.handle, property, 0u64);
-                    }
-                } else {
-                    changes.set(primary_plane.handle, property, 0u64);
-                }
-            }
-
-            let color_blobs = match self.append_output_color_changes(
-                drm_crtc_id,
-                &mut changes,
-                attempt.hdr,
-                attempt.content_type,
-                now,
-            ) {
-                Ok(blobs) => blobs,
-                Err(error) => {
-                    self.wait_cursor_render_from(cursor_plane.take());
-                    return Err(error);
-                }
-            };
-            if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
-                self.wait_cursor_render_from(cursor_plane.take());
-                return Err(error);
-            }
-
-            let commit_flags = render_buffer_commit_flags(
-                pending_modeset.is_some()
-                    || color_blobs.hdr_applied.is_some()
-                    || color_blobs.content_type_applied.is_some(),
-            );
-            let submission_id = self
-                .output_mut(drm_crtc_id)
-                .unwrap()
-                .allocate_submission_id();
-            let commit_started_at = Instant::now();
-            let commit_result = self
-                .fd
-                .kms()
-                .atomic_commit(&changes, commit_flags, submission_id);
-            match commit_result {
-                Ok(()) => {
-                    let damage_blob = damage_blob_guard
-                        .as_mut()
-                        .and_then(PropertyBlobGuard::disarm);
-                    let submitted_at = Instant::now();
-                    let render_submit_duration =
-                        commit_started_at.saturating_duration_since(render_started_at);
-                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
-                    let content_type_landed = color_einval.content_type_rejected(attempt);
-                    let hdr_landed = color_einval.hdr_rejected(attempt);
-                    self.finish_output_color_commit(drm_crtc_id, color_blobs);
-                    if einval_counts_as_content_type_rejection(content_type_landed, commit_flags) {
-                        self.note_content_type_rejected(drm_crtc_id);
-                    }
-                    let mut hdr_rejected = false;
-                    if hdr_landed {
-                        match pending_hdr_update {
-                            Some(ProgrammedHdr::On(_)) => {
-                                self.note_hdr_rejected(
-                                    drm_crtc_id,
-                                    "atomic commit rejected HDR properties with EINVAL",
-                                );
-                                hdr_rejected = true;
-                            }
-                            Some(ProgrammedHdr::Off) => {
-                                let blob_to_destroy =
-                                    self.output_mut(drm_crtc_id).and_then(|output| {
-                                        output.programmed_hdr = Some(ProgrammedHdr::Off);
-                                        output.hdr_kms_rejected = true;
-                                        output.held_hdr_blob.take().map(|b| b.id)
-                                    });
-                                if let Some(blob_id) = blob_to_destroy {
-                                    self.fd.destroy_blob_u64(blob_id);
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                    if want_damage_clips && !attempt.damage_clips {
-                        log::warn!(
-                            "drm submit_render_buffer: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
-                            self.driver.name
-                        );
-                        self.output_mut(drm_crtc_id).unwrap().allow_fb_damage_clips = false;
-                    }
-                    if rejected_explicit_kms_sync(want_in_fence, attempt.in_fence) {
-                        log::warn!(
-                            "drm submit_render_buffer: driver rejected IN_FENCE_FD on {}, disabling explicit KMS in-fences",
-                            self.driver.name
-                        );
-                        let output = self.output_mut(drm_crtc_id).unwrap();
-                        output.allow_in_fence_fd = false;
-                        output.render_sync_mode = RenderSyncMode::BlockingFinishFallback;
-                    }
-                    if let Some(pending) = pending_modeset {
-                        let retired = pending.crtc.and_then(|crtc_state| {
-                            let output = self.output_mut(drm_crtc_id).unwrap();
-                            let previous = output
-                                .in_use
-                                .crtc
-                                .owned_mode_blob_id
-                                .replace(crtc_state.mode_blob_id);
-                            output.in_use.crtc.active = true;
-                            if let Some(ls) = output.in_use.connector.link_status.as_mut() {
-                                ls.is_bad = false;
-                            }
-                            retired_mode_blob(previous, crtc_state.mode_blob_id)
-                        });
-                        let prior_retiring = {
-                            let output = self.output_mut(drm_crtc_id).unwrap();
-                            output.pending_modeset = None;
-                            output.scanout_backoff.clear();
-                            output.committed_drm_mode = output.drm_mode;
-                            output.committed_configured_mode = output.configured_mode.clone();
-                            output.committed_scanout_max_bpc = output.scanout_max_bpc;
-                            if let Some(retired) = output.retired_mode.take() {
-                                output.retiring_mode_buffers.replace(retired.buffers)
-                            } else {
-                                None
-                            }
-                        };
-                        if prior_retiring.is_some() {
-                            self.renderer.make_current();
-                        }
-                        drop(prior_retiring);
-                        self.scanout_feedback_dirty = true;
-                        if let Some(blob) = retired {
-                            self.fd.destroy_blob_u64(blob);
-                        }
-                    }
-                    self.note_successful_commit(
-                        drm_crtc_id,
-                        pending_modeset.map(|pending| pending.geometry),
-                        cursor_plane.as_ref(),
-                        CommittedFramebufferKind::RenderBuffer,
-                    );
-                    let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
-                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
-                        submission_id,
-                        output_id,
-                        scene,
-                        in_frame_surfaces,
-                        surface_revisions,
-                        presentation_feedbacks.clone(),
-                        false,
-                        effects,
-                        scene_build_duration,
-                        render_submit_duration,
-                        commit_duration,
-                        submitted_at,
-                        protected,
-                        false,
-                    );
-                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
-                    self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
-                        SubmittedFrame::Composited {
-                            buffer_index,
-                            damage: history_damage.clone(),
-                            submission,
-                            damage_blob,
-                            cursor_slot: cursor_plane.map(|cursor| cursor.slot),
-                            release_tokens,
-                        },
-                    );
-                    return Ok(SubmittedFrameRegistration {
-                        in_frame_surfaces,
-                        submission_id,
-                        output_id,
-                        zero_copy: false,
-                        presentation_feedbacks,
-                        async_flip: false,
-                        is_modeset: commit_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
-                        hdr_rejected,
-                    });
-                }
-                Err(error) => {
-                    let content_type_written = color_blobs.content_type_applied.is_some();
-                    let hdr_written = color_blobs.hdr_applied.is_some();
-                    drop(color_blobs);
-                    drop(damage_blob_guard);
-                    let einval = error.raw_os_error() == Some(libc::EINVAL);
-                    if einval {
-                        color_einval.record(attempt, content_type_written, hdr_written);
-                    }
-                    let retryable = einval
-                        && (content_type_written
-                            || hdr_written
-                            || (want_damage_clips && attempt.damage_clips)
-                            || (want_in_fence && attempt.in_fence));
-                    if retryable {
-                        log::warn!(
-                            "drm submit_render_buffer: atomic commit rejected optional props (damage_clips={}, in_fence={}, content_type={}, hdr={}) on {}: {:?}",
-                            attempt.damage_clips,
-                            attempt.in_fence,
-                            content_type_written,
-                            hdr_written,
-                            self.driver.name,
-                            error
-                        );
-                        last_error = Some(error);
-                        continue;
-                    }
-                    self.wait_cursor_render_from(cursor_plane.take());
-                    return Err(error);
-                }
-            }
-        }
-
-        let Some(error) = last_error else {
-            self.wait_cursor_render_from(cursor_plane.take());
-            return Err(std::io::Error::other("no atomic commit attempt executed"));
-        };
-        self.wait_cursor_render_from(cursor_plane.take());
-        return Err(error);
-    }
-
-    fn submit_direct_scanout(
-        &mut self,
-        drm_crtc_id: u32,
-        candidate: DirectScanoutCandidate,
-        output_id: Option<OutputId>,
-        scene: Vec<SceneItemState>,
-        in_frame_surfaces: Vec<SurfaceKey>,
-        surface_revisions: Vec<(SurfaceKey, u64)>,
-        presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
-        cursor_plane: &mut Option<CursorPlaneCandidate>,
-        cursor_release_tokens: Vec<BufferReleaseToken>,
-        scene_build_duration: Duration,
-        _render_started_at: Instant,
-        async_flip: bool,
-    ) -> Result<SubmittedFrameRegistration, DirectScanoutSubmitError> {
-        // One clock read for this scanout submission, shared by its async gate and colour changes.
-        let now = Instant::now();
-        let (primary_plane, crtc) = {
-            let output = self
-                .output(drm_crtc_id)
-                .expect("missing DRM output pipeline for scanout");
-            let (primary_plane, _) = output.in_use.primary_plane();
-            (primary_plane.commit_props(), output.in_use.crtc.handle)
-        };
-        let primary_allows_in_fence_fd = primary_plane.in_fence_fd.is_some()
-            && self
-                .output(drm_crtc_id)
-                .is_some_and(|output| output.allow_in_fence_fd);
-        let scanout_geometry =
-            primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
-        let acquire_fence =
-            resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
-                .map_err(DirectScanoutSubmitError::ExportFence)?;
-        let mut cursor_plane = cursor_plane.take();
-        if async_flip
-            && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref(), now)
-        {
-            let empty_damage = Vec::new();
-            let damage_rects = primary_plane
-                .fb_damage_clips
-                .is_some()
-                .then_some(&empty_damage);
-            let submission_id = self
-                .output_mut(drm_crtc_id)
-                .unwrap()
-                .allocate_submission_id();
-            let commit_started_at = Instant::now();
-            match self.commit_async_primary_plane(
-                drm_crtc_id,
-                primary_plane,
-                candidate.framebuffer.id(),
-                acquire_fence.as_fd(),
-                damage_rects,
-                submission_id,
-            ) {
-                Ok(_) => {
-                    self.note_successful_commit(
-                        drm_crtc_id,
-                        Some(scanout_geometry),
-                        cursor_plane.as_ref(),
-                        CommittedFramebufferKind::DirectScanout,
-                    );
-                    let submitted_at = Instant::now();
-                    let render_submit_duration = Duration::ZERO;
-                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
-                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
-                        submission_id,
-                        output_id,
-                        scene,
-                        in_frame_surfaces,
-                        surface_revisions,
-                        presentation_feedbacks.clone(),
-                        true,
-                        Vec::new(),
-                        scene_build_duration,
-                        render_submit_duration,
-                        commit_duration,
-                        submitted_at,
-                        false,
-                        true,
-                    );
-                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
-                    self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
-                        SubmittedFrame::DirectScanout {
-                            submission,
-                            scanout: ExternalScanoutFb {
-                                framebuffer: candidate.framebuffer,
-                                release_token: candidate.release_token,
-                            },
-                            cursor_slot: cursor_plane.map(|cursor| cursor.slot),
-                            cursor_release_tokens,
-                        },
-                    );
-                    return Ok(SubmittedFrameRegistration {
-                        in_frame_surfaces,
-                        submission_id,
-                        output_id,
-                        zero_copy: true,
-                        presentation_feedbacks,
-                        async_flip: true,
-                        is_modeset: false,
-                        hdr_rejected: false,
-                    });
-                }
-                Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
-            }
-        }
-
-        let mut changes = AtomicReq::new();
-        changes.set(primary_plane.handle, primary_plane.fb_id, Some(candidate.framebuffer.id()));
-        changes.set(primary_plane.handle, primary_plane.crtc_id, Some(crtc));
-        self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
-        append_primary_plane_geometry(&mut changes, primary_plane, scanout_geometry);
-        if let Some(property) = primary_plane.fb_damage_clips {
-            changes.set(primary_plane.handle, property, 0u64);
-        }
-        if let Some(fence_fd) = acquire_fence.as_fd() {
-            let property = primary_plane
-                .in_fence_fd
-                .expect("resolve_scanout_acquire_fence verified IN_FENCE_FD support");
-            changes.set(primary_plane.handle, property, fence_fd.as_raw_fd() as i64);
-        } else if primary_allows_in_fence_fd {
-            if let Some(property) = primary_plane.in_fence_fd {
-                changes.set(primary_plane.handle, property, -1i64);
-            }
-        }
-
-        let color_blobs =
-            match self.append_output_color_changes(drm_crtc_id, &mut changes, true, true, now) {
-                Ok(blobs) => blobs,
-                Err(error) => {
-                    self.wait_cursor_render_from(cursor_plane.take());
-                    return Err(DirectScanoutSubmitError::Commit(error));
-                }
-            };
-        if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
-            self.wait_cursor_render_from(cursor_plane.take());
-            return Err(DirectScanoutSubmitError::Commit(error));
-        }
-        let mut scanout_flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
-        if color_blobs.hdr_applied.is_some() || color_blobs.content_type_applied.is_some() {
-            scanout_flags |= AtomicCommitFlags::ALLOW_MODESET;
-        }
-        let submission_id = self
-            .output_mut(drm_crtc_id)
-            .unwrap()
-            .allocate_submission_id();
-        let commit_started_at = Instant::now();
-        let commit_result = self
-            .fd
-            .kms()
-            .atomic_commit(&changes, scanout_flags, submission_id);
-        drop(acquire_fence);
-        if let Err(error) = commit_result {
-            drop(color_blobs);
-            self.wait_cursor_render_from(cursor_plane.take());
-            return Err(DirectScanoutSubmitError::Commit(error));
-        }
-        self.finish_output_color_commit(drm_crtc_id, color_blobs);
-        self.note_successful_commit(
-            drm_crtc_id,
-            Some(scanout_geometry),
-            cursor_plane.as_ref(),
-            CommittedFramebufferKind::DirectScanout,
-        );
-        let submitted_at = Instant::now();
-        let render_submit_duration = Duration::ZERO;
-        let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
-        let submission = self.output(drm_crtc_id).unwrap().build_submission(
-            submission_id,
-            output_id,
-            scene,
-            in_frame_surfaces,
-            surface_revisions,
-            presentation_feedbacks.clone(),
-            true,
-            Vec::new(),
-            scene_build_duration,
-            render_submit_duration,
-            commit_duration,
-            submitted_at,
-            false,
-            false,
-        );
-        let in_frame_surfaces = submission.in_frame_surfaces.clone();
-        self.output_mut(drm_crtc_id)
-            .unwrap()
-            .mark_frame_submitted(SubmittedFrame::DirectScanout {
-                submission,
-                scanout: ExternalScanoutFb {
-                    framebuffer: candidate.framebuffer,
-                    release_token: candidate.release_token,
-                },
-                cursor_slot: cursor_plane.map(|cursor| cursor.slot),
-                cursor_release_tokens,
-            });
-        Ok(SubmittedFrameRegistration {
-            in_frame_surfaces,
-            submission_id,
-            output_id,
-            zero_copy: true,
-            presentation_feedbacks,
-            async_flip: false,
-            is_modeset: scanout_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
-            hdr_rejected: false,
-        })
     }
 
     fn initialize_cursor_plane_slots(&mut self, drm_crtc_id: u32) {
@@ -7275,8 +6236,11 @@ impl Drm {
         gbm: &GbmDevice,
         drm_resources: &mut DrmResources,
         existing: &BTreeMap<u32, DrmOutput>,
+        leases: &lease::DrmLeaseManager,
         color_for: &impl Fn(&str) -> crate::config::OutputColorConfig,
     ) -> BTreeMap<u32, DrmOutput> {
+        let leased_crtcs = leases.leased_crtcs();
+        let leased_planes = leases.leased_planes();
         // Startup has no output yet. A hotplug leaves the outputs that exist alone:
         // their connectors are not candidates and their CRTCs are not free.
         let connectors: BTreeMap<_, _> = drm_resources
@@ -7293,18 +6257,20 @@ impl Drm {
             .crtcs
             .iter()
             .filter(|(handle, _)| {
-                !existing
-                    .values()
-                    .any(|output| output.in_use.crtc.handle == **handle)
+                !leased_crtcs.contains(handle)
+                    && !existing
+                        .values()
+                        .any(|output| output.in_use.crtc.handle == **handle)
             })
             .map(|(handle, crtc)| (*handle, crtc.clone()))
             .collect();
-        let mut claimed_planes: HashSet<PlaneId> = HashSet::new();
+        let mut claimed_planes: HashSet<PlaneId> = leased_planes.into_iter().collect();
         for output in existing.values() {
             claimed_planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
             if let Some(cursor) = output.in_use.cursor_plane() {
                 claimed_planes.insert(cursor.handle);
             }
+            claimed_planes.extend(output.in_use.overlay_planes().map(|plane| plane.handle));
         }
         let mut outputs = BTreeMap::new();
         let mut selected = Self::find_valid_connectors(
@@ -7542,9 +6508,12 @@ impl Drm {
                 crtc: mode_blob_id.map(|mode_blob_id| PendingCrtc { mode_blob_id }),
             }),
             committed_primary_geometry: None,
+            committed_primary_color_pipeline: false,
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
+            committed_overlay_planes: Vec::new(),
+            last_overlay_surface_keys: Vec::new(),
             async_flip_rejections: 0,
             scanout_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
@@ -7939,15 +6908,50 @@ impl Drm {
             claimed.insert(*handle);
         }
 
+        // Claim above-primary overlay planes greedily per output before Pass 3 so
+        // Pass 3's stale-plane scan does not re-add them or let another CRTC claim them.
+        let mut overlay_assignments: Vec<Vec<PlaneId>> = Vec::with_capacity(with_primary.len());
+        for (_, crtc, primary_handle) in &with_primary {
+            let primary_zpos = planes.get(primary_handle).and_then(|plane| plane.zpos);
+            let mut candidates: Vec<PlaneId> = crtc
+                .possible_planes
+                .iter()
+                .copied()
+                .filter(|handle| {
+                    !claimed.contains(handle)
+                        && planes.get(handle).is_some_and(|plane| {
+                            plane.kind == PlaneType::Overlay
+                                && (plane.crtc_handle.is_none()
+                                    || plane.crtc_handle == Some(crtc.handle))
+                                && plane
+                                    .zpos
+                                    .zip(primary_zpos)
+                                    .is_none_or(|(overlay_z, primary_z)| overlay_z > primary_z)
+                        })
+                })
+                .collect();
+            candidates.sort_by_key(|handle| {
+                let plane = &planes[handle];
+                (plane.crtc_handle != Some(crtc.handle), plane_id(*handle))
+            });
+            for &handle in &candidates {
+                claimed.insert(handle);
+            }
+            overlay_assignments.push(candidates);
+        }
+
         // Pass 3: Assemble CRTC-scoped owned + stale attached planes sorted by handle ID.
         let mut outputs = Vec::with_capacity(with_primary.len());
-        for ((connector, crtc, primary_handle), cursor_handle) in
-            with_primary.into_iter().zip(cursor_assignments)
+        for (((connector, crtc, primary_handle), cursor_handle), overlay_handles) in with_primary
+            .into_iter()
+            .zip(cursor_assignments)
+            .zip(overlay_assignments)
         {
             let mut plane_handles = vec![primary_handle];
             if let Some(cursor) = cursor_handle {
                 plane_handles.push(cursor);
             }
+            plane_handles.extend(overlay_handles.iter().copied());
             plane_handles.extend(crtc.possible_planes.iter().copied().filter(|handle| {
                 !claimed.contains(handle)
                     && planes
@@ -7968,12 +6972,19 @@ impl Drm {
                     .iter()
                     .position(|plane| plane.handle == handle)
             });
+            let overlay_set: HashSet<PlaneId> = overlay_handles.into_iter().collect();
+            let overlay_plane_indices = output_planes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, plane)| overlay_set.contains(&plane.handle).then_some(index))
+                .collect();
             outputs.push(ConnectorInUse {
                 crtc: crtc.clone(),
                 connector: connector.clone(),
                 planes: output_planes,
                 primary_plane_index,
                 cursor_plane_index,
+                overlay_plane_indices,
             });
         }
 
@@ -8178,6 +7189,26 @@ impl Drm {
         let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.id);
         let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.id);
         let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.id);
+        let yuv = {
+            let color_encoding_prop = props.get("COLOR_ENCODING");
+            let color_range_prop = props.get("COLOR_RANGE");
+            YuvPlaneProps {
+                color_encoding: color_encoding_prop.map(|(_, info)| info.id),
+                encoding_bt601: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.601 YCbCr")),
+                encoding_bt709: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.709 YCbCr")),
+                encoding_bt2020: color_encoding_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"ITU-R BT.2020 YCbCr")),
+                color_range: color_range_prop.map(|(_, info)| info.id),
+                range_limited: color_range_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"YCbCr limited range")),
+                range_full: color_range_prop
+                    .and_then(|(_, info)| colorspace_enum(info, b"YCbCr full range")),
+            }
+        };
+        let zpos = props.get("zpos").map(|(value, _)| *value);
+        let color_pipelines = color_pipeline::probe_plane_color_pipelines(drm, &props);
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -8212,6 +7243,9 @@ impl Drm {
             hotspot_x,
             hotspot_y,
             size_hints,
+            yuv,
+            zpos,
+            color_pipelines,
         };
 
         Some((handle, plane))
@@ -9048,13 +8082,91 @@ pub fn sync_output_nodes_for_backend(state: &mut State, drm_id: DrmId) -> Vec<Ou
     state.refresh_outputs_for_backend(BackendOutputRef::new(drm_id))
 }
 
+pub(crate) fn dispatch_output_render_frame(
+    state: &State,
+    output_id: OutputId,
+    decision: ClockDecision,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::RenderFrame { decision });
+        }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::RenderFrame { decision },
+            );
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_session_changed(
+    state: &State,
+    output_id: OutputId,
+    active: bool,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::SessionChanged { active });
+        }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::SessionChanged { active },
+            );
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_flip_watchdog(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::FlipWatchdog);
+        }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::FlipWatchdog,
+            );
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_sync_power(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    match state.outputs.try_get(output_id).map(|o| o.backend) {
+        Some(OutputBackend::Drm { .. }) => {
+            dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        }
+        Some(OutputBackend::Virtual { .. }) => {
+            dispatcher.dispatch_to(
+                crate::virtual_output::virtual_output_model_id(output_id),
+                crate::virtual_output::VirtualOutputAction::SyncPower,
+            );
+        }
+        None => {}
+    }
+}
+
 pub fn request_output_frame(
     state: &State,
     output_id: OutputId,
     reason: RequestFrameReason,
     dispatcher: &mut Dispatcher,
 ) {
-    if state.backend_for_output(output_id).is_none() {
+    if state.outputs.try_get(output_id).is_none() {
         log::warn!("request_output: invalid logical output {:?}", output_id);
         return;
     }
@@ -9078,10 +8190,13 @@ pub(crate) fn flush_deferred_content_types(
     let mut due = Vec::new();
     let mut next: Option<Instant> = None;
     for (output_id, output) in state.outputs.iter() {
-        let Some(drm) = state.drm.try_get(output.backend.drm_id) else {
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
             continue;
         };
-        match drm.output_content_type_write(output.drm_crtc_id, now) {
+        let Some(drm) = state.drm.try_get(drm_id) else {
+            continue;
+        };
+        match drm.output_content_type_write(crtc_id, now) {
             ContentTypeWrite::Idle => {}
             ContentTypeWrite::Now => due.push(output_id),
             ContentTypeWrite::At(at) => next = Some(next.map_or(at, |next| next.min(at))),
@@ -9438,8 +8553,9 @@ fn queue_animation_damage(state: &mut State, rects: &[RectI]) {
             continue;
         };
         let scale = output.scale;
-        let drm_id = output.backend.drm_id;
-        let crtc_id = output.drm_crtc_id;
+        let Some((drm_id, crtc_id)) = output.drm_ref() else {
+            continue;
+        };
         let Some(local) = local.scaled_out(scale) else {
             continue;
         };
@@ -9855,8 +8971,8 @@ fn render_prepared_toplevels(
             translate_recorded_frame_elements(&mut elements, -bounds.x, -bounds.y);
             scale_scene_items(&mut items, item.scale);
             scale_recorded_frame_elements(&mut elements, item.scale);
-            let recipe = build_output_frame_recipe(&items, &elements, None);
-            wait_scene_acquires(drm, &items);
+            let recipe = build_output_frame_recipe(&items, &elements, None, &[]);
+            wait_scene_acquires(drm, &items, &[]);
             let (reference_width, reference_height) = drm
                 .output(drm_crtc_id)
                 .map(|output| {
@@ -9958,6 +9074,184 @@ fn render_output_failure_decision(error: &crate::render::RendererError) -> Rende
     }
 }
 
+/// Aspect-preserving letterbox/pillarbox destination rectangle `(x, y, w, h)`
+/// and uniform scale factor for fitting `(src_w, src_h)` into `(dst_w, dst_h)`.
+pub(crate) fn compute_mirror_letterbox(
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> (RectI, f64) {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return (
+            RectI::new(0, 0, dst_w.max(0), dst_h.max(0)).expect("non-negative dimensions"),
+            1.0,
+        );
+    }
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    let fit_w = (src_w as f64 * scale).round().clamp(1.0, dst_w as f64) as i32;
+    let fit_h = (src_h as f64 * scale).round().clamp(1.0, dst_h as f64) as i32;
+    let x = (dst_w - fit_w) / 2;
+    let y = (dst_h - fit_h) / 2;
+    (RectI::new(x, y, fit_w, fit_h).expect("letterbox rect must be non-negative"), scale)
+}
+
+fn mirror_texture_element(
+    texture: Rc<dyn Texture>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    damage: DamageRegion,
+    blend: bool,
+) -> FrameElement {
+    FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x,
+            y,
+            width,
+            height,
+            tex_transform: transform::Mat3::identity(),
+            damage,
+            blend,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask: TextureMask::None,
+            explicit_sync: false,
+        },
+    }
+}
+
+fn build_mirror_frame_recipe(
+    renderer: &mut dyn Renderer,
+    source: Option<(Rc<dyn Texture>, (i32, i32))>,
+    dst_width: i32,
+    dst_height: i32,
+    cursor_overlay: Option<&crate::capture::CaptureCursorImage>,
+) -> OutputFrameRecipe {
+    let Some((src_tex, (src_w, src_h))) = source else {
+        return OutputFrameRecipe::default();
+    };
+    if src_w <= 0 || src_h <= 0 || dst_width <= 0 || dst_height <= 0 {
+        return OutputFrameRecipe::default();
+    }
+    let (letterbox_rect, scale) = compute_mirror_letterbox(src_w, src_h, dst_width, dst_height);
+    let full_damage = RectI::new(0, 0, dst_width, dst_height)
+        .map(DamageRegion::from_rect)
+        .unwrap_or_default();
+    let mut elements = vec![mirror_texture_element(
+        src_tex,
+        letterbox_rect.x,
+        letterbox_rect.y,
+        letterbox_rect.width,
+        letterbox_rect.height,
+        full_damage.clone(),
+        false,
+    )];
+    if let Some(cursor) = cursor_overlay {
+        if let Some(pixels) = crate::capture::oriented_cursor_pixels(cursor) {
+            match renderer.import_shm(ShmImage {
+                bytes: &pixels.argb,
+                width: pixels.width,
+                height: pixels.height,
+                stride: pixels.stride,
+                fourcc: DrmFourcc::Argb8888,
+            }) {
+                Ok(cursor_tex) => {
+                    let place = pixels.place;
+                    let cx = letterbox_rect.x + (place.x as f64 * scale).round() as i32;
+                    let cy = letterbox_rect.y + (place.y as f64 * scale).round() as i32;
+                    let cw = (place.width as f64 * scale).round().max(1.0) as i32;
+                    let ch = (place.height as f64 * scale).round().max(1.0) as i32;
+                    elements.push(mirror_texture_element(
+                        cursor_tex,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        full_damage,
+                        true,
+                    ));
+                }
+                Err(error) => {
+                    log::warn!("mirror cursor upload failed: {error}");
+                }
+            }
+        }
+    }
+    OutputFrameRecipe { elements }
+}
+
+fn service_drm_output_capture(
+    capture: &mut crate::capture::CaptureRegistry,
+    objects: &crate::indexmap::IndexMap<ObjectId, Box<dyn Object>>,
+    outputs: &crate::indexmap::IndexMap<OutputId, crate::state::Output>,
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    damage: &DamageRegion,
+    render_fence: Option<&OwnedFd>,
+    capture_cursor: Option<&crate::capture::CaptureCursorImage>,
+) {
+    if !crate::capture::output_sample_pending(capture, output_id) {
+        return;
+    }
+    let (mode_width, mode_height, scale, transform) = outputs
+        .try_get(output_id)
+        .map(|output| {
+            (output.current_mode.width, output.current_mode.height, output.scale, output.transform)
+        })
+        .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
+    let frame_damage: Vec<_> = damage
+        .rects()
+        .iter()
+        .map(|rect| crate::capture::CapturePixelRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        })
+        .collect();
+    let specs = crate::capture::output_copy_specs(capture, objects, output_id);
+    let copies = read_output_capture_copies(drm, drm_crtc_id, specs, capture_cursor);
+    crate::capture::apply_rendered_output(
+        capture,
+        objects,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        copies,
+        crate::capture::capture_timestamp_now(),
+    );
+    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(capture, objects, output_id);
+    let results = if dmabuf_jobs.is_empty() {
+        Vec::new()
+    } else {
+        copy_output_capture_dmabufs(drm, drm_crtc_id, render_fence, dmabuf_jobs, capture_cursor)
+    };
+    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
+    crate::capture::apply_dmabuf_output_copies(
+        capture,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        results,
+        crate::capture::capture_timestamp_now(),
+    );
+}
+
 impl DrmOutputModel {
     fn model_id(&self) -> OutputId {
         self.output_id
@@ -9997,6 +9291,277 @@ impl DrmOutputModel {
         if !already_lost {
             dispatcher.dispatch(crate::udev::UdevAction::DrmDeviceLost { drm_id: self.drm_id });
         }
+        state.drain_pending_buffer_releases(dispatcher);
+    }
+
+    fn render_mirror_frame(
+        &mut self,
+        state: &mut crate::state::State,
+        dispatcher: &mut Dispatcher,
+        _decision: ClockDecision,
+        drm_crtc_id: u32,
+    ) {
+        let planner_started_at = Instant::now();
+        let protected = state.session_lock.blank().is_some();
+        let source_id = state.output_mirror_source(self.output_id);
+        let cursor_overlay = if !protected {
+            source_id.and_then(|src_id| capture_cursor_overlay(state, src_id))
+        } else {
+            None
+        };
+        let source_drm_ref = source_id.and_then(|src_id| state.outputs.try_get(src_id)?.drm_ref());
+        let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
+            let tf = output.color_description.transfer_function();
+            (tf == crate::color::TransferFunction::St2084Pq).then_some(tf)
+        });
+        let scene_build_duration = Instant::now().saturating_duration_since(planner_started_at);
+
+        let (full_damage, render_started_at, render_result) = match source_drm_ref {
+            Some((src_drm_id, src_crtc_id)) if src_drm_id != self.drm_id => {
+                if let Some([src_drm, mirror_drm]) =
+                    state.drm.get_disjoint_mut([src_drm_id, self.drm_id])
+                {
+                    mirror_drm.bind_context();
+                    let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                    let full_damage = DamageRegion::from_rect(dst_bounds);
+                    let source_tex = src_drm.output(src_crtc_id).and_then(|src_output| {
+                        if src_output.pipeline.last_presented_protected() != Some(protected) {
+                            return None;
+                        }
+                        let buf = src_output.pipeline.displayed_buffer();
+                        let size = (buf.width, buf.height);
+                        let dmabuf = buf.bo.dmabuf()?;
+                        match mirror_drm.renderer.import_dmabuf(dmabuf) {
+                            Ok(tex) => Some((tex, size)),
+                            Err(error) => {
+                                log::warn!("cross-GPU mirror dmabuf import failed: {error}");
+                                None
+                            }
+                        }
+                    });
+                    let recipe = build_mirror_frame_recipe(
+                        &mut *mirror_drm.renderer,
+                        source_tex,
+                        dst_bounds.width,
+                        dst_bounds.height,
+                        cursor_overlay.as_ref(),
+                    );
+                    let render_started_at = Instant::now();
+                    let res = mirror_drm.render_output(
+                        drm_crtc_id,
+                        &recipe,
+                        &full_damage,
+                        false,
+                        Some([0.0, 0.0, 0.0, 1.0]),
+                        linear_blend,
+                    );
+                    (full_damage, render_started_at, res)
+                } else {
+                    let mirror_drm = state.drm.get_mut(self.drm_id);
+                    mirror_drm.bind_context();
+                    let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                    let full_damage = DamageRegion::from_rect(dst_bounds);
+                    let recipe = OutputFrameRecipe::default();
+                    let render_started_at = Instant::now();
+                    let res = mirror_drm.render_output(
+                        drm_crtc_id,
+                        &recipe,
+                        &full_damage,
+                        false,
+                        Some([0.0, 0.0, 0.0, 1.0]),
+                        linear_blend,
+                    );
+                    (full_damage, render_started_at, res)
+                }
+            }
+            _ => {
+                let mirror_drm = state.drm.get_mut(self.drm_id);
+                mirror_drm.bind_context();
+                let dst_bounds = mirror_drm.output(drm_crtc_id).unwrap().output_bounds();
+                let full_damage = DamageRegion::from_rect(dst_bounds);
+                let source_tex = source_drm_ref.and_then(|(_, src_crtc_id)| {
+                    let Drm { renderer, outputs, .. } = mirror_drm;
+                    outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                        if src_output.pipeline.last_presented_protected() != Some(protected) {
+                            return None;
+                        }
+                        let buf = src_output.pipeline.displayed_buffer_mut();
+                        let size = (buf.width, buf.height);
+                        match render_buffer_capture_source(&mut **renderer, buf) {
+                            Ok(tex) => Some((tex, size)),
+                            Err(error) => {
+                                log::warn!("mirror source buffer cannot be sampled: {error}");
+                                None
+                            }
+                        }
+                    })
+                });
+                let recipe = build_mirror_frame_recipe(
+                    &mut *mirror_drm.renderer,
+                    source_tex,
+                    dst_bounds.width,
+                    dst_bounds.height,
+                    cursor_overlay.as_ref(),
+                );
+                let render_started_at = Instant::now();
+                let res = mirror_drm.render_output(
+                    drm_crtc_id,
+                    &recipe,
+                    &full_damage,
+                    false,
+                    Some([0.0, 0.0, 0.0, 1.0]),
+                    linear_blend,
+                );
+                (full_damage, render_started_at, res)
+            }
+        };
+
+        let drm = state.drm.get_mut(self.drm_id);
+        let render_completion = match render_result {
+            Ok(completion) => completion,
+            Err(error) => {
+                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                match render_output_failure_decision(&error) {
+                    RenderFailureAction::DeviceLostRemoveBackend => {
+                        self.handle_device_lost(state, dispatcher);
+                        return;
+                    }
+                    RenderFailureAction::DiscardAndRetry => {
+                        discard_frame_for_timeline(
+                            dispatcher,
+                            &[],
+                            None,
+                            |_| {},
+                            |dispatcher, completion| {
+                                dispatcher.dispatch_to(
+                                    output_scheduler_id(self.output_id),
+                                    OutputSchedulerAction::FrameCompleted(completion),
+                                );
+                            },
+                        );
+                        state.drain_pending_buffer_releases(dispatcher);
+                        return;
+                    }
+                }
+            }
+        };
+
+        service_drm_output_capture(
+            &mut state.capture,
+            &state.objects,
+            &state.outputs,
+            drm,
+            drm_crtc_id,
+            self.output_id,
+            &full_damage,
+            render_completion.in_fence_fd.as_ref(),
+            None,
+        );
+
+        let submit_result = kms_submit::submit_render_buffer(
+            drm,
+            drm_crtc_id,
+            &render_completion,
+            &full_damage,
+            &full_damage,
+            Some(self.output_id),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            scene_build_duration,
+            render_started_at,
+            protected,
+            false,
+            Vec::new(),
+        );
+
+        let (rolled_back, hdr_rejected) = match submit_result {
+            Ok(registration) => {
+                state.presentation.register_submission(
+                    self.output_id,
+                    crate::scheduler::presentation::SubmissionRecord {
+                        submission_id: registration.submission_id,
+                        output_id: registration.output_id,
+                        feedbacks: registration.presentation_feedbacks,
+                        zero_copy: registration.zero_copy,
+                        async_flip: registration.async_flip,
+                    },
+                );
+                let watchdog_deadline = flip_watchdog_deadline_for_output(
+                    &state.outputs,
+                    self.output_id,
+                    registration.is_modeset,
+                );
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
+                );
+                (false, registration.hdr_rejected)
+            }
+            Err(error) => {
+                dispatch_gamma_control_failed_if_pending(
+                    drm,
+                    drm_crtc_id,
+                    Some(self.output_id),
+                    dispatcher,
+                );
+                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                if !render_completion.used_blocking_fallback {
+                    if let Some(in_fence_fd) = render_completion.in_fence_fd {
+                        if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
+                            log::warn!(
+                                "failed to wait on compositor render fence after mirror submit failure: {:?}",
+                                wait_error
+                            );
+                            if matches!(wait_error, crate::render::RendererError::DeviceLost) {
+                                self.handle_device_lost(state, dispatcher);
+                                return;
+                            }
+                        }
+                    }
+                }
+                let rolled_back = !is_transient_modeset_commit_error(&error)
+                    && drm.rollback_failed_modeset(drm_crtc_id);
+                discard_frame_for_timeline(
+                    dispatcher,
+                    &[],
+                    None,
+                    |_| {},
+                    |dispatcher, completion| {
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::FrameCompleted(completion),
+                        );
+                    },
+                );
+                log::error!("Could not submit mirror DRM frame: {:?}", error);
+                (rolled_back, false)
+            }
+        };
+
+        if rolled_back {
+            log::warn!("rolled back failed modeset on mirror output {:?}", self.output_id);
+            let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
+            for output_id in &changed_outputs {
+                crate::capture::output_removed(state, dispatcher, *output_id);
+            }
+            crate::output_management::publish_output_changes(state, dispatcher, &changed_outputs);
+        }
+        if rolled_back || hdr_rejected {
+            state.refresh_output_color(self.output_id);
+            request_output_color_redraws(state, dispatcher);
+        }
+        crate::capture::start_capture_fence_waiters(state, dispatcher);
+        crate::capture::publish_screencopy(state, dispatcher);
+        crate::capture::publish_ext_frames(state, dispatcher);
+        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+            state.drm.get_mut(self.drm_id).prune_capture_targets();
+        }
+        state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
         state.drain_pending_buffer_releases(dispatcher);
     }
 
@@ -10078,6 +9643,14 @@ impl DrmOutputModel {
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
             );
+            if state
+                .outputs
+                .try_get(self.output_id)
+                .is_some_and(|o| o.mirror_of.is_some())
+            {
+                self.render_mirror_frame(state, dispatcher, decision, drm_crtc_id);
+                return;
+            }
             let planner_started_at = Instant::now();
             if crate::capture::output_capture_pending(state, self.output_id) {
                 let drm = state.drm.get_mut(self.drm_id);
@@ -10153,7 +9726,9 @@ impl DrmOutputModel {
                     }],
                 );
             }
-            if crate::capture::output_capture_pending(state, self.output_id) {
+            let capture_pending = crate::capture::output_capture_pending(state, self.output_id);
+            let has_active_mirrors = state.output_has_active_mirrors(self.output_id);
+            if capture_pending || has_active_mirrors {
                 direct_scanout = None;
                 scanout_candidate = None;
             }
@@ -10179,7 +9754,7 @@ impl DrmOutputModel {
             // desktop cursor in its composition, so it does not receive one here either.
             let capture_cursor = if protected {
                 None
-            } else if crate::capture::output_capture_pending(state, self.output_id) {
+            } else if capture_pending {
                 capture_cursor_overlay(state, self.output_id)
             } else {
                 None
@@ -10190,7 +9765,7 @@ impl DrmOutputModel {
                 &scene,
                 &frame_elements,
                 protected,
-                crate::capture::output_capture_pending(state, self.output_id),
+                capture_pending,
             );
             let tearing_eligible = tearing_decision.is_ok();
             let effect_color = effect_color_transform(state, self.output_id);
@@ -10217,7 +9792,29 @@ impl DrmOutputModel {
                 .scanout_backoff
                 .advance_frame();
             if let Some(pending) = direct_scanout {
-                if let Some(dmabuf) = pending.buffer.dmabuf() {
+                let color_pipeline = match pending.color {
+                    Some(ref transform) => {
+                        let matched = drm
+                            .output(drm_crtc_id)
+                            .unwrap()
+                            .in_use
+                            .primary_plane()
+                            .0
+                            .color_pipelines
+                            .match_transform(transform);
+                        if matched.is_none() {
+                            log::debug!(
+                                "skipping direct scanout on {:?}: no matching primary plane color pipeline",
+                                self.output_id
+                            );
+                        }
+                        matched.map(Some)
+                    }
+                    None => Some(None),
+                };
+                if let (Some(color_pipeline), Some(dmabuf)) =
+                    (color_pipeline, pending.buffer.dmabuf())
+                {
                     let dmabuf_id = dmabuf.id;
                     if drm
                         .output(drm_crtc_id)
@@ -10250,6 +9847,7 @@ impl DrmOutputModel {
                                     sync: pending.sync,
                                     framebuffer,
                                     release_token: pending.release_token,
+                                    color_pipeline,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
@@ -10264,6 +9862,8 @@ impl DrmOutputModel {
                                     drm_crtc_id,
                                     scanout_geometry,
                                     cursor_plane.as_ref(),
+                                    false,
+                                    candidate.color_pipeline.is_some(),
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -10433,6 +10033,56 @@ impl DrmOutputModel {
                 }
             }
 
+            let (pending_modeset, output_bounds, primary_fb, has_overlay_planes) = {
+                let output = drm.output(drm_crtc_id).unwrap();
+                (
+                    output.pending_modeset.is_some(),
+                    output.output_bounds(),
+                    output.render_buffer().drm_fb.id(),
+                    output.in_use.overlay_planes().next().is_some(),
+                )
+            };
+            let inhibit_overlays = capture_pending
+                || has_active_mirrors
+                || pending_modeset
+                || protected
+                || live_workspace_transition;
+            let overlays = if !inhibit_overlays && has_overlay_planes {
+                let primary_geometry = drm.requested_render_geometry(drm_crtc_id);
+                overlay_alloc::allocate_overlay_planes(
+                    drm,
+                    drm_crtc_id,
+                    &items,
+                    &frame_elements,
+                    output_bounds,
+                    inhibit_overlays,
+                    primary_fb,
+                    primary_geometry,
+                    cursor_plane.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let new_overlay_keys: Vec<SurfaceKey> =
+                overlays.iter().map(|overlay| overlay.surface_key).collect();
+            if new_overlay_keys != drm.output(drm_crtc_id).unwrap().last_overlay_surface_keys {
+                damage = DamageRegion::from_rect(output_bounds);
+                history_damage = DamageRegion::from_rect(output_bounds);
+                preserve_contents = false;
+                for item in &mut items {
+                    item.damage = item
+                        .state
+                        .bounds
+                        .intersection(output_bounds)
+                        .map(DamageRegion::from_rect)
+                        .unwrap_or_default();
+                }
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .pipeline
+                    .set_force_full_redraw(true);
+            }
+
             if damage.is_empty()
                 && cursor_plane.is_none()
                 && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot()
@@ -10472,8 +10122,14 @@ impl DrmOutputModel {
                 }
                 (false, false)
             } else {
-                wait_scene_acquires(drm, &items);
-                let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
+                let promoted_indices: Vec<usize> = overlays.iter().map(|o| o.item_index).collect();
+                wait_scene_acquires(drm, &items, &promoted_indices);
+                let recipe = build_output_frame_recipe(
+                    &items,
+                    &frame_elements,
+                    effect_color,
+                    &promoted_indices,
+                );
                 let render_started_at = Instant::now();
                 let linear_blend = state.outputs.try_get(self.output_id).and_then(|output| {
                     let tf = output.color_description.transfer_function();
@@ -10530,81 +10186,17 @@ impl DrmOutputModel {
                         }
                     }
                 };
-                if crate::capture::output_sample_pending(&state.capture, self.output_id) {
-                    let (mode_width, mode_height, scale, transform) = state
-                        .outputs
-                        .try_get(self.output_id)
-                        .map(|output| {
-                            (
-                                output.current_mode.width,
-                                output.current_mode.height,
-                                output.scale,
-                                output.transform,
-                            )
-                        })
-                        .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
-                    let frame_damage: Vec<_> = damage
-                        .rects()
-                        .iter()
-                        .map(|rect| crate::capture::CapturePixelRect {
-                            x: rect.x,
-                            y: rect.y,
-                            width: rect.width,
-                            height: rect.height,
-                        })
-                        .collect();
-                    let specs = crate::capture::output_copy_specs(
-                        &state.capture,
-                        &state.objects,
-                        self.output_id,
-                    );
-                    let copies = read_output_capture_copies(
-                        drm,
-                        drm_crtc_id,
-                        specs,
-                        capture_cursor.as_ref(),
-                    );
-                    crate::capture::apply_rendered_output(
-                        &mut state.capture,
-                        &state.objects,
-                        self.output_id,
-                        mode_width,
-                        mode_height,
-                        scale,
-                        transform,
-                        &frame_damage,
-                        copies,
-                        crate::capture::capture_timestamp_now(),
-                    );
-                    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(
-                        &state.capture,
-                        &state.objects,
-                        self.output_id,
-                    );
-                    let results = if dmabuf_jobs.is_empty() {
-                        Vec::new()
-                    } else {
-                        copy_output_capture_dmabufs(
-                            drm,
-                            drm_crtc_id,
-                            render_completion.in_fence_fd.as_ref(),
-                            dmabuf_jobs,
-                            capture_cursor.as_ref(),
-                        )
-                    };
-                    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
-                    crate::capture::apply_dmabuf_output_copies(
-                        &mut state.capture,
-                        self.output_id,
-                        mode_width,
-                        mode_height,
-                        scale,
-                        transform,
-                        &frame_damage,
-                        results,
-                        crate::capture::capture_timestamp_now(),
-                    );
-                }
+                service_drm_output_capture(
+                    &mut state.capture,
+                    &state.objects,
+                    &state.outputs,
+                    drm,
+                    drm_crtc_id,
+                    self.output_id,
+                    &damage,
+                    render_completion.in_fence_fd.as_ref(),
+                    capture_cursor.as_ref(),
+                );
                 let submit_had_cursor_plane = cursor_plane.is_some();
                 if submit_had_cursor_plane && crate::logger::ENABLE_NOISY_LOG {
                     log::debug!("Submitting DRM frame with cursor plane enabled");
@@ -10614,13 +10206,19 @@ impl DrmOutputModel {
                     drm_crtc_id,
                     render_geometry,
                     cursor_plane.as_ref(),
+                    !overlays.is_empty(),
+                    false,
                     Instant::now(),
                 );
                 let release_tokens = items
                     .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !promoted_indices.contains(idx))
+                    .map(|(_, item)| item)
                     .chain(software_cursor_items.iter())
                     .filter_map(|item| item.release_token.clone())
                     .collect();
+                let submit_had_overlays = !overlays.is_empty();
                 let submit_result = kms_submit::submit_render_buffer(
                     drm,
                     drm_crtc_id,
@@ -10639,8 +10237,15 @@ impl DrmOutputModel {
                     render_started_at,
                     protected,
                     tearing_eligible,
+                    overlays,
                 );
                 if let Err(error) = submit_result {
+                    if submit_had_overlays {
+                        drm.output_mut(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .set_force_full_redraw(true);
+                    }
                     if submit_had_cursor_plane {
                         if !software_cursor_items.is_empty() {
                             log::warn!(
@@ -10663,11 +10268,12 @@ impl DrmOutputModel {
                                     }],
                                 );
                             }
-                            wait_scene_acquires(drm, &fallback_plan.items);
+                            wait_scene_acquires(drm, &fallback_plan.items, &[]);
                             let fallback_recipe = build_output_frame_recipe(
                                 &fallback_plan.items,
                                 &fallback_plan.frame_elements,
                                 effect_color,
+                                &[],
                             );
                             let fallback_render_completion = match drm.render_output(
                                 drm_crtc_id,
@@ -10735,6 +10341,8 @@ impl DrmOutputModel {
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
+                                false,
+                                false,
                                 Instant::now(),
                             );
                             let fallback_release_tokens = fallback_plan
@@ -10761,6 +10369,7 @@ impl DrmOutputModel {
                                 render_started_at,
                                 protected,
                                 tearing_eligible,
+                                Vec::new(),
                             ) {
                                 Ok(registration) => {
                                     if let Some(output) = state.outputs.try_get_mut(self.output_id)
@@ -11203,6 +10812,9 @@ impl DrmOutputModel {
                 dispatcher,
             );
         }
+        for mirror_id in state.output_mirrors_of(self.output_id) {
+            request_output(state, mirror_id, dispatcher);
+        }
         sync_output_nodes_for_backend(state, self.drm_id);
         request_output_color_redraws(state, dispatcher);
         dispatcher.dispatch_to(
@@ -11503,9 +11115,7 @@ fn resync_power_after_flip(
 
 fn output_drm(state: &State, output_id: OutputId) -> Result<(DrmId, u32), String> {
     state
-        .outputs
-        .try_get(output_id)
-        .map(|output| (output.backend.drm_id, output.drm_crtc_id))
+        .output_drm_ref(output_id)
         .ok_or_else(|| "output disappeared".to_string())
 }
 
@@ -11650,6 +11260,18 @@ pub(crate) fn deactivate_output(
 /// Rollback of a disable (the output is still enabled in `State`): relight it now,
 /// or hand it to the power path, which retries on input when its TEST_ONLY fails.
 pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, output_id: OutputId) {
+    if state
+        .outputs
+        .try_get(output_id)
+        .is_some_and(|output| output.backend.is_virtual())
+    {
+        if state.output_powered(output_id) {
+            dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
+        } else {
+            dispatch_output_sync_power(state, output_id, dispatcher);
+        }
+        return;
+    }
     if let Ok((drm_id, drm_crtc_id)) = output_drm(state, output_id) {
         if let Some(output) = state
             .drm
@@ -11661,14 +11283,14 @@ pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, out
     }
     // A powered-off output stays dark: the power path relights it on the next wish.
     if !state.output_powered(output_id) {
-        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        dispatch_output_sync_power(state, output_id, dispatcher);
         return;
     }
     let result = test_output_reactivation(state, output_id)
         .and_then(|blob| reactivate_output(state, dispatcher, output_id, blob));
     if let Err(error) = result {
         log::warn!("output {output_id:?}: relight after a failed configuration: {error}");
-        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        dispatch_output_sync_power(state, output_id, dispatcher);
     }
 }
 
@@ -11814,6 +11436,7 @@ fn lock_blank_item(
         opaque: true,
         sync: crate::sync::SurfaceSyncState::default(),
         scanout_buffer: None,
+        overlay_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -12114,11 +11737,277 @@ fn dispatch_submission_frame_callbacks(
     }
 }
 
-fn scene_item_requires_compositor_compositing(item: &SceneItem) -> bool {
-    item.color.is_some()
-        || item.alpha < u8::MAX
+pub(crate) fn dispatch_virtual_output_frame_callbacks(
+    state: &mut State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let surfaces: Vec<SurfaceKey> = state
+        .objects
+        .iter()
+        .filter_map(|(object_id, object)| {
+            let surface = object.downcast_ref::<WlSurface>()?;
+            let active_output = surface.active_output_id();
+            let active_wants_crtc = active_output.is_some_and(|id| state.output_wants_crtc(id));
+            surface_frame_callbacks_owned_by_output(active_output, output_id, active_wants_crtc)
+                .then(|| Resolved::new(surface.client_id(), surface.surface_id(), object_id))
+        })
+        .collect();
+    let captured = take_plan_frame_callbacks(state, output_id, &surfaces);
+    if !captured.is_empty() {
+        dispatch_submission_frame_callbacks(&captured, frame_time_msec, dispatcher);
+    }
+}
+
+pub(crate) fn render_virtual_output_capture(
+    state: &mut State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) {
+    let Some((mode_width, mode_height, scale, transform, linear_blend, is_mirror)) =
+        state.outputs.try_get(output_id).map(|output| {
+            let tf = output.color_description.transfer_function();
+            let linear_blend = (tf == crate::color::TransferFunction::St2084Pq).then_some(tf);
+            (
+                output.current_mode.width,
+                output.current_mode.height,
+                output.scale,
+                output.transform,
+                linear_blend,
+                output.mirror_of.is_some(),
+            )
+        })
+    else {
+        return;
+    };
+    let global_bounds = state.output_bounds(output_id).or_else(|| {
+        state
+            .outputs
+            .try_get(output_id)
+            .and_then(|output| output.logical_bounds())
+    });
+    let mirror_source_id = is_mirror
+        .then(|| state.output_mirror_source(output_id))
+        .flatten();
+    let mirror_source_drm_ref =
+        mirror_source_id.and_then(|src_id| state.outputs.try_get(src_id)?.drm_ref());
+    let drm_id = mirror_source_drm_ref
+        .map(|(src_drm_id, _)| src_drm_id)
+        .or_else(|| state.drm.iter().next().map(|(drm_id, _)| drm_id));
+    let specs = crate::capture::output_copy_specs(&state.capture, &state.objects, output_id);
+    let (Some(drm_id), Some(global_bounds), Some(capture_rect)) =
+        (drm_id, global_bounds, RectI::new(0, 0, mode_width, mode_height))
+    else {
+        let failed_copies = specs
+            .into_iter()
+            .map(|spec| crate::capture::RenderedOutputCopy {
+                job_id: spec.job_id,
+                bytes: Vec::new(),
+                stride: spec.stride,
+                read_ok: false,
+            })
+            .collect();
+        let now = crate::capture::capture_timestamp_now();
+        crate::capture::apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            mode_width,
+            mode_height,
+            scale,
+            transform,
+            &[],
+            failed_copies,
+            now,
+        );
+        crate::capture::apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            mode_width,
+            mode_height,
+            scale,
+            transform,
+            &[],
+            Vec::new(),
+            now,
+        );
+        return;
+    };
+
+    let virtual_crtc_id = u32::MAX;
+    let protected = state.session_lock.blank().is_some();
+    let (recipe, capture_cursor, clear_color, blur_reference) = if is_mirror {
+        let cursor_overlay = if !protected {
+            mirror_source_id.and_then(|src_id| capture_cursor_overlay(state, src_id))
+        } else {
+            None
+        };
+        let drm = state.drm.get_mut(drm_id);
+        drm.bind_context();
+        let source_tex = mirror_source_drm_ref.and_then(|(_, src_crtc_id)| {
+            let Drm { renderer, outputs, .. } = drm;
+            outputs.get_mut(&src_crtc_id).and_then(|src_output| {
+                if src_output.pipeline.last_presented_protected() != Some(protected) {
+                    return None;
+                }
+                let buf = src_output.pipeline.displayed_buffer_mut();
+                let size = (buf.width, buf.height);
+                match render_buffer_capture_source(&mut **renderer, buf) {
+                    Ok(tex) => Some((tex, size)),
+                    Err(error) => {
+                        log::warn!("virtual mirror source buffer cannot be sampled: {error}");
+                        None
+                    }
+                }
+            })
+        });
+        let recipe = build_mirror_frame_recipe(
+            &mut *drm.renderer,
+            source_tex,
+            mode_width,
+            mode_height,
+            cursor_overlay.as_ref(),
+        );
+        (recipe, None, [0.0, 0.0, 0.0, 1.0], None)
+    } else {
+        let (mut items, software_cursor_items, mut frame_elements) = if protected {
+            let (items, frame_elements) =
+                collect_protected_scene(state, drm_id, virtual_crtc_id, output_id, global_bounds);
+            (items, Vec::new(), frame_elements)
+        } else {
+            let scene = state.build_scene_model();
+            let view = state.compose_output_view(&scene, output_id, None);
+            let (items, software_cursor_items, frame_elements, _, _) =
+                collect_render_items_for_output_view(
+                    state,
+                    drm_id,
+                    virtual_crtc_id,
+                    output_id,
+                    global_bounds,
+                    frame_time_msec,
+                    &view,
+                );
+            (items, software_cursor_items, frame_elements)
+        };
+        let (_, _, feedbacks, _) = collect_submission_metadata(&items, &software_cursor_items);
+        if !feedbacks.is_empty() {
+            PresentationSubsystem::dispatch_discarded(
+                dispatcher,
+                &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
+            );
+        }
+        translate_scene_items(&mut items, -global_bounds.x, -global_bounds.y);
+        translate_recorded_frame_elements(&mut frame_elements, -global_bounds.x, -global_bounds.y);
+        scale_scene_items(&mut items, scale);
+        scale_recorded_frame_elements(&mut frame_elements, scale);
+
+        let capture_cursor =
+            if protected { None } else { capture_cursor_overlay(state, output_id) };
+        let effect_color = effect_color_transform(state, output_id);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color, &[]);
+        let drm = state.drm.get_mut(drm_id);
+        drm.bind_context();
+        wait_scene_acquires(drm, &items, &[]);
+        (recipe, capture_cursor, output_clear_color(effect_color), Some((mode_width, mode_height)))
+    };
+    let drm = state.drm.get_mut(drm_id);
+
+    let offscreen_target = drm
+        .renderer
+        .create_offscreen_target(mode_width, mode_height)
+        .ok()
+        .and_then(|mut target| {
+            let damage = DamageRegion::from_rect(capture_rect);
+            drm.renderer
+                .render(
+                    &mut *target,
+                    RenderFrame {
+                        recipe: &recipe,
+                        damage: &damage,
+                        preserve_contents: false,
+                        presentation_transform: OutputPresentationTransform::FlipY,
+                        sync_mode: crate::render::RenderSyncMode::BlockingFinishFallback,
+                        blur_reference,
+                        clear_color: Some(clear_color),
+                        linear_blend,
+                    },
+                )
+                .ok()
+                .map(|_| target)
+        });
+
+    let copies = specs
+        .into_iter()
+        .map(|spec| {
+            let len = spec.stride.saturating_mul(spec.rect.height.max(0) as usize);
+            let mut bytes = vec![0u8; len];
+            let read_ok = match (
+                &offscreen_target,
+                RectI::new(spec.rect.x, spec.rect.y, spec.rect.width, spec.rect.height),
+            ) {
+                (Some(target), Some(rect)) => drm
+                    .renderer
+                    .readback(&**target, rect, spec.stride, &mut bytes)
+                    .is_ok(),
+                _ => false,
+            };
+            if read_ok && spec.cursor == crate::capture::CaptureCursor::Painted {
+                if let Some(cursor) = capture_cursor.as_ref() {
+                    crate::capture::blend_cursor_into_copy(
+                        &mut bytes,
+                        spec.stride,
+                        spec.rect,
+                        cursor,
+                    );
+                }
+            }
+            crate::capture::RenderedOutputCopy {
+                job_id: spec.job_id,
+                bytes,
+                stride: spec.stride,
+                read_ok,
+            }
+        })
+        .collect();
+
+    let frame_damage =
+        [crate::capture::CapturePixelRect { x: 0, y: 0, width: mode_width, height: mode_height }];
+    let now = crate::capture::capture_timestamp_now();
+    crate::capture::apply_rendered_output(
+        &mut state.capture,
+        &state.objects,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        copies,
+        now,
+    );
+    crate::capture::apply_dmabuf_output_copies(
+        &mut state.capture,
+        output_id,
+        mode_width,
+        mode_height,
+        scale,
+        transform,
+        &frame_damage,
+        Vec::new(),
+        now,
+    );
+}
+
+fn scene_item_requires_non_color_compositing(item: &SceneItem) -> bool {
+    item.alpha < u8::MAX
         || item.alpha_multiplier < u32::MAX
         || !matches!(item.mask, SceneItemMask::None)
+}
+
+fn scene_item_requires_compositor_compositing(item: &SceneItem) -> bool {
+    item.color.is_some() || scene_item_requires_non_color_compositing(item)
 }
 
 fn surface_allows_direct_scanout(
@@ -12174,6 +12063,7 @@ fn named_cursor_scene_item(
         opaque: false,
         sync: crate::sync::SurfaceSyncState::default(),
         scanout_buffer: None,
+        overlay_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -12627,8 +12517,11 @@ fn import_client_texture(
     import_client_texture_parts(&mut drm.single_pixel_textures, drm.renderer.as_mut(), buffer, None)
 }
 
-fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem]) {
-    for item in items {
+fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem], skipped_items: &[usize]) {
+    for (idx, item) in items.iter().enumerate() {
+        if skipped_items.contains(&idx) {
+            continue;
+        }
         let _ = drm.renderer.wait_acquire(&item.sync.acquire);
     }
 }
@@ -12694,6 +12587,12 @@ fn push_scene_items_from_snapshots(
     let primary_allows_in_fence_fd = output.is_some_and(|output| {
         output.in_use.primary_plane().0.in_fence_fd.is_some() && output.allow_in_fence_fd
     });
+    let has_overlay_color_pipelines = output.is_some_and(|output| {
+        output
+            .in_use
+            .overlay_planes()
+            .any(|plane| !plane.color_pipelines.pipelines.is_empty())
+    });
     push_scene_items_from_snapshots_with(
         items,
         objects,
@@ -12718,6 +12617,18 @@ fn push_scene_items_from_snapshots(
                 primary_plane_supports_dmabuf(output.in_use.primary_plane().0, dmabuf)
             })
         },
+        |transform| {
+            output.is_some_and(|output| {
+                output
+                    .in_use
+                    .primary_plane()
+                    .0
+                    .color_pipelines
+                    .match_transform(transform)
+                    .is_some()
+            })
+        },
+        has_overlay_color_pipelines,
     );
 }
 
@@ -12791,6 +12702,8 @@ fn push_scene_items_from_snapshots_with(
         Option<&WlSurface>,
     ) -> Option<Rc<dyn Texture>>,
     mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
+    mut supports_primary_color_transform: impl FnMut(&ColorTransform) -> bool,
+    has_overlay_color_pipelines: bool,
 ) {
     let occluded = occluded_snapshot_indices(&snapshots, output_bounds, content_mapping);
     for (idx, surface_state) in snapshots.into_iter().enumerate() {
@@ -12872,10 +12785,14 @@ fn push_scene_items_from_snapshots_with(
             night_light,
         );
         let color = color_result.transform().map(Rc::new);
-        // A non-identity or singular transform has to run in the texture shader (or stay off
-        // scanout). KMS has no color pipeline.
-        // YUV needs COLOR_ENCODING and COLOR_RANGE on the plane. Keep it in the shader.
-        let scanout_candidate = color_result.is_identity()
+        // A singular transform has to stay off scanout; a non-identity transform requires
+        // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
+        // YUV needs COLOR_ENCODING and COLOR_RANGE on the primary plane; keep it in the shader.
+        let scanout_candidate = (color_result.is_identity()
+            || color_result
+                .transform()
+                .as_ref()
+                .is_some_and(&mut supports_primary_color_transform))
             && surface_state
                 .representation
                 .allows_direct_scanout(buffer.format().has_alpha)
@@ -12891,6 +12808,22 @@ fn push_scene_items_from_snapshots_with(
         let scanout_buffer = if scanout_candidate
             && !buffer.format().has_alpha
             && buffer.dmabuf().is_some_and(&mut supports_direct_scanout)
+        {
+            Some(Rc::clone(buffer))
+        } else {
+            None
+        };
+        let overlay_buffer = if (color_result.is_identity()
+            || (color_result.transform().is_some() && has_overlay_color_pipelines))
+            && allow_direct_scanout
+            && !buffer.format().has_alpha
+            && surface_state
+                .representation
+                .allows_direct_scanout(buffer.format().has_alpha)
+            && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
+            && !buffer.y_inverted()
+            && tex_transform == transform::Mat3::identity()
+            && buffer.dmabuf().is_some()
         {
             Some(Rc::clone(buffer))
         } else {
@@ -12948,6 +12881,7 @@ fn push_scene_items_from_snapshots_with(
             opaque,
             sync: surface_state.sync,
             scanout_buffer,
+            overlay_buffer,
             color,
             scanout_candidate,
             content_revision: surface_state.content_revision,
@@ -14170,6 +14104,7 @@ fn append_closing_snapshots(
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color,
             scanout_candidate: false,
             content_revision: 0,
@@ -14622,10 +14557,16 @@ fn build_output_frame_recipe(
     items: &[SceneItem],
     frame_elements: &[RecordedFrameElement],
     effect_color: Option<ColorTransform>,
+    skipped_items: &[usize],
 ) -> OutputFrameRecipe {
     #[cfg(debug_assertions)]
     {
         let mut painted = vec![false; items.len()];
+        for (idx, slot) in painted.iter_mut().enumerate() {
+            if skipped_items.contains(&idx) {
+                *slot = true;
+            }
+        }
         for element in frame_elements {
             if let RecordedFrameElement::Texture { item_index, .. } = element {
                 debug_assert!(
@@ -14651,10 +14592,14 @@ fn build_output_frame_recipe(
             .iter()
             .filter_map(|element| match element {
                 RecordedFrameElement::Texture { phase, item_index } => {
-                    items.get(*item_index).map(|item| FrameElement::Texture {
-                        phase: *phase,
-                        element: scene_item_to_texture_element(item),
-                    })
+                    if skipped_items.contains(item_index) {
+                        None
+                    } else {
+                        items.get(*item_index).map(|item| FrameElement::Texture {
+                            phase: *phase,
+                            element: scene_item_to_texture_element(item),
+                        })
+                    }
                 }
                 RecordedFrameElement::Effect { phase, element } => Some(FrameElement::Effect {
                     phase: *phase,
@@ -16453,6 +16398,7 @@ mod window_animation_tests {
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -16597,6 +16543,8 @@ mod window_animation_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         items[0].scanout_buffer = Some(scanout_buffer);
@@ -18088,6 +18036,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18144,6 +18093,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18251,6 +18201,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18411,6 +18362,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18425,7 +18377,7 @@ mod render_recipe_tests {
             &client_blur,
             None,
         );
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
         match &recipe.elements[0] {
             crate::render::FrameElement::Effect {
                 phase: FramePhase::UnderWindow,
@@ -18448,7 +18400,7 @@ mod render_recipe_tests {
         assert!(disabled.is_empty());
         let mut bare = Vec::new();
         super::push_scene_items_with_client_blur(&mut bare, &items, 0..1, &disabled, None);
-        let bare = build_output_frame_recipe(&items, &bare, None);
+        let bare = build_output_frame_recipe(&items, &bare, None, &[]);
         assert_eq!(bare.elements.len(), 1);
         assert!(matches!(
             bare.elements[0],
@@ -18484,6 +18436,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18570,8 +18523,8 @@ mod render_recipe_tests {
                 element: EffectElement::DimOverlay { clip, alpha: 40 },
             },
         ];
-        let identity = build_output_frame_recipe(&items, &frame_elements, None);
-        let converted = build_output_frame_recipe(&items, &frame_elements, Some(transform));
+        let identity = build_output_frame_recipe(&items, &frame_elements, None, &[]);
+        let converted = build_output_frame_recipe(&items, &frame_elements, Some(transform), &[]);
         let expected_border = map_effect_color(border, transform);
         let expected_shadow = map_effect_color(shadow, transform);
         assert_ne!(expected_border, border);
@@ -18653,7 +18606,7 @@ mod render_recipe_tests {
                 alpha: u8::MAX,
             },
         }];
-        let hdr_converted = build_output_frame_recipe(&[], &hdr_elements, Some(hdr_transform));
+        let hdr_converted = build_output_frame_recipe(&[], &hdr_elements, Some(hdr_transform), &[]);
         let crate::render::FrameElement::Effect {
             element: EffectElement::WindowBorder { gradient, .. },
             ..
@@ -19165,6 +19118,8 @@ mod render_recipe_tests {
                 Some(crate::render::inert_texture())
             },
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(import_calls, 1);
         assert_eq!(items.len(), 1);
@@ -19247,6 +19202,7 @@ mod render_recipe_tests {
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
                 scanout_buffer: None,
+                overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -19284,6 +19240,7 @@ mod render_recipe_tests {
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
                 scanout_buffer: None,
+                overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -19328,7 +19285,7 @@ mod render_recipe_tests {
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
         ];
 
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
 
         assert!(matches!(
             recipe.elements[0],
@@ -19472,6 +19429,7 @@ mod render_recipe_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -19519,7 +19477,7 @@ mod render_recipe_tests {
         ];
 
         translate_recorded_frame_elements(&mut frame_elements, -300, -200);
-        let recipe = build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = build_output_frame_recipe(&items, &frame_elements, None, &[]);
 
         assert!(matches!(
             recipe.elements[0],
@@ -19651,6 +19609,7 @@ mod presentation_timing_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -20107,8 +20066,10 @@ mod presentation_timing_tests {
             ctm_dirty: false,
             hdr_dirty: false,
             content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
+            overlays_active_or_detaching: false,
         }
     }
 
@@ -20336,6 +20297,10 @@ mod presentation_timing_tests {
         let mut vrr = matching_async_gate();
         vrr.vrr_enabled = true;
         assert!(!async_flip_is_allowed(&vrr));
+
+        let mut overlay = matching_async_gate();
+        overlay.overlays_active_or_detaching = true;
+        assert_eq!(async_flip_block_reason(&overlay), Some(AsyncFlipBlock::Overlay));
     }
 
     #[test]
@@ -21068,10 +21033,12 @@ mod presentation_timing_tests {
         let mut item = make_surface_scene_item(30, RectI::new(0, 0, 100, 100).unwrap(), Vec::new());
         item.alpha = 200;
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.alpha = u8::MAX;
         item.alpha_multiplier = 1;
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.alpha_multiplier = u32::MAX;
         item.mask = SceneItemMask::RoundedClip {
@@ -21082,6 +21049,7 @@ mod presentation_timing_tests {
             ),
         };
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(super::scene_item_requires_non_color_compositing(&item));
 
         item.mask = SceneItemMask::None;
         item.alpha = u8::MAX;
@@ -21096,8 +21064,117 @@ mod presentation_timing_tests {
         .transform()
         .map(std::rc::Rc::new);
         assert!(scene_item_requires_compositor_compositing(&item));
+        assert!(!super::scene_item_requires_non_color_compositing(&item));
         item.color = None;
         assert!(!scene_item_requires_compositor_compositing(&item));
+        assert!(!super::scene_item_requires_non_color_compositing(&item));
+    }
+
+    #[test]
+    fn push_scene_items_color_transform_offload_and_gpu_fallback() {
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            ObjectId::from(100usize),
+        );
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 100,
+            height: 100,
+            format: super::XRGB8888,
+            modifier: Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 400, fd }]),
+            sampling_device: None,
+        };
+        let attached = crate::buffer_content::AttachedBuffer {
+            object: buf_resolved,
+            content: crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false),
+        };
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.windows_scrgb();
+        let surface_snapshot = crate::wayland_objects::wl_surface::SurfaceRenderState {
+            surface: Some(surface_key),
+            content_revision: 1,
+            buffer: attached,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            tex_transform: transform::Mat3::identity(),
+            damage: DamageRegion::from_rect(output_bounds),
+            opaque_region: DamageRegion::from_rect(output_bounds),
+            sync: crate::sync::SurfaceSyncState::default(),
+            presentation_feedbacks: Vec::new(),
+            inherit_root_clip: false,
+            alpha_multiplier: u32::MAX,
+            color_description: state.color_manager.srgb_gamma22(),
+            render_intent: crate::color::RenderIntent::Perceptual,
+            representation: crate::color::ColorRepresentation::default(),
+            release_token: None,
+        };
+
+        // 1. No hardware color pipelines -> scanout/overlay disabled, GPU shader color transform kept.
+        let mut fallback_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut fallback_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot.clone()],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| true,
+            |_| false,
+            false,
+        );
+        assert_eq!(fallback_items.len(), 1);
+        assert!(fallback_items[0].color.is_some());
+        assert!(!fallback_items[0].scanout_candidate);
+        assert!(fallback_items[0].scanout_buffer.is_none());
+        assert!(fallback_items[0].overlay_buffer.is_none());
+
+        // 2. Matching primary and overlay color pipelines -> scanout and overlay eligible.
+        let mut offload_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut offload_items,
+            &mut state.objects,
+            output_bounds,
+            vec![surface_snapshot],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |_| true,
+            |_| true,
+            true,
+        );
+        assert_eq!(offload_items.len(), 1);
+        assert!(offload_items[0].color.is_some());
+        assert!(offload_items[0].scanout_candidate);
+        assert!(offload_items[0].scanout_buffer.is_some());
+        assert!(offload_items[0].overlay_buffer.is_some());
     }
 
     #[test]
@@ -21147,6 +21224,7 @@ mod presentation_timing_tests {
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -21217,6 +21295,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -21247,6 +21327,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| None,
             |_| false,
+            |_| false,
+            false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -21279,6 +21361,8 @@ mod presentation_timing_tests {
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].damage.rects(), &[RectI::new(10, 20, 30, 40).unwrap()]);
@@ -21312,6 +21396,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content_revision, surface_rev);
@@ -21389,6 +21475,8 @@ mod presentation_timing_tests {
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
             |_| false,
+            |_| false,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert!(items[0].state_has_alpha);
@@ -22140,6 +22228,9 @@ mod crtc_assignment_tests {
             hotspot_x: None,
             hotspot_y: None,
             size_hints: Vec::new(),
+            yuv: super::YuvPlaneProps::default(),
+            zpos: None,
+            color_pipelines: Default::default(),
         };
         (handle, plane)
     }
@@ -22376,6 +22467,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         assert_eq!(
@@ -22652,6 +22744,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb8888).map(|s| s.bits), Some(8));
@@ -22677,6 +22770,7 @@ mod crtc_assignment_tests {
             planes: vec![plane.clone()],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let without_optional = output_disable_request(&base_in_use);
         assert_eq!(req_prop_value(&without_optional, 40, 961), None);
@@ -22708,6 +22802,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
 
         let req = output_disable_request(&in_use);
@@ -22736,6 +22831,7 @@ mod crtc_assignment_tests {
                 planes: vec![plane],
                 primary_plane_index: 0,
                 cursor_plane_index: None,
+                overlay_plane_indices: Vec::new(),
             }
         };
 
@@ -22835,6 +22931,7 @@ mod crtc_assignment_tests {
         };
         plane.in_fence_fd = Some(prop(922));
         plane.fb_damage_clips = Some(prop(923));
+        plane.color_pipelines.prop = Some(prop(924));
 
         let props = plane.commit_props();
         assert_eq!(props.handle, plane.handle);
@@ -22842,6 +22939,28 @@ mod crtc_assignment_tests {
         assert_eq!(props.crtc_id, plane.crtc_id);
         assert_eq!(props.in_fence_fd, Some(prop(922)));
         assert_eq!(props.fb_damage_clips, Some(prop(923)));
+        assert_eq!(props.color_pipeline, Some(prop(924)));
+
+        let (_, crtc) = test_crtc(40, 0, true, 140);
+        let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
+        };
+        let mut req = AtomicReq::new();
+        super::append_modeset_request(
+            &mut req,
+            &in_use,
+            1,
+            FbId::new(50).unwrap(),
+            (1920, 1080),
+            None,
+        );
+        assert_eq!(req_prop_value(&req, 140, 924), Some(0));
         assert_eq!(
             props.geometry_props,
             [
@@ -22973,6 +23092,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         assert!(in_use.inherits_live_crtc());
 
@@ -23064,6 +23184,7 @@ mod crtc_assignment_tests {
             planes: vec![primary, cursor, overlay],
             primary_plane_index: 0,
             cursor_plane_index: Some(1),
+            overlay_plane_indices: Vec::new(),
         };
 
         let overlays_only: Vec<_> = stale_non_primary_planes(&in_use, false)
@@ -23099,6 +23220,7 @@ mod crtc_assignment_tests {
             planes: vec![plane],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         assert!(in_use.inherits_live_crtc());
 
@@ -23194,6 +23316,7 @@ mod crtc_assignment_tests {
             planes: vec![p40],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let in_use41 = ConnectorInUse {
             crtc: c41,
@@ -23201,6 +23324,7 @@ mod crtc_assignment_tests {
             planes: vec![p41],
             primary_plane_index: 0,
             cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
         };
         let targets = [
             RestoreModesetTarget {
@@ -23323,6 +23447,138 @@ mod crtc_assignment_tests {
             ),
             BTreeSet::from([crtc_handle(40)])
         );
+    }
+
+    #[test]
+    fn yuv_plane_props_resolves_bt601_bt709_bt2020_and_rejects_missing_or_identity() {
+        use crate::color::{
+            yuv::{CoefficientKind, Coefficients, VideoRange},
+            ColorRepresentation,
+        };
+
+        let full_props = super::YuvPlaneProps {
+            color_encoding: Some(prop(10)),
+            encoding_bt601: Some(1),
+            encoding_bt709: Some(2),
+            encoding_bt2020: Some(3),
+            color_range: Some(prop(11)),
+            range_limited: Some(4),
+            range_full: Some(5),
+        };
+
+        // Unset representation defaults to BT.709 + limited range.
+        assert_eq!(full_props.resolve(ColorRepresentation::default()), Some((2, 4)));
+
+        // Explicit BT.601, BT.709, BT.2020 with limited and full ranges.
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt601,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            Some((1, 5))
+        );
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt709,
+                    range: VideoRange::Limited,
+                }),
+                ..Default::default()
+            }),
+            Some((2, 4))
+        );
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt2020,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            Some((3, 5))
+        );
+
+        // Identity rejects YUV offload resolution.
+        assert_eq!(
+            full_props.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Identity,
+                    range: VideoRange::Full,
+                }),
+                ..Default::default()
+            }),
+            None
+        );
+
+        // Missing required enum value or property returns None.
+        let missing_bt2020 = super::YuvPlaneProps { encoding_bt2020: None, ..full_props };
+        assert_eq!(
+            missing_bt2020.resolve(ColorRepresentation {
+                coefficients: Some(Coefficients {
+                    kind: CoefficientKind::Bt2020,
+                    range: VideoRange::Limited,
+                }),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(missing_bt2020.resolve(ColorRepresentation::default()), Some((2, 4)));
+
+        let missing_range_prop = super::YuvPlaneProps { color_range: None, ..full_props };
+        assert_eq!(missing_range_prop.resolve(ColorRepresentation::default()), None);
+    }
+
+    #[test]
+    fn overlay_planes_claimed_above_primary_only_and_excluded_from_other_crtcs() {
+        use ConnectorState::Connected;
+
+        let p0 = PlaneId::new(100).unwrap();
+        let o_underlay = PlaneId::new(300).unwrap();
+        let o_same_z = PlaneId::new(301).unwrap();
+        let o_above = PlaneId::new(302).unwrap();
+        let o_no_z = PlaneId::new(303).unwrap();
+        let o_other_crtc = PlaneId::new(304).unwrap();
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut underlay) =
+            test_typed_plane(300, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        underlay.zpos = Some(0);
+        let (_, mut same_z) = test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        same_z.zpos = Some(1);
+        let (_, mut above) = test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        above.zpos = Some(2);
+        let (_, no_z) = test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        let (_, mut other_crtc) =
+            test_typed_plane(304, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(41)));
+        other_crtc.zpos = Some(3);
+
+        let planes: BTreeMap<_, _> = [
+            (p0, primary),
+            (o_underlay, underlay),
+            (o_same_z, same_z),
+            (o_above, above),
+            (o_no_z, no_z),
+            (o_other_crtc, other_crtc),
+        ]
+        .into_iter()
+        .collect();
+
+        let (_, mut crtc0) = test_crtc(40, 0, false, 100);
+        crtc0.possible_planes =
+            HashSet::from([p0, o_underlay, o_same_z, o_above, o_no_z, o_other_crtc]);
+        let crtcs: BTreeMap<_, _> = [(crtc0.handle, crtc0)].into_iter().collect();
+        let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40], None)]
+            .into_iter()
+            .collect();
+
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
+        assert_eq!(selected.len(), 1);
+        let overlays: Vec<PlaneId> = selected[0].overlay_planes().map(|p| p.handle).collect();
+        assert_eq!(overlays, vec![o_above, o_no_z]);
     }
 }
 
@@ -23736,6 +23992,7 @@ mod overlay_tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -23768,7 +24025,7 @@ mod overlay_tests {
         items: &[SceneItem],
         frame_elements: &[RecordedFrameElement],
     ) -> Vec<SceneItemKey> {
-        let recipe = super::build_output_frame_recipe(items, frame_elements, None);
+        let recipe = super::build_output_frame_recipe(items, frame_elements, None, &[]);
         let textures: Vec<_> = recipe
             .elements
             .iter()
@@ -24112,7 +24369,7 @@ mod overlay_tests {
         let items = vec![scene_item(1), scene_item(2)];
         let frame_elements =
             vec![RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 }];
-        let _ = super::build_output_frame_recipe(&items, &frame_elements, None);
+        let _ = super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
     }
 
     #[test]
@@ -24122,8 +24379,33 @@ mod overlay_tests {
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
             RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
         ];
-        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert_eq!(recipe.elements.len(), 2);
+    }
+
+    #[test]
+    fn build_output_frame_recipe_skips_promoted_overlay_items_cleanly() {
+        let items = vec![
+            place(scene_item(1), RectI::new(0, 0, 100, 100).unwrap()),
+            place(scene_item(2), RectI::new(10, 10, 20, 20).unwrap()),
+            place(scene_item(3), RectI::new(40, 10, 30, 30).unwrap()),
+        ];
+        let frame_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 2 },
+        ];
+        let recipe = super::build_output_frame_recipe(&items, &frame_elements, None, &[1]);
+        assert_eq!(recipe.elements.len(), 2);
+        let widths: Vec<i32> = recipe
+            .elements
+            .iter()
+            .map(|element| match element {
+                crate::render::FrameElement::Texture { element, .. } => element.width,
+                crate::render::FrameElement::Effect { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(widths, vec![100, 30]);
     }
 }
 
@@ -24406,5 +24688,28 @@ mod phase_tests {
             )),
             Some(Phase::Present)
         );
+    }
+
+    #[test]
+    fn compute_mirror_letterbox_preserves_aspect_ratio_for_same_wider_and_taller_targets() {
+        // 16:9 -> 16:9 exact fit
+        let (rect, scale) = super::compute_mirror_letterbox(1920, 1080, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(0, 0, 1920, 1080).unwrap());
+        assert!((scale - 1.0).abs() < 1e-9);
+
+        // 16:9 -> 4:3 letterbox (bars top & bottom)
+        let (rect, scale) = super::compute_mirror_letterbox(1920, 1080, 1600, 1200);
+        assert_eq!(rect, crate::region::RectI::new(0, 150, 1600, 900).unwrap());
+        assert!((scale - (1600.0 / 1920.0)).abs() < 1e-9);
+
+        // 4:3 -> 16:9 pillarbox (bars left & right)
+        let (rect, scale) = super::compute_mirror_letterbox(1600, 1200, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(240, 0, 1440, 1080).unwrap());
+        assert!((scale - 0.9).abs() < 1e-9);
+
+        // 4K -> 1080p downscale
+        let (rect, scale) = super::compute_mirror_letterbox(3840, 2160, 1920, 1080);
+        assert_eq!(rect, crate::region::RectI::new(0, 0, 1920, 1080).unwrap());
+        assert!((scale - 0.5).abs() < 1e-9);
     }
 }

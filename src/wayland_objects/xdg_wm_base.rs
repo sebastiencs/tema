@@ -124,7 +124,9 @@ impl WaylandObject for XdgWmBase {
                     .set_xdg_surface_impl(xdg_surface_resolved);
                 this.ref_mut(state).surfaces.push(xdg_surface_resolved);
             }
-            Pong { serial: _ } => {}
+            Pong { serial } => {
+                crate::anr::on_wayland_pong(state, client.client_id(), serial, dispatcher);
+            }
         }
         Ok(())
     }

@@ -148,7 +148,11 @@ pub(crate) fn target_drm_for_surface(
     active_output: Option<OutputId>,
 ) -> Option<DrmId> {
     if let Some(out_id) = active_output {
-        if let Some(drm_id) = state.outputs.try_get(out_id).map(|o| o.backend.drm_id) {
+        if let Some(drm_id) = state
+            .outputs
+            .try_get(out_id)
+            .and_then(|o| o.backend.drm_id())
+        {
             if drm_supports_async_shm(state, drm_id) {
                 return Some(drm_id);
             }

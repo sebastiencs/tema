@@ -224,6 +224,8 @@ wayland_id! {
   ZxdgImportedV2Id,
   ZxdgOutputManagerV1Id,
   ZxdgOutputV1Id,
+  ZwpXwaylandKeyboardGrabManagerV1Id,
+  ZwpXwaylandKeyboardGrabV1Id,
   XdgToplevelDragManagerV1Id,
   XdgToplevelDragV1Id,
   ExtWorkspaceManagerV1Id,
@@ -22150,6 +22152,115 @@ pub mod zxdg_output_v1 {
                     raw
                 }
             }
+        }
+    }
+}
+
+/// Context object for keyboard grab manager
+///
+/// A global interface used for grabbing the keyboard.
+pub mod zwp_xwayland_keyboard_grab_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1 {
+    const INTERFACE_NAME: &'static str = "zwp_xwayland_keyboard_grab_manager_v1";
+    const INTERFACE_VERSION: u32 = 1;
+  }
+    impl crate::object::IdToObject for ZwpXwaylandKeyboardGrabManagerV1Id {
+        type Object = crate::wayland_objects::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1 {
+    type Id = ZwpXwaylandKeyboardGrabManagerV1Id;
+  }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the keyboard grab manager
+        ///
+        /// Destroy the keyboard grab manager.
+        Destroy,
+        /// Grab the keyboard to a surface
+        ///
+        /// The grab_keyboard request asks for a grab of the keyboard, forcing
+        /// the keyboard focus for the given seat upon the given surface.
+        ///
+        /// The protocol provides no guarantee that the grab is ever satisfied,
+        /// and does not require the compositor to send an error if the grab
+        /// cannot ever be satisfied. It is thus possible to request a keyboard
+        /// grab that will never be effective.
+        ///
+        /// The protocol:
+        ///
+        /// * does not guarantee that the grab itself is applied for a surface,
+        /// the grab request may be silently ignored by the compositor,
+        /// * does not guarantee that any events are sent to this client even
+        /// if the grab is applied to a surface,
+        /// * does not guarantee that events sent to this client are exhaustive,
+        /// a compositor may filter some events for its own consumption,
+        /// * does not guarantee that events sent to this client are continuous,
+        /// a compositor may change and reroute keyboard events while the grab
+        /// is nominally active.
+        GrabKeyboard {
+            id: ZwpXwaylandKeyboardGrabV1Id,
+            /// Surface to report keyboard events to,
+            surface: WlSurfaceId,
+            /// The seat for which the keyboard should be grabbed,
+            seat: WlSeatId,
+        },
+    }
+    impl Parser for crate::wayland_objects::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1 {
+    type Request = Request;
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => Destroy,
+        1 => GrabKeyboard {
+          id: req.new_id()?,
+          surface: req.id()?,
+          seat: req.id()?,
+        },
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+}
+
+/// Interface for grabbing the keyboard
+///
+/// A global interface used for grabbing the keyboard.
+pub mod zwp_xwayland_keyboard_grab_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1
+    {
+        const INTERFACE_NAME: &'static str = "zwp_xwayland_keyboard_grab_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZwpXwaylandKeyboardGrabV1Id {
+        type Object =
+            crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1
+    {
+        type Id = ZwpXwaylandKeyboardGrabV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the grabbed keyboard object
+        ///
+        /// Destroy the grabbed keyboard object. If applicable, the compositor
+        /// will ungrab the keyboard.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1 {
+        type Request = Request;
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
         }
     }
 }

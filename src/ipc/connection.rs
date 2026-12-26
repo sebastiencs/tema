@@ -168,7 +168,7 @@ impl IpcConnection {
 
     /// Pushes stream bytes, answers each finished line, and reports whether
     /// the connection should stay open.
-    fn ingest(&mut self, state: &State, bytes: &[u8], dispatcher: &mut Dispatcher) -> bool {
+    fn ingest(&mut self, state: &mut State, bytes: &[u8], dispatcher: &mut Dispatcher) -> bool {
         self.lines.push(bytes);
         loop {
             match self.lines.next_line() {
@@ -186,7 +186,7 @@ impl IpcConnection {
         }
     }
 
-    fn answer(&mut self, state: &State, line: &str, dispatcher: &mut Dispatcher) -> bool {
+    fn answer(&mut self, state: &mut State, line: &str, dispatcher: &mut Dispatcher) -> bool {
         if self.subscribed.is_some() {
             return self.enqueue_or_close(&proto::encode_line(&Reply::Error(
                 "connection is subscribed".to_string(),
@@ -265,7 +265,83 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::WaitWindow { id }) = serde_json::from_str::<Request>(line) {
+            return self.dispatch_window_action(
+                state,
+                id,
+                IpcServerAction::WaitWindow { id },
+                dispatcher,
+            );
+        }
+        if let Ok(Request::KillWindow { id }) = serde_json::from_str::<Request>(line) {
+            return self.dispatch_window_action(
+                state,
+                id,
+                IpcServerAction::KillWindow { id },
+                dispatcher,
+            );
+        }
+        if let Ok(Request::CreateVirtualOutput { name, width, height, refresh_mhz, scale }) =
+            serde_json::from_str::<Request>(line)
+        {
+            let reply = match crate::virtual_output::create_virtual_output(
+                state,
+                dispatcher,
+                name,
+                width,
+                height,
+                refresh_mhz.unwrap_or(60_000),
+                scale,
+                None,
+            ) {
+                Ok((_, created_name)) => {
+                    dispatcher.dispatch(IpcServerAction::Refresh);
+                    Reply::Ok(Response::VirtualOutputCreated { name: created_name })
+                }
+                Err(msg) => Reply::Error(msg),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
+        if let Ok(Request::RemoveVirtualOutput { name }) = serde_json::from_str::<Request>(line) {
+            let reply = match crate::virtual_output::remove_virtual_output(state, dispatcher, &name)
+            {
+                Ok(()) => {
+                    dispatcher.dispatch(IpcServerAction::Refresh);
+                    Reply::Ok(Response::Done)
+                }
+                Err(msg) => Reply::Error(msg),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
+        if let Ok(Request::SetOutputMirror { output, source }) =
+            serde_json::from_str::<Request>(line)
+        {
+            let reply = match state.set_output_mirror(&output, source.as_deref(), dispatcher) {
+                Ok(()) => {
+                    dispatcher.dispatch(IpcServerAction::Refresh);
+                    Reply::Ok(Response::Done)
+                }
+                Err(msg) => Reply::Error(msg),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
+    }
+
+    fn dispatch_window_action(
+        &mut self,
+        state: &State,
+        id: u64,
+        action: IpcServerAction,
+        dispatcher: &mut Dispatcher,
+    ) -> bool {
+        let reply = if state.window_from_ipc_id(id).is_some() {
+            dispatcher.dispatch(action);
+            Reply::Ok(Response::Done)
+        } else {
+            Reply::Error("no such window".to_string())
+        };
+        self.enqueue_or_close(&proto::encode_line(&reply))
     }
 
     /// Empty `events` subscribes to every topic. The reply is `subscribed`,
@@ -386,8 +462,23 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::FocusWindow { .. }) => {
             Reply::Error("focus_window needs a connection".to_string())
         }
+        Ok(Request::WaitWindow { .. }) => {
+            Reply::Error("wait_window needs a connection".to_string())
+        }
+        Ok(Request::KillWindow { .. }) => {
+            Reply::Error("kill_window needs a connection".to_string())
+        }
         Ok(Request::ConfigErrors) => {
             Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state)))
+        }
+        Ok(Request::CreateVirtualOutput { .. }) => {
+            Reply::Error("create_virtual_output needs a connection".to_string())
+        }
+        Ok(Request::RemoveVirtualOutput { .. }) => {
+            Reply::Error("remove_virtual_output needs a connection".to_string())
+        }
+        Ok(Request::SetOutputMirror { .. }) => {
+            Reply::Error("set_output_mirror needs a connection".to_string())
         }
         Err(_) => Reply::Error(request_error(line)),
     };
@@ -421,10 +512,27 @@ fn request_error(line: &str) -> String {
         return "malformed request".to_string();
     };
     match name {
-        "version" | "outputs" | "workspaces" | "windows" | "focused_window" | "subscribe"
-        | "window_icon" | "set_output_power" | "seats" | "move_device" | "get_night_light"
-        | "set_night_light" | "toggle_night_light" | "switch_workspace" | "focus_window"
-        | "config_errors" => "malformed request".to_string(),
+        "version"
+        | "outputs"
+        | "workspaces"
+        | "windows"
+        | "focused_window"
+        | "subscribe"
+        | "window_icon"
+        | "set_output_power"
+        | "seats"
+        | "move_device"
+        | "get_night_light"
+        | "set_night_light"
+        | "toggle_night_light"
+        | "switch_workspace"
+        | "focus_window"
+        | "wait_window"
+        | "kill_window"
+        | "config_errors"
+        | "create_virtual_output"
+        | "remove_virtual_output"
+        | "set_output_mirror" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -634,10 +742,10 @@ mod tests {
     fn short_write_keeps_the_unwritten_prefix_and_bytes_queued_behind_it() {
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
-        let state = state_for_tests();
-        assert!(connection.ingest(&state, br#"{"request":"version"}"#, &mut dispatcher));
+        let mut state = state_for_tests();
+        assert!(connection.ingest(&mut state, br#"{"request":"version"}"#, &mut dispatcher));
         assert!(connection.take_write().is_none());
-        assert!(connection.ingest(&state, b"\n{\"request\":\"outputs\"}\n", &mut dispatcher));
+        assert!(connection.ingest(&mut state, b"\n{\"request\":\"outputs\"}\n", &mut dispatcher));
 
         let mut expected = handle_line(&state, r#"{"request":"version"}"#);
         expected.extend(handle_line(&state, r#"{"request":"outputs"}"#));
@@ -746,7 +854,7 @@ mod tests {
         let name = state.outputs.get(output).name.clone();
         let line =
             format!("{{\"request\":\"set_output_power\",\"output\":\"{name}\",\"on\":false}}\n");
-        assert!(connection.ingest(&state, line.as_bytes(), &mut dispatcher));
+        assert!(connection.ingest(&mut state, line.as_bytes(), &mut dispatcher));
         assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
         assert!(matches!(
             dispatcher
@@ -756,7 +864,7 @@ mod tests {
         ));
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"set_output_power\",\"output\":\"DP-9\",\"on\":false}\n",
             &mut dispatcher,
         ));
@@ -770,9 +878,9 @@ mod tests {
     fn subscribe_sends_initial_events_and_rejects_later_requests() {
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
-        let state = state_for_tests();
+        let mut state = state_for_tests();
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"subscribe\",\"events\":[]}\n",
             &mut dispatcher,
         ));
@@ -791,13 +899,13 @@ mod tests {
             [IpcServerAction::Subscribed { topics, .. }] if topics.is_empty()
         ));
 
-        assert!(connection.ingest(&state, b"{\"request\":\"version\"}\n", &mut dispatcher,));
+        assert!(connection.ingest(&mut state, b"{\"request\":\"version\"}\n", &mut dispatcher,));
         assert_eq!(text(&connection.take_queued()), "{\"error\":\"connection is subscribed\"}\n",);
 
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"subscribe\",\"events\":[\"outputs\",\"outputs\"]}\n",
             &mut dispatcher,
         ));
@@ -809,7 +917,7 @@ mod tests {
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"subscribe\",\"events\":[\"bell\"]}\n",
             &mut dispatcher,
         ));
@@ -833,7 +941,7 @@ mod tests {
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"subscribe\",\"events\":[\"config_errors\"]}\n",
             &mut dispatcher,
         ));
@@ -849,7 +957,11 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut state = state_for_tests();
 
-        assert!(connection.ingest(&state, b"{\"request\":\"get_night_light\"}\n", &mut dispatcher));
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"get_night_light\"}\n",
+            &mut dispatcher
+        ));
         assert_eq!(
             text(&connection.take_queued()),
             "{\"ok\":{\"night_light\":{\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}}}\n",
@@ -857,14 +969,18 @@ mod tests {
 
         state.night_light.enabled = true;
         state.night_light.temperature = 3_200;
-        assert!(connection.ingest(&state, b"{\"request\":\"get_night_light\"}\n", &mut dispatcher));
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"get_night_light\"}\n",
+            &mut dispatcher
+        ));
         assert_eq!(
             text(&connection.take_queued()),
             "{\"ok\":{\"night_light\":{\"enabled\":true,\"temperature\":3200,\"brightness\":1.0}}}\n",
         );
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"set_night_light\",\"temperature\":999}\n",
             &mut dispatcher,
         ));
@@ -874,7 +990,7 @@ mod tests {
             .is_empty());
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"set_night_light\",\"brightness\":1.5}\n",
             &mut dispatcher,
         ));
@@ -884,7 +1000,7 @@ mod tests {
             .is_empty());
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"set_night_light\",\"enabled\":true,\"temperature\":3200,\"brightness\":0.8}\n",
             &mut dispatcher,
         ));
@@ -901,7 +1017,7 @@ mod tests {
         ));
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"toggle_night_light\"}\n",
             &mut dispatcher,
         ));
@@ -933,7 +1049,7 @@ mod tests {
         state.insert_output(test_output_drm1(0, 0, 800, 600));
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"switch_workspace\",\"index\":0}\n",
             &mut dispatcher,
         ));
@@ -946,7 +1062,7 @@ mod tests {
             .is_empty());
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"switch_workspace\",\"index\":2}\n",
             &mut dispatcher,
         ));
@@ -959,7 +1075,7 @@ mod tests {
         ));
 
         assert!(connection.ingest(
-            &state,
+            &mut state,
             b"{\"request\":\"focus_window\",\"id\":999}\n",
             &mut dispatcher,
         ));
@@ -1023,7 +1139,7 @@ mod tests {
         assert!(text(&reply).contains("\"workspace_index\":1"));
 
         let focus_req = format!("{{\"request\":\"focus_window\",\"id\":{expected_id}}}\n");
-        assert!(connection.ingest(&state, focus_req.as_bytes(), &mut dispatcher));
+        assert!(connection.ingest(&mut state, focus_req.as_bytes(), &mut dispatcher));
         assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
         assert!(matches!(
             dispatcher
@@ -1031,5 +1147,223 @@ mod tests {
                 .as_slice(),
             [IpcServerAction::FocusWindow { id }] if *id == expected_id
         ));
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"wait_window\",\"id\":999}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no such window\"}\n");
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"kill_window\",\"id\":999}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no such window\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        let wait_req = format!("{{\"request\":\"wait_window\",\"id\":{expected_id}}}\n");
+        assert!(connection.ingest(&mut state, wait_req.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::WaitWindow { id }] if *id == expected_id
+        ));
+
+        let kill_req = format!("{{\"request\":\"kill_window\",\"id\":{expected_id}}}\n");
+        assert!(connection.ingest(&mut state, kill_req.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::KillWindow { id }] if *id == expected_id
+        ));
+
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"wait_window"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"kill_window"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+    }
+
+    #[test]
+    fn virtual_output_requests_create_and_remove_outputs() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"create_virtual_output","width":1920,"height":1080}"#,
+            )),
+            "{\"error\":\"create_virtual_output needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"remove_virtual_output","name":"HEADLESS-1"}"#,
+            )),
+            "{\"error\":\"remove_virtual_output needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"create_virtual_output"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"remove_virtual_output"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"create_virtual_output\",\"width\":1920,\"height\":1080}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"ok\":{\"virtual_output_created\":{\"name\":\"HEADLESS-1\"}}}\n",
+        );
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert_eq!(state.outputs.iter().count(), 1);
+
+        // Removing a nonexistent output returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"remove_virtual_output\",\"name\":\"NOPE\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Removing a physical DRM output is rejected.
+        let drm_output_id = state.insert_output(test_output_drm1(1920, 0, 800, 600));
+        let drm_name = state.outputs[drm_output_id].name.clone();
+        let remove_drm_req =
+            format!("{{\"request\":\"remove_virtual_output\",\"name\":\"{drm_name}\"}}\n");
+        assert!(connection.ingest(&mut state, remove_drm_req.as_bytes(), &mut dispatcher));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(state.outputs.try_get(drm_output_id).is_some());
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Removing the virtual output succeeds and dispatches Refresh.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"remove_virtual_output\",\"name\":\"HEADLESS-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert!(state
+            .outputs
+            .iter()
+            .all(|(_, output)| output.name != "HEADLESS-1"));
+        assert!(state.outputs.try_get(drm_output_id).is_some());
+    }
+
+    #[test]
+    fn set_output_mirror_ipc_request_enables_disables_and_reports_errors() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":"DP-1"}"#,
+            )),
+            "{\"error\":\"set_output_mirror needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"set_output_mirror"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let dp1 = state
+            .insert_output(crate::test_support::test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(crate::test_support::test_output(
+            backend, 2, 1920, 0, 1280, 720, "HDMI-A-1",
+        ));
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+
+        // Unknown output returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"NOPE\",\"source\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Self-mirror returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\",\"source\":\"HDMI-A-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Valid mirror request enables mirroring and dispatches Refresh.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\",\"source\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert_eq!(state.outputs[hdmi].mirror_of.as_deref(), Some("DP-1"));
+        assert_eq!(state.output_mirror_source(hdmi), Some(dp1));
+
+        // Outputs query includes `mirror_of`.
+        assert!(connection.ingest(&mut state, b"{\"request\":\"outputs\"}\n", &mut dispatcher));
+        let queued = connection.take_queued();
+        let outputs_reply = text(&queued);
+        assert!(outputs_reply.contains("\"mirror_of\":\"DP-1\""), "{outputs_reply}");
+
+        // Unmirroring clears `mirror_of` and dispatches Refresh.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_mirror\",\"output\":\"HDMI-A-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert_eq!(state.outputs[hdmi].mirror_of, None);
     }
 }

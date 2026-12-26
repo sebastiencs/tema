@@ -346,7 +346,23 @@ impl Wm {
         atoms: Atoms,
         ctx: &mut WmCtx<'_>,
     ) -> Result<(), WmFailure> {
-        if event.format != 32 || !self.windows.contains_key(&event.window) {
+        if event.format != 32 {
+            return Ok(());
+        }
+        let root = match &self.phase {
+            WmPhase::Ready(ready) => ready.root,
+            _ => return Ok(()),
+        };
+        if event.window == root && event.r#type == atoms.WM_PROTOCOLS {
+            let data32 = event.data.data32();
+            if data32[0] == atoms._NET_WM_PING.0 {
+                if let Some(window_id) = self.managed_window(Some(Window(data32[2]))) {
+                    crate::anr::on_xwayland_pong(ctx.state, window_id, data32[1], ctx.dispatcher);
+                }
+            }
+            return Ok(());
+        }
+        if !self.windows.contains_key(&event.window) {
             return Ok(());
         }
         if event.r#type == atoms.WL_SURFACE_SERIAL {
@@ -553,6 +569,7 @@ impl Wm {
         &mut self,
         window: Window,
         result: Result<ResQueryClientIdsReply, XReplyError>,
+        ctx: &mut WmCtx<'_>,
     ) -> Result<(), WmFailure> {
         let Some(tracked) = self.windows.get_mut(&window) else { return Ok(()) };
         tracked.pid = match result {
@@ -565,6 +582,17 @@ impl Wm {
                 }
             }),
         };
+        let pid = tracked.pid;
+        if let Some(managed) = tracked.managed {
+            if let Some(toplevel) = ctx
+                .state
+                .objects
+                .try_get_mut(managed.object)
+                .and_then(|object| object.downcast_mut::<XToplevel>())
+            {
+                toplevel.set_pid(pid);
+            }
+        }
         Ok(())
     }
 
@@ -902,8 +930,8 @@ impl Wm {
     }
 
     fn enter_managed(&mut self, id: Window, ctx: &mut WmCtx<'_>) {
-        let Some((surface, props, transient)) = self.windows.get(&id).and_then(|window| {
-            Some((window.surface?, window.props.clone(), window.props.transient_for))
+        let Some((surface, props, transient, pid)) = self.windows.get(&id).and_then(|window| {
+            Some((window.surface?, window.props.clone(), window.props.transient_for, window.pid))
         }) else {
             return;
         };
@@ -911,6 +939,7 @@ impl Wm {
         let atoms = self.ready_atoms();
         let window_id = ctx.state.allocate_window_id();
         let mut toplevel = XToplevel::new(window_id, id, ctx.run);
+        toplevel.set_pid(pid);
         if let Some(atoms) = atoms {
             toplevel.refresh(&props, parent, &atoms, ctx.wire_scale());
         }
@@ -1730,6 +1759,32 @@ impl Wm {
         } else {
             self.send_request(&KillClient { resource: id.0 })
         }
+    }
+
+    pub(super) fn ping(
+        &mut self,
+        id: Window,
+        serial: u32,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let Some(atoms) = self.ready_atoms() else {
+            return Ok(());
+        };
+        let Some(win) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        if win.props.protocols.contains(&atoms._NET_WM_PING) {
+            self.send_protocol_client_message(id, [atoms._NET_WM_PING.0, serial, id.0, 0, 0])
+        } else {
+            if let Some(window_id) = win.managed.map(|managed| managed.window) {
+                crate::anr::on_xwayland_pong(ctx.state, window_id, serial, ctx.dispatcher);
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn kill(&mut self, id: Window) -> Result<(), WmFailure> {
+        self.send_request(&KillClient { resource: id.0 })
     }
 
     /// `WM_PROTOCOLS` `ClientMessage` delivered with `SendEvent`. The time word is `CurrentTime`.

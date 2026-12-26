@@ -236,7 +236,7 @@ pub(super) fn build_frame_plan_with_core(
     let sole_fullscreen = current_effects.is_empty()
         && items.len() == 1
         && items[0].state.bounds == output_bounds
-        && !super::scene_item_requires_compositor_compositing(&items[0])
+        && !super::scene_item_requires_non_color_compositing(&items[0])
         && items[0].scanout_candidate;
     // A flip still in flight does not change who the candidate is. Clearing it
     // here would send feedback again on every frame.
@@ -246,10 +246,17 @@ pub(super) fn build_frame_plan_with_core(
         let bounds = items[0].state.bounds;
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
+        let color = items[0].color.as_deref().copied();
         items[0]
             .scanout_buffer
             .take()
-            .map(|buffer| super::PendingDirectScanout { bounds, sync, buffer, release_token })
+            .map(|buffer| super::PendingDirectScanout {
+                bounds,
+                sync,
+                buffer,
+                release_token,
+                color,
+            })
     } else {
         None
     };
@@ -488,7 +495,7 @@ pub(super) fn select_presentation_output_for_scene(
     let preferred_output = state.active_output_id().filter(|output_id| {
         layout
             .entry(*output_id)
-            .is_some_and(|entry| entry.backend == backend)
+            .is_some_and(|entry| entry.backend == Some(backend))
     });
     let mut best = None;
     let mut best_area = -1i64;
@@ -544,7 +551,7 @@ fn collect_recorded_effects(
     effects
 }
 
-fn effect_damage_bounds(element: &crate::render::EffectElement) -> Option<RectI> {
+pub(super) fn effect_damage_bounds(element: &crate::render::EffectElement) -> Option<RectI> {
     match element {
         crate::render::EffectElement::WindowBorder { ring, .. } => Some(ring.outer.outer_rect),
         crate::render::EffectElement::WindowShadow { clip, style, .. } => {
@@ -810,6 +817,7 @@ mod tests {
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             scanout_buffer: None,
+            overlay_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -1067,7 +1075,7 @@ mod tests {
             })
             .count();
         assert_eq!(overlay_textures, 1);
-        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert!(matches!(
             recipe.elements.last(),
             Some(crate::render::FrameElement::Texture {
@@ -1102,7 +1110,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(software_cursor_items.len(), 1);
         assert_eq!(frame_elements, original_elements);
-        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None);
+        let recipe = super::super::build_output_frame_recipe(&items, &frame_elements, None, &[]);
         assert!(recipe.elements.iter().all(|element| {
             !matches!(
                 element,
@@ -1384,7 +1392,7 @@ mod tests {
                 alpha: 200,
             },
         }];
-        let recipe = super::super::build_output_frame_recipe(&[], &elements, None);
+        let recipe = super::super::build_output_frame_recipe(&[], &elements, None, &[]);
         assert!(recipe.has_effects());
 
         super::super::scale_recorded_frame_elements(
@@ -1511,6 +1519,7 @@ mod tests {
             damage_blob: None,
             cursor_slot: plan.cursor_plane.map(|cursor| cursor.slot),
             release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
         });
         assert!(core.finish_page_flip(id).is_some());
     }

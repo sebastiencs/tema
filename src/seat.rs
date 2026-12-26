@@ -1725,6 +1725,11 @@ impl SeatState {
         self.pointer_pos
     }
 
+    pub(crate) fn set_pointer_position(&mut self, pos: (f64, f64)) {
+        self.pointer_pos = pos;
+        self.pointer_positioned = true;
+    }
+
     pub fn keyboard_focus(&self) -> Option<SurfaceFocus> {
         self.keyboard_focus
     }
@@ -1961,6 +1966,10 @@ pub fn handle_pointer_motion(
     if !state.seats.contains(seat) {
         return;
     }
+    if crate::eis::barriers::is_capturing(state, seat) {
+        crate::eis::barriers::forward_pointer_motion(state, seat, dx, dy, dispatcher);
+        return;
+    }
     let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
     send_relative_pointer_motion(
@@ -1970,9 +1979,20 @@ pub fn handle_pointer_motion(
         return;
     }
     let old_pointer_pos = state.seats[seat].pointer_position();
+    let raw_new_pos = (old_pointer_pos.0 + dx, old_pointer_pos.1 + dy);
+    if crate::eis::barriers::check_barrier_crossing(
+        state,
+        seat,
+        old_pointer_pos,
+        raw_new_pos,
+        dispatcher,
+    )
+    .is_some()
+    {
+        return;
+    }
     let seat_state = &mut state.seats[seat];
-    seat_state.pointer_pos.0 += dx;
-    seat_state.pointer_pos.1 += dy;
+    seat_state.pointer_pos = raw_new_pos;
     seat_state.pointer_positioned = true;
     crate::input::pointer_confine::confine_pointer_motion(state, seat, old_pointer_pos);
     clamp_pointer_to_outputs(state, seat);
@@ -2037,6 +2057,16 @@ pub fn handle_pointer_button_at(
     input_time: InputTime,
 ) {
     if !state.seats.contains(seat) {
+        return;
+    }
+    if crate::eis::barriers::is_capturing(state, seat) {
+        crate::eis::barriers::forward_pointer_button(
+            state,
+            seat,
+            button,
+            button_state == 1,
+            dispatcher,
+        );
         return;
     }
     let grabbed = state.seats[seat].implicit_pointer_grab.is_some();
@@ -2128,6 +2158,17 @@ fn dispatch_pointer_button(
         return;
     }
 
+    if !state.session_lock.input_gated() && button_state == 1 {
+        if let Some(focus) = pointer_focus {
+            let root_surface = state
+                .root_surface_for_surface(focus.target.surface)
+                .unwrap_or(focus.target.surface);
+            if let Some(window) = state.window_for_root(root_surface) {
+                crate::anr::ping_window(state, window, std::time::Instant::now(), dispatcher);
+            }
+        }
+    }
+
     if !state.session_lock.input_gated()
         && button_state == 1
         && button == 0x110
@@ -2209,6 +2250,10 @@ pub fn handle_pointer_scroll(
     if frame.vertical.is_none() && frame.horizontal.is_none() {
         return;
     }
+    if crate::eis::barriers::is_capturing(state, seat) {
+        crate::eis::barriers::forward_pointer_scroll(state, seat, &frame, dispatcher);
+        return;
+    }
     let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         return;
     };
@@ -2287,6 +2332,7 @@ pub fn handle_pointer_motion_absolute_at(
 
 /// Release stuck keys, buttons, focus, and grabs of every seat before a device pause.
 pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
+    crate::eis::barriers::release_all_for_lock(state, dispatcher);
     for seat in state.seats.ids() {
         release_seat_input(state, dispatcher, seat);
     }
@@ -2485,6 +2531,25 @@ pub fn handle_keyboard_key_at(
         }
     }
 
+    if crate::eis::barriers::is_capturing(state, seat) {
+        if key_state == 1 && crate::eis::barriers::is_escape_combo(state, seat, key) {
+            state.seats[seat].intercept_keyboard_key(key);
+            if let Some(session_id) = crate::eis::barriers::active_session_for_seat(state, seat) {
+                crate::eis::barriers::release_capture(state, session_id, None, dispatcher);
+            }
+            return;
+        }
+        crate::eis::barriers::forward_keyboard_key(
+            state,
+            seat,
+            key,
+            key_state == 1,
+            changed_modifiers,
+            dispatcher,
+        );
+        return;
+    }
+
     if crate::window_switcher::handle_key(state, dispatcher, seat, key, key_state) {
         return;
     }
@@ -2496,11 +2561,13 @@ pub fn handle_keyboard_key_at(
         {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
-            if !bypasses_inhibit
-                && crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
+            let inhibited =
+                crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
                     state, seat,
-                )
-            {
+                ) || crate::wayland_objects::zwp_xwayland_keyboard_grab_v1::keyboard_grabbed(
+                    state, seat,
+                );
+            if !bypasses_inhibit && inhibited {
                 log::debug!(
                     "seat binding inhibited by the focused surface key={} action={:?}",
                     key,

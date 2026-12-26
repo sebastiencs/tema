@@ -39,6 +39,12 @@ pub enum Request {
     FocusWindow {
         id: u64,
     },
+    WaitWindow {
+        id: u64,
+    },
+    KillWindow {
+        id: u64,
+    },
     Subscribe {
         events: Vec<Topic>,
     },
@@ -73,6 +79,25 @@ pub enum Request {
     },
     ToggleNightLight,
     ConfigErrors,
+    CreateVirtualOutput {
+        #[serde(default)]
+        name: Option<String>,
+        width: i32,
+        height: i32,
+        #[serde(default)]
+        refresh_mhz: Option<i32>,
+        #[serde(default)]
+        scale: Option<f64>,
+    },
+    RemoveVirtualOutput {
+        name: String,
+    },
+    /// Mirror `output` from `source`, or stop mirroring when `source` is absent/null.
+    SetOutputMirror {
+        output: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
 }
 
 fn default_icon_size() -> u32 {
@@ -102,6 +127,7 @@ pub enum Topic {
     ConfigErrors,
     Bell,
     WindowSwitcher,
+    Anr,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +154,9 @@ pub enum Response {
     Subscribed,
     /// `set_output_power` was accepted.
     Done,
+    VirtualOutputCreated {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +170,16 @@ pub enum Event {
     ConfigErrors { errors: Vec<String> },
     Bell { window: Option<u64> },
     WindowSwitcher(WindowSwitcherState),
+    Anr { windows: Vec<AnrWindow> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnrWindow {
+    pub window_id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub pid: Option<u32>,
+    pub xwayland: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +388,9 @@ pub struct Output {
     /// Advertised DRM modes for this output. Absent from older compositors, read as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<OutputModeInfo>,
+    /// Source output name when this output logically mirrors another output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -599,6 +641,7 @@ mod tests {
             active_workspace: Some("ws-1-2".to_string()),
             powered: true,
             modes: Vec::new(),
+            mirror_of: None,
         }
     }
 
@@ -689,6 +732,68 @@ mod tests {
             Request::SetNightLight { enabled: None, temperature: Some(4_000), brightness: None },
         );
         assert_json(&Request::ConfigErrors, r#"{"request":"config_errors"}"#);
+        assert_json(&Request::WaitWindow { id: 12 }, r#"{"request":"wait_window","id":12}"#);
+        assert_json(&Request::KillWindow { id: 12 }, r#"{"request":"kill_window","id":12}"#);
+        assert_json(
+            &Request::CreateVirtualOutput {
+                name: Some("HEADLESS-1".into()),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60_000),
+                scale: Some(1.5),
+            },
+            r#"{"request":"create_virtual_output","name":"HEADLESS-1","width":1920,"height":1080,"refresh_mhz":60000,"scale":1.5}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"create_virtual_output","width":1280,"height":720}"#
+            )
+            .unwrap(),
+            Request::CreateVirtualOutput {
+                name: None,
+                width: 1280,
+                height: 720,
+                refresh_mhz: None,
+                scale: None,
+            },
+        );
+        assert_json(
+            &Request::RemoveVirtualOutput { name: "HEADLESS-1".into() },
+            r#"{"request":"remove_virtual_output","name":"HEADLESS-1"}"#,
+        );
+        assert_json(
+            &Reply::Ok(Response::VirtualOutputCreated { name: "HEADLESS-1".into() }),
+            r#"{"ok":{"virtual_output_created":{"name":"HEADLESS-1"}}}"#,
+        );
+        assert_json(
+            &Request::SetOutputMirror { output: "HDMI-A-1".into(), source: Some("DP-1".into()) },
+            r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":"DP-1"}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1"}"#
+            )
+            .unwrap(),
+            Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"request":"set_output_mirror","output":"HDMI-A-1","source":null}"#
+            )
+            .unwrap(),
+            Request::SetOutputMirror { output: "HDMI-A-1".into(), source: None },
+        );
+
+        let mut mirror_out = output();
+        mirror_out.mirror_of = Some("eDP-1".into());
+        let encoded = serde_json::to_string(&mirror_out).unwrap();
+        assert!(encoded.contains(r#""mirror_of":"eDP-1""#));
+        assert_eq!(serde_json::from_str::<Output>(&encoded).unwrap(), mirror_out);
+        let legacy: Output = serde_json::from_str(
+            r#"{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mirror_of, None);
     }
 
     #[test]
@@ -1065,6 +1170,32 @@ mod tests {
             )
             .unwrap(),
             active
+        );
+    }
+
+    #[test]
+    fn anr_topic_and_event_round_trip() {
+        assert_json(&Topic::Anr, r#""anr""#);
+        assert_json(&Event::Anr { windows: Vec::new() }, r#"{"event":"anr","windows":[]}"#);
+        let windows = vec![
+            AnrWindow {
+                window_id: 42,
+                app_id: "org.example.App".to_string(),
+                title: "Hung Window".to_string(),
+                pid: Some(1234),
+                xwayland: false,
+            },
+            AnrWindow {
+                window_id: 7,
+                app_id: "xterm".to_string(),
+                title: "XTerm".to_string(),
+                pid: None,
+                xwayland: true,
+            },
+        ];
+        assert_json(
+            &Event::Anr { windows },
+            r#"{"event":"anr","windows":[{"window_id":42,"app_id":"org.example.App","title":"Hung Window","pid":1234,"xwayland":false},{"window_id":7,"app_id":"xterm","title":"XTerm","pid":null,"xwayland":true}]}"#,
         );
     }
 }

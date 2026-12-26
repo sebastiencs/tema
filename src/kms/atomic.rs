@@ -1,4 +1,4 @@
-use crate::kms::types::{BlobId, CrtcId, FbId, KmsObject, PropId};
+use crate::kms::types::{BlobId, ColoropId, CrtcId, FbId, KmsObject, PropId};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AtomicValue(pub u64);
@@ -39,6 +39,12 @@ impl From<BlobId> for AtomicValue {
     }
 }
 
+impl From<ColoropId> for AtomicValue {
+    fn from(id: ColoropId) -> Self {
+        Self(u64::from(id.raw()))
+    }
+}
+
 impl From<Option<FbId>> for AtomicValue {
     fn from(id: Option<FbId>) -> Self {
         Self(id.map_or(0, |id| u64::from(id.raw())))
@@ -53,6 +59,12 @@ impl From<Option<CrtcId>> for AtomicValue {
 
 impl From<Option<BlobId>> for AtomicValue {
     fn from(id: Option<BlobId>) -> Self {
+        Self(id.map_or(0, |id| u64::from(id.raw())))
+    }
+}
+
+impl From<Option<ColoropId>> for AtomicValue {
+    fn from(id: Option<ColoropId>) -> Self {
         Self(id.map_or(0, |id| u64::from(id.raw())))
     }
 }
@@ -185,5 +197,35 @@ mod tests {
         assert_eq!(AtomicValue::from(None::<CrtcId>), AtomicValue(0));
         assert_eq!(AtomicValue::from(Some(blob)), AtomicValue(9));
         assert_eq!(AtomicValue::from(None::<BlobId>), AtomicValue(0));
+    }
+
+    #[test]
+    fn atomic_req_stages_colorop_object_and_optional_colorop_id_bypass() {
+        let mut req = AtomicReq::new();
+        let plane = PlaneId::new(10).unwrap();
+        let colorop = ColoropId::new(77).unwrap();
+        let p_pipeline = PropId::new(200).unwrap();
+        let p_bypass = PropId::new(300).unwrap();
+        let p_data = PropId::new(301).unwrap();
+        let blob = BlobId::new(88).unwrap();
+
+        let obj: KmsObject = colorop.into();
+        assert_eq!(obj, KmsObject::Colorop(colorop));
+        assert_eq!(obj.id(), 77);
+        assert_eq!(obj.object_type(), crate::kms::abi::DRM_MODE_OBJECT_COLOROP);
+
+        req.set(plane, p_pipeline, colorop);
+        req.set(colorop, p_bypass, false);
+        req.set(colorop, p_data, blob);
+        assert_eq!(req.objects(), &[10, 77]);
+        assert_eq!(req.count_props_per_object(), &[1, 2]);
+        assert_eq!(req.props(), &[200, 300, 301]);
+        assert_eq!(req.values(), &[77, 0, 88]);
+
+        // Overwrite plane COLOR_PIPELINE with bypass (None::<ColoropId> -> 0) and Some(colorop)
+        req.set(plane, p_pipeline, None::<ColoropId>);
+        assert_eq!(req.values(), &[0, 0, 88]);
+        req.set(plane, p_pipeline, Some(colorop));
+        assert_eq!(req.values(), &[77, 0, 88]);
     }
 }

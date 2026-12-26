@@ -92,6 +92,13 @@ fn fb_cmd2_from_params(params: &FbParams) -> abi::drm_mode_fb_cmd2 {
     }
 }
 
+/// Lease created by `DRM_IOCTL_MODE_CREATE_LEASE`.
+#[derive(Debug)]
+pub struct CreatedLease {
+    pub lessee_id: u32,
+    pub fd: OwnedFd,
+}
+
 /// Zero-cost borrowed wrapper around a DRM primary or render node file descriptor.
 #[derive(Copy, Clone, Debug)]
 pub struct KmsFd<'a>(BorrowedFd<'a>);
@@ -110,6 +117,7 @@ impl<'a> KmsFd<'a> {
             ClientCap::UniversalPlanes => abi::DRM_CLIENT_CAP_UNIVERSAL_PLANES,
             ClientCap::Atomic => abi::DRM_CLIENT_CAP_ATOMIC,
             ClientCap::CursorPlaneHotspot => abi::DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT,
+            ClientCap::PlaneColorPipeline => abi::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE,
         };
         let arg = abi::drm_set_client_cap { capability, value: u64::from(value) };
         abi::ioctl_result(unsafe { abi::drm_ioctl_set_client_cap(self.as_raw_fd(), &arg) })
@@ -694,7 +702,7 @@ impl<'a> KmsFd<'a> {
         abi::ioctl_result(unsafe { abi::drm_ioctl_mode_atomic(self.as_raw_fd(), &mut arg) })
     }
 
-    pub fn create_lease(self, objects: &[u32], flags: u32) -> io::Result<OwnedFd> {
+    pub fn create_lease_with_id(self, objects: &[u32], flags: u32) -> io::Result<CreatedLease> {
         let object_count = u32::try_from(objects.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many lease objects"))?;
         let mut arg = abi::drm_mode_create_lease {
@@ -709,7 +717,20 @@ impl<'a> KmsFd<'a> {
             .ok()
             .filter(|&fd| fd >= 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid lease fd"))?;
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        Ok(CreatedLease {
+            lessee_id: arg.lessee_id,
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    pub fn create_lease(self, objects: &[u32], flags: u32) -> io::Result<OwnedFd> {
+        self.create_lease_with_id(objects, flags)
+            .map(|lease| lease.fd)
+    }
+
+    pub fn revoke_lease(self, lessee_id: u32) -> io::Result<()> {
+        let mut arg = abi::drm_mode_revoke_lease { lessee_id };
+        abi::ioctl_result(unsafe { abi::drm_ioctl_mode_revoke_lease(self.as_raw_fd(), &mut arg) })
     }
 }
 

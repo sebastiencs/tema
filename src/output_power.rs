@@ -4,7 +4,6 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    drm::DrmAction,
     runner::Dispatcher,
     state::{OutputId, State},
 };
@@ -28,7 +27,7 @@ pub(crate) fn set_output_power(
     }
     output.powered = on;
     log::info!("output {}: power {}", output.name, if on { "on" } else { "off" });
-    dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    crate::drm::dispatch_output_sync_power(state, output_id, dispatcher);
     dispatcher.dispatch(crate::clients::ClientManagerAction::OutputPowerChanged {
         output_id,
         powered: on,
@@ -38,6 +37,9 @@ pub(crate) fn set_output_power(
         crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
             state, output_id, dispatcher,
         );
+        for mirror_id in state.output_mirrors_of(output_id) {
+            crate::drm::request_output(state, mirror_id, dispatcher);
+        }
     }
     true
 }
@@ -137,7 +139,10 @@ pub(crate) fn wake_on_input(state: &mut State, dispatcher: &mut Dispatcher) {
 mod tests {
     use {
         super::*,
-        crate::test_support::{state_for_tests, test_output_drm1, test_output_drm1_crtc},
+        crate::{
+            drm::DrmAction,
+            test_support::{state_for_tests, test_output_drm1, test_output_drm1_crtc},
+        },
     };
 
     fn power_all_off(state: &mut State, dispatcher: &mut Dispatcher) {

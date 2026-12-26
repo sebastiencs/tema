@@ -5,7 +5,7 @@ use std::{
 };
 
 use {
-    anyhow::bail,
+    anyhow::{bail, Context},
     kdl::{KdlDocument, KdlNode, KdlValue},
 };
 
@@ -19,7 +19,7 @@ use crate::{
         NightLightConfigFile, OpacityConfigFile, OutputColorFile, OutputConfigFile,
         OutputScaleSettingFile, PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile,
         SessionManagementConfigFile, ShadowDecorationConfigFile, TapButtonMapConfig,
-        TilingConfigFile, TilingDragConfigFile, XwaylandConfigFile,
+        TilingConfigFile, TilingDragConfigFile, VirtualOutputConfigFile, XwaylandConfigFile,
     },
     window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace},
 };
@@ -198,6 +198,7 @@ fn apply_doc_permissive(
 ) {
     let mut seen_sections = BTreeSet::new();
     let mut seen_outputs = BTreeSet::new();
+    let mut seen_virtual_outputs = BTreeSet::new();
     let mut seen_seats = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -406,6 +407,59 @@ fn apply_doc_permissive(
                     }
                 }
             }
+            "virtual-output" => {
+                let vo_name = match single_positional_string(node, "virtual-output") {
+                    Ok(name) => name,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                if vo_name.trim().is_empty() {
+                    errors.push("virtual-output name must not be empty".to_string());
+                    continue;
+                }
+                if let Err(err) = mark_seen(&mut seen_virtual_outputs, &vo_name, "virtual-output") {
+                    errors.push(format!("{err:#}"));
+                    continue;
+                }
+                let ctx = format!("virtual-output.{vo_name}");
+                let children = match require_children(node, &ctx) {
+                    Ok(children) => children,
+                    Err(err) => {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let mut entry = VirtualOutputConfigFile {
+                    name: vo_name.clone(),
+                    mode: None,
+                    scale: None,
+                    position: None,
+                    mirror: None,
+                };
+                let mut seen_keys = BTreeSet::new();
+                for child in children.nodes() {
+                    let child_name = child.name().value();
+                    if let Err(err) = mark_seen(&mut seen_keys, child_name, &ctx) {
+                        errors.push(format!("{err:#}"));
+                        continue;
+                    }
+                    let single = single_node_doc(child);
+                    if let Err(err) = parse_virtual_output(&single, &vo_name, &mut entry) {
+                        errors.push(format!("{err:#}"));
+                    }
+                }
+                if let Some(existing) = config
+                    .virtual_outputs
+                    .iter_mut()
+                    .find(|vo| vo.name == vo_name)
+                {
+                    *existing = entry;
+                } else {
+                    config.virtual_outputs.push(entry);
+                }
+            }
             "seat" => {
                 let seat_name = match single_positional_string(node, "seat") {
                     Ok(name) => name,
@@ -585,6 +639,7 @@ fn apply_doc(
 ) -> anyhow::Result<()> {
     let mut seen_sections = BTreeSet::new();
     let mut seen_outputs = BTreeSet::new();
+    let mut seen_virtual_outputs = BTreeSet::new();
     let mut seen_seats = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -674,6 +729,32 @@ fn apply_doc(
                 let ctx = format!("output.{connector}");
                 let children = require_children(node, &ctx)?;
                 parse_output(children, &connector, &mut config.output)?;
+            }
+            "virtual-output" => {
+                let vo_name = single_positional_string(node, "virtual-output")?;
+                if vo_name.trim().is_empty() {
+                    bail!("virtual-output name must not be empty");
+                }
+                mark_seen(&mut seen_virtual_outputs, &vo_name, "virtual-output")?;
+                let ctx = format!("virtual-output.{vo_name}");
+                let children = require_children(node, &ctx)?;
+                let mut entry = VirtualOutputConfigFile {
+                    name: vo_name.clone(),
+                    mode: None,
+                    scale: None,
+                    position: None,
+                    mirror: None,
+                };
+                parse_virtual_output(children, &vo_name, &mut entry)?;
+                if let Some(existing) = config
+                    .virtual_outputs
+                    .iter_mut()
+                    .find(|vo| vo.name == vo_name)
+                {
+                    *existing = entry;
+                } else {
+                    config.virtual_outputs.push(entry);
+                }
             }
             "input" => {
                 mark_seen(&mut seen_sections, name, "config")?;
@@ -1020,6 +1101,10 @@ fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Resu
             "workspaces" => {
                 mark_seen(&mut seen, name, "general")?;
                 out.workspaces = single_u32(node, &ctx)? as usize;
+            }
+            "anr-timeout-ms" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.anr_timeout_ms = single_u32(node, &ctx)?;
             }
             "exec-once" => {
                 reject_properties(node, &ctx)?;
@@ -1512,10 +1597,56 @@ fn parse_output(
                 out.workspaces
                     .insert(connector.to_string(), single_u32(node, &ctx)? as usize);
             }
+            "mirror" => {
+                out.mirrors
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
             "color" => {
                 let children = require_block(node, &ctx)?;
                 let color = out.color.entry(connector.to_string()).or_default();
                 parse_output_color(children, &ctx, color)?;
+            }
+            other => bail!("unknown node `{other}` in `{parent_ctx}`"),
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_virtual_output(
+    doc: &KdlDocument,
+    name: &str,
+    out: &mut VirtualOutputConfigFile,
+) -> anyhow::Result<()> {
+    let parent_ctx = format!("virtual-output.{name}");
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let child_name = node.name().value();
+        let ctx = format!("{parent_ctx}.{child_name}");
+        mark_seen(&mut seen, child_name, &parent_ctx)?;
+        match child_name {
+            "mode" => {
+                let raw = single_string(node, &ctx)?;
+                let parsed = crate::config::parse_output_mode_str(&raw)
+                    .with_context(|| format!("invalid mode in `{ctx}`"))?;
+                if parsed.width > 16384 || parsed.height > 16384 {
+                    bail!("invalid mode `{raw}` in `{ctx}`: dimensions exceed 16384");
+                }
+                out.mode = Some(raw);
+            }
+            "scale" => {
+                let scale = single_f64(node, &ctx)?;
+                if crate::state::FractionalScale::try_from_f64(scale).is_none() {
+                    bail!("invalid scale in `{ctx}`: must be finite and positive");
+                }
+                out.scale = Some(scale);
+            }
+            "position" => {
+                out.position = Some(parse_output_position(node, &ctx)?);
+            }
+            "mirror" => {
+                out.mirror = Some(single_string(node, &ctx)?);
             }
             other => bail!("unknown node `{other}` in `{parent_ctx}`"),
         }
@@ -2143,6 +2274,7 @@ mod tests {
             defaults.general.fullscreen_hides_top_layer
         );
         assert_eq!(parsed.general.vrr, defaults.general.vrr);
+        assert_eq!(parsed.general.anr_timeout_ms, defaults.general.anr_timeout_ms);
         assert!(parsed.general.exec_once.is_empty());
 
         assert_eq!(parsed.xwayland.enabled, defaults.xwayland.enabled);
@@ -2181,6 +2313,7 @@ mod tests {
                 send-content-type #false
                 fullscreen-hides-top-layer #false
                 vrr "auto"
+                anr-timeout-ms 3000
                 exec-once "quickshell" "waybar"
                 exec-once "mako"
             }
@@ -2217,6 +2350,7 @@ mod tests {
         assert!(!parsed.general.send_content_type);
         assert!(!parsed.general.fullscreen_hides_top_layer);
         assert_eq!(parsed.general.vrr, "auto");
+        assert_eq!(parsed.general.anr_timeout_ms, 3000);
         assert_eq!(parsed.general.exec_once, vec!["quickshell", "waybar", "mako"]);
 
         assert!(!parsed.xwayland.enabled);
@@ -4094,5 +4228,175 @@ mod tests {
             "got: {:?}",
             errors
         );
+    }
+
+    #[test]
+    fn parses_virtual_outputs_and_rejects_invalid_mode_and_name() {
+        let kdl = r#"
+            virtual-output "HEADLESS-1" {
+                mode "1920x1080@60"
+                scale 1.5
+                position 1920 0
+            }
+            virtual-output "V1" {}
+            virtual-output "V2" {
+                mode "2560x1440"
+                scale 2
+                position x=-100 y=200
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("virtual outputs should parse");
+        assert_eq!(parsed.virtual_outputs.len(), 3);
+        assert_eq!(parsed.virtual_outputs[0].name, "HEADLESS-1");
+        assert_eq!(parsed.virtual_outputs[0].mode.as_deref(), Some("1920x1080@60"));
+        assert_eq!(parsed.virtual_outputs[0].scale, Some(1.5));
+        assert_eq!(parsed.virtual_outputs[0].position, Some((1920, 0)));
+
+        assert_eq!(parsed.virtual_outputs[1].name, "V1");
+        assert_eq!(parsed.virtual_outputs[1].mode, None);
+        assert_eq!(parsed.virtual_outputs[1].scale, None);
+        assert_eq!(parsed.virtual_outputs[1].position, None);
+
+        assert_eq!(parsed.virtual_outputs[2].name, "V2");
+        assert_eq!(parsed.virtual_outputs[2].mode.as_deref(), Some("2560x1440"));
+        assert_eq!(parsed.virtual_outputs[2].scale, Some(2.0));
+        assert_eq!(parsed.virtual_outputs[2].position, Some((-100, 200)));
+
+        let xkb = crate::xkb::Xkb::new();
+        let compiled =
+            crate::config::RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb)
+                .expect("virtual outputs should compile");
+        assert_eq!(
+            compiled.virtual_outputs,
+            vec![
+                crate::config::VirtualOutputConfig {
+                    name: "HEADLESS-1".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_millihz: 60_000,
+                    scale: Some(1.5),
+                    position: Some((1920, 0)),
+                    mirror: None,
+                },
+                crate::config::VirtualOutputConfig {
+                    name: "V1".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_millihz: 60_000,
+                    scale: None,
+                    position: None,
+                    mirror: None,
+                },
+                crate::config::VirtualOutputConfig {
+                    name: "V2".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    refresh_millihz: 60_000,
+                    scale: Some(2.0),
+                    position: Some((-100, 200)),
+                    mirror: None,
+                },
+            ]
+        );
+
+        let invalid_cases = [
+            r#"virtual-output "" {}"#,
+            r#"virtual-output "   " {}"#,
+            r#"virtual-output {}"#,
+            r#"virtual-output "V1""#,
+            r#"virtual-output "V1" {}
+               virtual-output "V1" {}"#,
+            r#"virtual-output "V1" { mode "not-a-mode"; }"#,
+            r#"virtual-output "V1" { mode "0x1080@60"; }"#,
+            r#"virtual-output "V1" { mode "1920x1080@0"; }"#,
+            r#"virtual-output "V1" { mode "20000x1080"; }"#,
+            r#"virtual-output "V1" { scale 0; }"#,
+            r#"virtual-output "V1" { scale -1.0; }"#,
+            r#"virtual-output "V1" { scale "auto"; }"#,
+            r#"virtual-output "V1" { position 10; }"#,
+            r#"virtual-output "V1" { unknown 1; }"#,
+            r#"virtual-output "V1" { mode "1920x1080"; mode "1280x720"; }"#,
+        ];
+        for bad_kdl in invalid_cases {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
+
+        let permissive_kdl = r#"
+            virtual-output "" {}
+            virtual-output "HEADLESS-1" {
+                mode "bad"
+                position 100 200
+            }
+        "#;
+        let (permissive_parsed, _, errors) =
+            parse_config_file_with_base_permissive(Path::new("config.kdl"), permissive_kdl)
+                .expect("permissive parse should recover");
+        assert_eq!(errors.len(), 2, "got: {errors:?}");
+        assert_eq!(permissive_parsed.virtual_outputs.len(), 1);
+        assert_eq!(permissive_parsed.virtual_outputs[0].name, "HEADLESS-1");
+        assert_eq!(permissive_parsed.virtual_outputs[0].mode, None);
+        assert_eq!(permissive_parsed.virtual_outputs[0].position, Some((100, 200)));
+    }
+
+    #[test]
+    fn parses_output_mirror_and_rejects_self_cycle_and_chain() {
+        let valid_kdl = r#"
+            output "HDMI-A-1" {
+                mirror "eDP-1"
+            }
+            virtual-output "HEADLESS-1" {
+                mode "1920x1080@60"
+                mirror "eDP-1"
+            }
+        "#;
+        let parsed = parse_config_file(valid_kdl).expect("valid mirror config should parse");
+        assert_eq!(parsed.output.mirrors.get("HDMI-A-1").map(String::as_str), Some("eDP-1"));
+        assert_eq!(parsed.virtual_outputs[0].mirror.as_deref(), Some("eDP-1"));
+
+        let xkb = crate::xkb::Xkb::new();
+        let compiled =
+            crate::config::RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb)
+                .expect("valid mirror config should compile");
+        assert_eq!(compiled.output_mirror("HDMI-A-1"), Some("eDP-1"));
+        assert_eq!(compiled.output_mirror("HEADLESS-1"), Some("eDP-1"));
+        assert_eq!(compiled.output_mirror("eDP-1"), None);
+
+        let invalid_cases = [
+            // Empty source
+            r#"output "HDMI-A-1" { mirror ""; }"#,
+            r#"virtual-output "HEADLESS-1" { mirror "   "; }"#,
+            // Self-mirror
+            r#"output "DP-1" { mirror "DP-1"; }"#,
+            r#"virtual-output "HEADLESS-1" { mirror "HEADLESS-1"; }"#,
+            // Cycle: A -> B -> A
+            r#"
+                output "DP-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "DP-1"; }
+            "#,
+            // Chain: A -> B -> C
+            r#"
+                output "DP-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "eDP-1"; }
+            "#,
+            // Cross-kind chain: virtual-output -> output -> output
+            r#"
+                virtual-output "HEADLESS-1" { mirror "HDMI-A-1"; }
+                output "HDMI-A-1" { mirror "eDP-1"; }
+            "#,
+            // Conflicting mirror on same name
+            r#"
+                output "HEADLESS-1" { mirror "DP-1"; }
+                virtual-output "HEADLESS-1" { mirror "eDP-1"; }
+            "#,
+        ];
+        for bad_kdl in invalid_cases {
+            let parsed = parse_config_file(bad_kdl).expect("syntax should parse");
+            assert!(
+                crate::config::RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb)
+                    .is_err(),
+                "expected compile error for `{bad_kdl}`"
+            );
+        }
     }
 }

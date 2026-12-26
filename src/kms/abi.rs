@@ -11,6 +11,7 @@ pub const DRM_PROP_NAME_LEN: usize = 32;
 pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 pub const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;
+pub const DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE: u64 = 7;
 
 // Driver capabilities (DRM_IOCTL_GET_CAP)
 pub const DRM_CAP_CURSOR_WIDTH: u64 = 8;
@@ -22,6 +23,7 @@ pub const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 21;
 pub const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
 pub const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 pub const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+pub const DRM_MODE_OBJECT_COLOROP: u32 = 0xfafa_fafa;
 
 // Connector connection states
 pub const DRM_MODE_CONNECTED: u32 = 1;
@@ -371,6 +373,12 @@ pub struct drm_mode_create_lease {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
+pub struct drm_mode_revoke_lease {
+    pub lessee_id: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct drm_mode_create_dumb {
     pub height: u32,
     pub width: u32,
@@ -479,6 +487,21 @@ pub struct drm_color_lut {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct drm_color_ctm_3x4 {
+    pub matrix: [u64; 12],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct drm_color_lut32 {
+    pub red: u32,
+    pub green: u32,
+    pub blue: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct drm_mode_rect {
     pub x1: i32,
     pub y1: i32,
@@ -567,6 +590,7 @@ nix::ioctl_readwrite!(drm_ioctl_syncobj_destroy, DRM_IOCTL_BASE, 0xc0, drm_synco
 nix::ioctl_readwrite!(drm_ioctl_syncobj_handle_to_fd, DRM_IOCTL_BASE, 0xc1, drm_syncobj_handle);
 nix::ioctl_readwrite!(drm_ioctl_syncobj_fd_to_handle, DRM_IOCTL_BASE, 0xc2, drm_syncobj_handle);
 nix::ioctl_readwrite!(drm_ioctl_mode_create_lease, DRM_IOCTL_BASE, 0xc6, drm_mode_create_lease);
+nix::ioctl_readwrite!(drm_ioctl_mode_revoke_lease, DRM_IOCTL_BASE, 0xc9, drm_mode_revoke_lease);
 nix::ioctl_readwrite!(
     drm_ioctl_syncobj_timeline_wait,
     DRM_IOCTL_BASE,
@@ -645,6 +669,10 @@ mod tests {
             (24, 8)
         );
         assert_eq!(
+            (size_of::<drm_mode_revoke_lease>(), align_of::<drm_mode_revoke_lease>()),
+            (4, 4)
+        );
+        assert_eq!(
             (size_of::<drm_mode_create_dumb>(), align_of::<drm_mode_create_dumb>()),
             (32, 8)
         );
@@ -671,6 +699,8 @@ mod tests {
         assert_eq!((size_of::<drm_syncobj_eventfd>(), align_of::<drm_syncobj_eventfd>()), (24, 8));
         assert_eq!((size_of::<drm_color_ctm>(), align_of::<drm_color_ctm>()), (72, 8));
         assert_eq!((size_of::<drm_color_lut>(), align_of::<drm_color_lut>()), (8, 2));
+        assert_eq!((size_of::<drm_color_ctm_3x4>(), align_of::<drm_color_ctm_3x4>()), (96, 8));
+        assert_eq!((size_of::<drm_color_lut32>(), align_of::<drm_color_lut32>()), (16, 4));
         assert_eq!((size_of::<drm_mode_rect>(), align_of::<drm_mode_rect>()), (16, 4));
         assert_eq!(
             (size_of::<drm_format_modifier_blob>(), align_of::<drm_format_modifier_blob>()),
@@ -830,6 +860,11 @@ mod tests {
             nix::request_code_readwrite!(DRM_IOCTL_BASE, 0xc6, size_of::<drm_mode_create_lease>())
                 as u32,
             0xc018_64c6
+        );
+        assert_eq!(
+            nix::request_code_readwrite!(DRM_IOCTL_BASE, 0xc9, size_of::<drm_mode_revoke_lease>())
+                as u32,
+            0xc004_64c9
         );
         assert_eq!(
             nix::request_code_readwrite!(
