@@ -1,9 +1,11 @@
 pub mod about;
+pub mod agenda;
 pub mod annotate;
 pub mod audio;
 pub mod autostart;
 pub mod battery;
 pub mod bluetooth;
+pub mod calendar;
 pub mod clipboard;
 pub mod clock;
 pub mod config;
@@ -43,4 +45,5 @@ pub mod tray;
 pub mod ui;
 pub mod vpn;
 pub mod wayland;
+pub mod weather;
 pub use tema_ipc;

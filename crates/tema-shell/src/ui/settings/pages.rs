@@ -749,6 +749,7 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::DateTime => super::datetime::build_datetime_page(
             theme,
             &config.bar,
+            &config.weather,
             &dbus.datetime,
             hovered,
             s,

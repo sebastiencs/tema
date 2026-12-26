@@ -13,7 +13,8 @@ use crate::{
     config::{
         AnimationStyle, BarPosition, CriticalBatteryAction, LauncherLayout, LidCloseAction,
         LockScreenNotificationMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
-        NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
+        NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle,
+        TemperatureUnit, ThemePreset, WindSpeedUnit,
     },
     dbus::{
         DbusSnapshot, FirewallProtocol, PermissionCategory, PermissionDecision, SharingUnitScope,
@@ -37,6 +38,7 @@ use crate::{
     },
     vpn::{MullvadQuantumMode, WarpMode},
     wayland::xkb::KeyModifiers,
+    weather::GeoSearchResult,
 };
 
 mod about;
@@ -166,7 +168,7 @@ impl SettingsPage {
             "privacy" | "permissions" => Some(Self::Privacy),
             "default_apps" | "apps" => Some(Self::DefaultApps),
             "startup" | "autostart" | "startup_apps" => Some(Self::StartupApps),
-            "datetime" | "date_time" => Some(Self::DateTime),
+            "datetime" | "date_time" | "weather" | "calendar" => Some(Self::DateTime),
             "locale" | "language" | "region" => Some(Self::Locale),
             "sharing" | "screen_sharing" | "file_sharing" => Some(Self::Sharing),
             "about" | "users_about" => Some(Self::UsersAbout),
@@ -272,6 +274,12 @@ pub enum SettingsModal {
         zone: String,
         port: TextInput,
         protocol: FirewallProtocol,
+        error: Option<String>,
+    },
+    WeatherLocation {
+        query: TextInput,
+        results: Vec<GeoSearchResult>,
+        searching: bool,
         error: Option<String>,
     },
 }
@@ -564,6 +572,18 @@ pub enum SettingsAction {
     SetNtp(bool),
     SetTimezone(String),
     SetBarClockFormat(String),
+    SetWeatherEnabled(bool),
+    SetWeatherShowInBar(bool),
+    SetWeatherAutoLocation(bool),
+    SetWeatherTempUnit(TemperatureUnit),
+    SetWeatherWindUnit(WindSpeedUnit),
+    OpenWeatherLocationModal,
+    SearchWeatherLocation,
+    SelectWeatherLocation {
+        name: String,
+        lat_e4: i32,
+        lon_e4: i32,
+    },
     RefreshPrinters,
     OpenAddPrinterModal,
     DiscoverPrinters,
@@ -1363,6 +1383,66 @@ impl SettingsView {
         self.layout_valid = false;
         Ok((name_val, info_val, location_val, uri_val, shared_val, ppd_val))
     }
+    /// Open the Weather city search modal.
+    pub fn open_weather_location_modal(&mut self) {
+        self.close_dropdown();
+        self.modal = Some(SettingsModal::WeatherLocation {
+            query: TextInput::new(128),
+            results: Vec::new(),
+            searching: false,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Return the current search query when the Weather location modal is open.
+    pub fn weather_location_query(&self) -> Option<&str> {
+        match &self.modal {
+            Some(SettingsModal::WeatherLocation { query, .. }) => Some(query.text()),
+            _ => None,
+        }
+    }
+
+    /// Mark the Weather location modal as actively searching (clearing previous errors and results).
+    pub fn set_weather_searching(&mut self, searching: bool) {
+        if let Some(SettingsModal::WeatherLocation { searching: slot, error, results, .. }) =
+            &mut self.modal
+        {
+            *slot = searching;
+            if searching {
+                *error = None;
+                results.clear();
+            }
+            self.layout_valid = false;
+        }
+    }
+
+    /// Update the Weather location modal with geocoding search results or an error message.
+    pub fn set_weather_search_results(&mut self, res: Result<Vec<GeoSearchResult>, String>) {
+        if let Some(SettingsModal::WeatherLocation { results, searching, error, .. }) =
+            &mut self.modal
+        {
+            *searching = false;
+            match res {
+                Ok(items) => {
+                    *error = if items.is_empty() {
+                        Some("No matching cities found".to_string())
+                    } else {
+                        None
+                    };
+                    *results = items;
+                }
+                Err(err) => {
+                    results.clear();
+                    *error = Some(err);
+                }
+            }
+            self.layout_valid = false;
+        }
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -1392,7 +1472,8 @@ impl SettingsView {
             | Some(SettingsModal::AddPrinter { error: slot, .. })
             | Some(SettingsModal::PrinterOptions { error: slot, .. })
             | Some(SettingsModal::PrinterDetails { error: slot, .. })
-            | Some(SettingsModal::AddFirewallPort { error: slot, .. }) => {
+            | Some(SettingsModal::AddFirewallPort { error: slot, .. })
+            | Some(SettingsModal::WeatherLocation { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -1771,6 +1852,21 @@ impl SettingsView {
                     return SettingsKeyOutcome::Action(SettingsAction::SubmitAddFirewallPort);
                 }
                 if port.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::WeatherLocation { query, error, .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SearchWeatherLocation);
+                }
+                if query.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
                 }
                 SettingsKeyOutcome::Redraw
@@ -2867,6 +2963,22 @@ impl SettingsView {
                         h,
                         &config.theme,
                         self.hovered.as_ref(),
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
+                SettingsModal::WeatherLocation { query, results, searching, error } => (
+                    datetime::build_weather_location_modal(
+                        &config.theme,
+                        query,
+                        results,
+                        *searching,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
                         s,
                         border_w,
                         &mut self.modal_hits,
@@ -10250,5 +10362,256 @@ mod tests {
             &SettingsAction::SetPowerLidCloseBattery(LidCloseAction::HybridSleep)
         )
         .is_none());
+    }
+
+    #[test]
+    fn datetime_page_renders_weather_controls_and_location_modal() {
+        assert_eq!(SettingsPage::from_cli_name("weather"), Some(SettingsPage::DateTime));
+        assert_eq!(SettingsPage::from_cli_name("calendar"), Some(SettingsPage::DateTime));
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::DateTime);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        // Scroll down far enough if needed, or check full page tree + layout hit-tests.
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1000,
+            1.0,
+        );
+
+        let mut texts = Vec::new();
+        let mut page_hits = HashMap::new();
+        for node in &pages::build_page_content(
+            SettingsPage::DateTime,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut page_hits,
+        ) {
+            collect_texts(node, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Weather"), "missing Weather header in {texts:?}");
+        assert!(texts.iter().any(|t| t == "Not set"), "missing Not set location in {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Choose City..."),
+            "missing Choose City... button in {texts:?}"
+        );
+
+        for target in [
+            SettingsAction::SetWeatherEnabled(true),
+            SettingsAction::SetWeatherShowInBar(true),
+            SettingsAction::SetWeatherAutoLocation(true),
+            SettingsAction::OpenWeatherLocationModal,
+            SettingsAction::SetWeatherTempUnit(TemperatureUnit::Celsius),
+            SettingsAction::SetWeatherTempUnit(TemperatureUnit::Fahrenheit),
+            SettingsAction::SetWeatherWindUnit(WindSpeedUnit::Kmh),
+            SettingsAction::SetWeatherWindUnit(WindSpeedUnit::Mph),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Configured weather state updates location display and toggle target values.
+        config.weather.enabled = true;
+        config.weather.show_in_bar = true;
+        config.weather.auto_location = true;
+        config.weather.location_name = Some("Paris, France".to_string());
+        config.weather.temperature_unit = TemperatureUnit::Fahrenheit;
+        config.weather.wind_unit = WindSpeedUnit::Mph;
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1000,
+            1.0,
+        );
+        for target in [
+            SettingsAction::SetWeatherEnabled(false),
+            SettingsAction::SetWeatherShowInBar(false),
+            SettingsAction::SetWeatherAutoLocation(false),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing flipped toggle hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Weather location modal: query typing, Enter -> SearchWeatherLocation, results, error, Escape.
+        use xkbcommon::xkb::keysyms;
+        let no_mods = KeyModifiers::default();
+        view.open_weather_location_modal();
+        assert_eq!(view.weather_location_query(), Some(""));
+        for ch in "Paris".chars() {
+            let s = ch.to_string();
+            assert_eq!(view.handle_key(ch as u32, &s, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert_eq!(view.weather_location_query(), Some("Paris"));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SearchWeatherLocation)
+        );
+
+        view.set_weather_searching(true);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let mut searching_texts = Vec::new();
+        let mut modal_hits = HashMap::new();
+        let searching_node = datetime::build_weather_location_modal(
+            &config.theme,
+            &TextInput::default(),
+            &[],
+            true,
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut modal_hits,
+        );
+        collect_texts(&searching_node, &mut searching_texts);
+        assert!(
+            searching_texts
+                .iter()
+                .any(|t| t == "Searching Open-Meteo..."),
+            "missing searching indicator in {searching_texts:?}"
+        );
+
+        view.set_weather_search_results(Ok(vec![GeoSearchResult {
+            name: "Paris".to_string(),
+            admin1: Some("Île-de-France".to_string()),
+            country: Some("France".to_string()),
+            latitude: 48.8566,
+            longitude: 2.3522,
+        }]));
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let expected_select = SettingsAction::SelectWeatherLocation {
+            name: "Paris, France".to_string(),
+            lat_e4: 488_566,
+            lon_e4: 23_522,
+        };
+        let select_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| (*act == expected_select).then_some(*id))
+            .expect("missing result row hit in WeatherLocation modal");
+        let select_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == select_id)
+            .expect("missing result row hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                select_rect.x + select_rect.width * 0.5,
+                select_rect.y + select_rect.height * 0.5,
+            ),
+            Some(expected_select)
+        );
+
+        let search_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| (*act == SettingsAction::SearchWeatherLocation).then_some(*id))
+            .expect("missing Search button hit in WeatherLocation modal");
+        let search_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == search_id)
+            .expect("missing Search button hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                search_rect.x + search_rect.width * 0.5,
+                search_rect.y + search_rect.height * 0.5,
+            ),
+            Some(SettingsAction::SearchWeatherLocation)
+        );
+
+        let cancel_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == SettingsAction::CancelModal).then_some(*id)
+            })
+            .expect("missing Cancel button hit in WeatherLocation modal");
+        let cancel_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == cancel_id)
+            .expect("missing Cancel button hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                cancel_rect.x + cancel_rect.width * 0.5,
+                cancel_rect.y + cancel_rect.height * 0.5,
+            ),
+            Some(SettingsAction::CancelModal)
+        );
+        // Backdrop outside card also cancels modal.
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        // Error state renders error text.
+        view.set_weather_search_results(Err("network offline".to_string()));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::WeatherLocation { error: Some(e), .. }) if e == "network offline"
+        ));
+
+        // Escape closes modal.
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
     }
 }

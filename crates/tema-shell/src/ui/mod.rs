@@ -4,6 +4,7 @@ pub mod anr_modal;
 pub mod audio_popup;
 pub mod backdrop;
 pub mod bar;
+pub mod calendar_popup;
 pub mod clipboard;
 pub mod color_picker_overlay;
 pub mod config_error_banner;
@@ -46,6 +47,12 @@ pub use {
     },
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
+    calendar_popup::{
+        calendar_popup_logical_height, calendar_popup_logical_width,
+        calendar_popup_logical_width_with_agenda, CalendarPopupAction, CalendarPopupView,
+        CALENDAR_POPUP_AGENDA_EXTRA_W, CALENDAR_POPUP_LOGICAL_H, CALENDAR_POPUP_LOGICAL_W,
+        CALENDAR_POPUP_WITH_WEATHER_LOGICAL_H, CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W,
+    },
     clipboard::{
         ClipboardKeyOutcome, ClipboardUiAction, ClipboardView, CLIPBOARD_LOGICAL_H,
         CLIPBOARD_LOGICAL_W,

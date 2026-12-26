@@ -120,6 +120,8 @@ pub struct DbusSnapshot {
     pub firmware: FirmwareState,
     pub firewall: FirewallState,
     pub sharing: SharingState,
+    pub network_online: bool,
+    pub network_reconnect_seq: u64,
 }
 
 enum RuntimeCommand {
@@ -713,6 +715,17 @@ async fn run_dbus_loop(
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref(), true).await;
+    if let Some(conn) = system_conn.as_ref() {
+        let online = network::query_nm_online(conn).await;
+        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            if snap.network_online != online {
+                snap.network_online = online;
+                true
+            } else {
+                false
+            }
+        });
+    }
     let mut wifi_dev_stream = match (
         system_conn.as_ref(),
         snapshot
@@ -1479,6 +1492,22 @@ async fn run_dbus_loop(
                     false,
                 )
                 .await;
+                if let Some(conn) = system_conn.as_ref() {
+                    let online = network::query_nm_online(conn).await;
+                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                        let was_online = snap.network_online;
+                        if was_online != online {
+                            snap.network_online = online;
+                            if !was_online && online {
+                                snap.network_reconnect_seq =
+                                    snap.network_reconnect_seq.wrapping_add(1);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
                 if wifi_dev_stream.is_none() {
                     if let (Some(conn), Some(dev_path)) = (
                         system_conn.as_ref(),

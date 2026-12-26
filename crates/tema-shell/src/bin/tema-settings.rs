@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +26,7 @@ use tema_shell::{
     autostart::{self, current_desktops, system_autostart_dirs, user_autostart_dir},
     bluetooth::BluetoothCommand,
     config::{
-        self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig,
+        self, ConfigWatcher, GeoCoord, NotificationAppMode, NotificationAppRule, ShellConfig,
         TextRenderingMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
@@ -63,6 +66,7 @@ use tema_shell::{
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
         shm::ShmBuffer,
     },
+    weather::{search_locations_blocking, GeoSearchResult},
 };
 
 const DEFAULT_WINDOW_WIDTH: u32 = 920;
@@ -404,6 +408,59 @@ fn apply_shell_action(
                 return false;
             }
             ShellSettingsPatch { bar_clock_format: Some(fmt), ..Default::default() }
+        }
+        SettingsAction::SetWeatherEnabled(enabled) => {
+            if config.weather.enabled == enabled {
+                return false;
+            }
+            ShellSettingsPatch { weather_enabled: Some(enabled), ..Default::default() }
+        }
+        SettingsAction::SetWeatherShowInBar(show_in_bar) => {
+            if config.weather.show_in_bar == show_in_bar {
+                return false;
+            }
+            ShellSettingsPatch { weather_show_in_bar: Some(show_in_bar), ..Default::default() }
+        }
+        SettingsAction::SetWeatherAutoLocation(auto_location) => {
+            if config.weather.auto_location == auto_location {
+                return false;
+            }
+            ShellSettingsPatch {
+                weather_auto_location: Some(auto_location),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetWeatherTempUnit(unit) => {
+            if config.weather.temperature_unit == unit {
+                return false;
+            }
+            ShellSettingsPatch { weather_temperature_unit: Some(unit), ..Default::default() }
+        }
+        SettingsAction::SetWeatherWindUnit(unit) => {
+            if config.weather.wind_unit == unit {
+                return false;
+            }
+            ShellSettingsPatch { weather_wind_unit: Some(unit), ..Default::default() }
+        }
+        SettingsAction::SelectWeatherLocation { name, lat_e4, lon_e4 } => {
+            let coord = GeoCoord {
+                lat_e4: lat_e4.clamp(-900_000, 900_000),
+                lon_e4: lon_e4.clamp(-1_800_000, 1_800_000),
+            };
+            let trimmed = name.trim().to_string();
+            let loc_name = (!trimmed.is_empty()).then_some(trimmed);
+            if config.weather.location == Some(coord)
+                && config.weather.location_name == loc_name
+                && config.weather.enabled
+            {
+                return false;
+            }
+            ShellSettingsPatch {
+                weather_enabled: Some(true),
+                weather_location: Some(Some(coord)),
+                weather_location_name: Some(loc_name),
+                ..Default::default()
+            }
         }
         SettingsAction::SetLauncherLayout(layout) => {
             if config.launcher.layout == layout {
@@ -856,6 +913,8 @@ fn apply_shell_action(
         | SettingsAction::SubmitAddAutostart
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
+        | SettingsAction::OpenWeatherLocationModal
+        | SettingsAction::SearchWeatherLocation
         | SettingsAction::RefreshPrinters
         | SettingsAction::OpenAddPrinterModal
         | SettingsAction::DiscoverPrinters
@@ -1395,6 +1454,14 @@ fn apply_compositor_action(
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
         | SettingsAction::SetBarClockFormat(_)
+        | SettingsAction::SetWeatherEnabled(_)
+        | SettingsAction::SetWeatherShowInBar(_)
+        | SettingsAction::SetWeatherAutoLocation(_)
+        | SettingsAction::SetWeatherTempUnit(_)
+        | SettingsAction::SetWeatherWindUnit(_)
+        | SettingsAction::OpenWeatherLocationModal
+        | SettingsAction::SearchWeatherLocation
+        | SettingsAction::SelectWeatherLocation { .. }
         | SettingsAction::OpenShortcutCapture { .. }
         | SettingsAction::RefreshPrinters
         | SettingsAction::OpenAddPrinterModal
@@ -1709,6 +1776,43 @@ fn handle_submit_notification_sound_file(
     }
     window.dirty = true;
     window.layout_dirty = true;
+}
+
+fn start_weather_location_search(
+    window: &mut WindowState,
+    dbus: &DbusRuntime,
+    tx: &mpsc::Sender<(u64, Result<Vec<GeoSearchResult>, String>)>,
+    search_seq: &mut u64,
+) {
+    let query = window
+        .view
+        .weather_location_query()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return;
+    }
+    *search_seq = search_seq.wrapping_add(1);
+    let seq = *search_seq;
+    window.view.set_weather_searching(true);
+    window.dirty = true;
+    window.layout_dirty = true;
+
+    let tx = tx.clone();
+    let wakeup = dbus.wakeup_handle();
+    if let Err(err) = thread::Builder::new()
+        .name("tema-weather-search".to_string())
+        .spawn(move || {
+            let res = search_locations_blocking(&query);
+            let _ = tx.send((seq, res));
+            wakeup.wake();
+        })
+    {
+        window
+            .view
+            .set_weather_search_results(Err(format!("Failed to start search thread: {err}")));
+    }
 }
 
 fn send_ctl_ack_action(
@@ -2881,6 +2985,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut spinner_frame: u8 = 0;
     let mut wifi_scan_deadline: Option<Instant> = None;
     let mut last_printer_jobs_poll = Instant::now();
+    let (weather_search_tx, weather_search_rx) =
+        mpsc::channel::<(u64, Result<Vec<GeoSearchResult>, String>)>();
+    let mut weather_search_seq: u64 = 0;
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
@@ -3010,6 +3117,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 {
                     window.dragging_slider = None;
                 }
+                window.dirty = true;
+                window.layout_dirty = true;
+            }
+        }
+
+        while let Ok((seq, res)) = weather_search_rx.try_recv() {
+            if seq == weather_search_seq {
+                window.view.set_weather_search_results(res);
                 window.dirty = true;
                 window.layout_dirty = true;
             }
@@ -3176,6 +3291,30 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::RemoveFirewallPort { .. }
                                 | SettingsAction::RefreshFirewall) => {
                                     handle_firewall_action(act, &dbus, &mut window);
+                                }
+                                SettingsAction::OpenWeatherLocationModal => {
+                                    window.view.open_weather_location_modal();
+                                    window.dragging_slider = None;
+                                }
+                                SettingsAction::SearchWeatherLocation => {
+                                    start_weather_location_search(
+                                        &mut window,
+                                        &dbus,
+                                        &weather_search_tx,
+                                        &mut weather_search_seq,
+                                    );
+                                }
+                                act @ SettingsAction::SelectWeatherLocation { .. } => {
+                                    window.view.close_modal();
+                                    apply_setting_action(
+                                        act,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                        &mut window.status,
+                                    );
                                 }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
@@ -3793,6 +3932,34 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         Some(&tema_ipc),
                                         &mut window,
                                     );
+                                }
+                                SettingsAction::OpenWeatherLocationModal => {
+                                    window.view.open_weather_location_modal();
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SearchWeatherLocation => {
+                                    start_weather_location_search(
+                                        &mut window,
+                                        &dbus,
+                                        &weather_search_tx,
+                                        &mut weather_search_seq,
+                                    );
+                                }
+                                act @ SettingsAction::SelectWeatherLocation { .. } => {
+                                    window.view.close_modal();
+                                    apply_setting_action(
+                                        act,
+                                        &mut config,
+                                        &opts.config_path,
+                                        &mut compositor_ui,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                        &mut window.status,
+                                    );
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
                                 }
                                 other => {
                                     if apply_setting_action(
@@ -5362,5 +5529,89 @@ mod tests {
 
         let reloaded = config::load_from_path(&config_path).expect("reload config.kdl");
         assert_eq!(reloaded.power, config.power);
+    }
+
+    #[test]
+    fn cli_parses_weather_and_calendar_aliases_and_weather_actions_persist_kdl() {
+        for flag in ["weather", "calendar", "datetime"] {
+            let parsed =
+                parse_cli_args_from([OsString::from("--page"), OsString::from(flag)]).unwrap();
+            assert_eq!(parsed.initial_page, Some(SettingsPage::DateTime));
+        }
+
+        let dir = TempDir::new("weather-kdl");
+        let config_path = dir.path().join("config.kdl");
+        fs::write(&config_path, "shell {\n    bar position=\"top\"\n}\n").expect("seed config.kdl");
+
+        let (mut config, _) =
+            config::load_unified_from_path(&config_path).expect("load unified config");
+        let mut compositor = CompositorUiData::default();
+        let mut status = SettingsStatus::default();
+
+        // Choosing a city activates weather and persists location + name.
+        assert!(apply_setting_action(
+            SettingsAction::SelectWeatherLocation {
+                name: "Paris, France".to_string(),
+                lat_e4: 488_566,
+                lon_e4: 23_522,
+            },
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &config_path,
+            None,
+            &mut status,
+        ));
+        assert!(!status.is_error);
+        assert!(config.weather.enabled);
+        assert_eq!(config.weather.location, GeoCoord::from_degrees(48.8566, 2.3522));
+        assert_eq!(config.weather.location_name.as_deref(), Some("Paris, France"));
+
+        // Selecting the exact same location again is a no-op.
+        assert!(!apply_setting_action(
+            SettingsAction::SelectWeatherLocation {
+                name: "Paris, France".to_string(),
+                lat_e4: 488_566,
+                lon_e4: 23_522,
+            },
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &config_path,
+            None,
+            &mut status,
+        ));
+
+        // Toggles and units persist cleanly.
+        for action in [
+            SettingsAction::SetWeatherShowInBar(true),
+            SettingsAction::SetWeatherAutoLocation(true),
+            SettingsAction::SetWeatherTempUnit(tema_shell::config::TemperatureUnit::Fahrenheit),
+            SettingsAction::SetWeatherWindUnit(tema_shell::config::WindSpeedUnit::Mph),
+            SettingsAction::SetWeatherEnabled(false),
+        ] {
+            assert!(apply_setting_action(
+                action,
+                &mut config,
+                &config_path,
+                &mut compositor,
+                &config_path,
+                None,
+                &mut status,
+            ));
+            assert!(!status.is_error);
+        }
+
+        let (reloaded, _) =
+            config::load_unified_from_path(&config_path).expect("reload unified config");
+        assert_eq!(reloaded.weather, config.weather);
+        assert!(!reloaded.weather.enabled);
+        assert!(reloaded.weather.show_in_bar);
+        assert!(reloaded.weather.auto_location);
+        assert_eq!(
+            reloaded.weather.temperature_unit,
+            tema_shell::config::TemperatureUnit::Fahrenheit
+        );
+        assert_eq!(reloaded.weather.wind_unit, tema_shell::config::WindSpeedUnit::Mph);
     }
 }

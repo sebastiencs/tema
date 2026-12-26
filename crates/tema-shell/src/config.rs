@@ -530,6 +530,93 @@ impl Default for OsdConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WeekStart {
+    #[default]
+    Monday,
+    Sunday,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CalDavAccountConfig {
+    pub url: String,
+    pub username: Option<String>,
+    pub password_cmd: Vec<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CalendarConfig {
+    pub week_start: WeekStart,
+    pub show_week_numbers: bool,
+    pub ics_paths: Vec<String>,
+    pub caldav: Vec<CalDavAccountConfig>,
+    pub eds_enabled: bool,
+}
+
+impl CalendarConfig {
+    pub fn has_agenda_sources(&self) -> bool {
+        !self.ics_paths.is_empty() || !self.caldav.is_empty() || self.eds_enabled
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TemperatureUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WindSpeedUnit {
+    #[default]
+    Kmh,
+    Mph,
+}
+
+/// Fixed-point geographic coordinates (`deg * 10_000`, ~11 m precision) so `ShellConfig` keeps `Eq`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GeoCoord {
+    pub lat_e4: i32, // [-900_000, 900_000]
+    pub lon_e4: i32, // [-1_800_000, 1_800_000]
+}
+
+impl GeoCoord {
+    pub fn from_degrees(lat: f64, lon: f64) -> Option<Self> {
+        if !lat.is_finite() || !lon.is_finite() {
+            return None;
+        }
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        let lat_e4 = (lat * 10_000.0).round() as i32;
+        let lon_e4 = (lon * 10_000.0).round() as i32;
+        Some(Self {
+            lat_e4: lat_e4.clamp(-900_000, 900_000),
+            lon_e4: lon_e4.clamp(-1_800_000, 1_800_000),
+        })
+    }
+
+    pub fn lat_deg(self) -> f64 {
+        f64::from(self.lat_e4) / 10_000.0
+    }
+
+    pub fn lon_deg(self) -> f64 {
+        f64::from(self.lon_e4) / 10_000.0
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WeatherConfig {
+    pub enabled: bool,
+    pub location: Option<GeoCoord>,
+    pub location_name: Option<String>,
+    pub auto_location: bool,
+    pub temperature_unit: TemperatureUnit,
+    pub wind_unit: WindSpeedUnit,
+    pub show_in_bar: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClipboardConfig {
     pub enabled: bool,
@@ -669,6 +756,8 @@ pub struct ShellConfig {
     pub devices: DevicesConfig,
     pub osd: OsdConfig,
     pub clipboard: ClipboardConfig,
+    pub calendar: CalendarConfig,
+    pub weather: WeatherConfig,
     pub autostart: AutostartConfig,
     pub power: PowerConfig,
     pub recording: RecordingUserConfig,
@@ -799,6 +888,8 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "devices" => parse_devices_node(node, &mut config.devices)?,
             "osd" => parse_osd_node(node, &mut config.osd)?,
             "clipboard" => parse_clipboard_node(node, &mut config.clipboard)?,
+            "calendar" => parse_calendar_node(node, &mut config.calendar)?,
+            "weather" => parse_weather_node(node, &mut config.weather)?,
             "autostart" => parse_autostart_node(node, &mut config.autostart)?,
             "power" => parse_power_node(node, &mut config.power)?,
             "recording" => parse_recording_node(node, &mut config.recording)?,
@@ -1313,6 +1404,18 @@ fn expect_u64(field: &str, value: &KdlValue) -> Result<u64, ConfigError> {
         .as_integer()
         .ok_or_else(|| invalid(field, "expected non-negative integer"))?;
     u64::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for u64")))
+}
+
+fn expect_f64(field: &str, value: &KdlValue) -> Result<f64, ConfigError> {
+    let val = match value {
+        KdlValue::Float(f) => *f,
+        KdlValue::Integer(i) => *i as f64,
+        _ => return Err(invalid(field, "expected number")),
+    };
+    if !val.is_finite() {
+        return Err(invalid(field, "expected finite number"));
+    }
+    Ok(val)
 }
 
 fn parse_bar_position(field: &str, value: &KdlValue) -> Result<BarPosition, ConfigError> {
@@ -2847,6 +2950,299 @@ fn parse_clipboard_node(
             }
             apply_clipboard_setting(&key, &field, first.value(), clipboard, false)?;
         }
+    }
+
+    Ok(())
+}
+
+fn parse_week_start(field: &str, value: &KdlValue) -> Result<WeekStart, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "monday" => Ok(WeekStart::Monday),
+        "sunday" => Ok(WeekStart::Sunday),
+        _ => Err(invalid(field, format!("expected \"monday\" or \"sunday\", got `{s}`"))),
+    }
+}
+
+fn parse_caldav_url(field: &str, value: &KdlValue) -> Result<String, ConfigError> {
+    let s = expect_string(field, value)?.trim();
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"));
+    if rest.is_none_or(|r| r.is_empty()) {
+        return Err(invalid(field, "CalDAV `url` must start with `https://` or `http://`"));
+    }
+    Ok(s.to_string())
+}
+
+fn parse_caldav_password_cmd_node(node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+    let field = "calendar.caldav.password-cmd";
+    ensure_no_children(node, field)?;
+    let mut argv = Vec::new();
+    for entry in node.entries() {
+        if let Some(prop) = entry.name() {
+            return Err(invalid(
+                field,
+                format!("unexpected named property `{}` on `password-cmd`", prop.value()),
+            ));
+        }
+        let arg = expect_string(field, entry.value())?;
+        argv.push(arg.to_string());
+    }
+    if argv.is_empty() {
+        return Err(invalid(field, "`password-cmd` requires at least one command argument"));
+    }
+    if argv[0].trim().is_empty() {
+        return Err(invalid(field, "`password-cmd` command executable must not be empty"));
+    }
+    Ok(argv)
+}
+
+#[derive(Default)]
+struct CalDavAccountDraft {
+    url: Option<String>,
+    username: Option<String>,
+    password_cmd: Vec<String>,
+    label: Option<String>,
+}
+
+fn apply_caldav_scalar(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    draft: &mut CalDavAccountDraft,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "url" => draft.url = Some(parse_caldav_url(field, value)?),
+        "username" => draft.username = Some(parse_non_empty_rule_value(field, value)?),
+        "label" => draft.label = Some(parse_non_empty_rule_value(field, value)?),
+        "password_cmd" if is_property => {
+            return Err(invalid(
+                "calendar.caldav.password-cmd",
+                "`password-cmd` must be a child node `password-cmd \"cmd\" \"arg1\" ...`, not a property",
+            ));
+        }
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_caldav_node(node: &KdlNode) -> Result<CalDavAccountConfig, ConfigError> {
+    let mut draft = CalDavAccountDraft::default();
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("calendar.caldav", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("calendar.caldav.{key}");
+        apply_caldav_scalar(&key, &field, entry.value(), &mut draft, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            if key == "password_cmd" {
+                draft.password_cmd = parse_caldav_password_cmd_node(child)?;
+                continue;
+            }
+            let field = format!("calendar.caldav.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_caldav_scalar(&key, &field, first.value(), &mut draft, false)?;
+        }
+    }
+
+    let Some(url) = draft.url else {
+        return Err(invalid("calendar.caldav.url", "missing required `url`"));
+    };
+
+    Ok(CalDavAccountConfig {
+        url,
+        username: draft.username,
+        password_cmd: draft.password_cmd,
+        label: draft.label,
+    })
+}
+
+fn apply_calendar_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    calendar: &mut CalendarConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "week_start" => calendar.week_start = parse_week_start(field, value)?,
+        "show_week_numbers" => calendar.show_week_numbers = expect_bool(field, value)?,
+        "eds_enabled" => calendar.eds_enabled = expect_bool(field, value)?,
+        "ics_path" if !is_property => {
+            let path = expect_string(field, value)?;
+            if path.trim().is_empty() {
+                return Err(invalid(field, "ics-path cannot be empty"));
+            }
+            calendar.ics_paths.push(path.to_string());
+        }
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_calendar_node(node: &KdlNode, calendar: &mut CalendarConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("calendar", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("calendar.{key}");
+        apply_calendar_setting(&key, &field, entry.value(), calendar, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            if key == "caldav" {
+                calendar.caldav.push(parse_caldav_node(child)?);
+                continue;
+            }
+            let field = format!("calendar.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_calendar_setting(&key, &field, first.value(), calendar, false)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_temperature_unit(field: &str, value: &KdlValue) -> Result<TemperatureUnit, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "celsius" => Ok(TemperatureUnit::Celsius),
+        "fahrenheit" => Ok(TemperatureUnit::Fahrenheit),
+        _ => Err(invalid(field, format!("expected \"celsius\" or \"fahrenheit\", got `{s}`"))),
+    }
+}
+
+fn parse_wind_speed_unit(field: &str, value: &KdlValue) -> Result<WindSpeedUnit, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "kmh" => Ok(WindSpeedUnit::Kmh),
+        "mph" => Ok(WindSpeedUnit::Mph),
+        _ => Err(invalid(field, format!("expected \"kmh\" or \"mph\", got `{s}`"))),
+    }
+}
+
+fn apply_weather_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    weather: &mut WeatherConfig,
+    lat: &mut Option<f64>,
+    lon: &mut Option<f64>,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "enabled" => weather.enabled = expect_bool(field, value)?,
+        "latitude" => {
+            let v = expect_f64(field, value)?;
+            if !(-90.0..=90.0).contains(&v) {
+                return Err(invalid(field, format!("expected latitude in -90..=90, got {v}")));
+            }
+            *lat = Some(v);
+        }
+        "longitude" => {
+            let v = expect_f64(field, value)?;
+            if !(-180.0..=180.0).contains(&v) {
+                return Err(invalid(field, format!("expected longitude in -180..=180, got {v}")));
+            }
+            *lon = Some(v);
+        }
+        "location_name" => {
+            let s = expect_string(field, value)?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(invalid(field, "location-name must not be empty"));
+            }
+            weather.location_name = Some(trimmed.to_string());
+        }
+        "auto_location" => weather.auto_location = expect_bool(field, value)?,
+        "temperature_unit" => weather.temperature_unit = parse_temperature_unit(field, value)?,
+        "wind_unit" => weather.wind_unit = parse_wind_speed_unit(field, value)?,
+        "show_in_bar" => weather.show_in_bar = expect_bool(field, value)?,
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_weather_node(node: &KdlNode, weather: &mut WeatherConfig) -> Result<(), ConfigError> {
+    let mut lat = weather.location.map(|c| c.lat_deg());
+    let mut lon = weather.location.map(|c| c.lon_deg());
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("weather", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("weather.{key}");
+        apply_weather_setting(&key, &field, entry.value(), weather, &mut lat, &mut lon, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("weather.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_weather_setting(&key, &field, first.value(), weather, &mut lat, &mut lon, false)?;
+        }
+    }
+
+    match (lat, lon) {
+        (Some(la), Some(lo)) => {
+            weather.location = GeoCoord::from_degrees(la, lo);
+        }
+        (Some(_), None) => {
+            return Err(invalid("weather.longitude", "longitude is required when latitude is set"));
+        }
+        (None, Some(_)) => {
+            return Err(invalid("weather.latitude", "latitude is required when longitude is set"));
+        }
+        (None, None) => {}
     }
 
     Ok(())
@@ -4800,6 +5196,319 @@ mod tests {
         assert!(matches!(
             parse_kdl(r#"recording "bad""#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording"
+        ));
+    }
+
+    #[test]
+    fn calendar_defaults_and_kdl_parsing() {
+        let def = ShellConfig::default().calendar;
+        assert_eq!(
+            def,
+            CalendarConfig {
+                week_start: WeekStart::Monday,
+                show_week_numbers: false,
+                ics_paths: Vec::new(),
+                ..CalendarConfig::default()
+            }
+        );
+
+        let block_kdl = r#"
+            shell {
+                calendar {
+                    week-start "sunday"
+                    show-week-numbers #true
+                }
+            }
+        "#;
+        let (block_cfg, saw_shell) = parse_unified_kdl(block_kdl).expect("valid calendar block");
+        assert!(saw_shell);
+        assert_eq!(
+            block_cfg.calendar,
+            CalendarConfig {
+                week_start: WeekStart::Sunday,
+                show_week_numbers: true,
+                ics_paths: Vec::new(),
+                ..CalendarConfig::default()
+            }
+        );
+
+        let inline_kdl = r#"
+            calendar week-start="sunday" show-week-numbers=#true
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline calendar");
+        assert_eq!(
+            inline_cfg.calendar,
+            CalendarConfig {
+                week_start: WeekStart::Sunday,
+                show_week_numbers: true,
+                ics_paths: Vec::new(),
+                ..CalendarConfig::default()
+            }
+        );
+
+        let reset_kdl = r#"
+            calendar {
+                week-start "monday"
+                show-week-numbers #false
+            }
+        "#;
+        let reset_cfg = parse_kdl(reset_kdl).expect("valid monday block");
+        assert_eq!(
+            reset_cfg.calendar,
+            CalendarConfig {
+                week_start: WeekStart::Monday,
+                show_week_numbers: false,
+                ics_paths: Vec::new(),
+                ..CalendarConfig::default()
+            }
+        );
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { week-start "tuesday" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.week_start"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { show-week-numbers "yes" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.show_week_numbers"
+        ));
+        assert!(matches!(
+            parse_kdl("calendar unknown-prop=#true"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.unknown_prop"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar "bad""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar"
+        ));
+    }
+
+    #[test]
+    fn calendar_ics_paths_kdl_parsing() {
+        let kdl = r#"
+            shell {
+                calendar {
+                    week-start "monday"
+                    ics-path "~/.local/share/calendars/personal.ics"
+                    ics-path "/var/lib/calendars/work"
+                }
+            }
+        "#;
+        let (cfg, saw_shell) = parse_unified_kdl(kdl).expect("valid calendar ics-path config");
+        assert!(saw_shell);
+        assert_eq!(
+            cfg.calendar.ics_paths,
+            vec![
+                "~/.local/share/calendars/personal.ics".to_string(),
+                "/var/lib/calendars/work".to_string(),
+            ]
+        );
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path "" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path "   " }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { ics-path #true }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar ics-path="/tmp/work.ics""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.ics_path"
+        ));
+    }
+
+    #[test]
+    fn calendar_caldav_and_eds_kdl_parsing() {
+        assert!(!CalendarConfig::default().has_agenda_sources());
+        assert!(CalendarConfig {
+            ics_paths: vec!["/tmp/a.ics".to_string()],
+            ..CalendarConfig::default()
+        }
+        .has_agenda_sources());
+        assert!(
+            CalendarConfig { eds_enabled: true, ..CalendarConfig::default() }.has_agenda_sources()
+        );
+
+        let kdl = r#"
+            shell {
+                calendar {
+                    eds-enabled #true
+                    caldav {
+                        url "https://cal.example.com/dav/work/"
+                        username "alice@example.com"
+                        password-cmd "pass" "show" "caldav/work"
+                        label "Work"
+                    }
+                    caldav url="http://127.0.0.1:5232/alice/public/" label="Public"
+                }
+            }
+        "#;
+        let (cfg, saw_shell) = parse_unified_kdl(kdl).expect("valid caldav & eds config");
+        assert!(saw_shell);
+        assert!(cfg.calendar.eds_enabled);
+        assert!(cfg.calendar.has_agenda_sources());
+        assert_eq!(
+            cfg.calendar.caldav,
+            vec![
+                CalDavAccountConfig {
+                    url: "https://cal.example.com/dav/work/".to_string(),
+                    username: Some("alice@example.com".to_string()),
+                    password_cmd: vec![
+                        "pass".to_string(),
+                        "show".to_string(),
+                        "caldav/work".to_string(),
+                    ],
+                    label: Some("Work".to_string()),
+                },
+                CalDavAccountConfig {
+                    url: "http://127.0.0.1:5232/alice/public/".to_string(),
+                    username: None,
+                    password_cmd: Vec::new(),
+                    label: Some("Public".to_string()),
+                },
+            ]
+        );
+
+        let inline_eds =
+            parse_kdl("calendar eds-enabled=#false").expect("valid inline eds-enabled");
+        assert!(!inline_eds.calendar.eds_enabled);
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { label "NoUrl" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "ftp://example.com/cal" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.url"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; username "   " } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.username"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; label "" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.label"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; password-cmd } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav { url "https://example.com/cal"; password-cmd "  " } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav url="https://example.com/cal" password-cmd="pass" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav.password-cmd"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { caldav "bad" { url "https://example.com/cal" } }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.caldav"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { eds-enabled "yes" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.eds_enabled"
+        ));
+    }
+
+    #[test]
+    fn weather_kdl_parsing_and_coord_bounds() {
+        let def = ShellConfig::default().weather;
+        assert_eq!(
+            def,
+            WeatherConfig {
+                enabled: false,
+                location: None,
+                location_name: None,
+                auto_location: false,
+                temperature_unit: TemperatureUnit::Celsius,
+                wind_unit: WindSpeedUnit::Kmh,
+                show_in_bar: false,
+            }
+        );
+
+        assert_eq!(GeoCoord::from_degrees(90.0001, 0.0), None);
+        assert_eq!(GeoCoord::from_degrees(-90.0001, 0.0), None);
+        assert_eq!(GeoCoord::from_degrees(0.0, 180.0001), None);
+        assert_eq!(GeoCoord::from_degrees(0.0, -180.0001), None);
+        assert_eq!(GeoCoord::from_degrees(f64::NAN, 0.0), None);
+        assert_eq!(GeoCoord::from_degrees(0.0, f64::INFINITY), None);
+
+        let coord = GeoCoord::from_degrees(48.8566, 2.3522).expect("valid coord");
+        assert!((coord.lat_deg() - 48.8566).abs() < 1e-4);
+        assert!((coord.lon_deg() - 2.3522).abs() < 1e-4);
+
+        let block_kdl = r#"
+            shell {
+                weather {
+                    enabled #true
+                    latitude 48.8566
+                    longitude 2.3522
+                    location-name "Paris, France"
+                    auto-location #true
+                    temperature-unit "fahrenheit"
+                    wind-unit "mph"
+                    show-in-bar #true
+                }
+            }
+        "#;
+        let (block_cfg, saw_shell) = parse_unified_kdl(block_kdl).expect("valid weather block");
+        assert!(saw_shell);
+        assert_eq!(
+            block_cfg.weather,
+            WeatherConfig {
+                enabled: true,
+                location: GeoCoord::from_degrees(48.8566, 2.3522),
+                location_name: Some("Paris, France".to_string()),
+                auto_location: true,
+                temperature_unit: TemperatureUnit::Fahrenheit,
+                wind_unit: WindSpeedUnit::Mph,
+                show_in_bar: true,
+            }
+        );
+
+        // Integer coordinates must also be accepted by expect_f64.
+        let inline_kdl = r#"
+            weather enabled=#true latitude=45 longitude=-73 temperature-unit="celsius" wind-unit="kmh"
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline weather");
+        assert_eq!(inline_cfg.weather.location, GeoCoord::from_degrees(45.0, -73.0));
+        assert_eq!(inline_cfg.weather.temperature_unit, TemperatureUnit::Celsius);
+        assert_eq!(inline_cfg.weather.wind_unit, WindSpeedUnit::Kmh);
+
+        // Half-specified coordinates must fail with ConfigError rather than dropping silently.
+        assert!(matches!(
+            parse_kdl("weather { latitude 48.85 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.longitude"
+        ));
+        assert!(matches!(
+            parse_kdl("weather longitude=2.35"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.latitude"
+        ));
+
+        // Out-of-bounds coordinates and invalid enum values must fail.
+        assert!(matches!(
+            parse_kdl("weather { latitude 91.0; longitude 0.0 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.latitude"
+        ));
+        assert!(matches!(
+            parse_kdl("weather { latitude 0.0; longitude -181.0 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.longitude"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"weather { temperature-unit "kelvin" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.temperature_unit"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"weather { wind-unit "knots" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.wind_unit"
         ));
     }
 }
