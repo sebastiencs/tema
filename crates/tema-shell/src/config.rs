@@ -284,6 +284,8 @@ pub struct DevicesConfig {
     pub notify_monitors: bool,
     pub notify_usb_audio: bool,
     pub auto_switch_usb_audio: bool,
+    pub notify_mtp: bool,
+    pub notify_gamepads: bool,
 }
 
 impl Default for DevicesConfig {
@@ -297,6 +299,8 @@ impl Default for DevicesConfig {
             notify_monitors: true,
             notify_usb_audio: true,
             auto_switch_usb_audio: false,
+            notify_mtp: true,
+            notify_gamepads: true,
         }
     }
 }
@@ -1683,6 +1687,8 @@ enum DevicesField {
     NotifyMonitors,
     NotifyUsbAudio,
     AutoSwitchUsbAudio,
+    NotifyMtp,
+    NotifyGamepads,
 }
 
 fn parse_devices_field(key: &str) -> Option<DevicesField> {
@@ -1695,6 +1701,8 @@ fn parse_devices_field(key: &str) -> Option<DevicesField> {
         "notify_monitors" => Some(DevicesField::NotifyMonitors),
         "notify_usb_audio" => Some(DevicesField::NotifyUsbAudio),
         "auto_switch_usb_audio" => Some(DevicesField::AutoSwitchUsbAudio),
+        "notify_mtp" => Some(DevicesField::NotifyMtp),
+        "notify_gamepads" => Some(DevicesField::NotifyGamepads),
         _ => None,
     }
 }
@@ -1738,6 +1746,12 @@ fn apply_devices_setting(
         }
         DevicesField::AutoSwitchUsbAudio => {
             devices.auto_switch_usb_audio = expect_bool(field, value)?;
+        }
+        DevicesField::NotifyMtp => {
+            devices.notify_mtp = expect_bool(field, value)?;
+        }
+        DevicesField::NotifyGamepads => {
+            devices.notify_gamepads = expect_bool(field, value)?;
         }
     }
     Ok(())
@@ -2497,6 +2511,8 @@ mod tests {
                 notify_monitors: true,
                 notify_usb_audio: true,
                 auto_switch_usb_audio: false,
+                notify_mtp: true,
+                notify_gamepads: true,
             }
         );
 
@@ -2514,6 +2530,8 @@ mod tests {
                     notify-monitors #false
                     notify-usb-audio #false
                     auto-switch-usb-audio #true
+                    notify-mtp #false
+                    notify-gamepads #false
                 }
             }
         "#;
@@ -2530,6 +2548,8 @@ mod tests {
                 notify_monitors: false,
                 notify_usb_audio: false,
                 auto_switch_usb_audio: true,
+                notify_mtp: false,
+                notify_gamepads: false,
             }
         );
 
@@ -2539,6 +2559,7 @@ mod tests {
                 file_manager "  nautilus  "
                 notify_storage #false
                 auto_switch_usb_audio #true
+                notify_mtp #false
             }
         "#;
         let legacy_cfg = parse_kdl(legacy_children).expect("valid legacy devices children");
@@ -2553,11 +2574,13 @@ mod tests {
                 notify_monitors: true,
                 notify_usb_audio: true,
                 auto_switch_usb_audio: true,
+                notify_mtp: false,
+                notify_gamepads: true,
             }
         );
 
         let legacy_props = r#"
-            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false notify-monitors=#false notify-usb-audio=#false auto-switch-usb-audio=#true
+            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false notify-monitors=#false notify-usb-audio=#false auto-switch-usb-audio=#true notify-mtp=#false notify-gamepads=#false
         "#;
         let props_cfg = parse_kdl(legacy_props).expect("valid devices properties");
         assert_eq!(
@@ -2571,6 +2594,8 @@ mod tests {
                 notify_monitors: false,
                 notify_usb_audio: false,
                 auto_switch_usb_audio: true,
+                notify_mtp: false,
+                notify_gamepads: false,
             }
         );
     }

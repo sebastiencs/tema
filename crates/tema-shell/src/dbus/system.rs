@@ -7,7 +7,7 @@ use std::{
 use zbus::{
     fdo::{PropertiesChangedStream, PropertiesProxy},
     names::InterfaceName,
-    Connection, OwnedVariant, Variant,
+    Connection, MatchRule, OwnedObjectPath, OwnedVariant, Variant,
 };
 
 use {
@@ -26,6 +26,9 @@ use {
 
 pub(super) const UPOWER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(UPOWER_DEVICE_IFACE);
+const UPOWER_ROOT_PATH: &str = "/org/freedesktop/UPower";
+const UPOWER_IFACE: &str = "org.freedesktop.UPower";
+const UPOWER_DEVICE_TYPE_GAMING_INPUT: u32 = 12;
 const PPD_UPOWER_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(PPD_UPOWER_IFACE);
 const PPD_HADESS_IFACE_NAME: InterfaceName<'static> =
@@ -72,6 +75,114 @@ pub(super) async fn setup_upower(
             None
         }
     }
+}
+
+pub(super) async fn setup_upower_devices_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = match MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(UPOWER_DEST)
+        .interface(UPOWER_IFACE)
+        .build()
+    {
+        Ok(rule) => rule,
+        Err(err) => {
+            log::debug!("upower devices match rule failed: {err}");
+            return None;
+        }
+    };
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) async fn fetch_gaming_batteries(conn: &Connection) -> Vec<super::PeripheralBattery> {
+    let reply = match conn
+        .call_method(
+            Some(UPOWER_DEST),
+            UPOWER_ROOT_PATH,
+            Some(UPOWER_IFACE),
+            "EnumerateDevices",
+            &(),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::debug!("upower EnumerateDevices failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    let paths: Vec<OwnedObjectPath> = match reply.body().deserialize() {
+        Ok(p) => p,
+        Err(err) => {
+            log::debug!("upower EnumerateDevices deserialize failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(proxy) = PropertiesProxy::builder(conn)
+            .destination(UPOWER_DEST)
+            .path(path.as_str())
+            .build()
+            .await
+        else {
+            continue;
+        };
+        let Ok(props) = proxy.get_all(UPOWER_IFACE_NAME).await else {
+            continue;
+        };
+        let is_gaming_input = props.get("Type").and_then(|v| u32::try_from(&**v).ok())
+            == Some(UPOWER_DEVICE_TYPE_GAMING_INPUT);
+        if !is_gaming_input {
+            continue;
+        }
+        let is_present = props
+            .get("IsPresent")
+            .and_then(|v| bool::try_from(&**v).ok())
+            .unwrap_or(false);
+        if !is_present {
+            continue;
+        }
+        let Some(model) = props
+            .get("Model")
+            .and_then(|v| extract_str(v))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(pct) = props
+            .get("Percentage")
+            .and_then(|v| f64::try_from(&**v).ok())
+        else {
+            continue;
+        };
+        let percentage = pct.round().clamp(0.0, 100.0) as u8;
+        out.push(super::PeripheralBattery { model, percentage });
+    }
+    out
+}
+
+pub(super) async fn refresh_gaming_batteries(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    let next = match system_conn {
+        Some(conn) => fetch_gaming_batteries(conn).await,
+        None => Vec::new(),
+    };
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if snap.gaming_batteries != next {
+            snap.gaming_batteries = next;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 pub(super) fn refresh_brightness(
