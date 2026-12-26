@@ -2,8 +2,18 @@ use std::{
     collections::HashSet,
     fmt, fs,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    net::Shutdown,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
+    ptr,
+    sync::{
+        atomic::{compiler_fence, AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
     time::Duration,
 };
 
@@ -186,6 +196,413 @@ pub fn authenticate_and_start(
             let _ = send_request(&mut stream, &GreetdRequest::CancelSession);
             Err("unexpected auth prompt after start_session".into())
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GreetdEvent {
+    Prompt { secret: bool, message: String },
+    Info(String),
+    Error(String),
+    Started,
+    Failed(String),
+}
+
+pub enum GreetdReply {
+    Response(Option<String>),
+    Cancel,
+}
+
+impl Drop for GreetdReply {
+    fn drop(&mut self) {
+        if let Self::Response(Some(ref mut s)) = self {
+            zeroize_string(s);
+        }
+    }
+}
+
+pub struct GreetdSession {
+    event_rx: mpsc::Receiver<GreetdEvent>,
+    reply_tx: mpsc::Sender<GreetdReply>,
+    cancel_stream: Arc<Mutex<Option<UnixStream>>>,
+    awaiting_reply: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: `as_bytes_mut` exposes valid initialized bytes of `s`;
+    // writing zeros preserves valid UTF-8 before `clear()`.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
+struct ZeroizeOptString(Option<String>);
+
+impl Drop for ZeroizeOptString {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.0 {
+            zeroize_string(s);
+        }
+    }
+}
+
+struct ClearCancelStream<'a>(&'a Mutex<Option<UnixStream>>);
+
+impl Drop for ClearCancelStream<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn wake_fd(fd: Option<&OwnedFd>) {
+    let Some(fd) = fd else {
+        return;
+    };
+    let byte = [1u8; 1];
+    loop {
+        let rc = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast::<libc::c_void>(), 1) };
+        if rc >= 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+fn emit_event(
+    event_tx: &mpsc::Sender<GreetdEvent>,
+    wakeup_fd: Option<&OwnedFd>,
+    event: GreetdEvent,
+) {
+    let _ = event_tx.send(event);
+    wake_fd(wakeup_fd);
+}
+
+fn send_post_auth_response(
+    stream: &mut UnixStream,
+    mut response: Option<String>,
+) -> Result<GreetdResponse, String> {
+    let req = GreetdRequest::PostAuthMessageResponse { response: response.take() };
+    let res = send_request(stream, &req);
+    if let GreetdRequest::PostAuthMessageResponse { response: Some(mut s) } = req {
+        zeroize_string(&mut s);
+    }
+    res
+}
+
+fn cancel_greetd_session(stream: &mut UnixStream) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = send_request(stream, &GreetdRequest::CancelSession);
+}
+
+fn wait_for_prompt_reply(
+    event_tx: &mpsc::Sender<GreetdEvent>,
+    reply_rx: &mpsc::Receiver<GreetdReply>,
+    wakeup_fd: Option<&OwnedFd>,
+    awaiting_reply: &AtomicBool,
+    cancelled: &AtomicBool,
+    secret: bool,
+    message: String,
+) -> Option<Option<String>> {
+    awaiting_reply.store(true, Ordering::SeqCst);
+    if cancelled.load(Ordering::SeqCst) {
+        awaiting_reply.store(false, Ordering::Release);
+        return None;
+    }
+    emit_event(event_tx, wakeup_fd, GreetdEvent::Prompt { secret, message });
+    let mut reply = reply_rx.recv();
+    awaiting_reply.store(false, Ordering::Release);
+    match reply {
+        Ok(GreetdReply::Response(ref mut opt)) => Some(opt.take()),
+        Ok(GreetdReply::Cancel) | Err(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_greetd_session(
+    socket_path: PathBuf,
+    username: String,
+    initial_password: Option<String>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    wakeup_fd: Option<OwnedFd>,
+    event_tx: mpsc::Sender<GreetdEvent>,
+    reply_rx: mpsc::Receiver<GreetdReply>,
+    cancel_stream: Arc<Mutex<Option<UnixStream>>>,
+    awaiting_reply: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let mut initial_password = ZeroizeOptString(initial_password);
+
+    let mut stream = match UnixStream::connect(&socket_path) {
+        Ok(s) => s,
+        Err(e) => {
+            if !cancelled.load(Ordering::Acquire) {
+                emit_event(
+                    &event_tx,
+                    wakeup_fd.as_ref(),
+                    GreetdEvent::Failed(format!(
+                        "failed to connect to greetd socket {}: {e}",
+                        socket_path.display()
+                    )),
+                );
+            }
+            return;
+        }
+    };
+
+    if let Ok(cloned) = stream.try_clone() {
+        if let Ok(mut guard) = cancel_stream.lock() {
+            *guard = Some(cloned);
+        }
+    }
+    let _clear_cancel = ClearCancelStream(&cancel_stream);
+
+    if cancelled.load(Ordering::Acquire) {
+        if let Ok(mut guard) = cancel_stream.lock() {
+            if let Some(s) = guard.take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        return;
+    }
+
+    if let Err(e) = stream.set_read_timeout(None) {
+        if !cancelled.load(Ordering::Acquire) {
+            emit_event(
+                &event_tx,
+                wakeup_fd.as_ref(),
+                GreetdEvent::Failed(format!("failed to set greetd read timeout: {e}")),
+            );
+        }
+        return;
+    }
+    if let Err(e) = stream.set_write_timeout(Some(IO_TIMEOUT)) {
+        if !cancelled.load(Ordering::Acquire) {
+            emit_event(
+                &event_tx,
+                wakeup_fd.as_ref(),
+                GreetdEvent::Failed(format!("failed to set greetd write timeout: {e}")),
+            );
+        }
+        return;
+    }
+
+    let mut response = match send_request(&mut stream, &GreetdRequest::CreateSession { username }) {
+        Ok(r) => r,
+        Err(err) => {
+            if !cancelled.load(Ordering::Acquire) {
+                emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(err));
+            }
+            return;
+        }
+    };
+
+    let mut authenticated = false;
+    for _ in 0..MAX_AUTH_ROUNDS {
+        match response {
+            GreetdResponse::Success => {
+                authenticated = true;
+                break;
+            }
+            GreetdResponse::Error { description, .. } => {
+                cancel_greetd_session(&mut stream);
+                if !cancelled.load(Ordering::Acquire) {
+                    emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(description));
+                }
+                return;
+            }
+            GreetdResponse::AuthMessage { auth_message_type, auth_message } => {
+                let reply = match auth_message_type {
+                    AuthMessageType::Info => {
+                        emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Info(auth_message));
+                        None
+                    }
+                    AuthMessageType::Error => {
+                        emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Error(auth_message));
+                        None
+                    }
+                    AuthMessageType::Secret => {
+                        if let Some(pw) = initial_password.0.take() {
+                            Some(pw)
+                        } else {
+                            match wait_for_prompt_reply(
+                                &event_tx,
+                                &reply_rx,
+                                wakeup_fd.as_ref(),
+                                &awaiting_reply,
+                                &cancelled,
+                                true,
+                                auth_message,
+                            ) {
+                                Some(resp) => resp,
+                                None => {
+                                    cancel_greetd_session(&mut stream);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    AuthMessageType::Visible => {
+                        match wait_for_prompt_reply(
+                            &event_tx,
+                            &reply_rx,
+                            wakeup_fd.as_ref(),
+                            &awaiting_reply,
+                            &cancelled,
+                            false,
+                            auth_message,
+                        ) {
+                            Some(resp) => resp,
+                            None => {
+                                cancel_greetd_session(&mut stream);
+                                return;
+                            }
+                        }
+                    }
+                };
+
+                response = match send_post_auth_response(&mut stream, reply) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if !cancelled.load(Ordering::Acquire) {
+                            emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(err));
+                        }
+                        return;
+                    }
+                };
+            }
+        }
+    }
+
+    if !authenticated {
+        match response {
+            GreetdResponse::Success => {}
+            GreetdResponse::Error { description, .. } => {
+                cancel_greetd_session(&mut stream);
+                if !cancelled.load(Ordering::Acquire) {
+                    emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(description));
+                }
+                return;
+            }
+            GreetdResponse::AuthMessage { .. } => {
+                cancel_greetd_session(&mut stream);
+                if !cancelled.load(Ordering::Acquire) {
+                    emit_event(
+                        &event_tx,
+                        wakeup_fd.as_ref(),
+                        GreetdEvent::Failed("too many authentication prompts".into()),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    match send_request(&mut stream, &GreetdRequest::StartSession { cmd, env }) {
+        Ok(GreetdResponse::Success) => {
+            emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Started);
+        }
+        Ok(GreetdResponse::Error { description, .. }) => {
+            cancel_greetd_session(&mut stream);
+            if !cancelled.load(Ordering::Acquire) {
+                emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(description));
+            }
+        }
+        Ok(GreetdResponse::AuthMessage { .. }) => {
+            cancel_greetd_session(&mut stream);
+            if !cancelled.load(Ordering::Acquire) {
+                emit_event(
+                    &event_tx,
+                    wakeup_fd.as_ref(),
+                    GreetdEvent::Failed("unexpected auth prompt after start_session".into()),
+                );
+            }
+        }
+        Err(err) => {
+            if !cancelled.load(Ordering::Acquire) {
+                emit_event(&event_tx, wakeup_fd.as_ref(), GreetdEvent::Failed(err));
+            }
+        }
+    }
+}
+
+impl GreetdSession {
+    /// Starts an interactive greetd authentication and session-start conversation on a worker thread.
+    pub fn start(
+        socket_path: PathBuf,
+        username: String,
+        initial_password: Option<String>,
+        cmd: Vec<String>,
+        env: Vec<String>,
+        wakeup_fd: Option<OwnedFd>,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let cancel_stream = Arc::new(Mutex::new(None));
+        let awaiting_reply = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let cancel_stream_worker = Arc::clone(&cancel_stream);
+        let awaiting_reply_worker = Arc::clone(&awaiting_reply);
+        let cancelled_worker = Arc::clone(&cancelled);
+
+        thread::spawn(move || {
+            run_greetd_session(
+                socket_path,
+                username,
+                initial_password,
+                cmd,
+                env,
+                wakeup_fd,
+                event_tx,
+                reply_rx,
+                cancel_stream_worker,
+                awaiting_reply_worker,
+                cancelled_worker,
+            );
+        });
+
+        Self { event_rx, reply_tx, cancel_stream, awaiting_reply, cancelled }
+    }
+
+    /// Polls the next event from the worker without blocking.
+    pub fn try_recv(&self) -> Result<GreetdEvent, mpsc::TryRecvError> {
+        self.event_rx.try_recv()
+    }
+
+    /// Sends a user prompt response to the worker; returns `false` if the worker disconnected.
+    pub fn respond(&self, response: Option<String>) -> bool {
+        self.reply_tx.send(GreetdReply::Response(response)).is_ok()
+    }
+
+    /// Idempotently cancels the active session, unblocking either prompt wait or daemon I/O.
+    pub fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.reply_tx.send(GreetdReply::Cancel);
+        if !self.awaiting_reply.load(Ordering::SeqCst) {
+            if let Ok(mut guard) = self.cancel_stream.lock() {
+                if let Some(stream) = guard.take() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for GreetdSession {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -379,11 +796,7 @@ pub fn discover_users() -> Vec<String> {
 mod tests {
     use {
         super::*,
-        std::{
-            os::unix::net::UnixListener,
-            sync::atomic::{AtomicUsize, Ordering},
-            thread,
-        },
+        std::{os::unix::net::UnixListener, sync::atomic::AtomicUsize, time::Instant},
     };
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -654,5 +1067,171 @@ sys999:x:999:999::/home/sys999:/bin/bash
             parse_passwd_users(passwd),
             vec!["alice".to_string(), "maxuser".to_string(), "zoe".to_string()]
         );
+    }
+
+    fn recv_session_event(session: &GreetdSession) -> GreetdEvent {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match session.try_recv() {
+                Ok(ev) => return ev,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for GreetdEvent");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("GreetdSession disconnected unexpectedly");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greetd_session_streams_info_visible_secret_prompts_and_starts_session() {
+        let dir = temp_test_dir("tema-greetd-interactive");
+        let sock_path = dir.join("greetd.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock greetd socket");
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept client");
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::CreateSession { username: "alice".into() }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Info,
+                    auth_message: "Touch YubiKey".into(),
+                },
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::PostAuthMessageResponse { response: None }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Error,
+                    auth_message: "Try again".into(),
+                },
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::PostAuthMessageResponse { response: None }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "Password:".into(),
+                },
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::PostAuthMessageResponse { response: Some("hunter2".into()) }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Visible,
+                    auth_message: "OTP code:".into(),
+                },
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::PostAuthMessageResponse { response: Some("123456".into()) }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "PIN:".into(),
+                },
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::PostAuthMessageResponse { response: Some("9999".into()) }
+            );
+            write_frame(&mut s, &GreetdResponse::Success);
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::StartSession {
+                    cmd: vec!["tema".into()],
+                    env: vec!["XDG_SESSION_TYPE=wayland".into()],
+                }
+            );
+            write_frame(&mut s, &GreetdResponse::Success);
+        });
+
+        let session = GreetdSession::start(
+            sock_path,
+            "alice".into(),
+            Some("hunter2".into()),
+            vec!["tema".into()],
+            vec!["XDG_SESSION_TYPE=wayland".into()],
+            None,
+        );
+
+        assert_eq!(recv_session_event(&session), GreetdEvent::Info("Touch YubiKey".into()));
+        assert_eq!(recv_session_event(&session), GreetdEvent::Error("Try again".into()));
+        assert_eq!(
+            recv_session_event(&session),
+            GreetdEvent::Prompt { secret: false, message: "OTP code:".into() }
+        );
+        assert!(session.respond(Some("123456".into())));
+        assert_eq!(
+            recv_session_event(&session),
+            GreetdEvent::Prompt { secret: true, message: "PIN:".into() }
+        );
+        assert!(session.respond(Some("9999".into())));
+        assert_eq!(recv_session_event(&session), GreetdEvent::Started);
+
+        server.join().expect("server thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn greetd_session_cancel_sends_cancel_session_to_daemon() {
+        let dir = temp_test_dir("tema-greetd-cancel");
+        let sock_path = dir.join("greetd.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock greetd socket");
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept client");
+            assert_eq!(
+                read_frame(&mut s),
+                GreetdRequest::CreateSession { username: "alice".into() }
+            );
+            write_frame(
+                &mut s,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "Password:".into(),
+                },
+            );
+            assert_eq!(read_frame(&mut s), GreetdRequest::CancelSession);
+            write_frame(&mut s, &GreetdResponse::Success);
+        });
+
+        let session = GreetdSession::start(
+            sock_path,
+            "alice".into(),
+            None,
+            vec!["tema".into()],
+            Vec::new(),
+            None,
+        );
+
+        assert_eq!(
+            recv_session_event(&session),
+            GreetdEvent::Prompt { secret: true, message: "Password:".into() }
+        );
+        session.cancel();
+        // Idempotent second cancel and drop must not race or fail.
+        session.cancel();
+        drop(session);
+
+        server.join().expect("server thread");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

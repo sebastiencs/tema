@@ -1,17 +1,20 @@
-use std::{
-    os::fd::OwnedFd,
-    sync::mpsc::{self, TryRecvError},
-    time::Instant,
-};
+use std::{os::fd::OwnedFd, sync::mpsc::TryRecvError, time::Instant};
+
+#[cfg(test)]
+use std::sync::mpsc;
 
 use crate::{
-    pam::{self, AuthResult},
+    pam::{AuthResult, PamEvent, PamPromptKind, PamSession},
     ui::{PasswordEvent, PasswordInput},
 };
+
+#[cfg(test)]
+use crate::pam::PamReply;
 
 /// Maximum delta time (in seconds) applied per shake animation step.
 pub const MAX_ANIM_DT_SECS: f32 = 0.05;
 const FALLBACK_AUTH_ERROR: &str = "Authentication failed";
+const XKB_KEY_ESCAPE: u32 = 0xff1b;
 
 /// High-level action requested by [`LockAuthController`] after processing an event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,14 +24,16 @@ pub enum LockAuthOutcome {
     UnlockNow,
 }
 
-/// Encapsulates lockscreen password input, PAM worker polling, shake timing, and unlock gating.
+/// Encapsulates lockscreen password input, PAM session polling, shake timing, and unlock gating.
 pub struct LockAuthController {
     pam_service: String,
     username: String,
     password: PasswordInput,
     session_locked: bool,
     pending_unlock: bool,
-    auth_rx: Option<mpsc::Receiver<AuthResult>>,
+    session: Option<PamSession>,
+    awaiting_prompt: bool,
+    prompt_text: Option<String>,
     last_anim_tick: Instant,
 }
 
@@ -41,7 +46,9 @@ impl LockAuthController {
             password: PasswordInput::new(),
             session_locked: false,
             pending_unlock: false,
-            auth_rx: None,
+            session: None,
+            awaiting_prompt: false,
+            prompt_text: None,
             last_anim_tick: Instant::now(),
         }
     }
@@ -49,6 +56,34 @@ impl LockAuthController {
     /// Returns a read-only view of the underlying password input state.
     pub fn password(&self) -> &PasswordInput {
         &self.password
+    }
+
+    /// Returns the active PAM prompt placeholder text, if any.
+    pub fn prompt_placeholder(&self) -> Option<&str> {
+        self.prompt_text.as_deref()
+    }
+
+    /// Returns whether an interactive PAM prompt is awaiting a user response.
+    pub fn is_awaiting_prompt_response(&self) -> bool {
+        self.awaiting_prompt
+    }
+
+    /// Cancels and drops any active interactive PAM session, resetting prompt UI state.
+    pub fn cancel_active_session(&mut self) -> LockAuthOutcome {
+        let Some(session) = self.session.take() else {
+            return LockAuthOutcome::None;
+        };
+        session.cancel();
+        drop(session);
+        self.awaiting_prompt = false;
+        self.prompt_text = None;
+        self.password.clear();
+        self.password.set_submitting(false);
+        self.password.set_echo_visible(false);
+        self.password.set_allow_empty_submit(false);
+        self.password.set_info_message(None);
+        self.password.set_error_message(None);
+        LockAuthOutcome::Redraw
     }
 
     /// Returns whether the compositor has confirmed `ext-session-lock-v1` lock state.
@@ -71,7 +106,7 @@ impl LockAuthController {
         }
     }
 
-    /// Handles a Wayland key event, cloning `wakeup_fd` and spawning the PAM worker only on `PasswordEvent::Submit`.
+    /// Handles a Wayland key event, canceling on `Escape` or starting/responding to a PAM session on submit.
     pub fn handle_key(
         &mut self,
         keysym: u32,
@@ -79,53 +114,102 @@ impl LockAuthController {
         pressed: bool,
         wakeup_fd: Option<&OwnedFd>,
     ) -> LockAuthOutcome {
+        if pressed && keysym == XKB_KEY_ESCAPE && self.session.is_some() {
+            return self.cancel_active_session();
+        }
         match self.password.handle_key(keysym, utf8, pressed) {
             PasswordEvent::Changed | PasswordEvent::Cleared => LockAuthOutcome::Redraw,
             PasswordEvent::Submit => {
                 let pw = self.password.take_password();
-                let wakeup = wakeup_fd.and_then(|fd| fd.try_clone().ok());
-                self.auth_rx = Some(pam::spawn_auth_worker(
-                    self.pam_service.clone(),
-                    self.username.clone(),
-                    pw,
-                    wakeup,
-                ));
+                if self.session.is_some() && self.awaiting_prompt {
+                    if let Some(session) = self.session.as_ref() {
+                        let _ = session.respond(pw);
+                    }
+                    self.awaiting_prompt = false;
+                    self.prompt_text = None;
+                } else {
+                    let wakeup = wakeup_fd.and_then(|fd| fd.try_clone().ok());
+                    self.awaiting_prompt = false;
+                    self.prompt_text = None;
+                    self.session = Some(PamSession::start(
+                        self.pam_service.clone(),
+                        self.username.clone(),
+                        Some(pw),
+                        wakeup,
+                    ));
+                }
                 LockAuthOutcome::Redraw
             }
             PasswordEvent::None => LockAuthOutcome::None,
         }
     }
 
-    /// Polls any in-flight PAM worker result without blocking.
+    /// Polls any in-flight PAM session events without blocking.
     pub fn poll_auth(&mut self, now: Instant) -> LockAuthOutcome {
-        let Some(rx) = self.auth_rx.as_ref() else {
+        if self.session.is_none() {
             return LockAuthOutcome::None;
-        };
+        }
 
-        match rx.try_recv() {
-            Ok(AuthResult::Authenticated) => {
-                self.auth_rx = None;
-                if self.session_locked {
-                    LockAuthOutcome::UnlockNow
-                } else {
-                    self.pending_unlock = true;
-                    LockAuthOutcome::None
+        let mut redraw = false;
+        loop {
+            let Some(session) = self.session.as_ref() else {
+                break;
+            };
+            match session.try_recv() {
+                Ok(PamEvent::Info(msg)) => {
+                    self.password.set_error_message(None);
+                    self.password.set_info_message(Some(msg));
+                    redraw = true;
                 }
+                Ok(PamEvent::Error(msg)) => {
+                    self.password.set_error_message(Some(msg));
+                    redraw = true;
+                }
+                Ok(PamEvent::Prompt { kind, message }) => {
+                    self.awaiting_prompt = true;
+                    self.prompt_text = (!message.trim().is_empty()).then_some(message);
+                    self.password.set_submitting(false);
+                    self.password
+                        .set_echo_visible(kind == PamPromptKind::Visible);
+                    self.password.set_allow_empty_submit(true);
+                    redraw = true;
+                }
+                Ok(PamEvent::Finished(AuthResult::Authenticated)) => {
+                    self.session = None;
+                    self.awaiting_prompt = false;
+                    self.prompt_text = None;
+                    if self.session_locked {
+                        return LockAuthOutcome::UnlockNow;
+                    }
+                    self.pending_unlock = true;
+                    return if redraw { LockAuthOutcome::Redraw } else { LockAuthOutcome::None };
+                }
+                Ok(PamEvent::Finished(AuthResult::Failed(msg))) => {
+                    let normalized =
+                        if msg.trim().is_empty() { FALLBACK_AUTH_ERROR.to_string() } else { msg };
+                    return self.record_auth_failure(now, normalized);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    return self.record_auth_failure(now, FALLBACK_AUTH_ERROR.to_string());
+                }
+                Err(TryRecvError::Empty) => break,
             }
-            Ok(AuthResult::Failed(msg)) => {
-                let normalized =
-                    if msg.trim().is_empty() { FALLBACK_AUTH_ERROR.to_string() } else { msg };
-                self.record_auth_failure(now, normalized)
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.record_auth_failure(now, FALLBACK_AUTH_ERROR.to_string())
-            }
-            Err(TryRecvError::Empty) => LockAuthOutcome::None,
+        }
+
+        if redraw {
+            LockAuthOutcome::Redraw
+        } else {
+            LockAuthOutcome::None
         }
     }
 
     fn record_auth_failure(&mut self, now: Instant, message: String) -> LockAuthOutcome {
-        self.auth_rx = None;
+        self.session = None;
+        self.awaiting_prompt = false;
+        self.prompt_text = None;
+        self.password.set_info_message(None);
+        self.password.set_echo_visible(false);
+        self.password.set_allow_empty_submit(false);
         self.password.trigger_error(message);
         self.last_anim_tick = now;
         LockAuthOutcome::Redraw
@@ -148,10 +232,16 @@ impl LockAuthController {
         dt > 0.0 && self.password.step_animation(dt)
     }
 
-    /// Injects a custom receiver for deterministic unit testing.
+    /// Injects custom PAM event/reply channels for deterministic unit testing.
     #[cfg(test)]
-    fn attach_receiver_for_test(&mut self, rx: mpsc::Receiver<AuthResult>) {
-        self.auth_rx = Some(rx);
+    fn attach_session_for_test(
+        &mut self,
+        event_rx: mpsc::Receiver<PamEvent>,
+        reply_tx: mpsc::Sender<PamReply>,
+    ) {
+        self.session = Some(PamSession::from_channels_for_test(event_rx, reply_tx));
+        self.awaiting_prompt = false;
+        self.prompt_text = None;
     }
 }
 
@@ -168,23 +258,29 @@ mod tests {
         assert_eq!(controller.on_session_locked(), LockAuthOutcome::None);
         assert!(controller.is_session_locked());
 
-        let (tx, rx) = mpsc::channel();
-        controller.attach_receiver_for_test(rx);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
         assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
 
-        tx.send(AuthResult::Authenticated).unwrap();
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Authenticated))
+            .unwrap();
         assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::UnlockNow);
-        // Receiver is cleared once consumed.
+        // Session is cleared once consumed.
         assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
     }
 
     #[test]
     fn lock_auth_defers_unlock_until_session_locked_arrives() {
         let mut controller = LockAuthController::new("login".into(), "alice".into());
-        let (tx, rx) = mpsc::channel();
-        controller.attach_receiver_for_test(rx);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
 
-        tx.send(AuthResult::Authenticated).unwrap();
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Authenticated))
+            .unwrap();
         assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
         assert!(!controller.is_session_locked());
 
@@ -198,25 +294,31 @@ mod tests {
         let t0 = Instant::now();
 
         // Whitespace-only error falls back to FALLBACK_AUTH_ERROR.
-        let (tx, rx) = mpsc::channel();
-        controller.attach_receiver_for_test(rx);
-        tx.send(AuthResult::Failed("  \t\n ".into())).unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Failed("  \t\n ".into())))
+            .unwrap();
         assert_eq!(controller.poll_auth(t0), LockAuthOutcome::Redraw);
         assert_eq!(controller.password().error_message(), Some(FALLBACK_AUTH_ERROR));
         assert!(controller.is_animating());
 
         // Non-empty error message is preserved verbatim.
-        let (tx, rx) = mpsc::channel();
-        controller.attach_receiver_for_test(rx);
-        tx.send(AuthResult::Failed("Incorrect password".into()))
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Failed("Incorrect password".into())))
             .unwrap();
         assert_eq!(controller.poll_auth(t0), LockAuthOutcome::Redraw);
         assert_eq!(controller.password().error_message(), Some("Incorrect password"));
 
         // Disconnected worker falls back to FALLBACK_AUTH_ERROR.
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
-        controller.attach_receiver_for_test(rx);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        drop(event_tx);
+        controller.attach_session_for_test(event_rx, reply_tx);
         assert_eq!(controller.poll_auth(t0), LockAuthOutcome::Redraw);
         assert_eq!(controller.password().error_message(), Some(FALLBACK_AUTH_ERROR));
         assert!(controller.is_animating());
@@ -229,9 +331,12 @@ mod tests {
         assert!(!controller.is_animating());
         assert!(!controller.step_animation(now, true));
 
-        let (tx, rx) = mpsc::channel();
-        controller.attach_receiver_for_test(rx);
-        tx.send(AuthResult::Failed("bad".into())).unwrap();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Failed("bad".into())))
+            .unwrap();
         assert_eq!(controller.poll_auth(now), LockAuthOutcome::Redraw);
         assert!(controller.is_animating());
         let initial_offset = controller.password().shake_offset_px(1.0);
@@ -259,5 +364,112 @@ mod tests {
         assert!(!controller.is_animating());
         now += Duration::from_millis(16);
         assert!(!controller.step_animation(now, true));
+    }
+
+    #[test]
+    fn lock_auth_handles_info_visible_prompt_and_response_roundtrip() {
+        let mut controller = LockAuthController::new("login".into(), "alice".into());
+        assert_eq!(controller.on_session_locked(), LockAuthOutcome::None);
+        assert_eq!(controller.prompt_placeholder(), None);
+        assert!(!controller.is_awaiting_prompt_response());
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
+
+        // Error followed by Info clears stale error and sets info banner.
+        event_tx
+            .send(PamEvent::Error("Stale error".into()))
+            .unwrap();
+        event_tx
+            .send(PamEvent::Info("Touch security key".into()))
+            .unwrap();
+        event_tx
+            .send(PamEvent::Prompt { kind: PamPromptKind::Visible, message: "OTP: ".into() })
+            .unwrap();
+
+        let now = Instant::now();
+        assert_eq!(controller.poll_auth(now), LockAuthOutcome::Redraw);
+        assert_eq!(controller.password().error_message(), None);
+        assert_eq!(controller.password().info_message(), Some("Touch security key"));
+        assert!(controller.is_awaiting_prompt_response());
+        assert_eq!(controller.prompt_placeholder(), Some("OTP: "));
+        assert!(!controller.password().is_submitting());
+        assert!(controller.password().is_echo_visible());
+        assert!(controller.password().allow_empty_submit());
+
+        // Type visible OTP digits and submit.
+        assert_eq!(controller.handle_key(0x0034, "4", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.handle_key(0x0032, "2", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.password().display_text(), "42");
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(!controller.is_awaiting_prompt_response());
+        assert_eq!(controller.prompt_placeholder(), None);
+        assert!(controller.password().is_submitting());
+        assert!(matches!(reply_rx.try_recv(), Ok(PamReply::Response(ref s)) if s == "42"));
+
+        // Follow-up secret prompt with blank message resets echo_visible and allows empty submit.
+        event_tx
+            .send(PamEvent::Prompt { kind: PamPromptKind::Secret, message: "   ".into() })
+            .unwrap();
+        assert_eq!(controller.poll_auth(now), LockAuthOutcome::Redraw);
+        assert!(controller.is_awaiting_prompt_response());
+        assert_eq!(controller.prompt_placeholder(), None);
+        assert!(!controller.password().is_echo_visible());
+        assert!(controller.password().allow_empty_submit());
+        assert!(!controller.password().is_submitting());
+
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(matches!(reply_rx.try_recv(), Ok(PamReply::Response(ref s)) if s.is_empty()));
+
+        event_tx
+            .send(PamEvent::Finished(AuthResult::Authenticated))
+            .unwrap();
+        assert_eq!(controller.poll_auth(now), LockAuthOutcome::UnlockNow);
+    }
+
+    #[test]
+    fn lock_auth_escape_cancels_active_session_and_resets_echo_mode() {
+        let mut controller = LockAuthController::new("login".into(), "alice".into());
+        assert_eq!(controller.cancel_active_session(), LockAuthOutcome::None);
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(event_rx, reply_tx);
+
+        event_tx
+            .send(PamEvent::Info("Insert hardware token".into()))
+            .unwrap();
+        event_tx.send(PamEvent::Error("Try again".into())).unwrap();
+        event_tx
+            .send(PamEvent::Prompt { kind: PamPromptKind::Visible, message: "PIN: ".into() })
+            .unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+
+        assert_eq!(controller.handle_key(0x0031, "1", true, None), LockAuthOutcome::Redraw);
+        assert!(controller.password().is_echo_visible());
+        assert!(controller.password().allow_empty_submit());
+        assert!(controller.is_awaiting_prompt_response());
+        assert_eq!(controller.prompt_placeholder(), Some("PIN: "));
+
+        // Key release does not cancel; Escape press cancels and resets all prompt/banner state.
+        assert_eq!(
+            controller.handle_key(XKB_KEY_ESCAPE, "\x1b", false, None),
+            LockAuthOutcome::None
+        );
+        assert_eq!(
+            controller.handle_key(XKB_KEY_ESCAPE, "\x1b", true, None),
+            LockAuthOutcome::Redraw
+        );
+        assert!(matches!(reply_rx.try_recv(), Ok(PamReply::Cancel)));
+        assert!(!controller.is_awaiting_prompt_response());
+        assert_eq!(controller.prompt_placeholder(), None);
+        assert!(controller.password().is_empty());
+        assert!(!controller.password().is_submitting());
+        assert!(!controller.password().is_echo_visible());
+        assert!(!controller.password().allow_empty_submit());
+        assert_eq!(controller.password().info_message(), None);
+        assert_eq!(controller.password().error_message(), None);
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
     }
 }
