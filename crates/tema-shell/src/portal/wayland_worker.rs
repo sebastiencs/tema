@@ -2156,9 +2156,9 @@ impl IdleInhibitManager {
 }
 
 struct ThumbSlot {
+    texture: GlesTexture,
     _bo: GbmBo,
     wl_buffer_id: u32,
-    texture: GlesTexture,
     needs_full_damage: bool,
 }
 
@@ -2347,7 +2347,7 @@ impl PickerThumbnailCapture {
                     .renderer
                     .import_dmabuf_texture(&bo)
                     .map_err(|e| format!("import_dmabuf_texture failed: {e}"))?;
-                Ok(ThumbSlot { _bo: bo, wl_buffer_id, texture, needs_full_damage: true })
+                Ok(ThumbSlot { texture, _bo: bo, wl_buffer_id, needs_full_damage: true })
             })();
 
             match res {
@@ -2440,6 +2440,11 @@ impl PickerThumbnailCapture {
         client.destroy_capture_frame(frame_id);
 
         if reason == ext_image_copy_capture_frame_v1::FAILURE_STOPPED {
+            if let Some(stream) = self.streams.get_mut(&item_id) {
+                if stream.in_flight_frame.is_some_and(|(id, _)| id == frame_id) {
+                    stream.in_flight_frame = None;
+                }
+            }
             self.destroy_stream(client, &item_id);
             return true;
         }
@@ -2459,27 +2464,17 @@ impl PickerThumbnailCapture {
             return true;
         }
 
-        let next_idx = (slot_idx + 1) % 2;
-        let retry_idx = if stream.slots[next_idx].is_some() {
-            Some(next_idx)
-        } else if stream.slots[slot_idx].is_some() {
-            Some(slot_idx)
-        } else {
-            None
-        };
-        if let Some(idx) = retry_idx {
-            if let Some(slot) = stream.slots[idx].as_mut() {
-                slot.needs_full_damage = true;
-                let retry_frame_id = client.start_capture_frame(
-                    stream.capture_session_id,
-                    slot.wl_buffer_id,
-                    stream.width,
-                    stream.height,
-                    true,
-                );
-                stream.in_flight_frame = Some((retry_frame_id, idx));
-                self.frame_to_item.insert(retry_frame_id, item_id);
-            }
+        if let Some(slot) = stream.slots[slot_idx].as_mut() {
+            slot.needs_full_damage = true;
+            let retry_frame_id = client.start_capture_frame(
+                stream.capture_session_id,
+                slot.wl_buffer_id,
+                stream.width,
+                stream.height,
+                true,
+            );
+            stream.in_flight_frame = Some((retry_frame_id, slot_idx));
+            self.frame_to_item.insert(retry_frame_id, item_id);
         }
         false
     }
@@ -2749,6 +2744,13 @@ impl ActiveModal {
         match self {
             Self::ScreenCastPicker(m) => m.view.open_progress(),
             Self::Consent(m) => m.view.open_progress(),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        match self {
+            Self::ScreenCastPicker(m) => m.view.is_animating(),
+            Self::Consent(m) => m.view.is_animating(),
         }
     }
 
@@ -3739,10 +3741,11 @@ fn handle_shell_event(
             {
                 let should_present = if let Some(modal) = active_modal.as_mut() {
                     modal.surface_mut().frame_pending = false;
+                    let was_animating = modal.is_animating();
                     let motion_active = modal.tick(Instant::now());
                     let progress = modal.open_progress();
                     let _ = modal.surface_mut().backdrop.set_opacity(client, progress);
-                    motion_active || modal.surface().dirty
+                    was_animating || motion_active || modal.surface().dirty
                 } else {
                     false
                 };
