@@ -1,6 +1,7 @@
 pub mod anim;
 pub mod anr_badge;
 pub mod anr_modal;
+pub mod audio_popup;
 pub mod backdrop;
 pub mod bar;
 pub mod config_error_banner;
@@ -30,6 +31,9 @@ pub use {
         ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
     },
     anr_modal::{AnrModalAction, AnrModalView, ANR_LOGICAL_H, ANR_LOGICAL_W},
+    audio_popup::{
+        AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, AUDIO_POPUP_LOGICAL_W,
+    },
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
     config_error_banner::{ConfigErrorBannerView, CONFIG_ERROR_BANNER_MAX_LINES},
