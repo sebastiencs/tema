@@ -2,6 +2,7 @@ pub mod about;
 pub mod audio;
 pub mod battery;
 pub mod bluetooth;
+pub mod clipboard;
 pub mod clock;
 pub mod config;
 pub mod ctl;
