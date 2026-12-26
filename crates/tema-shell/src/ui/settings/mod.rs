@@ -15,7 +15,7 @@ use crate::{
         NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
         Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
-    dbus::DbusSnapshot,
+    dbus::{DbusSnapshot, SharingUnitScope},
     launcher::desktop::DesktopEntry,
     network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
@@ -49,6 +49,7 @@ mod locale;
 mod pages;
 mod power;
 mod printers;
+mod sharing;
 mod sound;
 mod widgets;
 mod wifi;
@@ -128,6 +129,7 @@ pub enum SettingsPage {
     StartupApps,
     DateTime,
     Locale,
+    Sharing,
     UsersAbout,
 }
 
@@ -155,6 +157,7 @@ impl SettingsPage {
             "startup" | "autostart" | "startup_apps" => Some(Self::StartupApps),
             "datetime" | "date_time" => Some(Self::DateTime),
             "locale" | "language" | "region" => Some(Self::Locale),
+            "sharing" | "screen_sharing" | "file_sharing" => Some(Self::Sharing),
             "about" | "users_about" => Some(Self::UsersAbout),
             _ => None,
         }
@@ -181,6 +184,7 @@ impl SettingsPage {
             Self::StartupApps => "Startup Applications",
             Self::DateTime => "Date & Time",
             Self::Locale => "Region & Language",
+            Self::Sharing => "Sharing",
             Self::UsersAbout => "Users & About",
         }
     }
@@ -568,8 +572,17 @@ pub enum SettingsAction {
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
     SetLocaleLang(String),
-    SetLocaleCategory { category: LocaleCategory, value: Option<String> },
+    SetLocaleCategory {
+        category: LocaleCategory,
+        value: Option<String>,
+    },
     LaunchImeConfig(String),
+    RefreshSharing,
+    ToggleSharingService {
+        scope: SharingUnitScope,
+        unit_name: String,
+        active: bool,
+    },
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }
@@ -3305,7 +3318,7 @@ mod tests {
             SettingsAction::SetThemePreset(ThemePreset::ClearNavy),
             SettingsAction::SetThemePreset(ThemePreset::GraphiteIce),
             SettingsAction::SetThemePreset(ThemePreset::TokyoNight),
-            SettingsAction::SelectPage(SettingsPage::Bar),
+            SettingsAction::SelectPage(SettingsPage::Wifi),
             SettingsAction::CloseWindow,
         ] {
             let (cx, cy) = hit_center(&view, &target)
@@ -4133,6 +4146,7 @@ mod tests {
             SettingsPage::DefaultApps,
             SettingsPage::StartupApps,
             SettingsPage::DateTime,
+            SettingsPage::Sharing,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
             SettingsPage::Bar,
