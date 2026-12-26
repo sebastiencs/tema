@@ -55,6 +55,7 @@ pub enum BarModule {
     Battery { warn_below: u32 },
     Clock { format: String },
     ControlCenter,
+    Drives,
     Pill { spacing: u32, children: Vec<BarModule> },
 }
 
@@ -86,6 +87,7 @@ impl Default for BarConfig {
             ],
             center: vec![BarModule::Media],
             right: vec![
+                BarModule::Drives,
                 BarModule::Stats {
                     interval_ms: 1000,
                     show_cpu: true,
@@ -1026,6 +1028,7 @@ fn parse_bar_module_shorthand(name: &str, field: &str) -> Result<BarModule, Conf
         "battery" => Ok(BarModule::Battery { warn_below: 20 }),
         "clock" => Ok(BarModule::Clock { format: "%H:%M".to_string() }),
         "control_center" => Ok(BarModule::ControlCenter),
+        "drives" => Ok(BarModule::Drives),
         "pill" => Ok(BarModule::Pill { spacing: 12, children: Vec::new() }),
         _ => Err(invalid(field, format!("unknown bar module `{name}`"))),
     }
@@ -1054,6 +1057,11 @@ fn parse_bar_module_node(node: &KdlNode, parent_field: &str) -> Result<BarModule
             ensure_no_entries(node, &field)?;
             ensure_no_children(node, &field)?;
             Ok(BarModule::ControlCenter)
+        }
+        "drives" => {
+            ensure_no_entries(node, &field)?;
+            ensure_no_children(node, &field)?;
+            Ok(BarModule::Drives)
         }
         "workspaces" => parse_workspaces_node(node, &field),
         "stats" => parse_stats_node(node, &field),
@@ -1813,13 +1821,14 @@ mod tests {
     fn parse_kdl_shorthand_and_nested_bar_modules() {
         let kdl = r##"
             bar position="top" height=42 radius=12 {
-                left "tray" "title"
+                left "tray" "title" "drives"
                 center {
                     workspaces count=8 {
                         preview enabled=#true live=#false card-width=300
                     }
                 }
                 right {
+                    drives
                     stats interval_ms=500 {
                         metrics "cpu" "temp"
                     }
@@ -1837,7 +1846,7 @@ mod tests {
         assert_eq!(cfg.bar.position, BarPosition::Top);
         assert_eq!(cfg.bar.height, 42);
         assert_eq!(cfg.bar.radius, 12);
-        assert_eq!(cfg.bar.left, vec![BarModule::Tray, BarModule::Title]);
+        assert_eq!(cfg.bar.left, vec![BarModule::Tray, BarModule::Title, BarModule::Drives]);
         assert_eq!(
             cfg.bar.center,
             vec![BarModule::Workspaces {
@@ -1850,6 +1859,7 @@ mod tests {
         assert_eq!(
             cfg.bar.right,
             vec![
+                BarModule::Drives,
                 BarModule::Stats {
                     interval_ms: 500,
                     show_cpu: true,
