@@ -561,6 +561,36 @@ impl Default for AutostartConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LidCloseAction {
+    Ignore,
+    Lock,
+    PowerOffOutputs,
+    #[default]
+    Suspend,
+    Hibernate,
+    HybridSleep,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PowerConfig {
+    pub lid_close_ac: LidCloseAction,
+    pub lid_close_battery: LidCloseAction,
+    pub ignore_lid_when_docked: bool,
+    pub lock_before_suspend: bool,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            lid_close_ac: LidCloseAction::Suspend,
+            lid_close_battery: LidCloseAction::Suspend,
+            ignore_lid_when_docked: true,
+            lock_before_suspend: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -575,6 +605,7 @@ pub struct ShellConfig {
     pub osd: OsdConfig,
     pub clipboard: ClipboardConfig,
     pub autostart: AutostartConfig,
+    pub power: PowerConfig,
 }
 
 impl ShellConfig {
@@ -703,6 +734,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "osd" => parse_osd_node(node, &mut config.osd)?,
             "clipboard" => parse_clipboard_node(node, &mut config.clipboard)?,
             "autostart" => parse_autostart_node(node, &mut config.autostart)?,
+            "power" => parse_power_node(node, &mut config.power)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -2494,6 +2526,87 @@ fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(),
     Ok(())
 }
 
+fn parse_lid_close_action(
+    field: &str,
+    value: &KdlValue,
+    allow_hibernate: bool,
+) -> Result<LidCloseAction, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "ignore" => Ok(LidCloseAction::Ignore),
+        "lock" => Ok(LidCloseAction::Lock),
+        "power-off-outputs" => Ok(LidCloseAction::PowerOffOutputs),
+        "suspend" => Ok(LidCloseAction::Suspend),
+        "hibernate" if allow_hibernate => Ok(LidCloseAction::Hibernate),
+        "hybrid-sleep" if allow_hibernate => Ok(LidCloseAction::HybridSleep),
+        _ if allow_hibernate => Err(invalid(
+            field,
+            format!(
+                "expected \"ignore\", \"lock\", \"power-off-outputs\", \"suspend\", \"hibernate\", or \"hybrid-sleep\", got `{s}`"
+            ),
+        )),
+        _ => Err(invalid(
+            field,
+            format!(
+                "expected \"ignore\", \"lock\", \"power-off-outputs\", or \"suspend\", got `{s}`"
+            ),
+        )),
+    }
+}
+
+fn apply_power_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    power: &mut PowerConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "lid_close_ac" => power.lid_close_ac = parse_lid_close_action(field, value, false)?,
+        "lid_close_battery" => {
+            power.lid_close_battery = parse_lid_close_action(field, value, true)?;
+        }
+        "ignore_lid_when_docked" => power.ignore_lid_when_docked = expect_bool(field, value)?,
+        "lock_before_suspend" => power.lock_before_suspend = expect_bool(field, value)?,
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_power_node(node: &KdlNode, power: &mut PowerConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("power", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("power.{key}");
+        apply_power_setting(&key, &field, entry.value(), power, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("power.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_power_setting(&key, &field, first.value(), power, false)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_osd_position(field: &str, value: &KdlValue) -> Result<OsdPosition, ConfigError> {
     let s = expect_string(field, value)?;
     match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -4239,5 +4352,101 @@ mod tests {
             parse_kdl("autostart { enabled \"yes\" }"),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "autostart.enabled"
         ));
+    }
+
+    #[test]
+    fn power_defaults_and_kdl_parsing() {
+        let default_cfg = ShellConfig::default();
+        assert_eq!(
+            default_cfg.power,
+            PowerConfig {
+                lid_close_ac: LidCloseAction::Suspend,
+                lid_close_battery: LidCloseAction::Suspend,
+                ignore_lid_when_docked: true,
+                lock_before_suspend: true,
+            }
+        );
+
+        let prop_cfg = parse_kdl(
+            r#"power lid-close-ac="lock" lid-close-battery="hibernate" ignore-lid-when-docked=#false lock-before-suspend=#false"#,
+        )
+        .expect("valid power property syntax");
+        assert_eq!(
+            prop_cfg.power,
+            PowerConfig {
+                lid_close_ac: LidCloseAction::Lock,
+                lid_close_battery: LidCloseAction::Hibernate,
+                ignore_lid_when_docked: false,
+                lock_before_suspend: false,
+            }
+        );
+
+        let block_cfg = parse_kdl(
+            r#"
+            power {
+                lid-close-ac "power_off_outputs"
+                lid-close-battery "HYBRID_SLEEP"
+                ignore-lid-when-docked #false
+                lock-before-suspend #true
+            }
+            "#,
+        )
+        .expect("valid power block syntax");
+        assert_eq!(
+            block_cfg.power,
+            PowerConfig {
+                lid_close_ac: LidCloseAction::PowerOffOutputs,
+                lid_close_battery: LidCloseAction::HybridSleep,
+                ignore_lid_when_docked: false,
+                lock_before_suspend: true,
+            }
+        );
+
+        let (unified_cfg, saw_shell) = parse_unified_kdl(
+            r#"
+            shell {
+                power {
+                    lid-close-ac "ignore"
+                    lid-close-battery "power-off-outputs"
+                    ignore-lid-when-docked #true
+                    lock-before-suspend #false
+                }
+            }
+            "#,
+        )
+        .expect("valid unified power block");
+        assert!(saw_shell);
+        assert_eq!(
+            unified_cfg.power,
+            PowerConfig {
+                lid_close_ac: LidCloseAction::Ignore,
+                lid_close_battery: LidCloseAction::PowerOffOutputs,
+                ignore_lid_when_docked: true,
+                lock_before_suspend: false,
+            }
+        );
+
+        for (snippet, expected_field) in [
+            (r#"power "bad""#, "power"),
+            (r#"power unknown-prop=#true"#, "power.unknown_prop"),
+            (r#"power { unknown-child "x" }"#, "power.unknown_child"),
+            (r#"power lid-close-ac="hibernate""#, "power.lid_close_ac"),
+            (r#"power lid-close-ac="hybrid-sleep""#, "power.lid_close_ac"),
+            (r#"power lid-close-ac="bogus""#, "power.lid_close_ac"),
+            (r#"power lid-close-battery="bogus""#, "power.lid_close_battery"),
+            (r#"power ignore-lid-when-docked="yes""#, "power.ignore_lid_when_docked"),
+            (r#"power lock-before-suspend=1"#, "power.lock_before_suspend"),
+            (r#"power { lid-close-ac }"#, "power.lid_close_ac"),
+            (r#"power { lid-close-ac "lock" "extra" }"#, "power.lid_close_ac"),
+            (r#"power { lid-close-ac { nested #true } }"#, "power.lid_close_ac"),
+        ] {
+            assert!(
+                matches!(
+                    parse_kdl(snippet),
+                    Err(ConfigError::InvalidValue { ref field, .. }) if field == expected_field
+                ),
+                "expected InvalidValue on `{expected_field}` for `{snippet}`"
+            );
+        }
     }
 }
