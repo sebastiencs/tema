@@ -1,3 +1,4 @@
+pub mod inhibit;
 pub mod pipewire_stream;
 pub mod request;
 pub mod screencast;
