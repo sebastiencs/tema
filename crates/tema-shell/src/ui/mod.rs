@@ -11,6 +11,7 @@ pub mod layout;
 pub mod luks_modal;
 pub mod media;
 pub mod monitor;
+pub mod monitor_app;
 pub mod notifications;
 pub mod password;
 pub mod pinentry_modal;
@@ -58,6 +59,9 @@ pub use {
         MEDIA_SWITCHER_EXTRA_H,
     },
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
+    monitor_app::{
+        MonitorAppAction, MonitorAppView, MonitorKeyOutcome, MonitorModal, MonitorTab, RefreshRate,
+    },
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
     pinentry_modal::{
