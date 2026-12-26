@@ -39,6 +39,7 @@ const MEDIA_ART_SENTINEL: HitId = HitId(u64::MAX - 2_000_000);
 pub enum BarAction {
     SwitchWorkspace(u32),
     ToggleStats,
+    ToggleDrives,
     ToggleControlCenter,
 }
 
@@ -564,6 +565,8 @@ impl BarView {
 
         if contains_stats(module) {
             self.hit_actions.insert(hit_id, BarAction::ToggleStats);
+        } else if contains_drives(module) {
+            self.hit_actions.insert(hit_id, BarAction::ToggleDrives);
         } else if matches!(module, BarModule::ControlCenter) {
             self.hit_actions
                 .insert(hit_id, BarAction::ToggleControlCenter);
@@ -1235,6 +1238,14 @@ fn contains_stats(module: &BarModule) -> bool {
     }
 }
 
+fn contains_drives(module: &BarModule) -> bool {
+    match module {
+        BarModule::Drives => true,
+        BarModule::Pill { children, .. } => children.iter().any(contains_drives),
+        _ => false,
+    }
+}
+
 fn contains_media(module: &BarModule) -> bool {
     match module {
         BarModule::Media => true,
@@ -1342,6 +1353,19 @@ fn module_text_spec(
             true,
         )),
         BarModule::ControlCenter => Some(("\u{f035c}".to_string(), config.theme.text, false)),
+        BarModule::Drives => {
+            let count = if !dbus.storage.drives.is_empty() {
+                dbus.storage.drives.len()
+            } else {
+                dbus.storage.volumes.len()
+            };
+            if count == 0 {
+                return None;
+            }
+            let label =
+                if count == 1 { "\u{f287}".to_string() } else { format!("\u{f287} {count}") };
+            Some((label, config.theme.highlight, false))
+        }
         BarModule::Tray | BarModule::Workspaces { .. } | BarModule::Pill { .. } => {
             Some((String::new(), config.theme.text, false))
         }
@@ -2400,5 +2424,81 @@ mod tests {
         // Once the window closes, fallback "Desktop" has no X11 badge.
         bar.layout(&config, &bar_cfg, "eDP-1", &TemaState::default(), 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().draw_ops.len(), 2);
+    }
+
+    #[test]
+    fn bar_drives_module_hidden_when_empty_and_clickable_when_drive_present() {
+        use crate::storage::{RemovableDrive, StorageState};
+
+        let make_drive = |idx: usize| RemovableDrive {
+            object_path: format!("/org/freedesktop/UDisks2/drives/usb{idx}"),
+            vendor: "SanDisk".into(),
+            model: format!("Ultra {idx}"),
+            connection_bus: "usb".into(),
+            removable: true,
+            media_removable: true,
+            ejectable: true,
+            can_power_off: true,
+            optical: false,
+            size_bytes: 32_000_000_000,
+        };
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Drives];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // Empty storage state hides the pill completely.
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert!(bar.last_layout().hit_rects.is_empty());
+        assert!(bar.last_layout().draw_ops.is_empty());
+
+        // One removable drive renders the USB icon pill with BarAction::ToggleDrives.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            storage: StorageState { drives: vec![make_drive(0)], ..Default::default() },
+            ..Default::default()
+        });
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleDrives)
+        );
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.highlight);
+                let expected = text.shape_line("\u{f287}", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Two removable drives render the icon + count label.
+        bar.set_dbus_snapshot(DbusSnapshot {
+            storage: StorageState {
+                drives: vec![make_drive(0), make_drive(1)],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleDrives)
+        );
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.highlight);
+                let expected = text.shape_line("\u{f287} 2", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
     }
 }
