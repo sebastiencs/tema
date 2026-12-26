@@ -16,6 +16,7 @@ pub mod notifications;
 pub mod password;
 pub mod pinentry_modal;
 pub mod polkit_modal;
+pub mod portal_consent_modal;
 pub mod preview;
 pub mod screenshot_feedback;
 pub mod screenshot_overlay;
@@ -67,6 +68,10 @@ pub use {
         PinentrySubmitOutcome, PINENTRY_LOGICAL_W,
     },
     polkit_modal::{PolkitModalAction, PolkitModalView, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W},
+    portal_consent_modal::{
+        PortalConsentAction, PortalConsentModalView, PortalConsentRequest,
+        PORTAL_CONSENT_LOGICAL_H, PORTAL_CONSENT_LOGICAL_W,
+    },
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
     screenshot_feedback::{
         FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackView, COUNTDOWN_HIDE_LEAD,
