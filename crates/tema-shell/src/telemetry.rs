@@ -176,6 +176,8 @@ pub struct ProcessDetails {
 pub struct MonitorSnapshot {
     pub base: TelemetrySnapshot,
     pub per_core_history: Vec<Vec<f32>>,
+    pub ram_cache_history: Vec<f32>,
+    pub swap_history: Vec<f32>,
     pub disk_devices: Vec<DiskDeviceMetrics>,
     pub net_ifaces: Vec<NetIfaceMetrics>,
     pub processes: Vec<MonitorProcessEntry>,
@@ -709,6 +711,8 @@ pub struct TelemetryCollector {
     prev_disk: Option<(Instant, u64, u64)>,
     prev_proc_time: Option<Instant>,
     per_core_history: Vec<Vec<f32>>,
+    ram_cache_history: Vec<f32>,
+    swap_history: Vec<f32>,
     prev_disk_devs: HashMap<String, (u64, u64)>,
     disk_devices: Vec<DiskDeviceMetrics>,
     prev_net_ifaces: HashMap<String, (u64, u64)>,
@@ -746,6 +750,8 @@ impl TelemetryCollector {
             prev_disk: None,
             prev_proc_time: None,
             per_core_history: Vec::new(),
+            ram_cache_history: Vec::with_capacity(HISTORY_LEN),
+            swap_history: Vec::with_capacity(HISTORY_LEN),
             prev_disk_devs: HashMap::new(),
             disk_devices: Vec::new(),
             prev_net_ifaces: HashMap::new(),
@@ -791,6 +797,8 @@ impl TelemetryCollector {
         self.monitor_mode = enabled;
         if !enabled {
             self.per_core_history.clear();
+            self.ram_cache_history.clear();
+            self.swap_history.clear();
             self.prev_disk_devs.clear();
             self.disk_devices.clear();
             self.prev_net_ifaces.clear();
@@ -827,6 +835,8 @@ impl TelemetryCollector {
         MonitorSnapshot {
             base: self.snapshot.clone(),
             per_core_history: self.per_core_history.clone(),
+            ram_cache_history: self.ram_cache_history.clone(),
+            swap_history: self.swap_history.clone(),
             disk_devices: self.disk_devices.clone(),
             net_ifaces: self.net_ifaces.clone(),
             processes: self.monitor_processes.clone(),
@@ -943,6 +953,15 @@ impl TelemetryCollector {
 
         push_history(&mut self.snapshot.cpu_history, self.snapshot.cpu_pct);
         push_history(&mut self.snapshot.ram_history, self.snapshot.ram_pct);
+        if self.monitor_mode {
+            let cache_pct = if self.snapshot.ram_total_gb > 0.0 {
+                (self.snapshot.ram_cache_gb / self.snapshot.ram_total_gb * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            push_history(&mut self.ram_cache_history, cache_pct);
+            push_history(&mut self.swap_history, self.snapshot.swap_pct.clamp(0.0, 100.0));
+        }
         let net_kbps = self
             .snapshot
             .net_rx_bps
@@ -2715,9 +2734,54 @@ Private_Dirty:       120 kB
         collector.set_monitor_mode(false);
         let cleared = collector.monitor_snapshot();
         assert!(cleared.per_core_history.is_empty());
+        assert!(cleared.ram_cache_history.is_empty());
+        assert!(cleared.swap_history.is_empty());
         assert!(cleared.disk_devices.is_empty());
         assert!(cleared.net_ifaces.is_empty());
         assert!(cleared.processes.is_empty());
         assert!(cleared.mounts.is_empty());
+    }
+
+    #[test]
+    fn monitor_mode_populates_ram_cache_and_swap_histories_and_clears_on_disable() {
+        let mut collector = TelemetryCollector::new();
+        collector.set_full_mode(true);
+        let t0 = Instant::now();
+        collector.sample(t0);
+        let base_only = collector.monitor_snapshot();
+        assert!(base_only.ram_cache_history.is_empty());
+        assert!(base_only.swap_history.is_empty());
+
+        collector.set_monitor_mode(true);
+        for i in 1..=(HISTORY_LEN as u64 + 5) {
+            collector.sample(t0 + Duration::from_secs(i));
+        }
+
+        let snap = collector.monitor_snapshot();
+        assert_eq!(snap.ram_cache_history.len(), HISTORY_LEN);
+        assert_eq!(snap.swap_history.len(), HISTORY_LEN);
+        assert!(snap
+            .ram_cache_history
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=100.0).contains(v)));
+        assert!(snap
+            .swap_history
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=100.0).contains(v)));
+
+        if snap.base.ram_total_gb > 0.0 {
+            let expected_cache =
+                (snap.base.ram_cache_gb / snap.base.ram_total_gb * 100.0).clamp(0.0, 100.0);
+            let actual_cache = snap.ram_cache_history.last().copied().unwrap_or(-1.0);
+            assert!((actual_cache - expected_cache).abs() < 0.01);
+        }
+        let expected_swap = snap.base.swap_pct.clamp(0.0, 100.0);
+        let actual_swap = snap.swap_history.last().copied().unwrap_or(-1.0);
+        assert!((actual_swap - expected_swap).abs() < 0.01);
+
+        collector.set_monitor_mode(false);
+        let cleared = collector.monitor_snapshot();
+        assert!(cleared.ram_cache_history.is_empty());
+        assert!(cleared.swap_history.is_empty());
     }
 }

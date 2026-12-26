@@ -531,6 +531,73 @@ pub fn pack_rgba_subrect(
     }
 }
 
+/// Returns `true` when `a` and `b` have non-empty area intersection.
+pub(crate) fn rect_intersects(a: RectF, b: RectF) -> bool {
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
+/// Packs sparkline area-fill triangle-strip vertices (optional) and line-strip
+/// vertices into `scratch` without reallocating after warmup.
+/// Returns `(fill_vertex_count, line_vertex_start, line_vertex_count)`.
+pub(crate) fn pack_sparkline_vertices(
+    scratch: &mut Vec<f32>,
+    rect: RectF,
+    samples: &[f32],
+    max_value: f32,
+    line_color: Rgba,
+    fill_top: Option<Rgba>,
+    fill_bottom: Option<Rgba>,
+) -> (i32, i32, i32) {
+    scratch.clear();
+    if samples.len() < 2
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || !max_value.is_finite()
+        || max_value <= 0.0
+    {
+        return (0, 0, 0);
+    }
+
+    let n = samples.len();
+    let step_x = rect.width / (n - 1) as f32;
+    let bottom = rect.y + rect.height;
+    let line_c = rgba_to_premul_f32(line_color);
+    let has_fill = fill_top.is_some() || fill_bottom.is_some();
+    let needed_verts = if has_fill { n * 3 } else { n };
+    scratch.reserve(needed_verts * 6);
+
+    if has_fill {
+        let top_c = rgba_to_premul_f32(fill_top.unwrap_or(Rgba::new(0, 0, 0, 0)));
+        let bot_c = rgba_to_premul_f32(fill_bottom.unwrap_or(Rgba::new(0, 0, 0, 0)));
+        for (i, &s) in samples.iter().enumerate() {
+            let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
+            let x_i = rect.x + step_x * i as f32;
+            let y_i = rect.y + rect.height * (1.0 - norm);
+            scratch.extend_from_slice(&[x_i, y_i, top_c[0], top_c[1], top_c[2], top_c[3]]);
+            scratch.extend_from_slice(&[x_i, bottom, bot_c[0], bot_c[1], bot_c[2], bot_c[3]]);
+        }
+    }
+
+    for (i, &s) in samples.iter().enumerate() {
+        let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
+        let x_i = rect.x + step_x * i as f32;
+        let y_i = rect.y + rect.height * (1.0 - norm);
+        scratch.extend_from_slice(&[x_i, y_i, line_c[0], line_c[1], line_c[2], line_c[3]]);
+    }
+
+    let fill_count = if has_fill { (n * 2) as i32 } else { 0 };
+    let line_start = fill_count;
+    let line_count = n as i32;
+    (fill_count, line_start, line_count)
+}
+
 fn shader_info_log(object: gl::GLuint, is_shader: bool) -> String {
     let mut length: gl::GLint = 0;
     unsafe {
@@ -695,6 +762,7 @@ pub struct GlesRenderer {
     atlas_generation: u64,
     atlas_size: (u32, u32),
     upload_scratch: Vec<u8>,
+    sparkline_scratch: Vec<f32>,
     viewport_w: u32,
     viewport_h: u32,
     clip_rect: Option<RectF>,
@@ -831,6 +899,7 @@ impl GlesRenderer {
             atlas_generation: 0,
             atlas_size: (0, 0),
             upload_scratch: Vec::new(),
+            sparkline_scratch: Vec::with_capacity(64 * 3 * 6),
             viewport_w: 0,
             viewport_h: 0,
             clip_rect: None,
@@ -1223,6 +1292,55 @@ impl GlesRenderer {
         }
     }
 
+    fn is_rect_visible(&self, rect: RectF) -> bool {
+        if self.viewport_w == 0 || self.viewport_h == 0 {
+            return false;
+        }
+        let viewport_rect = RectF {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport_w as f32,
+            height: self.viewport_h as f32,
+        };
+        if !rect_intersects(rect, viewport_rect) {
+            return false;
+        }
+        if let Some(clip) = self.clip_rect {
+            if !rect_intersects(rect, clip) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn upload_and_draw_sparkline(&mut self, fill_count: i32, line_start: i32, line_count: i32) {
+        let byte_len = std::mem::size_of_val(self.sparkline_scratch.as_slice()) as gl::GLsizeiptr;
+        unsafe {
+            gl::BindVertexArray(self.sparkline_vao);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, self.sparkline_vbo);
+            gl::BufferData(
+                gl::ARRAY_BUFFER as _,
+                byte_len,
+                self.sparkline_scratch.as_ptr().cast(),
+                gl::STREAM_DRAW as _,
+            );
+            gl::UseProgram(self.sparkline_prog);
+            gl::Uniform2f(
+                self.u_sparkline_viewport,
+                self.viewport_w as f32,
+                self.viewport_h as f32,
+            );
+            if fill_count > 0 {
+                gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, fill_count as gl::GLsizei);
+            }
+            gl::LineWidth(1.0);
+            gl::DrawArrays(gl::LINE_STRIP as _, line_start as gl::GLint, line_count as gl::GLsizei);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
     /// Render a smooth filled area (`GL_TRIANGLE_STRIP`) and 1 px top stroke (`GL_LINE_STRIP`)
     /// sparkline in top-left pixel coordinates inside `rect`.
     pub fn draw_sparkline(
@@ -1234,67 +1352,66 @@ impl GlesRenderer {
         fill_top: Rgba,
         fill_bottom: Rgba,
     ) {
-        if samples.len() < 2
-            || rect.width <= 0.0
-            || rect.height <= 0.0
+        if !self.is_rect_visible(rect)
+            || samples.len() < 2
             || !max_value.is_finite()
             || max_value <= 0.0
-            || self.viewport_w == 0
-            || self.viewport_h == 0
         {
             return;
         }
 
-        let line_c = rgba_to_premul_f32(line_color);
-        let top_c = rgba_to_premul_f32(fill_top);
-        let bot_c = rgba_to_premul_f32(fill_bottom);
+        let (fill_top_opt, fill_bottom_opt) = if fill_top.a == 0 && fill_bottom.a == 0 {
+            (None, None)
+        } else {
+            (Some(fill_top), Some(fill_bottom))
+        };
 
-        let n = samples.len();
-        let denom = (n - 1) as f32;
-        let bottom = rect.y + rect.height;
-        // 2 vertices per sample for TRIANGLE_STRIP + 1 vertex per sample for LINE_STRIP, 6 floats each.
-        let mut vertices = Vec::with_capacity(n * 3 * 6);
-
-        for (i, &s) in samples.iter().enumerate() {
-            let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
-            let x_i = rect.x + rect.width * (i as f32 / denom);
-            let y_i = rect.y + rect.height * (1.0 - norm);
-            vertices.extend_from_slice(&[x_i, y_i, top_c[0], top_c[1], top_c[2], top_c[3]]);
-            vertices.extend_from_slice(&[x_i, bottom, bot_c[0], bot_c[1], bot_c[2], bot_c[3]]);
-        }
-        for (i, &s) in samples.iter().enumerate() {
-            let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
-            let x_i = rect.x + rect.width * (i as f32 / denom);
-            let y_i = rect.y + rect.height * (1.0 - norm);
-            vertices.extend_from_slice(&[x_i, y_i, line_c[0], line_c[1], line_c[2], line_c[3]]);
+        let (fill_count, line_start, line_count) = pack_sparkline_vertices(
+            &mut self.sparkline_scratch,
+            rect,
+            samples,
+            max_value,
+            line_color,
+            fill_top_opt,
+            fill_bottom_opt,
+        );
+        if line_count == 0 {
+            return;
         }
 
-        let strip_count = (n * 2) as gl::GLsizei;
-        let line_count = n as gl::GLsizei;
-        let byte_len = std::mem::size_of_val(vertices.as_slice()) as gl::GLsizeiptr;
+        self.upload_and_draw_sparkline(fill_count, line_start, line_count);
+    }
 
-        unsafe {
-            gl::BindVertexArray(self.sparkline_vao);
-            gl::BindBuffer(gl::ARRAY_BUFFER as _, self.sparkline_vbo);
-            gl::BufferData(
-                gl::ARRAY_BUFFER as _,
-                byte_len,
-                vertices.as_ptr().cast(),
-                gl::STREAM_DRAW as _,
-            );
-            gl::UseProgram(self.sparkline_prog);
-            gl::Uniform2f(
-                self.u_sparkline_viewport,
-                self.viewport_w as f32,
-                self.viewport_h as f32,
-            );
-            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, strip_count);
-            gl::LineWidth(1.0);
-            gl::DrawArrays(gl::LINE_STRIP as _, strip_count, line_count);
-            gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
-            gl::UseProgram(0);
-            gl::BindVertexArray(0);
+    /// Render a 1 px unfilled polyline (`GL_LINE_STRIP`) in top-left pixel coordinates inside `rect`.
+    pub fn draw_polyline(
+        &mut self,
+        rect: RectF,
+        samples: &[f32],
+        max_value: f32,
+        line_color: Rgba,
+    ) {
+        if !self.is_rect_visible(rect)
+            || samples.len() < 2
+            || !max_value.is_finite()
+            || max_value <= 0.0
+        {
+            return;
         }
+
+        let (fill_count, line_start, line_count) = pack_sparkline_vertices(
+            &mut self.sparkline_scratch,
+            rect,
+            samples,
+            max_value,
+            line_color,
+            None,
+            None,
+        );
+        if line_count == 0 {
+            return;
+        }
+
+        self.upload_and_draw_sparkline(fill_count, line_start, line_count);
     }
 
     pub fn end_frame(&mut self) {
@@ -1505,5 +1622,118 @@ mod tests {
             cover_uv_rect(RectF { x: 0.0, y: 0.0, width: f32::NAN, height: 100.0 }, 100, 100),
             [0.0, 0.0, 1.0, 1.0]
         );
+    }
+
+    #[test]
+    fn rect_intersects_handles_overlap_touching_and_empty() {
+        let a = RectF { x: 10.0, y: 20.0, width: 100.0, height: 50.0 };
+        let overlap = RectF { x: 50.0, y: 40.0, width: 80.0, height: 40.0 };
+        let contained = RectF { x: 20.0, y: 25.0, width: 10.0, height: 10.0 };
+        assert!(rect_intersects(a, overlap));
+        assert!(rect_intersects(overlap, a));
+        assert!(rect_intersects(a, contained));
+
+        // Edge-touching rects have zero-area intersection -> false.
+        let touch_right = RectF { x: 110.0, y: 20.0, width: 20.0, height: 50.0 };
+        let touch_bottom = RectF { x: 10.0, y: 70.0, width: 100.0, height: 20.0 };
+        assert!(!rect_intersects(a, touch_right));
+        assert!(!rect_intersects(a, touch_bottom));
+
+        // Disjoint and empty/NaN rects -> false.
+        let disjoint = RectF { x: 200.0, y: 200.0, width: 10.0, height: 10.0 };
+        let zero_w = RectF { x: 20.0, y: 25.0, width: 0.0, height: 10.0 };
+        let zero_h = RectF { x: 20.0, y: 25.0, width: 10.0, height: 0.0 };
+        let nan_rect = RectF { x: f32::NAN, y: 25.0, width: 10.0, height: 10.0 };
+        assert!(!rect_intersects(a, disjoint));
+        assert!(!rect_intersects(a, zero_w));
+        assert!(!rect_intersects(a, zero_h));
+        assert!(!rect_intersects(a, nan_rect));
+    }
+
+    #[test]
+    fn pack_sparkline_vertices_with_and_without_fill_reuses_scratch_capacity() {
+        let rect = RectF { x: 10.0, y: 20.0, width: 100.0, height: 50.0 };
+        let line = Rgba::new(255, 0, 0, 255);
+        let fill_top = Rgba::new(0, 255, 0, 255);
+        let fill_bot = Rgba::new(0, 0, 255, 0);
+
+        let mut scratch = vec![1.0, 2.0, 3.0];
+        assert_eq!(
+            pack_sparkline_vertices(&mut scratch, rect, &[10.0], 100.0, line, None, None),
+            (0, 0, 0)
+        );
+        assert!(scratch.is_empty());
+        assert_eq!(
+            pack_sparkline_vertices(&mut scratch, rect, &[10.0, 20.0], 0.0, line, None, None),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            pack_sparkline_vertices(&mut scratch, rect, &[10.0, 20.0], f32::NAN, line, None, None),
+            (0, 0, 0)
+        );
+
+        let samples_5 = [0.0, 50.0, 100.0, f32::NAN, 150.0];
+        let (fill_cnt, line_start, line_cnt) = pack_sparkline_vertices(
+            &mut scratch,
+            rect,
+            &samples_5,
+            100.0,
+            line,
+            Some(fill_top),
+            Some(fill_bot),
+        );
+        assert_eq!((fill_cnt, line_start, line_cnt), (10, 10, 5));
+        assert_eq!(scratch.len(), 15 * 6);
+        // First fill vertex: sample 0.0 -> bottom y = 70.0, top_c = green.
+        assert_eq!(&scratch[0..6], &[10.0, 70.0, 0.0, 1.0, 0.0, 1.0]);
+        // Second fill vertex: bottom y = 70.0, bot_c = transparent.
+        assert_eq!(&scratch[6..12], &[10.0, 70.0, 0.0, 0.0, 0.0, 0.0]);
+        // Line start vertex 2 (sample 100.0): x = 60.0, y = 20.0, line_c = red.
+        let line_v2 = (line_start as usize + 2) * 6;
+        assert_eq!(&scratch[line_v2..line_v2 + 6], &[60.0, 20.0, 1.0, 0.0, 0.0, 1.0]);
+        // Line vertex 3 (NaN -> clamped 0.0): x = 85.0, y = 70.0.
+        let line_v3 = (line_start as usize + 3) * 6;
+        assert_eq!(&scratch[line_v3..line_v3 + 6], &[85.0, 70.0, 1.0, 0.0, 0.0, 1.0]);
+        // Line vertex 4 (150.0 -> clamped 1.0): x = 110.0, y = 20.0.
+        let line_v4 = (line_start as usize + 4) * 6;
+        assert_eq!(&scratch[line_v4..line_v4 + 6], &[110.0, 20.0, 1.0, 0.0, 0.0, 1.0]);
+
+        // Partial fill defaults omitted half to transparent black.
+        let (fc_half, ls_half, lc_half) = pack_sparkline_vertices(
+            &mut scratch,
+            rect,
+            &[0.0, 100.0],
+            100.0,
+            line,
+            None,
+            Some(Rgba::new(255, 255, 255, 255)),
+        );
+        assert_eq!((fc_half, ls_half, lc_half), (4, 4, 2));
+        assert_eq!(&scratch[0..6], &[10.0, 70.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&scratch[6..12], &[10.0, 70.0, 1.0, 1.0, 1.0, 1.0]);
+
+        // Warm up capacity via 5-sample fill, then pack 4-sample polyline without reallocating.
+        pack_sparkline_vertices(
+            &mut scratch,
+            rect,
+            &samples_5,
+            100.0,
+            line,
+            Some(fill_top),
+            Some(fill_bot),
+        );
+        let warmed_cap = scratch.capacity();
+        let (fc_line, ls_line, lc_line) = pack_sparkline_vertices(
+            &mut scratch,
+            rect,
+            &[0.0, 25.0, 75.0, 100.0],
+            100.0,
+            line,
+            None,
+            None,
+        );
+        assert_eq!((fc_line, ls_line, lc_line), (0, 0, 4));
+        assert_eq!(scratch.len(), 4 * 6);
+        assert_eq!(scratch.capacity(), warmed_cap);
     }
 }
