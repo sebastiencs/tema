@@ -23,7 +23,8 @@ use tema_shell::{
     clock,
     config::{
         self, BarModule, BarPosition, ConfigWatcher, NotificationMonitor, NotificationPosition,
-        NotificationsConfig, Rgba, ShellConfig, SwitcherConfig, SwitcherStyle, WallpaperMode,
+        NotificationSoundPreset, NotificationsConfig, Rgba, ShellConfig, SwitcherConfig,
+        SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::DbusRuntime,
@@ -37,8 +38,8 @@ use tema_shell::{
     mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
     notifications::{
-        Notification, NotificationCommand, NotificationPolicy, NotificationState,
-        CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED,
+        synthesize_notification_chime, Notification, NotificationCommand, NotificationPolicy,
+        NotificationState, CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
@@ -6085,6 +6086,51 @@ fn handle_pinentry_submit(
     Ok(())
 }
 
+const SOUND_DEBOUNCE: Duration = Duration::from_millis(250);
+
+fn play_notification_sound(audio: &AudioBackend, cfg: &NotificationsConfig) {
+    if cfg.sound_volume == 0 {
+        return;
+    }
+    match cfg.sound_preset {
+        NotificationSoundPreset::Subtle
+        | NotificationSoundPreset::Chime
+        | NotificationSoundPreset::Pop => {
+            audio.play_pcm(synthesize_notification_chime(cfg.sound_preset, cfg.sound_volume));
+        }
+        NotificationSoundPreset::Custom => {
+            let Some(path) = cfg.sound_file.clone() else {
+                return;
+            };
+            let vol_arg = format!("{:.2}", cfg.sound_volume.min(100) as f32 / 100.0);
+            if let Err(err) = std::thread::Builder::new()
+                .name("tema-notif-sound".into())
+                .spawn(move || {
+                    match Command::new("pw-play")
+                        .arg("--volume")
+                        .arg(&vol_arg)
+                        .arg(&path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                    {
+                        Ok(status) if !status.success() => {
+                            log::debug!("pw-play exited with {status} for {}", path.display());
+                        }
+                        Err(err) => {
+                            log::warn!("failed to run pw-play for {}: {err}", path.display());
+                        }
+                        Ok(_) => {}
+                    }
+                })
+            {
+                log::warn!("failed to spawn tema-notif-sound thread: {err}");
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_notification_surface(
     notif_surface: &mut Option<NotificationSurface>,
@@ -10062,6 +10108,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     ));
     let mut media_art = MediaArtLoader::start();
     let mut dbus_snap = dbus.snapshot();
+    let mut last_sound_seq = dbus_snap.notifications.sound_seq;
+    let mut last_sound_played_at: Option<Instant> = None;
     let mut pending_expired: HashSet<u32> = HashSet::new();
     let mut notif_hover_pause = NotifHoverPause::default();
     let mut last_fullscreen_active = false;
@@ -18440,6 +18488,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if dbus.drain_wakeup() {
             dbus_snap = dbus.snapshot();
             let wakeup_now = Instant::now();
+            if dbus_snap.notifications.sound_seq != last_sound_seq {
+                last_sound_seq = dbus_snap.notifications.sound_seq;
+                if config.notifications.sound_enabled
+                    && last_sound_played_at
+                        .is_none_or(|t| wakeup_now.saturating_duration_since(t) >= SOUND_DEBOUNCE)
+                {
+                    last_sound_played_at = Some(wakeup_now);
+                    play_notification_sound(&audio, &config.notifications);
+                }
+            }
             notif_hover_pause.retain_active(&dbus_snap.notifications.active);
             pending_expired.retain(|id| {
                 dbus_snap.notifications.active.iter().any(|n| {
@@ -18750,6 +18808,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     pending.reply(CtlReply::NotificationApps {
                         apps: dbus_snap.notifications.sorted_seen_apps(),
                     });
+                }
+                CtlRequest::PreviewNotificationSound => {
+                    log::info!("ctl preview-notification-sound requested");
+                    play_notification_sound(&audio, &config.notifications);
                 }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");

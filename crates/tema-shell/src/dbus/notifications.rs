@@ -54,12 +54,12 @@ impl NotificationsServer {
         hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
-        let (urgency, resident, icon_rgba) = extract_hints(&hints, &app_icon);
+        let (urgency, resident, suppress_sound, icon_rgba) = extract_hints(&hints, &app_icon);
         let parsed_actions = parse_action_pairs(&actions);
         let now = Instant::now();
         let mut assigned_id = 0;
         update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            assigned_id = snap.notifications.push_or_replace(
+            assigned_id = snap.notifications.push_or_replace_with_sound(
                 replaces_id,
                 app_name,
                 summary,
@@ -69,6 +69,7 @@ impl NotificationsServer {
                 parsed_actions,
                 icon_rgba,
                 expire_timeout,
+                suppress_sound,
                 now,
             );
             true

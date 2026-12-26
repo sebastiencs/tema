@@ -13,19 +13,28 @@ use std::{
 
 use pipewire::{
     context::ContextRc,
+    core::CoreRc,
+    keys,
     main_loop::MainLoopRc,
     metadata::{Metadata, MetadataListener},
     node::{Node, NodeListener},
+    properties::properties,
     spa::{
         self,
-        param::ParamType,
+        param::{
+            audio::{AudioFormat, AudioInfoRaw},
+            ParamType,
+        },
         pod::{
             deserialize::PodDeserializer, serialize::PodSerializer, Object, Pod, Property, Value,
             ValueArray,
         },
     },
+    stream::{StreamFlags, StreamListener, StreamRc},
     types::ObjectType,
 };
+
+const NOTIF_SOUND_APP_ID: &str = "tema-shell-notif-sound";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AudioNodeKind {
@@ -83,6 +92,7 @@ pub enum AudioCommand {
     ToggleDefaultSinkMute,
     SetDefaultSink { name: String },
     SetDefaultSource { name: String },
+    PlayPcm { samples: Vec<f32> },
     Shutdown,
 }
 
@@ -381,6 +391,102 @@ struct BoundMetadata {
     metadata: Metadata,
 }
 
+struct ChimeBuffer {
+    samples: Vec<f32>,
+    pos: usize,
+}
+
+// `_listener` must precede `stream` so the listener hook drops before `pw_stream` is destroyed.
+struct ChimeStream {
+    _listener: StreamListener<()>,
+    stream: StreamRc,
+    state: Rc<RefCell<ChimeBuffer>>,
+}
+
+fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, String> {
+    let props = properties! {
+        *keys::MEDIA_TYPE => "Audio",
+        *keys::MEDIA_CATEGORY => "Playback",
+        *keys::MEDIA_ROLE => "Notification",
+        *keys::APP_ID => NOTIF_SOUND_APP_ID
+    };
+    let stream = StreamRc::new(core.clone(), "tema-shell-notification", props)
+        .map_err(|err| format!("StreamRc::new failed: {err}"))?;
+    let state = Rc::new(RefCell::new(ChimeBuffer { samples, pos: 0 }));
+    let state_cb = Rc::clone(&state);
+
+    let listener = stream
+        .add_local_listener::<()>()
+        .process(move |stream, _| {
+            let mut finished = false;
+            {
+                let Some(mut buf) = stream.dequeue_buffer() else {
+                    return;
+                };
+                if let Some(data) = buf.datas_mut().first_mut() {
+                    let bytes_written = if let Some(slice) = data.data() {
+                        let max_samples = slice.len() / 4;
+                        let mut chime = state_cb.borrow_mut();
+                        let remaining = chime.samples.len().saturating_sub(chime.pos);
+                        let to_write = remaining.min(max_samples);
+                        for (dst, &sample) in slice
+                            .chunks_exact_mut(4)
+                            .zip(&chime.samples[chime.pos..chime.pos + to_write])
+                        {
+                            dst.copy_from_slice(&sample.to_le_bytes());
+                        }
+                        let bytes_written = to_write * 4;
+                        if bytes_written < slice.len() {
+                            slice[bytes_written..].fill(0);
+                        }
+                        chime.pos += to_write;
+                        finished = chime.pos >= chime.samples.len();
+                        Some(bytes_written)
+                    } else {
+                        None
+                    };
+                    if let Some(bytes_written) = bytes_written {
+                        let chunk = data.chunk_mut();
+                        *chunk.offset_mut() = 0;
+                        *chunk.stride_mut() = 4;
+                        *chunk.size_mut() = bytes_written as u32;
+                    }
+                }
+            }
+            if finished {
+                let _ = stream.set_active(false);
+            }
+        })
+        .register()
+        .map_err(|err| format!("StreamListener::register failed: {err}"))?;
+
+    let mut audio_info = AudioInfoRaw::new();
+    audio_info.set_format(AudioFormat::F32LE);
+    audio_info.set_rate(crate::notifications::CHIME_SAMPLE_RATE_HZ);
+    audio_info.set_channels(1);
+    let obj = Value::Object(Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_Format,
+        id: spa::sys::SPA_PARAM_EnumFormat,
+        properties: audio_info.into(),
+    });
+    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &obj)
+        .map_err(|err| format!("failed to serialize notification chime format pod: {err:?}"))?;
+    let param_bytes = cursor.into_inner();
+    let pod = Pod::from_bytes(&param_bytes)
+        .ok_or_else(|| "serialized notification chime format pod was invalid".to_string())?;
+    let mut params = [pod];
+    stream
+        .connect(
+            spa::utils::Direction::Output,
+            None,
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|err| format!("stream.connect failed: {err}"))?;
+
+    Ok(ChimeStream { _listener: listener, stream, state })
+}
+
 pub struct AudioBackend {
     state: Arc<Mutex<AudioState>>,
     tx: pipewire::channel::Sender<AudioCommand>,
@@ -471,6 +577,15 @@ impl AudioBackend {
         if self.tx.send(cmd).is_err() {
             log::warn!("failed to send AudioCommand to PipeWire thread");
         }
+    }
+
+    /// Play mono `f32` PCM samples at [`crate::notifications::CHIME_SAMPLE_RATE_HZ`] on the
+    /// PipeWire notification stream (no-op when `samples` is empty).
+    pub fn play_pcm(&self, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        self.send(AudioCommand::PlayPcm { samples });
     }
 }
 
@@ -580,6 +695,11 @@ fn run_pipewire_thread(
                             "Stream/Output/Audio" => AudioNodeKind::Stream,
                             _ => return,
                         };
+                        if kind == AudioNodeKind::Stream
+                            && props.get("application.id") == Some(NOTIF_SOUND_APP_ID)
+                        {
+                            return;
+                        }
                         let is_sink = kind == AudioNodeKind::Sink;
 
                         let name = props.get("node.name").unwrap_or("").to_string();
@@ -702,6 +822,8 @@ fn run_pipewire_thread(
         let ts = Rc::clone(&thread_state);
         let nodes = Rc::clone(&nodes);
         let meta = Rc::clone(&default_metadata);
+        let core_play = core.clone();
+        let chime_stream: Rc<RefCell<Option<ChimeStream>>> = Rc::new(RefCell::new(None));
 
         rx.attach(mainloop.loop_(), move |cmd| match cmd {
             AudioCommand::SetVolume { node_id, volume_pct } => {
@@ -780,6 +902,34 @@ fn run_pipewire_thread(
                         Some("Spa:String:JSON"),
                         Some(&json),
                     );
+                }
+            }
+            AudioCommand::PlayPcm { samples } => {
+                if samples.is_empty() {
+                    return;
+                }
+                let mut slot = chime_stream.borrow_mut();
+                if let Some(cs) = slot.as_ref() {
+                    {
+                        let mut buf = cs.state.borrow_mut();
+                        buf.samples = samples;
+                        buf.pos = 0;
+                    }
+                    if let Err(err) = cs.stream.set_active(true) {
+                        log::debug!("failed to activate notification chime stream: {err}");
+                    }
+                } else {
+                    match create_chime_stream(&core_play, samples) {
+                        Ok(cs) => {
+                            let _ = cs.stream.set_active(true);
+                            *slot = Some(cs);
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "failed to create notification chime PipeWire stream: {err}"
+                            );
+                        }
+                    }
                 }
             }
             AudioCommand::Shutdown => {

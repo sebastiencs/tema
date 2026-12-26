@@ -5,7 +5,9 @@ use std::{
 
 use zbus::{OwnedVariant, Variant};
 
-use crate::config::{NotificationAppMode, NotificationAppRule};
+use crate::config::{NotificationAppMode, NotificationAppRule, NotificationSoundPreset};
+
+pub const CHIME_SAMPLE_RATE_HZ: u32 = 48_000;
 
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub const MAX_HISTORY: usize = 50;
@@ -127,6 +129,7 @@ pub struct NotificationState {
     pub policy: NotificationPolicy,
     pub fullscreen_active: bool,
     pub seen_apps: Vec<String>,
+    pub sound_seq: u64,
     next_id: u32,
 }
 
@@ -139,6 +142,7 @@ impl Default for NotificationState {
             policy: NotificationPolicy::default(),
             fullscreen_active: false,
             seen_apps: Vec::new(),
+            sound_seq: 0,
             next_id: 1,
         }
     }
@@ -242,6 +246,38 @@ impl NotificationState {
         expire_timeout_ms: i32,
         now: Instant,
     ) -> u32 {
+        self.push_or_replace_with_sound(
+            replaces_id,
+            app_name,
+            summary,
+            body,
+            urgency,
+            resident,
+            actions,
+            icon_rgba,
+            expire_timeout_ms,
+            false,
+            now,
+        )
+    }
+
+    /// Insert or replace a notification with explicit `suppress_sound` hint handling,
+    /// returning its non-zero assigned ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_or_replace_with_sound(
+        &mut self,
+        replaces_id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+        urgency: Urgency,
+        resident: bool,
+        actions: Vec<NotificationAction>,
+        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+        expire_timeout_ms: i32,
+        suppress_sound: bool,
+        now: Instant,
+    ) -> u32 {
         self.record_seen_app(&app_name);
 
         let id = if replaces_id > 0 {
@@ -291,6 +327,15 @@ impl NotificationState {
                 }
             } else {
                 self.active.push(notif.clone());
+            }
+            if !suppress_sound
+                && self
+                    .policy
+                    .rule_for_app(&notif.app_name)
+                    .and_then(|r| r.sound)
+                    != Some(false)
+            {
+                self.sound_seq = self.sound_seq.wrapping_add(1);
             }
         } else if replaces_id > 0 {
             self.active.retain(|n| n.id != id);
@@ -544,13 +589,70 @@ fn load_icon_hint(raw: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((decoded.width, decoded.height, decoded.rgba))
 }
 
-/// Extract `(urgency, resident, icon_rgba)` from notification hints and `app_icon`.
+/// Synthesize a mono 48 kHz `f32` PCM notification chime for built-in presets.
+///
+/// Returns an empty vector when `volume_pct == 0` or `preset == NotificationSoundPreset::Custom`.
+pub fn synthesize_notification_chime(preset: NotificationSoundPreset, volume_pct: u32) -> Vec<f32> {
+    if volume_pct == 0 || preset == NotificationSoundPreset::Custom {
+        return Vec::new();
+    }
+    let gain = (volume_pct.min(100) as f32 / 100.0).powi(2) * 0.35;
+    let sr = CHIME_SAMPLE_RATE_HZ as f32;
+    let two_pi = std::f32::consts::TAU;
+
+    match preset {
+        NotificationSoundPreset::Subtle => {
+            let len = (CHIME_SAMPLE_RATE_HZ as usize * 150) / 1000;
+            (0..len)
+                .map(|i| {
+                    let t = i as f32 / sr;
+                    let attack = (t / 0.008).min(1.0);
+                    let env = attack * (-t * 24.0).exp();
+                    (two_pi * 880.0 * t).sin() * env * gain
+                })
+                .collect()
+        }
+        NotificationSoundPreset::Chime => {
+            let len = (CHIME_SAMPLE_RATE_HZ as usize * 260) / 1000;
+            (0..len)
+                .map(|i| {
+                    let t = i as f32 / sr;
+                    let env1 = (t / 0.006).min(1.0) * (-t * 16.0).exp();
+                    let tone1 = (two_pi * 659.25 * t).sin() * env1;
+                    let tone2 = if t >= 0.070 {
+                        let t2 = t - 0.070;
+                        let env2 = (t2 / 0.006).min(1.0) * (-t2 * 18.0).exp();
+                        (two_pi * 987.77 * t2).sin() * env2
+                    } else {
+                        0.0
+                    };
+                    (0.55 * tone1 + 0.45 * tone2) * gain
+                })
+                .collect()
+        }
+        NotificationSoundPreset::Pop => {
+            let len = (CHIME_SAMPLE_RATE_HZ as usize * 95) / 1000;
+            (0..len)
+                .map(|i| {
+                    let t = i as f32 / sr;
+                    let attack = (t / 0.004).min(1.0);
+                    let env = attack * (-t * 36.0).exp();
+                    let phase = two_pi * (520.0 * t + (130.0 / 0.095) * t * t);
+                    phase.sin() * env * gain
+                })
+                .collect()
+        }
+        NotificationSoundPreset::Custom => Vec::new(),
+    }
+}
+
+/// Extract `(urgency, resident, suppress_sound, icon_rgba)` from notification hints and `app_icon`.
 ///
 /// Resolves icon precedence per spec: `image-data` > `image-path` > `app_icon` > `icon_data`.
 pub fn extract_hints(
     hints: &HashMap<String, OwnedVariant>,
     app_icon: &str,
-) -> (Urgency, bool, Option<(u32, u32, Vec<u8>)>) {
+) -> (Urgency, bool, bool, Option<(u32, u32, Vec<u8>)>) {
     let urgency = hints
         .get("urgency")
         .and_then(|v| {
@@ -568,6 +670,11 @@ pub fn extract_hints(
         .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
         .unwrap_or(false);
 
+    let suppress_sound = hints
+        .get("suppress-sound")
+        .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
+        .unwrap_or(false);
+
     let icon_rgba = hints
         .get("image-data")
         .and_then(decode_image_data_variant)
@@ -580,7 +687,7 @@ pub fn extract_hints(
         .or_else(|| load_icon_hint(app_icon))
         .or_else(|| hints.get("icon_data").and_then(decode_image_data_variant));
 
-    (urgency, resident, icon_rgba)
+    (urgency, resident, suppress_sound, icon_rgba)
 }
 
 /// Pair `[key, label, ...]` action strings, skipping `"default"` keys and empty keys/labels.
@@ -847,6 +954,7 @@ mod tests {
         let mut hints = HashMap::new();
         hints.insert("urgency".to_string(), Variant::U8(2).try_to_owned().unwrap());
         hints.insert("resident".to_string(), Variant::Bool(true).try_to_owned().unwrap());
+        hints.insert("suppress-sound".to_string(), Variant::Bool(true).try_to_owned().unwrap());
         hints.insert("image-data".to_string(), img_data_var);
         hints.insert(
             "image-path".to_string(),
@@ -854,23 +962,26 @@ mod tests {
         );
         hints.insert("icon_data".to_string(), icon_data_var);
 
-        let (urg, res, icon) = extract_hints(&hints, app_png.to_str().unwrap());
+        let (urg, res, suppress_sound, icon) = extract_hints(&hints, app_png.to_str().unwrap());
         assert_eq!(urg, Urgency::Critical);
         assert!(res);
+        assert!(suppress_sound);
         assert_eq!(icon, Some((1, 1, vec![9, 8, 7, 255])));
 
         // Removing image-data falls back to image-path (file:// stripped).
         hints.remove("image-data");
-        let (_, _, icon) = extract_hints(&hints, app_png.to_str().unwrap());
+        hints.remove("suppress-sound");
+        let (_, _, suppress_sound, icon) = extract_hints(&hints, app_png.to_str().unwrap());
+        assert!(!suppress_sound);
         assert_eq!(icon.as_ref().map(|i| &i.2[..4]), Some(&[1, 2, 3, 255][..]));
 
         // Removing image-path falls back to app_icon.
         hints.remove("image-path");
-        let (_, _, icon) = extract_hints(&hints, app_png.to_str().unwrap());
+        let (_, _, _, icon) = extract_hints(&hints, app_png.to_str().unwrap());
         assert_eq!(icon.as_ref().map(|i| &i.2[..4]), Some(&[4, 5, 6, 255][..]));
 
         // Empty app_icon falls back to icon_data.
-        let (_, _, icon) = extract_hints(&hints, "");
+        let (_, _, _, icon) = extract_hints(&hints, "");
         assert_eq!(icon, Some((1, 1, vec![5, 5, 5, 255])));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1501,5 +1612,157 @@ mod tests {
         assert_eq!(capped.seen_apps.len(), MAX_SEEN_APPS);
         assert!(!capped.seen_apps.iter().any(|a| a == "App00"));
         assert!(capped.seen_apps.iter().any(|a| a == "App64"));
+    }
+
+    #[test]
+    fn synthesize_chime_presets_and_sound_seq_gating() {
+        for (preset, expected_len) in [
+            (NotificationSoundPreset::Subtle, 7_200),
+            (NotificationSoundPreset::Chime, 12_480),
+            (NotificationSoundPreset::Pop, 4_560),
+        ] {
+            let pcm = synthesize_notification_chime(preset, 70);
+            assert_eq!(pcm.len(), expected_len);
+            assert!(pcm
+                .iter()
+                .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+            assert!(pcm.iter().any(|&s| s.abs() > 0.01));
+            assert!(synthesize_notification_chime(preset, 0).is_empty());
+        }
+        assert!(synthesize_notification_chime(NotificationSoundPreset::Custom, 100).is_empty());
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        assert_eq!(state.sound_seq, 0);
+        state.set_policy(NotificationPolicy {
+            app_rules: vec![
+                NotificationAppRule {
+                    app_name: "MutedApp".into(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: Some(false),
+                },
+                NotificationAppRule {
+                    app_name: "SilentApp".into(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                    sound: Some(true),
+                },
+                NotificationAppRule {
+                    app_name: "BlockedApp".into(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: false,
+                    sound: Some(true),
+                },
+                NotificationAppRule {
+                    app_name: "LoudApp".into(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: Some(true),
+                },
+            ],
+            ..NotificationPolicy::default()
+        });
+
+        // Normal admitted notification increments sound_seq.
+        state.push_or_replace_with_sound(
+            0,
+            "RegularApp".into(),
+            "Hello".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            false,
+            t0,
+        );
+        assert_eq!(state.sound_seq, 1);
+
+        // suppress-sound hint keeps active toast but does not increment sound_seq.
+        state.push_or_replace_with_sound(
+            0,
+            "RegularApp".into(),
+            "Quiet".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            true,
+            t0,
+        );
+        assert_eq!(state.sound_seq, 1);
+
+        // push_test, Blocked, Silent, and app rule sound=Some(false) do not increment sound_seq.
+        state.push_test(t0);
+        assert_eq!(state.sound_seq, 1);
+
+        for app in ["BlockedApp", "SilentApp", "MutedApp"] {
+            state.push_or_replace_with_sound(
+                0,
+                app.into(),
+                "Msg".into(),
+                String::new(),
+                Urgency::Normal,
+                false,
+                vec![],
+                None,
+                -1,
+                false,
+                t0,
+            );
+        }
+        assert_eq!(state.sound_seq, 1);
+
+        // Admitted notification with sound=Some(true) increments sound_seq.
+        state.push_or_replace_with_sound(
+            0,
+            "LoudApp".into(),
+            "Loud".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            false,
+            t0,
+        );
+        assert_eq!(state.sound_seq, 2);
+
+        // DND suppresses normal notifications (no sound_seq bump), while critical bypasses and bumps.
+        state.set_dnd(true);
+        state.push_or_replace_with_sound(
+            0,
+            "LoudApp".into(),
+            "Suppressed by DND".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            false,
+            t0,
+        );
+        assert_eq!(state.sound_seq, 2);
+
+        state.push_or_replace_with_sound(
+            0,
+            "LoudApp".into(),
+            "Critical".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            false,
+            t0,
+        );
+        assert_eq!(state.sound_seq, 3);
     }
 }

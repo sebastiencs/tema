@@ -46,6 +46,7 @@ pub enum CtlRequest {
     },
     SendTestNotification,
     ListNotificationApps,
+    PreviewNotificationSound,
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -674,5 +675,15 @@ mod tests {
         let decoded_reply: CtlReply =
             serde_json::from_str(&reply_json).expect("deserialize notification-apps reply");
         assert_eq!(decoded_reply, reply);
+    }
+
+    #[test]
+    fn preview_notification_sound_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::PreviewNotificationSound)
+            .expect("serialize preview-notification-sound");
+        assert_eq!(json, r#"{"command":"preview-notification-sound"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize preview-notification-sound");
+        assert_eq!(decoded, CtlRequest::PreviewNotificationSound);
     }
 }
