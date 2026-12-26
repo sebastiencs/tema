@@ -1113,10 +1113,20 @@ fn retire_capture_slots(
     }
 }
 
+fn monotonic_time_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        (ts.tv_sec as i64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as i64)
+    } else {
+        i64::MIN
+    }
+}
+
 struct ScreenCastManager {
     pw_handle: PipeWireStreamHandle,
     session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
-    epoch: Instant,
     next_stream_id: u64,
     next_slot_id: u64,
     streams: HashMap<u64, ScreenCastStream>,
@@ -1135,7 +1145,6 @@ impl ScreenCastManager {
         Self {
             pw_handle: PipeWireStreamHandle::new(pw_event_tx, wakeup_fd),
             session_closed_tx,
-            epoch: Instant::now(),
             next_stream_id: 1,
             next_slot_id: 1,
             streams: HashMap::new(),
@@ -1415,7 +1424,7 @@ impl ScreenCastManager {
                 }
                 None
             } else {
-                let pts_ns = self.epoch.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                let pts_ns = monotonic_time_ns();
                 let cursor = if stream.cursor_mode == CURSOR_MODE_METADATA
                     && stream.cursor_session.is_some()
                 {
@@ -1580,9 +1589,11 @@ impl ScreenCastManager {
                 });
             }
             PwStreamEvent::FormatNegotiated { stream_id, width, height, kind } => {
+                log::info!("ScreenCast stream {stream_id} negotiated {width}x{height} ({kind:?})");
                 self.handle_format_negotiated(client, gbm_cache, stream_id, width, height, kind);
             }
             PwStreamEvent::StreamingChanged { stream_id, active } => {
+                log::info!("ScreenCast stream {stream_id} streaming={active}");
                 if let Some(stream) = self.streams.get_mut(&stream_id) {
                     stream.streaming = active;
                     if !active {

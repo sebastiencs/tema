@@ -848,7 +848,12 @@ fn create_pw_stream(
         .filter_map(|b| Pod::from_bytes(b))
         .collect();
     stream
-        .connect(spa::utils::Direction::Output, None, StreamFlags::empty(), &mut connect_pods)
+        .connect(
+            spa::utils::Direction::Output,
+            None,
+            StreamFlags::ALLOC_BUFFERS | StreamFlags::DRIVER,
+            &mut connect_pods,
+        )
         .map_err(|err| format!("stream.connect failed: {err}"))?;
 
     Ok(entry_rc)
@@ -912,22 +917,44 @@ fn handle_deliver_frame(
     cursor: Option<CursorMetaState>,
     entry_rc: &Rc<RefCell<StreamEntry>>,
 ) {
-    let (stream, pw_buf, seq) = {
+    let (stream, pw_buf, seq, slot_w, slot_h, plane_chunks) = {
         let mut entry = entry_rc.borrow_mut();
         let Some(pw_buf) = entry.dequeued_bufs.remove(&slot_id) else {
             // Stale or already-queued slot; ignore cleanly.
             return;
         };
-        if !entry.slot_to_buf.contains_key(&slot_id) {
+        let key = pw_buf as usize;
+        let Some(slot) = entry.attached_slots.get(&key) else {
             return;
-        }
+        };
+        let slot_w = slot.width;
+        let slot_h = slot.height;
+        let plane_chunks: Vec<(u32, i32, u32)> = slot
+            .planes
+            .iter()
+            .map(|p| (p.offset, p.stride as i32, p.size as u32))
+            .collect();
         entry.frame_seq = entry.frame_seq.wrapping_add(1);
-        (entry.stream.clone(), pw_buf, entry.frame_seq)
+        (entry.stream.clone(), pw_buf, entry.frame_seq, slot_w, slot_h, plane_chunks)
     };
 
-    // SAFETY: `pw_buf` was dequeued from `stream` and is still attached (`slot_to_buf` contains `slot_id`).
+    // SAFETY: `pw_buf` was dequeued from `stream` and is still attached (`attached_slots` contains `key`).
     let spa_buf = unsafe { (*pw_buf).buffer };
     if !spa_buf.is_null() {
+        // Re-populate every plane's `spa_chunk` before queuing (PipeWire/consumers may reset chunk fields on recycle).
+        let n_datas = unsafe { (*spa_buf).n_datas } as usize;
+        for (i, &(offset, stride, size)) in plane_chunks.iter().take(n_datas).enumerate() {
+            let data = unsafe { &mut *(*spa_buf).datas.add(i) };
+            if !data.chunk.is_null() {
+                unsafe {
+                    (*data.chunk).offset = offset;
+                    (*data.chunk).stride = stride;
+                    (*data.chunk).size = size;
+                    (*data.chunk).flags = spa::sys::SPA_CHUNK_FLAG_NONE as i32;
+                }
+            }
+        }
+
         let header_ptr = unsafe {
             spa::sys::spa_buffer_find_meta_data(
                 spa_buf,
@@ -944,6 +971,24 @@ fn handle_deliver_frame(
                 (*header_ptr).pts = pts_ns;
                 (*header_ptr).dts_offset = 0;
                 (*header_ptr).seq = seq;
+            }
+        }
+
+        let crop_ptr = unsafe {
+            spa::sys::spa_buffer_find_meta_data(
+                spa_buf,
+                spa::sys::SPA_META_VideoCrop,
+                std::mem::size_of::<spa::sys::spa_meta_region>(),
+            )
+        }
+        .cast::<spa::sys::spa_meta_region>();
+        if !crop_ptr.is_null() {
+            // SAFETY: `spa_buffer_find_meta_data` verified `size >= size_of::<spa_meta_region>()`.
+            unsafe {
+                (*crop_ptr).region = spa::sys::spa_region {
+                    position: spa::sys::spa_point { x: 0, y: 0 },
+                    size: spa::sys::spa_rectangle { width: slot_w, height: slot_h },
+                };
             }
         }
 
@@ -979,9 +1024,17 @@ fn handle_deliver_frame(
         }
     }
 
+    if seq == 1 {
+        log::info!(
+            "PipeWire ScreenCast delivered first frame ({slot_w}x{slot_h}, planes={}, pts_ns={pts_ns})",
+            plane_chunks.len()
+        );
+    }
+
     // SAFETY: `pw_buf` belongs to `stream` and was dequeued via `dequeue_raw_buffer`.
     unsafe {
         stream.queue_raw_buffer(pw_buf);
+        pipewire::sys::pw_stream_trigger_process(stream.as_raw_ptr());
     }
 }
 
