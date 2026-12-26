@@ -1489,6 +1489,17 @@ pub mod ext_image_copy_capture_manager_v1 {
         b.finish(manager_id, req::CREATE_SESSION)
     }
 
+    pub fn create_pointer_cursor_session(
+        manager_id: u32,
+        id: u32,
+        source_id: u32,
+        pointer_id: u32,
+    ) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(id).u32(source_id).u32(pointer_id);
+        b.finish(manager_id, req::CREATE_POINTER_CURSOR_SESSION)
+    }
+
     pub fn destroy(manager_id: u32) -> EncodedMessage {
         MsgBuilder::new().finish(manager_id, req::DESTROY)
     }
@@ -1618,6 +1629,53 @@ pub mod ext_image_copy_capture_frame_v1 {
             })),
             evt::READY => Ok(Some(Event::Ready)),
             evt::FAILED => Ok(Some(Event::Failed { reason: r.u32()? })),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub mod ext_image_copy_capture_cursor_session_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_image_copy_capture_cursor_session_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_CAPTURE_SESSION: u16 = 1;
+    }
+
+    pub mod evt {
+        pub const ENTER: u16 = 0;
+        pub const LEAVE: u16 = 1;
+        pub const POSITION: u16 = 2;
+        pub const HOTSPOT: u16 = 3;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        Enter,
+        Leave,
+        Position { x: i32, y: i32 },
+        Hotspot { x: i32, y: i32 },
+    }
+
+    pub fn destroy(id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(id, req::DESTROY)
+    }
+
+    pub fn get_capture_session(id: u32, session_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(session_id);
+        b.finish(id, req::GET_CAPTURE_SESSION)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::ENTER => Ok(Some(Event::Enter)),
+            evt::LEAVE => Ok(Some(Event::Leave)),
+            evt::POSITION => Ok(Some(Event::Position { x: r.i32()?, y: r.i32()? })),
+            evt::HOTSPOT => Ok(Some(Event::Hotspot { x: r.i32()?, y: r.i32()? })),
             _ => Ok(None),
         }
     }
@@ -2550,5 +2608,92 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 5);
         assert_eq!(r.u32().unwrap(), 88);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn cursor_session_decodes_enter_leave_position_and_hotspot() {
+        let create_msg =
+            ext_image_copy_capture_manager_v1::create_pointer_cursor_session(43, 60, 42, 9);
+        assert_eq!(u32::from_ne_bytes(create_msg.bytes[0..4].try_into().unwrap()), 43);
+        let word1 = u32::from_ne_bytes(create_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            (word1 & 0xFFFF) as u16,
+            ext_image_copy_capture_manager_v1::req::CREATE_POINTER_CURSOR_SESSION
+        );
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&create_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 60);
+        assert_eq!(r.u32().unwrap(), 42);
+        assert_eq!(r.u32().unwrap(), 9);
+        assert_eq!(r.remaining(), 0);
+
+        let get_sess_msg = ext_image_copy_capture_cursor_session_v1::get_capture_session(60, 61);
+        assert_eq!(u32::from_ne_bytes(get_sess_msg.bytes[0..4].try_into().unwrap()), 60);
+        let word1 = u32::from_ne_bytes(get_sess_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            (word1 & 0xFFFF) as u16,
+            ext_image_copy_capture_cursor_session_v1::req::GET_CAPTURE_SESSION
+        );
+        let mut r = MsgReader::new(&get_sess_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 61);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_msg = ext_image_copy_capture_cursor_session_v1::destroy(60);
+        let word1 = u32::from_ne_bytes(destroy_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, ext_image_copy_capture_cursor_session_v1::req::DESTROY);
+        assert_eq!(destroy_msg.bytes.len(), 8);
+
+        assert_eq!(
+            ext_image_copy_capture_cursor_session_v1::decode(
+                ext_image_copy_capture_cursor_session_v1::evt::ENTER,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_cursor_session_v1::Event::Enter)
+        );
+        assert_eq!(
+            ext_image_copy_capture_cursor_session_v1::decode(
+                ext_image_copy_capture_cursor_session_v1::evt::LEAVE,
+                &[],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_cursor_session_v1::Event::Leave)
+        );
+
+        let mut b = MsgBuilder::new();
+        b.i32(-12).i32(345);
+        let pos_msg = b.finish(60, ext_image_copy_capture_cursor_session_v1::evt::POSITION);
+        assert_eq!(
+            ext_image_copy_capture_cursor_session_v1::decode(
+                ext_image_copy_capture_cursor_session_v1::evt::POSITION,
+                &pos_msg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_cursor_session_v1::Event::Position { x: -12, y: 345 })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.i32(4).i32(8);
+        let hs_msg = b.finish(60, ext_image_copy_capture_cursor_session_v1::evt::HOTSPOT);
+        assert_eq!(
+            ext_image_copy_capture_cursor_session_v1::decode(
+                ext_image_copy_capture_cursor_session_v1::evt::HOTSPOT,
+                &hs_msg.bytes[8..],
+            )
+            .unwrap(),
+            Some(ext_image_copy_capture_cursor_session_v1::Event::Hotspot { x: 4, y: 8 })
+        );
+
+        assert_eq!(ext_image_copy_capture_cursor_session_v1::decode(99, &[]).unwrap(), None);
+        assert!(ext_image_copy_capture_cursor_session_v1::decode(
+            ext_image_copy_capture_cursor_session_v1::evt::POSITION,
+            &[1, 2, 3, 4],
+        )
+        .is_err());
+        assert!(ext_image_copy_capture_cursor_session_v1::decode(
+            ext_image_copy_capture_cursor_session_v1::evt::HOTSPOT,
+            &[1, 2, 3, 4],
+        )
+        .is_err());
     }
 }

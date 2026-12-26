@@ -211,6 +211,10 @@ impl ShmCaptureBuffer {
         self.width * 4
     }
 
+    pub fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
+        self._fd.try_clone()
+    }
+
     pub fn read_rgba(&self) -> Vec<u8> {
         let src = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
         let mut rgba = Vec::with_capacity(self.len);
