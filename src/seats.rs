@@ -595,7 +595,11 @@ pub(crate) fn create_seat(
     {
         let seat = &mut state.seats[id];
         seat.set_origin(origin);
-        let _ = seat.set_cursor_theme(general.cursor_theme, general.cursor_size);
+        let _ = seat.set_cursor_theme_with_palette(
+            general.cursor_theme,
+            general.cursor_size,
+            general.shell_theme_preset.to_cursor_palette(),
+        );
         seat.pointer_pos = start;
     }
     let global = if origin == SeatOrigin::Transient {

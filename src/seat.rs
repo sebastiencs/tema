@@ -1685,6 +1685,16 @@ impl SeatState {
         self.cursor.set_theme(theme_name, theme_size)
     }
 
+    pub fn set_cursor_theme_with_palette(
+        &mut self,
+        theme_name: String,
+        theme_size: u32,
+        palette: crate::svg_cursor::CursorPalette,
+    ) -> bool {
+        self.cursor
+            .set_theme_with_palette(theme_name, theme_size, palette)
+    }
+
     pub(crate) fn default_cursor_image(&mut self) -> Option<crate::cursor::CursorImage> {
         self.cursor.default_image()
     }

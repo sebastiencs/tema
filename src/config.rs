@@ -519,6 +519,16 @@ pub enum ShellThemePreset {
     TokyoNight,
 }
 
+impl ShellThemePreset {
+    pub const fn to_cursor_palette(self) -> crate::svg_cursor::CursorPalette {
+        match self {
+            Self::ClearNavy => crate::svg_cursor::CursorPalette::ClearNavy,
+            Self::GraphiteIce => crate::svg_cursor::CursorPalette::GraphiteIce,
+            Self::TokyoNight => crate::svg_cursor::CursorPalette::TokyoNight,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralConfig {
     pub cursor_theme: String,
@@ -3345,10 +3355,14 @@ pub fn dispatch_cursor_environment(general: &GeneralConfig, dispatcher: &mut Dis
 
 pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     let general = state.config.general.clone();
+    let palette = general.shell_theme_preset.to_cursor_palette();
     let mut changed_seat0 = false;
     for seat in state.seats.ids() {
-        let changed =
-            state.seats[seat].set_cursor_theme(general.cursor_theme.clone(), general.cursor_size);
+        let changed = state.seats[seat].set_cursor_theme_with_palette(
+            general.cursor_theme.clone(),
+            general.cursor_size,
+            palette,
+        );
         if seat == SeatId::SEAT0 {
             changed_seat0 = changed;
         }

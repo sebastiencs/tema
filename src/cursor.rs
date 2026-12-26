@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -9,6 +11,9 @@ use xcursor::{parser, CursorTheme};
 use crate::{
     clients::{ClientId, Resolved},
     protocol_generated::WlSurfaceId,
+    svg_cursor::{
+        is_builtin_theme_name, render_builtin_cursor, CursorPalette, BUILTIN_CURSOR_THEME_NAME,
+    },
 };
 
 const DEFAULT_ICON_NAMES: &[&str] = &["default", "left_ptr"];
@@ -82,16 +87,20 @@ pub enum CursorSourceRef<'a> {
 pub struct CursorState {
     source: Option<CursorSource>,
     theme_name: String,
-    theme: CursorTheme,
+    theme: Option<CursorTheme>,
     theme_size: u32,
+    palette: CursorPalette,
     cache: BTreeMap<String, Option<NamedCursorAnimation>>,
     /// Animations loaded at a pixel size other than [`Self::theme_size`].
     sized_cache: BTreeMap<(String, u32), Option<NamedCursorAnimation>>,
+    #[cfg(test)]
+    blocked_icons: BTreeSet<String>,
 }
 
 impl Default for CursorState {
     fn default() -> Self {
-        let theme_name = env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".to_string());
+        let theme_name =
+            env::var("XCURSOR_THEME").unwrap_or_else(|_| BUILTIN_CURSOR_THEME_NAME.to_string());
         let theme_size = env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
@@ -103,13 +112,17 @@ impl Default for CursorState {
 
 impl CursorState {
     pub fn new(theme_name: String, theme_size: u32) -> Self {
+        let theme = (!is_builtin_theme_name(&theme_name)).then(|| CursorTheme::load(&theme_name));
         Self {
             source: None,
-            theme_name: theme_name.clone(),
-            theme: CursorTheme::load(&theme_name),
+            theme_name,
+            theme,
             theme_size,
+            palette: CursorPalette::default(),
             cache: BTreeMap::new(),
             sized_cache: BTreeMap::new(),
+            #[cfg(test)]
+            blocked_icons: BTreeSet::new(),
         }
     }
 
@@ -162,8 +175,20 @@ impl CursorState {
 
     /// The first frame of `default`, or of `left_ptr` when `default` is absent.
     pub(crate) fn default_image(&mut self) -> Option<CursorImage> {
+        if self.is_builtin_theme() {
+            return DEFAULT_ICON_NAMES.iter().find_map(|name| {
+                self.load_icon(name)
+                    .and_then(|animation| animation.frames.into_iter().next())
+            });
+        }
+        if let Some(image) = DEFAULT_ICON_NAMES.iter().find_map(|name| {
+            self.load_xcursor_icon(name)
+                .and_then(|animation| animation.frames.into_iter().next())
+        }) {
+            return Some(image);
+        }
         DEFAULT_ICON_NAMES.iter().find_map(|name| {
-            self.load_icon(name)
+            self.load_builtin_icon(name)
                 .and_then(|animation| animation.frames.into_iter().next())
         })
     }
@@ -175,9 +200,52 @@ impl CursorState {
     /// that the compositor cursor uses in place.
     pub(crate) fn image_at(&mut self, size: u32) -> Option<CursorImage> {
         let size = size.max(1);
+        if self.is_builtin_theme() {
+            return DEFAULT_ICON_NAMES
+                .iter()
+                .find_map(|name| self.frame_at(name, size));
+        }
+        if let Some(image) = DEFAULT_ICON_NAMES
+            .iter()
+            .find_map(|name| self.xcursor_frame_at(name, size))
+        {
+            return Some(image);
+        }
         DEFAULT_ICON_NAMES
             .iter()
-            .find_map(|name| self.frame_at(name, size))
+            .find_map(|name| self.builtin_frame_at(name, size))
+    }
+
+    fn is_builtin_theme(&self) -> bool {
+        is_builtin_theme_name(&self.theme_name)
+    }
+
+    fn is_icon_blocked(&self, icon_name: &str) -> bool {
+        #[cfg(test)]
+        {
+            self.blocked_icons.contains(icon_name)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = icon_name;
+            false
+        }
+    }
+
+    fn cached_exact_size_frame(&self, name: &str, size: u32) -> Option<Option<CursorImage>> {
+        let cached = self.cache.get(name)?;
+        match cached {
+            None => Some(None),
+            Some(animation) => {
+                let pixels = i32::try_from(size).unwrap_or(i32::MAX);
+                animation
+                    .frames
+                    .iter()
+                    .find(|frame| frame.width == pixels && frame.height == pixels)
+                    .cloned()
+                    .map(Some)
+            }
+        }
     }
 
     fn frame_at(&mut self, name: &str, size: u32) -> Option<CursorImage> {
@@ -186,38 +254,37 @@ impl CursorState {
                 .load_icon(name)
                 .and_then(|animation| animation.frames.into_iter().next());
         }
-        if let Some(cached) = self.cache.get(name) {
-            match cached {
-                None => return None,
-                Some(animation) => {
-                    let pixels = i32::try_from(size).unwrap_or(i32::MAX);
-                    if let Some(frame) = animation
-                        .frames
-                        .iter()
-                        .find(|frame| frame.width == pixels && frame.height == pixels)
-                    {
-                        return Some(frame.clone());
-                    }
-                }
-            }
+        if let Some(cached) = self.cached_exact_size_frame(name, size) {
+            return cached;
         }
-        self.load_theme_frame(name, size)
+        self.animation_at(name, size)
+            .and_then(|animation| animation.frames.into_iter().next())
     }
 
-    fn load_theme_frame(&self, icon_name: &str, size: u32) -> Option<CursorImage> {
-        let images = self
-            .theme
-            .load_icon(icon_name)
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| parser::parse_xcursor(&bytes))?;
-        let target = images.iter().min_by_key(|image| {
-            (image.size.abs_diff(size), image.width.saturating_mul(image.height))
-        })?;
-        let (width, height) = (target.width, target.height);
-        images
-            .into_iter()
-            .find(|image| image.width == width && image.height == height)
-            .and_then(|image| convert_cursor_image(icon_name, image))
+    fn xcursor_frame_at(&mut self, name: &str, size: u32) -> Option<CursorImage> {
+        if size == self.theme_size {
+            return self
+                .load_xcursor_icon(name)
+                .and_then(|animation| animation.frames.into_iter().next());
+        }
+        if let Some(cached) = self.cached_exact_size_frame(name, size) {
+            return cached;
+        }
+        self.load_xcursor_at_size(name, size)
+            .and_then(|animation| animation.frames.into_iter().next())
+    }
+
+    fn builtin_frame_at(&mut self, name: &str, size: u32) -> Option<CursorImage> {
+        if size == self.theme_size {
+            return self
+                .load_builtin_icon(name)
+                .and_then(|animation| animation.frames.into_iter().next());
+        }
+        if let Some(Some(frame)) = self.cached_exact_size_frame(name, size) {
+            return Some(frame);
+        }
+        self.load_builtin_at_size(name, size)
+            .and_then(|animation| animation.frames.into_iter().next())
     }
 
     pub fn ensure_default_named_cursor(&mut self) -> bool {
@@ -231,8 +298,18 @@ impl CursorState {
     }
 
     pub fn set_theme(&mut self, theme_name: String, theme_size: u32) -> bool {
+        self.set_theme_with_palette(theme_name, theme_size, self.palette)
+    }
+
+    pub fn set_theme_with_palette(
+        &mut self,
+        theme_name: String,
+        theme_size: u32,
+        palette: CursorPalette,
+    ) -> bool {
         let theme_size = theme_size.max(1);
-        if self.theme_name == theme_name && self.theme_size == theme_size {
+        if self.theme_name == theme_name && self.theme_size == theme_size && self.palette == palette
+        {
             return false;
         }
 
@@ -241,9 +318,10 @@ impl CursorState {
             _ => None,
         };
 
-        self.theme_name = theme_name.clone();
-        self.theme = CursorTheme::load(&theme_name);
+        self.theme = (!is_builtin_theme_name(&theme_name)).then(|| CursorTheme::load(&theme_name));
+        self.theme_name = theme_name;
         self.theme_size = theme_size;
+        self.palette = palette;
         self.cache.clear();
         self.sized_cache.clear();
 
@@ -331,9 +409,21 @@ impl CursorState {
         &mut self,
         icon_names: &[&'static str],
     ) -> Option<(&'static str, NamedCursorAnimation)> {
-        icon_names
-            .iter()
-            .find_map(|name| self.load_icon(name).map(|animation| (*name, animation)))
+        if self.is_builtin_theme() {
+            return icon_names
+                .iter()
+                .find_map(|name| self.load_icon(name).map(|animation| (*name, animation)));
+        }
+        if let Some(found) = icon_names.iter().find_map(|name| {
+            self.load_xcursor_icon(name)
+                .map(|animation| (*name, animation))
+        }) {
+            return Some(found);
+        }
+        icon_names.iter().find_map(|name| {
+            self.load_builtin_icon(name)
+                .map(|animation| (*name, animation))
+        })
     }
 
     /// The current named cursor at `size` pixels, using the same frame timing as the theme-size cursor.
@@ -356,32 +446,101 @@ impl CursorState {
         if size == self.theme_size {
             return self.load_icon(icon_name);
         }
+        if self.is_builtin_theme() {
+            let key = (icon_name.to_string(), size);
+            if let Some(cached) = self.sized_cache.get(&key) {
+                return cached.clone();
+            }
+            let animation = self.load_builtin_animation(icon_name, size);
+            self.sized_cache.insert(key, animation.clone());
+            return animation;
+        }
+        self.load_xcursor_at_size(icon_name, size)
+            .or_else(|| self.load_builtin_at_size(icon_name, size))
+    }
+
+    fn load_icon(&mut self, icon_name: &str) -> Option<NamedCursorAnimation> {
+        if self.is_builtin_theme() {
+            if let Some(animation) = self.cache.get(icon_name) {
+                return animation.clone();
+            }
+            let animation = self.load_builtin_animation(icon_name, self.theme_size);
+            self.cache.insert(icon_name.to_string(), animation.clone());
+            return animation;
+        }
+        self.load_xcursor_icon(icon_name)
+            .or_else(|| self.load_builtin_icon(icon_name))
+    }
+
+    fn load_xcursor_frames(&self, icon_name: &str) -> Option<Vec<parser::Image>> {
+        if self.is_icon_blocked(icon_name) {
+            return None;
+        }
+        self.theme
+            .as_ref()?
+            .load_icon(icon_name)
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| parser::parse_xcursor(&bytes))
+    }
+
+    fn load_xcursor_icon(&mut self, icon_name: &str) -> Option<NamedCursorAnimation> {
+        if self.is_icon_blocked(icon_name) {
+            return None;
+        }
+        if let Some(animation) = self.cache.get(icon_name) {
+            return animation.clone();
+        }
+        let animation = self
+            .load_xcursor_frames(icon_name)
+            .and_then(|images| self.pick_best_animation(icon_name, images, self.theme_size));
+        self.cache.insert(icon_name.to_string(), animation.clone());
+        animation
+    }
+
+    fn load_xcursor_at_size(&mut self, icon_name: &str, size: u32) -> Option<NamedCursorAnimation> {
+        if self.is_icon_blocked(icon_name) {
+            return None;
+        }
         let key = (icon_name.to_string(), size);
         if let Some(cached) = self.sized_cache.get(&key) {
             return cached.clone();
         }
         let animation = self
-            .theme
-            .load_icon(icon_name)
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| parser::parse_xcursor(&bytes))
+            .load_xcursor_frames(icon_name)
             .and_then(|images| self.pick_best_animation(icon_name, images, size));
         self.sized_cache.insert(key, animation.clone());
         animation
     }
 
-    fn load_icon(&mut self, icon_name: &str) -> Option<NamedCursorAnimation> {
-        if let Some(animation) = self.cache.get(icon_name) {
-            return animation.clone();
+    fn load_builtin_animation(&self, icon_name: &str, size: u32) -> Option<NamedCursorAnimation> {
+        if self.is_icon_blocked(icon_name) {
+            return None;
         }
+        let frames = render_builtin_cursor(icon_name, size, self.palette)?;
+        if frames.is_empty() {
+            return None;
+        }
+        let total_duration_msec = frames
+            .iter()
+            .fold(0u32, |total, frame| total.saturating_add(frame.delay_msec.max(1)));
+        Some(NamedCursorAnimation { frames, total_duration_msec })
+    }
 
-        let animation = self
-            .theme
-            .load_icon(icon_name)
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| parser::parse_xcursor(&bytes))
-            .and_then(|images| self.pick_best_animation(icon_name, images, self.theme_size));
-        self.cache.insert(icon_name.to_string(), animation.clone());
+    fn load_builtin_icon(&mut self, icon_name: &str) -> Option<NamedCursorAnimation> {
+        let animation = self.load_builtin_animation(icon_name, self.theme_size);
+        if let Some(animation) = &animation {
+            self.cache
+                .insert(icon_name.to_string(), Some(animation.clone()));
+        }
+        animation
+    }
+
+    fn load_builtin_at_size(&mut self, icon_name: &str, size: u32) -> Option<NamedCursorAnimation> {
+        let animation = self.load_builtin_animation(icon_name, size);
+        if let Some(animation) = &animation {
+            self.sized_cache
+                .insert((icon_name.to_string(), size), Some(animation.clone()));
+        }
         animation
     }
 
@@ -445,12 +604,14 @@ impl CursorState {
     #[cfg(test)]
     pub(crate) fn test_block_icons(&mut self, names: &[&str]) {
         for name in names {
+            self.blocked_icons.insert((*name).to_string());
             self.cache.insert((*name).to_string(), None);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn test_cache_frames(&mut self, name: &str, frames: Vec<CursorImage>) {
+        self.blocked_icons.remove(name);
         let total_duration_msec = frames
             .iter()
             .fold(0u32, |total, frame| total.saturating_add(frame.delay_msec.max(1)));
@@ -577,7 +738,12 @@ mod tests {
             clamp_i64_to_i32, select_animation_frame, CursorImage, CursorSourceRef, CursorState,
             NamedCursorAnimation, DEFAULT_ICON_NAMES,
         },
-        crate::{clients::ClientId, protocol_generated::WlSurfaceId, state::ObjectId},
+        crate::{
+            clients::ClientId,
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+            svg_cursor::{render_builtin_cursor, CursorPalette},
+        },
         xcursor::parser,
     };
 
@@ -825,5 +991,75 @@ mod tests {
             cursor.image_at(48).as_ref().map(|image| &image.pixels_rgba),
             Some(&large.pixels_rgba)
         );
+    }
+
+    #[test]
+    fn builtin_tema_theme_renders_and_recolors_on_palette_change() {
+        let mut cursor = CursorState::new("tema".into(), 24);
+        assert!(cursor.set_default_named_cursor());
+        let default_img = cursor.default_image().unwrap();
+        assert_eq!(default_img.width, 24);
+        assert_eq!(default_img.height, 24);
+
+        assert!(cursor.set_compositor_named_cursor(&["wait"]));
+        let wait_anim = cursor.load_icon("wait").unwrap();
+        assert_eq!(wait_anim.frames.len(), 12);
+        let started_at_msec = match cursor.source.as_ref().unwrap() {
+            super::CursorSource::Named(named) => named.started_at_msec,
+            other => panic!("unexpected cursor source: {other:?}"),
+        };
+        let (wait_36, next_frame) = cursor.frame_at_size(36, started_at_msec).unwrap();
+        assert_eq!(wait_36.width, 36);
+        assert_eq!(wait_36.height, 36);
+        assert_eq!(next_frame, Some(60));
+
+        let before_key = match cursor.source_at(started_at_msec).unwrap() {
+            CursorSourceRef::Named { name, image, .. } => {
+                assert_eq!(name, "wait");
+                image.content_key()
+            }
+            other => panic!("unexpected cursor source: {other:?}"),
+        };
+
+        assert!(!cursor.set_theme_with_palette("tema".into(), 24, CursorPalette::ClearNavy));
+        assert!(cursor.set_theme_with_palette("tema".into(), 24, CursorPalette::TokyoNight));
+
+        let restored_started_at = match cursor.source.as_ref().unwrap() {
+            super::CursorSource::Named(named) => named.started_at_msec,
+            other => panic!("unexpected cursor source: {other:?}"),
+        };
+        let after_key = match cursor.source_at(restored_started_at).unwrap() {
+            CursorSourceRef::Named { name, image, .. } => {
+                assert_eq!(name, "wait");
+                image.content_key()
+            }
+            other => panic!("unexpected cursor source: {other:?}"),
+        };
+        assert_ne!(before_key, after_key);
+
+        let (wait_36_after, _) = cursor.frame_at_size(36, restored_started_at).unwrap();
+        assert_ne!(wait_36.content_key(), wait_36_after.content_key());
+    }
+
+    #[test]
+    fn missing_xcursor_theme_falls_back_to_builtin_svg() {
+        let mut cursor = CursorState::new("custom-xcursor-theme".into(), 24);
+        cursor.theme = None;
+        assert!(cursor.set_default_named_cursor());
+        let expected = render_builtin_cursor("default", 24, CursorPalette::ClearNavy)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        match cursor.source_at(0).unwrap() {
+            CursorSourceRef::Named { name, image, .. } => {
+                assert_eq!(name, "default");
+                assert_eq!(image.width, 24);
+                assert_eq!(image.height, 24);
+                assert_eq!(image.content_key(), expected.content_key());
+                assert_eq!(image.pixels_rgba, expected.pixels_rgba);
+            }
+            other => panic!("unexpected cursor source: {other:?}"),
+        }
     }
 }
