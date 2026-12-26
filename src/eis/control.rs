@@ -428,32 +428,46 @@ impl EisControlConn {
                 self.enqueue_reply(&reply, Vec::new(), dispatcher);
             }
             EisControlRequest::DisableCapture { session_id } => {
-                let reply = if !self.sessions.contains_key(&session_id) {
-                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                if !self.sessions.contains_key(&session_id) {
+                    let reply = EisControlReply::Error {
+                        message: format!("unknown EIS session {session_id}"),
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                } else if let Err(message) =
+                    crate::eis::barriers::disable_capture(state, session_id, dispatcher)
+                {
+                    let reply = EisControlReply::Error { message };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else {
-                    match crate::eis::barriers::disable_capture(state, session_id, dispatcher) {
-                        Ok(()) => EisControlReply::Ok,
-                        Err(message) => EisControlReply::Error { message },
-                    }
-                };
-                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                    // Dispatch via the model queue so any CaptureDeactivated queued by
+                    // disable_capture/release_capture is sent before Ok.
+                    dispatcher
+                        .dispatch_to(self.id, EisControlConnAction::SendReply(EisControlReply::Ok));
+                }
             }
             EisControlRequest::ReleaseCapture { session_id, cursor_pos } => {
-                let reply = if !self.sessions.contains_key(&session_id) {
-                    EisControlReply::Error { message: format!("unknown EIS session {session_id}") }
+                if !self.sessions.contains_key(&session_id) {
+                    let reply = EisControlReply::Error {
+                        message: format!("unknown EIS session {session_id}"),
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else if !crate::eis::barriers::is_receiver_session(state, session_id) {
-                    EisControlReply::Error {
+                    let reply = EisControlReply::Error {
                         message: format!("EIS session {session_id} is not a receiver"),
-                    }
+                    };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else if cursor_pos.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
-                    EisControlReply::Error { message: "non-finite cursor_pos".to_string() }
+                    let reply =
+                        EisControlReply::Error { message: "non-finite cursor_pos".to_string() };
+                    self.enqueue_reply(&reply, Vec::new(), dispatcher);
                 } else {
                     crate::eis::barriers::release_capture(
                         state, session_id, cursor_pos, dispatcher,
                     );
-                    EisControlReply::Ok
-                };
-                self.enqueue_reply(&reply, Vec::new(), dispatcher);
+                    // Dispatch via the model queue so CaptureDeactivated is sent before Ok.
+                    dispatcher
+                        .dispatch_to(self.id, EisControlConnAction::SendReply(EisControlReply::Ok));
+                }
             }
         }
     }
@@ -1062,6 +1076,7 @@ mod tests {
             1000,
         );
         assert!(crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let _ = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
 
         let release = encode_line(&EisControlRequest::ReleaseCapture {
             session_id,
@@ -1079,6 +1094,55 @@ mod tests {
         .unwrap();
         assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
         assert_eq!(state.seats[SeatId::SEAT0].pointer_position(), (150.0, 250.0));
+        let actions = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            EisControlConnAction::SendReply(EisControlReply::CaptureDeactivated {
+                session_id: sid,
+                ..
+            }) if *sid == session_id
+        ));
+        assert!(matches!(&actions[1], EisControlConnAction::SendReply(EisControlReply::Ok)));
+
+        // Re-trigger capture and verify DisableCapture also queues CaptureDeactivated before Ok.
+        state.seats[SeatId::SEAT0].pointer_pos = (5.0, 400.0);
+        crate::seat::handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            -10.0,
+            0.0,
+            -10.0,
+            0.0,
+            2,
+            2000,
+        );
+        assert!(crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let _ = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+
+        let disable = encode_line(&EisControlRequest::DisableCapture { session_id });
+        conn.process(
+            &mut state,
+            EisControlConnAction::Received(Ok(RecvmsgCompleted {
+                fd: raw_fd,
+                buffer: disable.into_boxed_slice(),
+                fds: Vec::new(),
+            })),
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(!crate::eis::barriers::is_capturing(&state, SeatId::SEAT0));
+        let actions = dispatcher.test_take_actions_for::<EisControlConnAction, _>(conn.id);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            EisControlConnAction::SendReply(EisControlReply::CaptureDeactivated {
+                session_id: sid,
+                ..
+            }) if *sid == session_id
+        ));
+        assert!(matches!(&actions[1], EisControlConnAction::SendReply(EisControlReply::Ok)));
     }
 
     #[test]
