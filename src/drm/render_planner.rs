@@ -26,7 +26,7 @@ pub(super) fn collect_output_render_plan(
     let output_scale = state
         .outputs
         .try_get(logical_output_id)
-        .map(|output| output.scale)
+        .map(|output| output.render_scale())
         .unwrap_or(crate::state::FractionalScale::ONE);
     if state.session_lock.consume_full_damage(logical_output_id) {
         let drm = state.drm.get_mut(drm_id);
@@ -110,6 +110,7 @@ pub(super) fn build_frame_plan(
 ) -> super::FramePlan {
     build_frame_plan_with_core(
         output.output_bounds(),
+        output.crtc_bounds(),
         output.pending_modeset.is_some(),
         output.pipeline.core_mut(),
         items,
@@ -123,6 +124,7 @@ pub(super) fn build_frame_plan(
 
 pub(super) fn build_frame_plan_with_core(
     output_bounds: RectI,
+    direct_scanout_bounds: RectI,
     pending_modeset: bool,
     core: &mut super::output_pipeline::OutputPipelineCore,
     items: Vec<super::SceneItem>,
@@ -243,7 +245,7 @@ pub(super) fn build_frame_plan_with_core(
     let scanout_candidate =
         if !scanout_blocked && sole_fullscreen { items[0].state.surface_key } else { None };
     let direct_scanout = if scanout_candidate.is_some() && !core.is_waiting_for_flip() {
-        let bounds = items[0].state.bounds;
+        let bounds = direct_scanout_bounds;
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
         let color = items[0].color.as_deref().copied();
@@ -1557,6 +1559,7 @@ mod tests {
         let (items1, elems1) = make_frame(bounds);
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             items1,
@@ -1572,6 +1575,7 @@ mod tests {
 
         let (items2, elems2) = make_frame(rect_a);
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1590,6 +1594,7 @@ mod tests {
 
         let (items3, elems3) = make_frame(rect_b);
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1647,6 +1652,7 @@ mod tests {
 
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             vec![make_window()],
@@ -1661,6 +1667,7 @@ mod tests {
         submit_composited_and_flip(&mut core, plan1);
 
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1677,6 +1684,7 @@ mod tests {
         submit_composited_and_flip(&mut core, plan2);
 
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1727,6 +1735,7 @@ mod tests {
         // Warm both buffers without effects.
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             vec![make_window()],
@@ -1738,6 +1747,7 @@ mod tests {
         );
         submit_composited_and_flip(&mut core, plan1);
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1754,6 +1764,7 @@ mod tests {
         let mut elems3 = base_elems();
         elems3.push(make_border(crate::config::RgbaColor::new(255, 0, 0, 255)));
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1776,6 +1787,7 @@ mod tests {
         elems4.push(make_border(crate::config::RgbaColor::new(0, 255, 0, 255)));
         let plan4 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             vec![make_window()],
@@ -1793,6 +1805,7 @@ mod tests {
 
         // Remove border effect.
         let plan5 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1922,6 +1935,7 @@ mod tests {
         let (items1, elems1) = make_scene(None, None);
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             items1,
@@ -1934,6 +1948,7 @@ mod tests {
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1950,6 +1965,7 @@ mod tests {
         // and sample_damage_padding expands once without compounding.
         let (items3, elems3) = make_scene(Some(RectI::new(14, 14, 4, 4).unwrap()), None);
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -1983,6 +1999,7 @@ mod tests {
         let margin_hit = RectI::new(93, 93, 2, 2).unwrap();
         let (items4, elems4) = make_scene(None, Some(margin_hit));
         let plan4 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2021,6 +2038,7 @@ mod tests {
         let (items1, elems1) = make_frame(Some(bounds));
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             items1,
@@ -2034,6 +2052,7 @@ mod tests {
 
         let (items2, elems2) = make_frame(Some(rect_a));
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2049,6 +2068,7 @@ mod tests {
 
         let (items3, elems3) = make_frame(None);
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2127,6 +2147,7 @@ mod tests {
         let (items1, elems1) = make_scene(None, None);
         let plan1 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             items1,
@@ -2139,6 +2160,7 @@ mod tests {
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
         let plan2 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2154,6 +2176,7 @@ mod tests {
         // Disjoint damage on item 2: SurfaceBlurBackdrop stays inactive and occluder hides backdrop.
         let (items3, elems3) = make_scene(Some(RectI::new(14, 14, 4, 4).unwrap()), None);
         let plan3 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2175,6 +2198,7 @@ mod tests {
         let (items4, elems4) = make_scene(None, Some(margin_hit));
         let plan4 = build_frame_plan_with_core(
             bounds,
+            bounds,
             false,
             &mut core,
             items4,
@@ -2192,6 +2216,7 @@ mod tests {
         // live_workspace_transition = true expands history_damage, damage, and item.damage to full output_bounds.
         let (items5, elems5) = make_scene(None, None);
         let plan5 = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2261,6 +2286,7 @@ mod tests {
         ];
 
         let plan = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,
@@ -2392,6 +2418,7 @@ mod tests {
         ];
 
         let plan = build_frame_plan_with_core(
+            bounds,
             bounds,
             false,
             &mut core,

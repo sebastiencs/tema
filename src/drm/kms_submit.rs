@@ -52,15 +52,24 @@ impl PrimaryPlaneGeometry {
 }
 
 pub(super) fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
+    primary_plane_geometry_scaled(width, height, width, height)
+}
+
+pub(super) fn primary_plane_geometry_scaled(
+    src_width: u64,
+    src_height: u64,
+    crtc_width: u64,
+    crtc_height: u64,
+) -> PrimaryPlaneGeometry {
     PrimaryPlaneGeometry {
         crtc_x: 0,
         crtc_y: 0,
-        crtc_width: width,
-        crtc_height: height,
+        crtc_width,
+        crtc_height,
         src_x: 0,
         src_y: 0,
-        src_width: width << 16,
-        src_height: height << 16,
+        src_width: src_width << 16,
+        src_height: src_height << 16,
     }
 }
 
@@ -665,11 +674,14 @@ impl Drm {
         if let Some(pending) = output.pending_modeset {
             return pending.geometry;
         }
-        if let Some(geometry) = output.committed_primary_geometry {
-            return geometry;
-        }
         let buffer = output.render_buffer();
-        primary_plane_geometry(buffer.width as u64, buffer.height as u64)
+        let crtc = output.crtc_bounds();
+        primary_plane_geometry_scaled(
+            u64::from(buffer.width.max(0) as u32),
+            u64::from(buffer.height.max(0) as u32),
+            u64::from(crtc.width.max(0) as u32),
+            u64::from(crtc.height.max(0) as u32),
+        )
     }
 
     fn commit_async_primary_plane(
@@ -1908,5 +1920,19 @@ mod tests {
         gate.plane_color_pipeline_active_or_changing = true;
         assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
         assert!(!async_flip_is_allowed(&gate));
+    }
+
+    #[test]
+    fn primary_plane_geometry_scaled_sets_16_16_src_distinct_from_crtc() {
+        let geom = primary_plane_geometry_scaled(5120, 2880, 3840, 2160);
+        assert_eq!(geom.crtc_x, 0);
+        assert_eq!(geom.crtc_y, 0);
+        assert_eq!(geom.crtc_width, 3840);
+        assert_eq!(geom.crtc_height, 2160);
+        assert_eq!(geom.src_x, 0);
+        assert_eq!(geom.src_y, 0);
+        assert_eq!(geom.src_width, 5120 << 16);
+        assert_eq!(geom.src_height, 2880 << 16);
+        assert_eq!(geom.values(), [0, 0, 3840, 2160, 0, 0, 5120 << 16, 2880 << 16]);
     }
 }
