@@ -11,9 +11,9 @@ use crate::{
     autostart::AutostartEntry,
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode,
-        NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
-        Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
+        AnimationStyle, BarPosition, CriticalBatteryAction, LauncherLayout, LidCloseAction,
+        LockScreenNotificationMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
+        NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
     launcher::desktop::DesktopEntry,
@@ -473,6 +473,14 @@ pub enum SettingsAction {
     SetIdleScreenBlank(Option<u64>),
     SetIdleLock(Option<u64>),
     SetIdleSuspend(Option<u64>),
+    SetPowerLidCloseAc(LidCloseAction),
+    SetPowerLidCloseBattery(LidCloseAction),
+    SetPowerIgnoreLidWhenDocked(bool),
+    SetPowerLockBeforeSuspend(bool),
+    SetPowerLowBatteryPct(u8),
+    SetPowerCriticalBatteryPct(u8),
+    SetPowerCriticalActionPct(u8),
+    SetPowerCriticalBatteryAction(CriticalBatteryAction),
     SetDnd(bool),
     SendTestNotification,
     SetNotificationsEnabled(bool),
@@ -568,7 +576,10 @@ pub enum SettingsAction {
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
     SetLocaleLang(String),
-    SetLocaleCategory { category: LocaleCategory, value: Option<String> },
+    SetLocaleCategory {
+        category: LocaleCategory,
+        value: Option<String>,
+    },
     LaunchImeConfig(String),
     ToggleDropdown(DropdownId),
     CloseDropdown,
@@ -604,6 +615,9 @@ pub enum DropdownId {
     NotificationNormalTimeout,
     LauncherTerminal,
     AddAutostartApp,
+    PowerLidCloseAc,
+    PowerLidCloseBattery,
+    PowerCriticalBatteryAction,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3162,7 +3176,9 @@ mod tests {
         config::{BarConfig, BarModule},
         network::{WifiAccessPoint, WifiState},
         settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
-        system::{BrightnessState, DateTimeState, PowerProfileState},
+        system::{
+            BrightnessState, DateTimeState, PowerCapabilities, PowerProfileState, UpowerRootState,
+        },
     };
 
     fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
@@ -9172,5 +9188,264 @@ mod tests {
         assert!(view.toggle_dropdown(DropdownId::KeyboardLayout));
         assert!(view.close_dropdown());
         assert!(!view.close_dropdown());
+    }
+
+    #[test]
+    fn power_page_renders_lid_and_battery_policy_controls() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Power);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        // Desktop without lid or battery: keeps Lock screen before suspend, hides lid/battery controls.
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        let lock_toggle_pos = hit_center(&view, &SettingsAction::SetPowerLockBeforeSuspend(false))
+            .expect("missing SetPowerLockBeforeSuspend(false) hit");
+        assert_eq!(
+            view.hit_test(lock_toggle_pos.0, lock_toggle_pos.1),
+            Some(SettingsAction::SetPowerLockBeforeSuspend(false))
+        );
+        assert!(hit_center(&view, &SettingsAction::ToggleDropdown(DropdownId::PowerLidCloseAc))
+            .is_none());
+        assert!(hit_center(
+            &view,
+            &SettingsAction::ToggleDropdown(DropdownId::PowerLidCloseBattery)
+        )
+        .is_none());
+        assert!(hit_center(&view, &SettingsAction::SetPowerIgnoreLidWhenDocked(false)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetPowerLowBatteryPct(20)).is_none());
+        assert!(hit_center(
+            &view,
+            &SettingsAction::ToggleDropdown(DropdownId::PowerCriticalBatteryAction),
+        )
+        .is_none());
+
+        // Laptop with lid + battery + custom thresholds + hibernate capability (no hybrid sleep).
+        config.power.low_battery_percent = 18;
+        config.power.critical_battery_percent = 10;
+        config.power.critical_action_percent = 4;
+        let dbus = DbusSnapshot {
+            battery: BatteryState {
+                is_present: true,
+                percentage: 68.0,
+                status: BatteryStatus::Discharging,
+                time_to_empty_secs: 3600,
+                time_to_full_secs: 0,
+            },
+            upower_root: UpowerRootState {
+                synced: true,
+                lid_is_present: true,
+                lid_is_closed: false,
+                on_battery: true,
+            },
+            power_capabilities: PowerCapabilities {
+                can_suspend: true,
+                can_hibernate: true,
+                can_hybrid_sleep: false,
+            },
+            ..Default::default()
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+
+        let mut texts = Vec::new();
+        let mut dummy_hits = HashMap::new();
+        for node in &pages::build_page_content(
+            SettingsPage::Power,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut dummy_hits,
+        ) {
+            collect_texts(node, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Lid & Suspend"));
+        assert!(texts.iter().any(|t| t == "Battery Alerts"));
+        assert!(texts.iter().any(|t| t == "Custom: 18%"));
+        assert!(texts.iter().any(|t| t == "Custom: 4%"));
+
+        // Direct hits: docked toggle, lock toggle, and filtered battery threshold pills.
+        for target in [
+            SettingsAction::SetPowerIgnoreLidWhenDocked(false),
+            SettingsAction::SetPowerLockBeforeSuspend(false),
+            SettingsAction::SetPowerLowBatteryPct(15),
+            SettingsAction::SetPowerLowBatteryPct(20),
+            SettingsAction::SetPowerLowBatteryPct(25),
+            SettingsAction::SetPowerLowBatteryPct(30),
+            SettingsAction::SetPowerCriticalBatteryPct(8),
+            SettingsAction::SetPowerCriticalBatteryPct(10),
+            SettingsAction::SetPowerCriticalBatteryPct(12),
+            SettingsAction::SetPowerCriticalBatteryPct(15),
+            SettingsAction::SetPowerCriticalActionPct(3),
+            SettingsAction::SetPowerCriticalActionPct(5),
+            SettingsAction::SetPowerCriticalActionPct(7),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Ordering filter hides invalid thresholds (low=15, critical=10, action=8 -> critical 8/15 filtered out).
+        config.power.low_battery_percent = 15;
+        config.power.critical_battery_percent = 10;
+        config.power.critical_action_percent = 8;
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetPowerCriticalBatteryPct(8)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetPowerCriticalBatteryPct(15)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetPowerCriticalBatteryPct(12)).is_some());
+        assert!(hit_center(&view, &SettingsAction::SetPowerLowBatteryPct(15)).is_some());
+        assert!(hit_center(&view, &SettingsAction::SetPowerCriticalActionPct(3)).is_some());
+
+        // Dropdowns: AC excludes Hibernate/HybridSleep; Battery & Critical Action include Hibernate, exclude HybridSleep.
+        for (dropdown_id, target) in [
+            (
+                DropdownId::PowerLidCloseAc,
+                SettingsAction::SetPowerLidCloseAc(LidCloseAction::Ignore),
+            ),
+            (DropdownId::PowerLidCloseAc, SettingsAction::SetPowerLidCloseAc(LidCloseAction::Lock)),
+            (
+                DropdownId::PowerLidCloseAc,
+                SettingsAction::SetPowerLidCloseAc(LidCloseAction::PowerOffOutputs),
+            ),
+            (
+                DropdownId::PowerLidCloseAc,
+                SettingsAction::SetPowerLidCloseAc(LidCloseAction::Suspend),
+            ),
+            (
+                DropdownId::PowerLidCloseBattery,
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::Ignore),
+            ),
+            (
+                DropdownId::PowerLidCloseBattery,
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::Lock),
+            ),
+            (
+                DropdownId::PowerLidCloseBattery,
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::PowerOffOutputs),
+            ),
+            (
+                DropdownId::PowerLidCloseBattery,
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::Suspend),
+            ),
+            (
+                DropdownId::PowerLidCloseBattery,
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::Hibernate),
+            ),
+            (
+                DropdownId::PowerCriticalBatteryAction,
+                SettingsAction::SetPowerCriticalBatteryAction(CriticalBatteryAction::Ignore),
+            ),
+            (
+                DropdownId::PowerCriticalBatteryAction,
+                SettingsAction::SetPowerCriticalBatteryAction(CriticalBatteryAction::Suspend),
+            ),
+            (
+                DropdownId::PowerCriticalBatteryAction,
+                SettingsAction::SetPowerCriticalBatteryAction(CriticalBatteryAction::Hibernate),
+            ),
+            (
+                DropdownId::PowerCriticalBatteryAction,
+                SettingsAction::SetPowerCriticalBatteryAction(CriticalBatteryAction::PowerOff),
+            ),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &audio,
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1600,
+                dropdown_id,
+                &target,
+            );
+        }
+
+        // Verify AC dropdown does not expose Hibernate, and HybridSleep is omitted when unsupported.
+        assert!(view.close_dropdown());
+        view.toggle_dropdown(DropdownId::PowerLidCloseAc);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetPowerLidCloseAc(LidCloseAction::Hibernate))
+            .is_none());
+        assert!(view.close_dropdown());
+        view.toggle_dropdown(DropdownId::PowerLidCloseBattery);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        assert!(hit_center(
+            &view,
+            &SettingsAction::SetPowerLidCloseBattery(LidCloseAction::HybridSleep)
+        )
+        .is_none());
     }
 }

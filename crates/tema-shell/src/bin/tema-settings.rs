@@ -675,6 +675,66 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::SetPowerLidCloseAc(action) => {
+            if config.power.lid_close_ac == action {
+                return false;
+            }
+            ShellSettingsPatch { power_lid_close_ac: Some(action), ..Default::default() }
+        }
+        SettingsAction::SetPowerLidCloseBattery(action) => {
+            if config.power.lid_close_battery == action {
+                return false;
+            }
+            ShellSettingsPatch { power_lid_close_battery: Some(action), ..Default::default() }
+        }
+        SettingsAction::SetPowerIgnoreLidWhenDocked(ignore) => {
+            if config.power.ignore_lid_when_docked == ignore {
+                return false;
+            }
+            ShellSettingsPatch {
+                power_ignore_lid_when_docked: Some(ignore),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetPowerLockBeforeSuspend(lock) => {
+            if config.power.lock_before_suspend == lock {
+                return false;
+            }
+            ShellSettingsPatch { power_lock_before_suspend: Some(lock), ..Default::default() }
+        }
+        SettingsAction::SetPowerLowBatteryPct(pct) => {
+            if config.power.low_battery_percent == pct {
+                return false;
+            }
+            ShellSettingsPatch { power_low_battery_percent: Some(pct), ..Default::default() }
+        }
+        SettingsAction::SetPowerCriticalBatteryPct(pct) => {
+            if config.power.critical_battery_percent == pct {
+                return false;
+            }
+            ShellSettingsPatch {
+                power_critical_battery_percent: Some(pct),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetPowerCriticalActionPct(pct) => {
+            if config.power.critical_action_percent == pct {
+                return false;
+            }
+            ShellSettingsPatch {
+                power_critical_action_percent: Some(pct),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetPowerCriticalBatteryAction(action) => {
+            if config.power.critical_battery_action == action {
+                return false;
+            }
+            ShellSettingsPatch {
+                power_critical_battery_action: Some(action),
+                ..Default::default()
+            }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -1254,6 +1314,14 @@ fn apply_compositor_action(
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
+        | SettingsAction::SetPowerLidCloseAc(_)
+        | SettingsAction::SetPowerLidCloseBattery(_)
+        | SettingsAction::SetPowerIgnoreLidWhenDocked(_)
+        | SettingsAction::SetPowerLockBeforeSuspend(_)
+        | SettingsAction::SetPowerLowBatteryPct(_)
+        | SettingsAction::SetPowerCriticalBatteryPct(_)
+        | SettingsAction::SetPowerCriticalActionPct(_)
+        | SettingsAction::SetPowerCriticalBatteryAction(_)
         | SettingsAction::SetDnd(_)
         | SettingsAction::SendTestNotification
         | SettingsAction::SetNotificationsEnabled(_)
@@ -4616,5 +4684,83 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn apply_shell_action_updates_power_policy_kdl() {
+        use tema_shell::config::{CriticalBatteryAction, LidCloseAction};
+
+        let dir = TempDir::new("apply-power-policy");
+        let config_path = dir.path().join("config.kdl");
+        fs::write(&config_path, "theme preset=\"clear_navy\"\n").expect("seed config.kdl");
+
+        let mut config = config::load_from_path(&config_path).expect("load seeded config");
+        let mut compositor = CompositorUiData::default();
+        let mut status = SettingsStatus::default();
+
+        // No-op write for default values returns false without changing status.
+        assert!(!apply_setting_action(
+            SettingsAction::SetPowerLidCloseAc(LidCloseAction::Suspend),
+            &mut config,
+            &config_path,
+            &mut compositor,
+            &config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(status, SettingsStatus::default());
+
+        for (action, check) in [
+            (
+                SettingsAction::SetPowerLidCloseAc(LidCloseAction::Lock),
+                Box::new(|c: &ShellConfig| c.power.lid_close_ac == LidCloseAction::Lock)
+                    as Box<dyn Fn(&ShellConfig) -> bool>,
+            ),
+            (
+                SettingsAction::SetPowerLidCloseBattery(LidCloseAction::Hibernate),
+                Box::new(|c: &ShellConfig| c.power.lid_close_battery == LidCloseAction::Hibernate),
+            ),
+            (
+                SettingsAction::SetPowerIgnoreLidWhenDocked(false),
+                Box::new(|c: &ShellConfig| !c.power.ignore_lid_when_docked),
+            ),
+            (
+                SettingsAction::SetPowerLockBeforeSuspend(false),
+                Box::new(|c: &ShellConfig| !c.power.lock_before_suspend),
+            ),
+            (
+                SettingsAction::SetPowerLowBatteryPct(25),
+                Box::new(|c: &ShellConfig| c.power.low_battery_percent == 25),
+            ),
+            (
+                SettingsAction::SetPowerCriticalBatteryPct(12),
+                Box::new(|c: &ShellConfig| c.power.critical_battery_percent == 12),
+            ),
+            (
+                SettingsAction::SetPowerCriticalActionPct(7),
+                Box::new(|c: &ShellConfig| c.power.critical_action_percent == 7),
+            ),
+            (
+                SettingsAction::SetPowerCriticalBatteryAction(CriticalBatteryAction::PowerOff),
+                Box::new(|c: &ShellConfig| {
+                    c.power.critical_battery_action == CriticalBatteryAction::PowerOff
+                }),
+            ),
+        ] {
+            assert!(apply_setting_action(
+                action,
+                &mut config,
+                &config_path,
+                &mut compositor,
+                &config_path,
+                None,
+                &mut status,
+            ));
+            assert!(!status.is_error, "unexpected error: {:?}", status.message);
+            assert!(check(&config));
+        }
+
+        let reloaded = config::load_from_path(&config_path).expect("reload config.kdl");
+        assert_eq!(reloaded.power, config.power);
     }
 }
