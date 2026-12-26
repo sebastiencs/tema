@@ -3,15 +3,15 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, NotificationMonitor, NotificationPosition,
-    SwitcherAnimation, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, LauncherLayout, NotificationAppMode, NotificationAppRule,
+    NotificationMonitor, NotificationPosition, SwitcherAnimation, SwitcherStyle, ThemePreset,
 };
 
 use super::{
     ast::{
-        ensure_block_node, ensure_nested_block, find_or_append_top_node, normalize_shell_key,
-        parse_doc_v2, remove_property, upsert_child_scalar, upsert_property,
-        write_atomic_preserving_symlink,
+        ensure_block_node, ensure_last_node_terminated, ensure_nested_block,
+        find_or_append_top_node, normalize_shell_key, parse_doc_v2, remove_property,
+        upsert_child_scalar, upsert_property, write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
@@ -46,6 +46,8 @@ pub struct ShellSettingsPatch {
     pub notifications_show_countdown: Option<bool>,
     pub notifications_hide_body: Option<bool>,
     pub notifications_pause_on_hover: Option<bool>,
+    pub notifications_app_rule_upsert: Option<NotificationAppRule>,
+    pub notifications_app_rule_remove: Option<String>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -114,6 +116,21 @@ fn notification_monitor_str(monitor: NotificationMonitor) -> &'static str {
     }
 }
 
+fn notification_app_mode_str(mode: NotificationAppMode) -> &'static str {
+    match mode {
+        NotificationAppMode::Default => "default",
+        NotificationAppMode::Silent => "silent",
+        NotificationAppMode::Blocked => "blocked",
+    }
+}
+
+fn first_positional_str(node: &KdlNode) -> Option<&str> {
+    node.entries()
+        .iter()
+        .find(|e| e.name().is_none())
+        .and_then(|e| e.value().as_string())
+}
+
 fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditError> {
     if let Some(height) = patch.bar_height {
         if !(24..=96).contains(&height) {
@@ -179,6 +196,22 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             }
         }
     }
+    if let Some(rule) = &patch.notifications_app_rule_upsert {
+        if rule.app_name.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.app".into(),
+                message: "app name must not be empty".into(),
+            });
+        }
+    }
+    if let Some(name) = &patch.notifications_app_rule_remove {
+        if name.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.app".into(),
+                message: "app name must not be empty".into(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -196,6 +229,7 @@ fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
         || patch.notifications_show_countdown.is_some()
         || patch.notifications_hide_body.is_some()
         || patch.notifications_pause_on_hover.is_some()
+        || patch.notifications_app_rule_upsert.is_some()
 }
 
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
@@ -524,6 +558,44 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
                 upsert_child_scalar(notif_block, key, KdlValue::Bool(val), &child_indent);
             }
         }
+        if let Some(rule) = &patch.notifications_app_rule_upsert {
+            let trimmed_name = rule.app_name.trim();
+            let mode_val = KdlValue::String(notification_app_mode_str(rule.mode).into());
+            let bypass_val = KdlValue::Bool(rule.bypass_dnd);
+            if let Some(existing) = notif_block.nodes_mut().iter_mut().rev().find(|n| {
+                n.name().value() == "app"
+                    && first_positional_str(n)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(trimmed_name))
+            }) {
+                upsert_property(existing, "mode", mode_val);
+                upsert_property(existing, "bypass-dnd", bypass_val);
+            } else {
+                ensure_last_node_terminated(notif_block);
+                let mut node = build_plain_node("app", &child_indent);
+                node.entries_mut()
+                    .push(KdlEntry::new(KdlValue::String(trimmed_name.to_string())));
+                node.entries_mut()
+                    .push(KdlEntry::new_prop(KdlIdentifier::from("mode"), mode_val));
+                node.entries_mut()
+                    .push(KdlEntry::new_prop(KdlIdentifier::from("bypass-dnd"), bypass_val));
+                notif_block.nodes_mut().push(node);
+            }
+        }
+    }
+
+    if let Some(remove_name) = &patch.notifications_app_rule_remove {
+        let trimmed_name = remove_name.trim();
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "notifications" {
+                if let Some(children) = node.children_mut() {
+                    children.nodes_mut().retain(|child| {
+                        !(child.name().value() == "app"
+                            && first_positional_str(child)
+                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(trimmed_name)))
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -570,7 +642,9 @@ pub fn apply_unified_shell_patch_to_str(
     if shell_patch_has_upserts(patch) {
         let shell_block = ensure_block_node(&mut doc, "shell");
         apply_shell_patch_to_doc(shell_block, patch, "    ");
-    } else if matches!(patch.launcher_terminal, Some(None)) {
+    } else if matches!(patch.launcher_terminal, Some(None))
+        || patch.notifications_app_rule_remove.is_some()
+    {
         for node in doc.nodes_mut() {
             if node.name().value() == "shell" {
                 if let Some(children) = node.children_mut() {

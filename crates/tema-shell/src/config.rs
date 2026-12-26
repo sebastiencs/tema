@@ -291,6 +291,21 @@ pub enum NotificationMonitor {
     Focused,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotificationAppMode {
+    #[default]
+    Default,
+    Silent,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationAppRule {
+    pub app_name: String,
+    pub mode: NotificationAppMode,
+    pub bypass_dnd: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationsConfig {
     pub enabled: bool,
@@ -306,6 +321,7 @@ pub struct NotificationsConfig {
     pub show_countdown: bool,
     pub hide_body: bool,
     pub pause_on_hover: bool,
+    pub app_rules: Vec<NotificationAppRule>,
 }
 
 impl Default for NotificationsConfig {
@@ -324,6 +340,7 @@ impl Default for NotificationsConfig {
             show_countdown: true,
             hide_body: false,
             pause_on_hover: true,
+            app_rules: Vec::new(),
         }
     }
 }
@@ -1707,6 +1724,63 @@ fn parse_bounded_u32(
     Ok(v)
 }
 
+fn parse_notification_app_rule_node(node: &KdlNode) -> Result<NotificationAppRule, ConfigError> {
+    ensure_no_children(node, "notifications.app")?;
+
+    let mut positional = Vec::new();
+    for entry in node.entries() {
+        if entry.name().is_none() {
+            positional.push(entry.value());
+        }
+    }
+    if positional.len() != 1 {
+        return Err(invalid(
+            "notifications.app",
+            format!("expected exactly 1 positional argument, got {}", positional.len()),
+        ));
+    }
+    let raw_name = expect_string("notifications.app", positional[0])?;
+    let app_name = raw_name.trim().to_string();
+    if app_name.is_empty() {
+        return Err(invalid("notifications.app", "app name must not be empty"));
+    }
+
+    let mut mode = NotificationAppMode::Default;
+    let mut bypass_dnd = false;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        match normalize_key(prop.value()).as_str() {
+            "mode" => {
+                let s = expect_string("notifications.app.mode", entry.value())?;
+                mode = match s.trim().to_ascii_lowercase().as_str() {
+                    "default" => NotificationAppMode::Default,
+                    "silent" => NotificationAppMode::Silent,
+                    "blocked" => NotificationAppMode::Blocked,
+                    _ => {
+                        return Err(invalid(
+                            "notifications.app.mode",
+                            format!("expected \"default\", \"silent\", or \"blocked\", got `{s}`"),
+                        ));
+                    }
+                };
+            }
+            "bypass_dnd" => {
+                bypass_dnd = expect_bool("notifications.app.bypass_dnd", entry.value())?;
+            }
+            other => {
+                return Err(invalid(
+                    format!("notifications.app.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    Ok(NotificationAppRule { app_name, mode, bypass_dnd })
+}
+
 fn parse_notifications_node(
     node: &KdlNode,
     notif: &mut NotificationsConfig,
@@ -1718,6 +1792,20 @@ fn parse_notifications_node(
 
     for child in children.nodes() {
         let raw_name = child.name().value();
+        if normalize_key(raw_name) == "app" {
+            let rule = parse_notification_app_rule_node(child)?;
+            if let Some(existing) = notif
+                .app_rules
+                .iter_mut()
+                .find(|r| r.app_name.eq_ignore_ascii_case(&rule.app_name))
+            {
+                *existing = rule;
+            } else {
+                notif.app_rules.push(rule);
+            }
+            continue;
+        }
+
         let field = format!("notifications.{raw_name}");
         ensure_no_children(child, &field)?;
 
@@ -2579,6 +2667,65 @@ mod tests {
             "notifications { unknown-key #true }",
         ];
 
+        for snippet in invalid_snippets {
+            let err = parse_kdl(snippet).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { .. }),
+                "expected InvalidValue for `{snippet}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_notification_app_rules_and_deduplicates_case_insensitively() {
+        let kdl = r#"
+            notifications {
+                app "Firefox" mode="silent" bypass-dnd=#false
+                app "Slack"
+                app "Signal" mode="blocked" bypass_dnd=#true
+                app "firefox" mode="default" bypass-dnd=#true
+            }
+        "#;
+
+        let cfg = parse_kdl(kdl).expect("parse app rules");
+        assert_eq!(
+            cfg.notifications.app_rules,
+            vec![
+                NotificationAppRule {
+                    app_name: "firefox".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                },
+                NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                },
+                NotificationAppRule {
+                    app_name: "Signal".to_string(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: true,
+                },
+            ]
+        );
+
+        let unified = format!("shell {{\n{kdl}\n}}\n");
+        let (unified_cfg, saw_shell) =
+            parse_unified_kdl(&unified).expect("parse unified app rules");
+        assert!(saw_shell);
+        assert_eq!(unified_cfg.notifications.app_rules, cfg.notifications.app_rules);
+
+        let invalid_snippets = [
+            "notifications { app \"\" mode=\"silent\" }",
+            "notifications { app \"   \" }",
+            "notifications { app mode=\"silent\" }",
+            "notifications { app \"Firefox\" \"Extra\" }",
+            "notifications { app 42 }",
+            "notifications { app \"Firefox\" mode=\"loud\" }",
+            "notifications { app \"Firefox\" bypass-dnd=\"yes\" }",
+            "notifications { app \"Firefox\" unknown=#true }",
+            "notifications { app \"Firefox\" { nested; } }",
+        ];
         for snippet in invalid_snippets {
             let err = parse_kdl(snippet).unwrap_err();
             assert!(

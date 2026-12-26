@@ -46,8 +46,9 @@ mod tests {
     use {
         super::{ast::TMP_SEQ, *},
         crate::config::{
-            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, NotificationMonitor,
-            NotificationPosition, SwitcherAnimation, SwitcherStyle, ThemePreset, WallpaperMode,
+            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, NotificationAppMode,
+            NotificationAppRule, NotificationMonitor, NotificationPosition, SwitcherAnimation,
+            SwitcherStyle, ThemePreset, WallpaperMode,
         },
         std::{
             collections::BTreeMap,
@@ -1639,6 +1640,153 @@ binds {
             assert!(
                 matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field == "binds"),
                 "expected InvalidValue on binds for {bad_rebind:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_app_rule_upsert_update_and_remove_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+        app "Slack" mode="default" bypass-dnd=#false
+    }
+}
+"#;
+
+        // 1. Upsert a new rule ("Firefox").
+        let with_firefox = apply_unified_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert Firefox rule");
+        assert!(with_firefox.contains("// Unified header"));
+        assert!(with_firefox.contains("// Shell comment"));
+        assert!(with_firefox.contains("// Keep notification comment"));
+
+        let (cfg1, saw1) = crate::config::parse_unified_kdl(&with_firefox).expect("parse 1");
+        assert!(saw1);
+        assert!(cfg1.notifications.enabled);
+        assert_eq!(
+            cfg1.notifications.app_rules,
+            vec![
+                NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                },
+                NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                },
+            ]
+        );
+
+        // 2. Update existing rule case-insensitively ("firefox") without duplicating.
+        let updated_firefox = apply_unified_shell_patch_to_str(
+            &with_firefox,
+            &ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "firefox".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("update Firefox rule case-insensitively");
+        assert_eq!(
+            updated_firefox.matches("Firefox").count() + updated_firefox.matches("firefox").count(),
+            1
+        );
+        let (cfg2, _) = crate::config::parse_unified_kdl(&updated_firefox).expect("parse 2");
+        assert_eq!(
+            cfg2.notifications.app_rules,
+            vec![
+                NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                },
+                NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                },
+            ]
+        );
+
+        // 3. Remove "FIREFOX" without disturbing sibling nodes or comments.
+        let removed_firefox = apply_unified_shell_patch_to_str(
+            &updated_firefox,
+            &ShellSettingsPatch {
+                notifications_app_rule_remove: Some("FIREFOX".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("remove Firefox rule");
+        assert!(removed_firefox.contains("// Unified header"));
+        assert!(removed_firefox.contains("// Shell comment"));
+        assert!(removed_firefox.contains("// Keep notification comment"));
+        assert!(!removed_firefox.to_ascii_lowercase().contains("firefox"));
+        let (cfg3, _) = crate::config::parse_unified_kdl(&removed_firefox).expect("parse 3");
+        assert!(cfg3.notifications.enabled);
+        assert_eq!(
+            cfg3.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+            }]
+        );
+
+        // 4. Removing from a file without a `shell` block is a no-op.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let after_noop_remove = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch {
+                notifications_app_rule_remove: Some("Firefox".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("remove without shell block");
+        assert_eq!(after_noop_remove, no_shell);
+        assert!(!after_noop_remove.contains("shell"));
+
+        // 5. Rejects empty/whitespace app name on upsert and remove.
+        for bad_patch in [
+            ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "   ".to_string(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: false,
+                }),
+                ..Default::default()
+            },
+            ShellSettingsPatch {
+                notifications_app_rule_remove: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_unified_shell_patch_to_str(no_shell, &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field == "notifications.app"),
+                "expected InvalidValue on notifications.app, got {err:?}"
             );
         }
     }
