@@ -30,6 +30,7 @@ use crate::{
         },
         text_input::{TextInput, TextInputEvent},
     },
+    vpn::MullvadQuantumMode,
     wayland::xkb::KeyModifiers,
 };
 
@@ -394,6 +395,11 @@ pub enum SettingsAction {
     TailscaleSwitchProfile(String),
     ToggleTailscalePeers,
     CopyTailscaleIp(String),
+    MullvadConnect,
+    MullvadDisconnect,
+    MullvadSetCountry(String),
+    MullvadSetLockdown(bool),
+    MullvadSetQuantum(MullvadQuantumMode),
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -7163,6 +7169,7 @@ mod tests {
                 account_name: Some("alice@example.com".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut view = SettingsView::new();
         view.set_active_page(SettingsPage::Wifi);
@@ -7236,6 +7243,7 @@ mod tests {
                 ),
                 ..Default::default()
             },
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -7298,6 +7306,7 @@ mod tests {
                 last_error: Some("control plane timeout".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut no_url_hits = HashMap::new();
         let mut next_hit_id = 1;
@@ -7396,6 +7405,7 @@ mod tests {
                 current_profile_id: Some("prof-1".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
 
         let mut view = SettingsView::new();
@@ -7550,6 +7560,7 @@ mod tests {
                 profiles: vec![vpn.tailscale.profiles[0].clone()],
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut minimal_hits = HashMap::new();
         let mut next_hit_id = 1;
@@ -7574,5 +7585,201 @@ mod tests {
         assert!(!minimal_labels.iter().any(|t| t == "Allow LAN Access"));
         assert!(!minimal_labels.iter().any(|t| t == "Account"));
         assert!(minimal_labels.iter().any(|t| t == "Exit Node"));
+    }
+
+    #[test]
+    fn wifi_page_mullvad_card_hidden_when_uninstalled_and_renders_controls() {
+        use crate::vpn::{
+            MullvadConnectionState, MullvadCountry, MullvadQuantumMode, MullvadState,
+            VpnServicesState,
+        };
+
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let wifi = WifiState::default();
+
+        // 1. Hidden when mullvad.installed is false.
+        let mut hidden_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let hidden_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut hidden_hits,
+        );
+        let mut hidden_labels = Vec::new();
+        for node in &hidden_nodes {
+            collect_texts(node, &mut hidden_labels);
+        }
+        assert!(
+            !hidden_labels.iter().any(|t| t == "Mullvad VPN"),
+            "unexpected Mullvad VPN card when uninstalled: {hidden_labels:?}"
+        );
+
+        // 2. Installed + Connected with >24 countries where selected_country is past index 23.
+        let mut countries: Vec<MullvadCountry> = (0..25)
+            .map(|i| {
+                let code = format!("c{i:02}");
+                let name = format!("Country {i:02}");
+                MullvadCountry { code, name }
+            })
+            .collect();
+        countries.push(MullvadCountry { code: "se".to_string(), name: "Sweden".to_string() });
+
+        let connected_vpn = VpnServicesState {
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Connected,
+                relay_location: Some("Stockholm, Sweden (se-sto-wg-001)".to_string()),
+                selected_country: Some("se".to_string()),
+                countries,
+                lockdown_mode: true,
+                quantum_resistant: MullvadQuantumMode::On,
+                last_error: Some("relay refresh warning".to_string()),
+            },
+            ..Default::default()
+        };
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot { vpn: connected_vpn.clone(), ..Default::default() },
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1000,
+            1.0,
+        );
+
+        let mut connected_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let connected_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &connected_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut connected_hits,
+        );
+        let mut connected_labels = Vec::new();
+        for node in &connected_nodes {
+            collect_texts(node, &mut connected_labels);
+        }
+        for expected in [
+            "Mullvad VPN",
+            "Stockholm, Sweden (se-sto-wg-001)",
+            "Connected",
+            "Relay Location",
+            "Sweden",
+            "Lockdown Mode",
+            "Quantum-Resistant Tunnel",
+            "Auto",
+            "On",
+            "Off",
+            "relay refresh warning",
+        ] {
+            assert!(
+                connected_labels.iter().any(|t| t == expected),
+                "missing connected Mullvad label {expected:?}: {connected_labels:?}"
+            );
+        }
+
+        let country_hits: Vec<&String> = connected_hits
+            .values()
+            .filter_map(|act| match act {
+                SettingsAction::MullvadSetCountry(code) => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(country_hits.len(), 24, "expected 24 capped country pills: {country_hits:?}");
+        assert!(
+            country_hits.iter().any(|c| *c == "se"),
+            "selected country 'se' must be included even past index 23: {country_hits:?}"
+        );
+
+        let (disc_x, disc_y) = hit_center(&view, &SettingsAction::MullvadDisconnect)
+            .expect("missing MullvadDisconnect toggle hit rect");
+        assert_eq!(view.hit_test(disc_x, disc_y), Some(SettingsAction::MullvadDisconnect));
+
+        let (country_x, country_y) =
+            hit_center(&view, &SettingsAction::MullvadSetCountry("se".to_string()))
+                .expect("missing MullvadSetCountry('se') hit rect");
+        assert_eq!(
+            view.hit_test(country_x, country_y),
+            Some(SettingsAction::MullvadSetCountry("se".to_string()))
+        );
+
+        let (lock_x, lock_y) = hit_center(&view, &SettingsAction::MullvadSetLockdown(false))
+            .expect("missing MullvadSetLockdown(false) hit rect");
+        assert_eq!(view.hit_test(lock_x, lock_y), Some(SettingsAction::MullvadSetLockdown(false)));
+
+        let (q_auto_x, q_auto_y) =
+            hit_center(&view, &SettingsAction::MullvadSetQuantum(MullvadQuantumMode::Auto))
+                .expect("missing MullvadSetQuantum(Auto) hit rect");
+        assert_eq!(
+            view.hit_test(q_auto_x, q_auto_y),
+            Some(SettingsAction::MullvadSetQuantum(MullvadQuantumMode::Auto))
+        );
+
+        // 3. Disconnected state emits MullvadConnect and MullvadSetLockdown(true).
+        let disconnected_vpn = VpnServicesState {
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Disconnected,
+                lockdown_mode: false,
+                quantum_resistant: MullvadQuantumMode::Auto,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut disc_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let disc_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &disconnected_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut disc_hits,
+        );
+        let mut disc_labels = Vec::new();
+        for node in &disc_nodes {
+            collect_texts(node, &mut disc_labels);
+        }
+        assert!(disc_labels.iter().any(|t| t == "Disconnected"));
+        assert!(disc_hits
+            .values()
+            .any(|a| *a == SettingsAction::MullvadConnect));
+        assert!(disc_hits
+            .values()
+            .any(|a| *a == SettingsAction::MullvadSetLockdown(true)));
     }
 }
