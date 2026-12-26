@@ -418,7 +418,9 @@ impl NotificationState {
         session_locked: bool,
         now: Instant,
     ) -> Option<u32> {
-        if (spec.suppress_when_locked && session_locked) || self.dnd {
+        if (spec.suppress_when_locked && session_locked)
+            || (self.dnd && !(spec.urgency == Urgency::Critical && self.policy.critical_bypass_dnd))
+        {
             return None;
         }
 
@@ -1957,6 +1959,41 @@ mod tests {
         assert_eq!(state.push_internal(internal_spec(0, "DND Blocked", false), false, t0), None);
         assert_eq!(state.active.len(), 1);
         assert_eq!(state.history.len(), 1);
+    }
+
+    #[test]
+    fn push_internal_critical_bypasses_dnd_when_policy_allows() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        state.dnd = true;
+
+        let mut crit = internal_spec(0, "Critical Battery", false);
+        crit.urgency = Urgency::Critical;
+
+        // With default critical_bypass_dnd == true, Critical bypasses DND.
+        assert!(state.policy.critical_bypass_dnd);
+        let id = state
+            .push_internal(crit.clone(), false, t0)
+            .expect("critical internal toast should bypass DND when policy allows");
+        assert!(state.is_internal(id));
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].urgency, Urgency::Critical);
+        assert_eq!(state.history.len(), 1);
+
+        // Normal internal notification is still blocked by DND.
+        assert_eq!(state.push_internal(internal_spec(0, "Normal Blocked", false), false, t0), None);
+        assert_eq!(state.active.len(), 1);
+
+        // When critical_bypass_dnd == false, Critical is also suppressed by DND.
+        state.policy.critical_bypass_dnd = false;
+        assert_eq!(state.push_internal(crit.clone(), false, t0), None);
+        assert_eq!(state.active.len(), 1);
+
+        // suppress_when_locked still suppresses Critical when locked even if critical_bypass_dnd == true.
+        state.policy.critical_bypass_dnd = true;
+        crit.suppress_when_locked = true;
+        assert_eq!(state.push_internal(crit, true, t0), None);
+        assert_eq!(state.active.len(), 1);
     }
 
     #[test]
