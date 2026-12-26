@@ -19,14 +19,15 @@ use nix::{
 
 use tema_shell::{
     audio::{AudioBackend, AudioCommand},
-    bluetooth::BluetoothCommand,
+    bluetooth::{BluetoothCommand, BluetoothDevice},
     clock,
     config::{
         self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, SwitcherConfig,
         SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
-    dbus::{DbusRuntime, DbusSnapshot},
+    dbus::{DbusRuntime, DbusSnapshot, PeripheralBattery},
+    hotplug_udev::{spawn_gio_mount_and_open, UdevHotplugEvent, UdevHotplugMonitor},
     ipc::{TemaIpcClient, TemaState},
     launcher::{
         calc, desktop, frecency, state::layout_visible_cap, DesktopEntry, DesktopWatcher,
@@ -9982,6 +9983,37 @@ enum ShellNotificationAction {
     MonitorExternalOnly { disable_output: String, keep_output: String },
     OpenSettingsPage { page: String },
     AudioSwitchSink { sink_name: String },
+    MtpOpenUri { uri: String },
+}
+
+fn is_bluetooth_gamepad(dev: &BluetoothDevice) -> bool {
+    dev.icon.as_deref() == Some("input-gaming")
+}
+
+fn lookup_gaming_battery(name: &str, batteries: &[PeripheralBattery]) -> Option<u8> {
+    let name_trimmed = name.trim();
+    if name_trimmed.is_empty() {
+        return None;
+    }
+    let name_lc = name_trimmed.to_ascii_lowercase();
+    for bat in batteries {
+        let model_trimmed = bat.model.trim();
+        if model_trimmed.is_empty() {
+            continue;
+        }
+        let model_lc = model_trimmed.to_ascii_lowercase();
+        if name_lc.contains(&model_lc) || model_lc.contains(&name_lc) {
+            return Some(bat.percentage);
+        }
+    }
+    None
+}
+
+fn format_gamepad_toast_body(name: &str, battery_pct: Option<u8>) -> String {
+    match battery_pct {
+        Some(pct) => format!("{name} — {pct}%"),
+        None => name.to_string(),
+    }
 }
 
 fn is_physical_output(o: &tema_ipc::Output) -> bool {
@@ -10559,6 +10591,151 @@ fn sync_usb_audio_hotplug_toasts(
     Ok(())
 }
 
+fn sync_bluetooth_gamepad_toasts(
+    dbus: &DbusRuntime,
+    dbus_snap: &mut DbusSnapshot,
+    config: &ShellConfig,
+    session_locked: bool,
+    bt_gamepad_baseline_initialized: &mut bool,
+    known_bt_connected_gamepads: &mut HashSet<String>,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+) {
+    if !dbus_snap.bluetooth.available {
+        return;
+    }
+    let current_connected: HashSet<String> = dbus_snap
+        .bluetooth
+        .devices
+        .iter()
+        .filter(|dev| dev.connected && is_bluetooth_gamepad(dev))
+        .map(|dev| dev.address.clone())
+        .collect();
+    if !*bt_gamepad_baseline_initialized {
+        *known_bt_connected_gamepads = current_connected;
+        *bt_gamepad_baseline_initialized = true;
+        return;
+    }
+    let mut pushed_toast = false;
+    if config.devices.notify_gamepads {
+        for dev in &dbus_snap.bluetooth.devices {
+            if !dev.connected
+                || !is_bluetooth_gamepad(dev)
+                || known_bt_connected_gamepads.contains(&dev.address)
+            {
+                continue;
+            }
+            let battery_pct = dev
+                .battery_pct
+                .or_else(|| lookup_gaming_battery(&dev.name, &dbus_snap.gaming_batteries));
+            let body = format_gamepad_toast_body(&dev.name, battery_pct);
+            pushed_toast |= push_internal_toast(
+                dbus,
+                session_locked,
+                "Controller Connected",
+                body,
+                Vec::new(),
+                -1,
+                internal_toast_actions,
+            );
+        }
+    }
+    *known_bt_connected_gamepads = current_connected;
+    if pushed_toast {
+        *dbus_snap = dbus.snapshot();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_udev_hotplug_toasts(
+    udev_monitor: &mut UdevHotplugMonitor,
+    config: &ShellConfig,
+    session_locked: bool,
+    dbus: &DbusRuntime,
+    dbus_snap: &mut DbusSnapshot,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    notif_surface: &mut Option<NotificationSurface>,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    now: Instant,
+) -> Result<(), String> {
+    let mut pushed_toast = false;
+    for event in udev_monitor.drain_events() {
+        match event {
+            UdevHotplugEvent::MtpDevice { name, uri, .. } => {
+                if config.devices.notify_mtp {
+                    pushed_toast |= push_internal_toast(
+                        dbus,
+                        session_locked,
+                        "Phone Connected",
+                        name,
+                        vec![(
+                            "browse",
+                            "Browse Files",
+                            ShellNotificationAction::MtpOpenUri { uri },
+                        )],
+                        -1,
+                        internal_toast_actions,
+                    );
+                }
+            }
+            UdevHotplugEvent::CameraDevice { name, uri, .. } => {
+                if config.devices.notify_mtp {
+                    pushed_toast |= push_internal_toast(
+                        dbus,
+                        session_locked,
+                        "Camera Connected",
+                        name,
+                        vec![
+                            (
+                                "browse",
+                                "Browse Files",
+                                ShellNotificationAction::MtpOpenUri { uri: uri.clone() },
+                            ),
+                            (
+                                "import",
+                                "Import Photos",
+                                ShellNotificationAction::MtpOpenUri { uri },
+                            ),
+                        ],
+                        -1,
+                        internal_toast_actions,
+                    );
+                }
+            }
+            UdevHotplugEvent::UsbGamepad { name, .. } => {
+                if config.devices.notify_gamepads {
+                    let battery_pct = lookup_gaming_battery(&name, &dbus_snap.gaming_batteries);
+                    let body = format_gamepad_toast_body(&name, battery_pct);
+                    pushed_toast |= push_internal_toast(
+                        dbus,
+                        session_locked,
+                        "Controller Connected",
+                        body,
+                        Vec::new(),
+                        -1,
+                        internal_toast_actions,
+                    );
+                }
+            }
+            UdevHotplugEvent::UsbDeviceChanged { .. } => {}
+        }
+    }
+    if pushed_toast {
+        *dbus_snap = dbus.snapshot();
+        sync_notification_surface(
+            notif_surface,
+            &dbus_snap.notifications,
+            config,
+            bars,
+            client,
+            gpu,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     init_logger();
     install_signal_handlers()?;
@@ -10601,6 +10778,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut last_storage_feedback_seq: u64 = 0;
     let mut audio_baseline_initialized = false;
     let mut known_usb_audio_sinks: HashSet<String> = HashSet::new();
+    let mut bt_gamepad_baseline_initialized = false;
+    let mut known_bt_connected_gamepads: HashSet<String> = HashSet::new();
+    let mut udev_monitor = match UdevHotplugMonitor::start() {
+        Ok(m) => Some(m),
+        Err(err) => {
+            log::warn!("udev hotplug monitor unavailable: {err}");
+            None
+        }
+    };
+    let (gio_err_tx, gio_err_rx) = std::sync::mpsc::channel::<String>();
+    let gio_wakeup = dbus.wakeup_handle();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -10741,7 +10929,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .as_ref()
             .and_then(|m| m.client.as_ref())
             .map(|c| unsafe { BorrowedFd::borrow_raw(c.as_raw_fd()) });
-        let mut pollfds = Vec::with_capacity(10);
+        let udev_fd = udev_monitor
+            .as_ref()
+            .map(|m| unsafe { BorrowedFd::borrow_raw(m.as_raw_fd()) });
+        let mut pollfds = Vec::with_capacity(11);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -10772,6 +10963,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let pinentry_client_poll_idx = pinentry_client_fd.map(|fd| {
             let idx = pollfds.len();
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN | PollFlags::POLLHUP));
+            idx
+        });
+        let udev_poll_idx = udev_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
             idx
         });
 
@@ -10924,6 +11120,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .is_some_and(|flags| {
                 flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
             });
+        let udev_ready = udev_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
         drop(pollfds);
 
         if pinentry_client_hup
@@ -16875,6 +17074,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                     },
                                                                 );
                                                             }
+                                                            ShellNotificationAction::MtpOpenUri {
+                                                                uri,
+                                                            } => {
+                                                                let err_tx = gio_err_tx.clone();
+                                                                let wake = gio_wakeup.clone();
+                                                                spawn_gio_mount_and_open(
+                                                                    uri,
+                                                                    config
+                                                                        .devices
+                                                                        .file_manager
+                                                                        .clone(),
+                                                                    move |err| {
+                                                                        let _ = err_tx.send(err);
+                                                                        wake.wake();
+                                                                    },
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                 } else {
@@ -19143,6 +19359,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut last_storage_feedback_seq,
                 &mut internal_toast_actions,
             );
+            sync_bluetooth_gamepad_toasts(
+                &dbus,
+                &mut dbus_snap,
+                &config,
+                tema_ipc.state().session_locked,
+                &mut bt_gamepad_baseline_initialized,
+                &mut known_bt_connected_gamepads,
+                &mut internal_toast_actions,
+            );
             sync_tray_icon_textures(
                 gpu.as_mut(),
                 &dbus_snap.tray.items,
@@ -19306,6 +19531,49 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
             }
+        }
+
+        if udev_ready {
+            if let Some(monitor) = udev_monitor.as_mut() {
+                sync_udev_hotplug_toasts(
+                    monitor,
+                    &config,
+                    tema_ipc.state().session_locked,
+                    &dbus,
+                    &mut dbus_snap,
+                    &mut internal_toast_actions,
+                    &mut notif_surface,
+                    &bars,
+                    &mut client,
+                    gpu.as_mut(),
+                    now,
+                )?;
+            }
+        }
+
+        let mut pushed_gio_err = false;
+        while let Ok(err) = gio_err_rx.try_recv() {
+            pushed_gio_err |= push_internal_toast(
+                &dbus,
+                tema_ipc.state().session_locked,
+                "Device Error",
+                err,
+                Vec::new(),
+                -1,
+                &mut internal_toast_actions,
+            );
+        }
+        if pushed_gio_err {
+            dbus_snap = dbus.snapshot();
+            sync_notification_surface(
+                &mut notif_surface,
+                &dbus_snap.notifications,
+                &config,
+                &bars,
+                &mut client,
+                gpu.as_mut(),
+                Instant::now(),
+            )?;
         }
 
         if media_art.drain_wakeup() {
@@ -21319,5 +21587,50 @@ mod tests {
 
         let only_virtual_and_excluded = vec![virtual_out, physical_hdmi];
         assert_eq!(pick_primary_or_internal_output(&only_virtual_and_excluded, "HDMI-A-1"), None);
+    }
+
+    #[test]
+    fn bluetooth_gamepad_helper_matches_input_gaming_icon() {
+        let mut dev = BluetoothDevice {
+            object_path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            name: "DualSense Wireless Controller".to_string(),
+            icon: Some("input-gaming".to_string()),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery_pct: Some(85),
+        };
+        assert!(is_bluetooth_gamepad(&dev));
+
+        dev.icon = Some("audio-headphones".to_string());
+        assert!(!is_bluetooth_gamepad(&dev));
+
+        dev.icon = None;
+        assert!(!is_bluetooth_gamepad(&dev));
+
+        let batteries = vec![
+            PeripheralBattery { model: "".to_string(), percentage: 50 },
+            PeripheralBattery {
+                model: "DualSense Wireless Controller".to_string(),
+                percentage: 85,
+            },
+        ];
+        assert_eq!(lookup_gaming_battery("", &batteries), None);
+        assert_eq!(lookup_gaming_battery("   ", &batteries), None);
+        assert_eq!(lookup_gaming_battery("dualsense", &batteries), Some(85));
+        assert_eq!(
+            lookup_gaming_battery("Sony DualSense Wireless Controller", &batteries),
+            Some(85)
+        );
+        assert_eq!(lookup_gaming_battery("Xbox Wireless Controller", &batteries), None);
+        assert_eq!(
+            format_gamepad_toast_body("DualSense Wireless Controller", Some(85)),
+            "DualSense Wireless Controller — 85%"
+        );
+        assert_eq!(
+            format_gamepad_toast_body("Xbox Wireless Controller", None),
+            "Xbox Wireless Controller"
+        );
     }
 }
