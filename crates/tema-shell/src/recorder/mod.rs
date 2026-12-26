@@ -2,6 +2,7 @@ pub mod audio;
 pub mod capture;
 pub mod mux;
 pub mod pipeline;
+pub mod vaapi_ffi;
 
 pub use {
     audio::{
