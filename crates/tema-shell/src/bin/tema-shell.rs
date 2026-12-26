@@ -23,6 +23,7 @@ use nix::{
 use tema_shell::{
     audio::{AudioBackend, AudioCommand},
     bluetooth::{BluetoothCommand, BluetoothDevice},
+    calendar,
     clipboard::{
         decode_image_and_thumbnail, default_history_path, is_secret_hint_fail_closed,
         load_from_disk, read_fd_bounded, save_to_disk, spawn_serve_bytes, spawn_serve_text,
@@ -78,10 +79,10 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        badge_placement_for_anr, fade_rgba, launcher_logical_size, layout::HitId,
-        switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
+        badge_placement_for_anr, calendar_popup_logical_width, fade_rgba, launcher_logical_size,
+        layout::HitId, switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
-        BentoMonitorView, ClipboardKeyOutcome, ClipboardUiAction, ClipboardView,
+        BentoMonitorView, CalendarPopupView, ClipboardKeyOutcome, ClipboardUiAction, ClipboardView,
         ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
         ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, LuksModalAction,
         LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView, MonitorAction,
@@ -94,9 +95,10 @@ use tema_shell::{
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
-        CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H,
-        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W,
-        OSD_LOGICAL_H, OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        CALENDAR_POPUP_LOGICAL_H, CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, LUKS_LOGICAL_H,
+        LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W, PINENTRY_LOGICAL_W,
+        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
     },
     wayland::{
         client::{
@@ -763,6 +765,18 @@ struct AudioPopupSurface {
     host: OverlaySurfaceHost,
     logical_h: u32,
     view: AudioPopupView,
+    dirty: bool,
+    closing: bool,
+}
+
+struct CalendarPopupSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_pos: BarPosition,
+    host: OverlaySurfaceHost,
+    logical_w: u32,
+    logical_h: u32,
+    view: CalendarPopupView,
     dirty: bool,
     closing: bool,
 }
@@ -3199,6 +3213,7 @@ fn any_backdrop_owner_open(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
 ) -> bool {
     any_modal_open(polkit_modal, pinentry_modal, anr_modal, luks_modal)
@@ -3206,6 +3221,7 @@ fn any_backdrop_owner_open(
         || tray_menu_popup.is_some()
         || launcher_popup.is_some()
         || audio_popup.is_some()
+        || calendar_popup.is_some()
         || clipboard_popup.is_some()
 }
 
@@ -3279,6 +3295,7 @@ fn close_tray_menu_popup(
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
@@ -3299,6 +3316,7 @@ fn close_tray_menu_popup(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -3323,6 +3341,7 @@ fn request_close_tray_menu(
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3350,6 +3369,7 @@ fn request_close_tray_menu(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -3380,6 +3400,7 @@ fn request_close_tray_menu(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -3517,6 +3538,7 @@ fn close_polkit_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -3533,6 +3555,7 @@ fn close_polkit_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -3551,6 +3574,7 @@ fn request_close_polkit_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3584,6 +3608,7 @@ fn request_close_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -3606,6 +3631,7 @@ fn close_luks_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -3622,6 +3648,7 @@ fn close_luks_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -3640,6 +3667,7 @@ fn request_close_luks_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3673,6 +3701,7 @@ fn request_close_luks_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -3696,6 +3725,7 @@ fn finish_pinentry_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -3712,6 +3742,7 @@ fn finish_pinentry_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -3736,6 +3767,7 @@ fn request_close_pinentry_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3775,6 +3807,7 @@ fn request_close_pinentry_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -3797,6 +3830,7 @@ fn close_anr_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -3813,6 +3847,7 @@ fn close_anr_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -3831,6 +3866,7 @@ fn request_close_anr_modal(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3864,6 +3900,7 @@ fn request_close_anr_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -3885,6 +3922,7 @@ fn dismiss_anr_wait(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3904,6 +3942,7 @@ fn dismiss_anr_wait(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         gpu,
@@ -3926,6 +3965,7 @@ fn dismiss_anr_force_quit(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -3945,6 +3985,7 @@ fn dismiss_anr_force_quit(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         gpu,
@@ -3997,6 +4038,7 @@ fn close_control_center(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
@@ -4015,6 +4057,7 @@ fn close_control_center(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -4033,6 +4076,7 @@ fn request_close_control_center(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -4057,6 +4101,7 @@ fn request_close_control_center(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -4080,6 +4125,7 @@ fn request_close_control_center(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -4127,6 +4173,7 @@ fn close_audio_popup(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -4144,6 +4191,7 @@ fn close_audio_popup(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -4162,6 +4210,7 @@ fn request_close_audio_popup(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -4183,6 +4232,7 @@ fn request_close_audio_popup(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -4205,12 +4255,116 @@ fn request_close_audio_popup(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
         return Ok(());
     }
     present_audio_popup(client, gpu, ap, config, audio, None, w, h, ap.view.has_active_animations())
+}
+
+fn cleanup_calendar_popup(cal: &mut CalendarPopupSurface, client: &mut WaylandClient) {
+    cal.host.destroy(client);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_calendar_popup(
+    calendar_popup: &mut Option<CalendarPopupSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    clipboard_popup: &Option<ClipboardSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut cal) = calendar_popup.take() {
+        cleanup_calendar_popup(&mut cal, client);
+        close_backdrop_if_idle(
+            backdrop,
+            any_backdrop_owner_open(
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                calendar_popup,
+                clipboard_popup,
+            ),
+            client,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_calendar_popup(
+    calendar_popup: &mut Option<CalendarPopupSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    clipboard_popup: &Option<ClipboardSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(cal) = calendar_popup.as_mut() else {
+        return Ok(());
+    };
+    let Some((w, h)) = cal.host.configured else {
+        close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
+            client,
+        );
+        return Ok(());
+    };
+    if cal.closing {
+        return Ok(());
+    }
+    cal.closing = true;
+    cal.view.start_close(config.animations.style, now);
+    if cal.view.is_close_finished() {
+        close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
+            client,
+        );
+        return Ok(());
+    }
+    present_calendar_popup(client, gpu, cal, config, None, w, h, cal.view.is_animating())
 }
 
 fn cleanup_launcher(launcher: &mut LauncherSurface, client: &mut WaylandClient) {
@@ -4229,6 +4383,7 @@ fn close_launcher(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
 ) {
@@ -4246,6 +4401,7 @@ fn close_launcher(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -4301,6 +4457,7 @@ fn request_close_launcher(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -4324,6 +4481,7 @@ fn request_close_launcher(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -4346,6 +4504,7 @@ fn request_close_launcher(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -4372,6 +4531,7 @@ fn close_clipboard_popup(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     client: &mut WaylandClient,
 ) {
     key_repeat.clear();
@@ -4388,6 +4548,7 @@ fn close_clipboard_popup(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
             ),
             client,
@@ -4439,6 +4600,7 @@ fn open_clipboard_popup(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -4478,6 +4640,7 @@ fn open_clipboard_popup(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
         );
     }
@@ -4505,6 +4668,7 @@ fn open_clipboard_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -4519,6 +4683,21 @@ fn open_clipboard_popup(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -4532,6 +4711,7 @@ fn open_clipboard_popup(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -4549,6 +4729,7 @@ fn open_clipboard_popup(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -4595,6 +4776,7 @@ fn open_clipboard_popup(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -4643,6 +4825,7 @@ fn handle_clipboard_ui_action(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4686,6 +4869,7 @@ fn handle_clipboard_ui_action(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 client,
             );
         }
@@ -4778,6 +4962,7 @@ fn handle_clipboard_ui_action(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 client,
             );
         }
@@ -4806,6 +4991,7 @@ fn handle_clipboard_key_dispatch(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4858,6 +5044,7 @@ fn handle_clipboard_key_dispatch(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
             gpu,
             config,
@@ -5051,6 +5238,7 @@ fn close_backdrop_popups(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
@@ -5073,6 +5261,7 @@ fn close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -5089,6 +5278,7 @@ fn close_backdrop_popups(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -5108,6 +5298,7 @@ fn close_backdrop_popups(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -5123,6 +5314,23 @@ fn close_backdrop_popups(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
+            clipboard_popup,
+            client,
+        );
+    }
+    if calendar_popup.is_some() {
+        close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
             clipboard_popup,
             client,
         );
@@ -5140,6 +5348,7 @@ fn close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
         );
     }
@@ -5154,6 +5363,7 @@ fn request_close_backdrop_popups(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
@@ -5183,6 +5393,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu.as_deref_mut(),
@@ -5205,6 +5416,7 @@ fn request_close_backdrop_popups(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu.as_deref_mut(),
@@ -5227,6 +5439,7 @@ fn request_close_backdrop_popups(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu.as_deref_mut(),
@@ -5246,11 +5459,31 @@ fn request_close_backdrop_popups(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
+            clipboard_popup,
+            client,
+            gpu.as_deref_mut(),
+            config,
+            audio,
+            now,
+        )?;
+    }
+    if calendar_popup.is_some() {
+        request_close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
             clipboard_popup,
             client,
             gpu,
             config,
-            audio,
             now,
         )?;
     }
@@ -5267,6 +5500,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
         );
     }
@@ -5281,6 +5515,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
         ),
         client,
@@ -5982,6 +6217,38 @@ fn present_audio_popup(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn present_calendar_popup(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    cal: &mut CalendarPopupSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let outcome = cal.host.present(
+        client,
+        gpu.map(GpuState::overlay_parts),
+        serial,
+        logical_w,
+        logical_h,
+        request_frame,
+        config.theme.background,
+        |renderer, text, scale, phys_w, phys_h| {
+            cal.view
+                .paint(renderer, text, &config.theme, cal.bar_pos, phys_w, phys_h, scale);
+        },
+    )?;
+
+    match outcome {
+        PresentOutcome::Presented { .. } => cal.dirty = false,
+        PresentOutcome::SwapchainExhausted => cal.dirty = true,
+    }
+    Ok(())
+}
+
 fn resize_audio_popup(
     ap: &mut AudioPopupSurface,
     audio: &tema_shell::audio::AudioState,
@@ -6236,6 +6503,7 @@ fn sync_anr_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -6264,6 +6532,7 @@ fn sync_anr_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -6283,6 +6552,7 @@ fn sync_anr_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
                 client,
                 gpu,
@@ -6328,6 +6598,7 @@ fn sync_anr_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -6344,6 +6615,7 @@ fn sync_anr_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -6358,6 +6630,21 @@ fn sync_anr_modal(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -6373,6 +6660,7 @@ fn sync_anr_modal(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -6390,6 +6678,7 @@ fn sync_anr_modal(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -6405,6 +6694,7 @@ fn sync_anr_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -6441,6 +6731,7 @@ fn sync_anr_modal(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -6480,6 +6771,7 @@ fn open_pinentry_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -6508,6 +6800,7 @@ fn open_pinentry_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -6530,6 +6823,7 @@ fn open_pinentry_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -6545,6 +6839,7 @@ fn open_pinentry_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -6559,6 +6854,21 @@ fn open_pinentry_modal(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -6574,6 +6884,7 @@ fn open_pinentry_modal(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -6591,6 +6902,7 @@ fn open_pinentry_modal(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -6606,6 +6918,7 @@ fn open_pinentry_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -6675,6 +6988,7 @@ fn handle_pinentry_submit(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    calendar_popup: &Option<CalendarPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -6699,6 +7013,7 @@ fn handle_pinentry_submit(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
                 client,
                 gpu,
@@ -7043,6 +7358,7 @@ fn open_luks_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -7076,6 +7392,7 @@ fn open_luks_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -7091,6 +7408,7 @@ fn open_luks_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -7106,6 +7424,7 @@ fn open_luks_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -7120,6 +7439,21 @@ fn open_luks_modal(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -7135,6 +7469,7 @@ fn open_luks_modal(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -7152,6 +7487,7 @@ fn open_luks_modal(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -7167,6 +7503,7 @@ fn open_luks_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -7203,6 +7540,7 @@ fn open_luks_modal(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -7241,6 +7579,7 @@ fn sync_polkit_modal(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -7269,6 +7608,7 @@ fn sync_polkit_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
                 client,
                 gpu,
@@ -7299,6 +7639,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -7314,6 +7655,7 @@ fn sync_polkit_modal(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                calendar_popup,
                 clipboard_popup,
                 client,
             );
@@ -7328,6 +7670,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -7341,6 +7684,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -7356,6 +7700,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -7370,6 +7715,21 @@ fn sync_polkit_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
+            clipboard_popup,
+            client,
+        );
+        close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
             clipboard_popup,
             client,
         );
@@ -7385,6 +7745,7 @@ fn sync_polkit_modal(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             dbus,
@@ -7402,6 +7763,7 @@ fn sync_polkit_modal(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -7417,6 +7779,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
         );
 
@@ -7840,6 +8203,7 @@ fn sync_window_switcher(
     key_repeat: &mut KeyRepeatState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -7934,6 +8298,7 @@ fn sync_window_switcher(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -7949,6 +8314,7 @@ fn sync_window_switcher(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -7968,6 +8334,7 @@ fn sync_window_switcher(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -7982,6 +8349,21 @@ fn sync_window_switcher(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -7995,6 +8377,7 @@ fn sync_window_switcher(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -8276,6 +8659,7 @@ fn handle_bar_monitor_hover(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8312,6 +8696,7 @@ fn handle_bar_monitor_hover(
                 media_hover,
                 control_center,
                 audio_popup,
+                calendar_popup,
                 preview_popup,
                 preview_texture_cache,
                 tray_menu_popup,
@@ -8444,6 +8829,55 @@ fn audio_popup_anchor_and_margins(
     (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin)
 }
 
+fn calendar_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    clock_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+    popup_logical_w: u32,
+) -> (Anchor, i32, i32) {
+    popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        clock_center_phys,
+        scale,
+        output_logical_w,
+        popup_logical_w,
+    )
+}
+
+fn calendar_popup_anchor_and_margins(
+    config: &ShellConfig,
+    output_id: Option<u32>,
+    output_name: Option<&str>,
+    bars: &[BarSurface],
+    popup_logical_w: u32,
+) -> (BarPosition, i32, i32, Anchor, i32, i32) {
+    let (bar_pos, default_anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name);
+    let target_bar = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .or_else(|| bars.first());
+    let (clock_center_phys, bar_scale, output_logical_w) = match target_bar {
+        Some(bar) => (
+            bar.view.clock_pill_center_x(),
+            effective_scale(&bar.ids, bar.scale_120),
+            bar.configured.map(|(w, _)| w),
+        ),
+        None => (None, 1.0, None),
+    };
+    let (anchor, right_margin, left_margin) = calendar_popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        clock_center_phys,
+        bar_scale,
+        output_logical_w,
+        popup_logical_w,
+    );
+    (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
@@ -8452,6 +8886,7 @@ fn open_monitor_popup(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8506,6 +8941,7 @@ fn open_monitor_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -8520,6 +8956,21 @@ fn open_monitor_popup(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -8533,6 +8984,7 @@ fn open_monitor_popup(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -8666,6 +9118,7 @@ fn toggle_monitor_popup(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8726,6 +9179,7 @@ fn toggle_monitor_popup(
         media_hover,
         control_center,
         audio_popup,
+        calendar_popup,
         preview_popup,
         preview_texture_cache,
         tray_menu_popup,
@@ -8765,6 +9219,7 @@ fn handle_bar_media_hover(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8801,6 +9256,7 @@ fn handle_bar_media_hover(
                 monitor_hover,
                 control_center,
                 audio_popup,
+                calendar_popup,
                 preview_popup,
                 preview_texture_cache,
                 tray_menu_popup,
@@ -8839,6 +9295,7 @@ fn open_media_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8895,6 +9352,7 @@ fn open_media_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -8909,6 +9367,21 @@ fn open_media_popup(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -8922,6 +9395,7 @@ fn open_media_popup(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -9048,6 +9522,7 @@ fn toggle_media_popup(
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -9111,6 +9586,7 @@ fn toggle_media_popup(
         monitor_hover,
         control_center,
         audio_popup,
+        calendar_popup,
         preview_popup,
         preview_texture_cache,
         tray_menu_popup,
@@ -9140,6 +9616,7 @@ fn toggle_media_popup(
 fn toggle_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -9171,6 +9648,7 @@ fn toggle_control_center(
     toggle_control_center_with_drawer(
         control_center,
         audio_popup,
+        calendar_popup,
         monitor_popup,
         monitor_hover,
         media_popup,
@@ -9206,6 +9684,7 @@ fn toggle_control_center(
 fn toggle_control_center_with_drawer(
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -9279,6 +9758,7 @@ fn toggle_control_center_with_drawer(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu,
@@ -9308,6 +9788,21 @@ fn toggle_control_center_with_drawer(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -9321,6 +9816,7 @@ fn toggle_control_center_with_drawer(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -9408,6 +9904,7 @@ fn toggle_control_center_with_drawer(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -9449,6 +9946,7 @@ fn toggle_control_center_with_drawer(
 #[allow(clippy::too_many_arguments)]
 fn open_audio_popup(
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -9503,6 +10001,7 @@ fn open_audio_popup(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -9547,9 +10046,24 @@ fn open_audio_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
+        client,
     );
     close_tray_menu_popup(
         tray_menu_popup,
@@ -9561,6 +10075,7 @@ fn open_audio_popup(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -9578,6 +10093,7 @@ fn open_audio_popup(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -9593,6 +10109,7 @@ fn open_audio_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         client,
     );
 
@@ -9631,6 +10148,7 @@ fn open_audio_popup(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -9676,6 +10194,7 @@ fn open_audio_popup(
 #[allow(clippy::too_many_arguments)]
 fn toggle_audio_popup(
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -9721,6 +10240,7 @@ fn toggle_audio_popup(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu,
@@ -9732,6 +10252,7 @@ fn toggle_audio_popup(
 
     open_audio_popup(
         audio_popup,
+        calendar_popup,
         monitor_popup,
         monitor_hover,
         media_popup,
@@ -9756,6 +10277,340 @@ fn toggle_audio_popup(
         audio,
         dbus,
         bars,
+        target_output,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_calendar_popup(
+    calendar_popup: &mut Option<CalendarPopupSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    clipboard_popup: &mut Option<ClipboardSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    bars: &[BarSurface],
+    session_locked: bool,
+    target_output: Option<(u32, Option<String>)>,
+    now: Instant,
+) -> Result<(), String> {
+    if is_overlay_suppressed_by_lock(session_locked)
+        || any_modal_open(polkit_modal, pinentry_modal, anr_modal, luks_modal)
+    {
+        return Ok(());
+    }
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    if calendar_popup
+        .as_ref()
+        .is_some_and(|cal| cal.output_id != output_id)
+    {
+        close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
+            client,
+        );
+    }
+
+    if let Some(cal) = calendar_popup.as_mut() {
+        cal.closing = false;
+        cal.view.start_open(config.animations.style, now);
+        if let Some((w, h)) = cal.host.configured {
+            present_calendar_popup(client, gpu, cal, config, None, w, h, cal.view.is_animating())?;
+        }
+        return Ok(());
+    }
+
+    // Dismiss non-modal popups before opening the backdrop so close_backdrop_if_idle
+    // never tears down the newly opened backdrop.
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
+    }
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+        dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        launcher_popup,
+        audio_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        audio_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_clipboard_popup(
+        clipboard_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        calendar_popup,
+        client,
+    );
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open calendar popup backdrop: {e}"))?;
+
+    let logical_w = calendar_popup_logical_width(config.calendar.show_week_numbers);
+    let logical_h = CALENDAR_POPUP_LOGICAL_H;
+    let (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin) =
+        calendar_popup_anchor_and_margins(
+            config,
+            output_id,
+            output_name.as_deref(),
+            bars,
+            logical_w,
+        );
+
+    let mut view = CalendarPopupView::new(calendar::local_today(), config.calendar);
+    view.start_open(config.animations.style, now);
+
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-calendar",
+        logical_w,
+        logical_h,
+        anchor,
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_idle(
+                backdrop,
+                any_backdrop_owner_open(
+                    polkit_modal,
+                    pinentry_modal,
+                    anr_modal,
+                    luks_modal,
+                    control_center,
+                    tray_menu_popup,
+                    launcher_popup,
+                    audio_popup,
+                    calendar_popup,
+                    clipboard_popup,
+                ),
+                client,
+            );
+            return Err(format!("create_layer_surface calendar popup: {err}"));
+        }
+    };
+
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        top_margin,
+        right_margin,
+        bottom_margin,
+        left_margin,
+    );
+
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    *calendar_popup = Some(CalendarPopupSurface {
+        output_id,
+        output_name: output_name.clone(),
+        bar_pos,
+        host: OverlaySurfaceHost::new(ids, initial_scale_120),
+        logical_w,
+        logical_h,
+        view,
+        dirty: false,
+        closing: false,
+    });
+
+    log::info!(
+        "opened Calendar Popup on output={:?} ({:?}) {}x{}",
+        output_id,
+        output_name,
+        logical_w,
+        logical_h
+    );
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_calendar_popup(
+    calendar_popup: &mut Option<CalendarPopupSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    clipboard_popup: &mut Option<ClipboardSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    bars: &[BarSurface],
+    session_locked: bool,
+    target_output: Option<(u32, Option<String>)>,
+    now: Instant,
+) -> Result<(), String> {
+    if is_overlay_suppressed_by_lock(session_locked)
+        || any_modal_open(polkit_modal, pinentry_modal, anr_modal, luks_modal)
+    {
+        return Ok(());
+    }
+    let target_output_id = target_output.as_ref().map(|(id, _)| *id);
+    if calendar_popup
+        .as_ref()
+        .is_some_and(|cal| !cal.closing && cal.output_id == target_output_id)
+    {
+        return request_close_calendar_popup(
+            calendar_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
+            client,
+            gpu,
+            config,
+            now,
+        );
+    }
+
+    open_calendar_popup(
+        calendar_popup,
+        audio_popup,
+        monitor_popup,
+        monitor_hover,
+        media_popup,
+        media_hover,
+        control_center,
+        preview_popup,
+        preview_texture_cache,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        launcher_popup,
+        clipboard_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        dbus,
+        bars,
+        session_locked,
         target_output,
         now,
     )
@@ -9848,6 +10703,7 @@ fn sync_open_tray_menu(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     launcher_popup: &Option<LauncherSurface>,
@@ -9879,6 +10735,7 @@ fn sync_open_tray_menu(
             control_center,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu,
@@ -9930,6 +10787,7 @@ fn sync_open_tray_menu(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -9947,6 +10805,7 @@ fn sync_open_tray_menu(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -9961,6 +10820,21 @@ fn sync_open_tray_menu(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -10030,6 +10904,7 @@ fn sync_open_tray_menu(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -10080,6 +10955,7 @@ fn reload_config(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     launcher_popup: &mut Option<LauncherSurface>,
@@ -10215,6 +11091,7 @@ fn reload_config(
                         control_center,
                         launcher_popup,
                         audio_popup,
+                        calendar_popup,
                         clipboard_popup,
                         client,
                         dbus,
@@ -10263,6 +11140,7 @@ fn reload_config(
                         tray_menu_popup,
                         launcher_popup,
                         audio_popup,
+                        calendar_popup,
                         clipboard_popup,
                         client,
                         dbus,
@@ -10312,6 +11190,7 @@ fn reload_config(
                         control_center,
                         tray_menu_popup,
                         launcher_popup,
+                        calendar_popup,
                         clipboard_popup,
                         client,
                     );
@@ -10338,6 +11217,61 @@ fn reload_config(
                             w,
                             h,
                             ap.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(cal) = calendar_popup.as_mut() {
+                cal.view.set_config(config.calendar);
+                let new_w = calendar_popup_logical_width(config.calendar.show_week_numbers);
+                let (bar_pos, top_margin, bottom_margin, _anchor, right_margin, left_margin) =
+                    calendar_popup_anchor_and_margins(
+                        config,
+                        cal.output_id,
+                        cal.output_name.as_deref(),
+                        bars,
+                        new_w,
+                    );
+                if bar_pos != cal.bar_pos {
+                    close_calendar_popup(
+                        calendar_popup,
+                        backdrop,
+                        polkit_modal,
+                        pinentry_modal,
+                        anr_modal,
+                        luks_modal,
+                        control_center,
+                        tray_menu_popup,
+                        launcher_popup,
+                        audio_popup,
+                        clipboard_popup,
+                        client,
+                    );
+                } else {
+                    if new_w != cal.logical_w {
+                        cal.logical_w = new_w;
+                        client.set_layer_size(cal.host.ids.layer_surface_id, new_w, cal.logical_h);
+                        if cal.host.configured.is_some() {
+                            cal.host.configured = Some((new_w, cal.logical_h));
+                        }
+                    }
+                    client.set_layer_margins(
+                        cal.host.ids.layer_surface_id,
+                        top_margin,
+                        right_margin,
+                        bottom_margin,
+                        left_margin,
+                    );
+                    if let Some((w, h)) = cal.host.configured {
+                        present_calendar_popup(
+                            client,
+                            gpu.as_deref_mut(),
+                            cal,
+                            config,
+                            None,
+                            w,
+                            h,
+                            cal.view.is_animating(),
                         )?;
                     }
                 }
@@ -10448,6 +11382,7 @@ fn reload_config(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     client,
                 );
                 if let Some(dev_id) = data_control_device_id.take() {
@@ -10509,6 +11444,7 @@ fn open_launcher(
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -10551,6 +11487,7 @@ fn open_launcher(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
         );
@@ -10568,6 +11505,7 @@ fn open_launcher(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            calendar_popup,
             client,
         );
     }
@@ -10597,6 +11535,7 @@ fn open_launcher(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -10611,6 +11550,21 @@ fn open_launcher(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        calendar_popup,
+        clipboard_popup,
+        client,
+    );
+    close_calendar_popup(
+        calendar_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
         clipboard_popup,
         client,
     );
@@ -10624,6 +11578,7 @@ fn open_launcher(
         control_center,
         launcher_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
         dbus,
@@ -10674,6 +11629,7 @@ fn open_launcher(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    calendar_popup,
                     clipboard_popup,
                 ),
                 client,
@@ -10725,6 +11681,7 @@ fn apply_reload_config(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -10773,6 +11730,7 @@ fn apply_reload_config(
         tray_menu_popup,
         control_center,
         audio_popup,
+        calendar_popup,
         media_popup,
         media_hover,
         launcher_popup,
@@ -10905,6 +11863,7 @@ fn execute_launcher_activation(
     luks_modal: &mut Option<LuksModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -10959,6 +11918,7 @@ fn execute_launcher_activation(
         control_center,
         tray_menu_popup,
         audio_popup,
+        calendar_popup,
         clipboard_popup,
         client,
     );
@@ -11080,6 +12040,7 @@ fn execute_launcher_activation(
                 toggle_control_center(
                     control_center,
                     audio_popup,
+                    calendar_popup,
                     monitor_popup,
                     monitor_hover,
                     media_popup,
@@ -11117,6 +12078,7 @@ fn execute_launcher_activation(
                     media_hover,
                     control_center,
                     audio_popup,
+                    calendar_popup,
                     preview_popup,
                     preview_texture_cache,
                     tray_menu_popup,
@@ -11153,6 +12115,7 @@ fn execute_launcher_activation(
                     tray_menu_popup,
                     control_center,
                     audio_popup,
+                    calendar_popup,
                     media_popup,
                     media_hover,
                     monitor_popup,
@@ -11218,6 +12181,7 @@ fn handle_launcher_key_dispatch(
     luks_modal: &mut Option<LuksModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
+    calendar_popup: &mut Option<CalendarPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -11301,6 +12265,7 @@ fn handle_launcher_key_dispatch(
             control_center,
             tray_menu_popup,
             audio_popup,
+            calendar_popup,
             clipboard_popup,
             client,
             gpu,
@@ -11328,6 +12293,7 @@ fn handle_launcher_key_dispatch(
             luks_modal,
             control_center,
             audio_popup,
+            calendar_popup,
             tray_menu_popup,
             pending_tray_menu_anchor,
             monitor_popup,
@@ -12705,6 +13671,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut media_art_tex = MediaArtTextureCache::default();
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut audio_popup: Option<AudioPopupSurface> = None;
+    let mut calendar_popup: Option<CalendarPopupSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut switcher_popup: Option<WindowSwitcherSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
@@ -13111,6 +14078,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &tray_menu_popup,
                 &launcher_popup,
                 &audio_popup,
+                &calendar_popup,
                 &clipboard_popup,
                 &mut client,
                 gpu.as_mut(),
@@ -13134,6 +14102,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut media_hover,
                         &mut control_center,
                         &mut audio_popup,
+                        &mut calendar_popup,
                         &mut preview_popup,
                         &mut preview_texture_cache,
                         &mut switcher_popup,
@@ -13222,6 +14191,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &tray_menu_popup,
                     &launcher_popup,
                     &audio_popup,
+                    &calendar_popup,
                     &clipboard_popup,
                     &mut client,
                 );
@@ -13246,6 +14216,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     now,
                 )?;
             }
+            if is_overlay_suppressed_by_lock(session_locked) && calendar_popup.is_some() {
+                close_calendar_popup(
+                    &mut calendar_popup,
+                    &mut backdrop,
+                    &polkit_modal,
+                    &pinentry_modal,
+                    &anr_modal,
+                    &luks_modal,
+                    &control_center,
+                    &tray_menu_popup,
+                    &launcher_popup,
+                    &audio_popup,
+                    &clipboard_popup,
+                    &mut client,
+                );
+            }
             if is_overlay_suppressed_by_lock(session_locked) && clipboard_popup.is_some() {
                 close_clipboard_popup(
                     &mut clipboard_popup,
@@ -13259,6 +14245,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &tray_menu_popup,
                     &launcher_popup,
                     &audio_popup,
+                    &calendar_popup,
                     &mut client,
                 );
             }
@@ -13299,6 +14286,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut key_repeat,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut monitor_popup,
                 &mut monitor_hover,
                 &mut media_popup,
@@ -13337,6 +14325,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_hover,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -13477,6 +14466,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut luks_modal,
                     &mut control_center,
                     &mut audio_popup,
+                    &mut calendar_popup,
                     &mut tray_menu_popup,
                     &mut pending_tray_menu_anchor,
                     &mut monitor_popup,
@@ -13537,6 +14527,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &tray_menu_popup,
                     &launcher_popup,
                     &audio_popup,
+                    &calendar_popup,
                     &mut client,
                     gpu.as_mut(),
                     &config,
@@ -13549,6 +14540,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             next_clock_tick =
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
+            if let Some(cal) = calendar_popup.as_mut() {
+                if cal.view.sync_today(calendar::local_today()) {
+                    cal.dirty = true;
+                    if !cal.host.frame_pending {
+                        if let Some((w, h)) = cal.host.configured {
+                            present_calendar_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                cal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                cal.view.is_animating(),
+                            )?;
+                        }
+                    }
+                }
+            }
         }
         if now >= next_sample_at {
             collector.sample(now);
@@ -13757,6 +14767,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                             &dbus,
@@ -13776,6 +14787,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
+                            &calendar_popup,
+                            &clipboard_popup,
+                            &mut client,
+                        );
+                    }
+                    if calendar_popup
+                        .as_ref()
+                        .is_some_and(|cal| cal.output_id == Some(wl_output_id))
+                    {
+                        close_calendar_popup(
+                            &mut calendar_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -13810,6 +14841,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                             &dbus,
@@ -13832,6 +14864,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -13852,6 +14885,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                         );
                     }
@@ -14026,6 +15060,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 &dbus,
@@ -14065,6 +15100,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -14080,6 +15116,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 w,
                                 h,
                                 ap.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        let w = if width == 0 { cal.logical_w } else { width };
+                        let h = if height == 0 { cal.logical_h } else { height };
+                        cal.host.configured = Some((w, h));
+                        cal.view.tick(Instant::now());
+                        if cal.view.is_close_finished() {
+                            close_calendar_popup(
+                                &mut calendar_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &luks_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &audio_popup,
+                                &clipboard_popup,
+                                &mut client,
+                            );
+                        } else {
+                            present_calendar_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                cal,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                cal.view.is_animating(),
                             )?;
                         }
                     } else if let Some(menu) = tray_menu_popup
@@ -14101,6 +15172,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 &dbus,
@@ -14317,6 +15389,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -14537,6 +15610,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -14558,6 +15632,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -14584,6 +15659,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -14604,6 +15680,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -14615,6 +15692,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut tray_menu_popup,
                             &mut launcher_popup,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut clipboard_popup,
                             &mut key_repeat,
                             &mut backdrop,
@@ -14661,6 +15739,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                             &dbus,
@@ -14681,6 +15760,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
+                            &calendar_popup,
+                            &clipboard_popup,
+                            &mut client,
+                        );
+                        continue;
+                    }
+                    if calendar_popup
+                        .as_ref()
+                        .is_some_and(|cal| cal.host.surface_id() == surface_id)
+                    {
+                        close_calendar_popup(
+                            &mut calendar_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -14700,6 +15800,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                             &dbus,
@@ -14723,6 +15824,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -14744,6 +15846,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                         );
                         continue;
@@ -14954,6 +16057,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 w,
                                 h,
                                 ap.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        cal.host.set_scale_120(scale_120);
+                        if let Some((w, h)) = cal.host.configured {
+                            present_calendar_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                cal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                cal.view.is_animating(),
                             )?;
                         }
                     } else if let Some(menu) = tray_menu_popup
@@ -15317,6 +16437,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_media = false;
                     let mut released_cc = false;
                     let mut released_audio = false;
+                    let mut released_calendar = false;
                     let mut released_menu = false;
                     let mut released_preview = false;
                     let mut released_switcher = false;
@@ -15471,6 +16592,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 handled = true;
                                 released_audio = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(cal) = calendar_popup.as_mut() {
+                            if cal.host.handle_buffer_released(
+                                buffer_id,
+                                gpu.is_some(),
+                                &mut client,
+                            ) {
+                                handled = true;
+                                released_calendar = true;
                             }
                         }
                     }
@@ -15759,6 +16892,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &audio_popup,
+                                        &calendar_popup,
                                         &clipboard_popup,
                                         &mut client,
                                         &dbus,
@@ -15804,6 +16938,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &control_center,
                                         &tray_menu_popup,
                                         &launcher_popup,
+                                        &calendar_popup,
                                         &clipboard_popup,
                                         &mut client,
                                     );
@@ -15829,6 +16964,47 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_calendar {
+                        if let Some(cal) = calendar_popup.as_mut() {
+                            if (cal.view.is_animating() || cal.closing || cal.dirty)
+                                && !cal.host.frame_pending
+                            {
+                                let changed = cal.view.tick(Instant::now());
+                                if cal.view.is_close_finished() {
+                                    close_calendar_popup(
+                                        &mut calendar_popup,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &pinentry_modal,
+                                        &anr_modal,
+                                        &luks_modal,
+                                        &control_center,
+                                        &tray_menu_popup,
+                                        &launcher_popup,
+                                        &audio_popup,
+                                        &clipboard_popup,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = cal.view.is_animating();
+                                    if changed || active || cal.dirty {
+                                        if let Some((w, h)) = cal.host.configured {
+                                            present_calendar_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                cal,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if released_menu {
                         if let Some(menu) = tray_menu_popup.as_mut() {
                             if (menu.view.has_active_animations() || menu.closing)
@@ -15846,6 +17022,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &control_center,
                                         &launcher_popup,
                                         &audio_popup,
+                                        &calendar_popup,
                                         &clipboard_popup,
                                         &mut client,
                                         &dbus,
@@ -16023,6 +17200,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -16077,6 +17255,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -16130,6 +17309,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -16152,6 +17332,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &control_center,
                                         &tray_menu_popup,
                                         &audio_popup,
+                                        &calendar_popup,
                                         &clipboard_popup,
                                         &mut client,
                                     );
@@ -16384,6 +17565,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut media_hover,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -16414,6 +17596,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_hover,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -16537,6 +17720,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         ap.host.last_cursor_shape = Some(shape);
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        cal.host.pointer_enter_serial = Some(serial);
+                        cal.host.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&cal.host.ids, cal.host.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let shape = if cal.view.is_interactive_at(phys_x, phys_y) {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        cal.host.last_cursor_shape = Some(shape);
+                        if !cal.closing && cal.view.set_hover(phys_x, phys_y) {
+                            cal.dirty = true;
+                            if !cal.host.frame_pending {
+                                if let Some((w, h)) = cal.host.configured {
+                                    present_calendar_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        cal.view.is_animating(),
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -16991,6 +18207,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if ap.view.dragging_slider().is_none() {
                             ap.host.pointer_pos = None;
                         }
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        cal.host.pointer_enter_serial = None;
+                        cal.host.last_cursor_shape = None;
+                        cal.host.pointer_pos = None;
+                        if cal.view.clear_hover() {
+                            cal.dirty = true;
+                            if !cal.host.frame_pending {
+                                if let Some((w, h)) = cal.host.configured {
+                                    present_calendar_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        cal.view.is_animating(),
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -17290,6 +18530,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut media_hover,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -17320,6 +18561,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_hover,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -17503,6 +18745,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if ap.host.last_cursor_shape != Some(shape) {
                                     client.set_cursor_shape(serial, shape);
                                     ap.host.last_cursor_shape = Some(shape);
+                                }
+                            }
+                        }
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        cal.host.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&cal.host.ids, cal.host.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        if let Some(serial) = cal.host.pointer_enter_serial {
+                            let shape = if cal.view.is_interactive_at(phys_x, phys_y) {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if cal.host.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                cal.host.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if !cal.closing && cal.view.set_hover(phys_x, phys_y) {
+                            cal.dirty = true;
+                            if !cal.host.frame_pending {
+                                if let Some((w, h)) = cal.host.configured {
+                                    present_calendar_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        cal.view.is_animating(),
+                                    )?;
                                 }
                             }
                         }
@@ -18288,6 +19566,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             || pending_tray_menu_anchor.is_some()
                             || launcher_popup.is_some()
                             || audio_popup.is_some()
+                            || calendar_popup.is_some()
                             || clipboard_popup.is_some();
                         match route_backdrop_click(has_open_modal, has_open_popup) {
                             BackdropClickAction::NudgeModal => {
@@ -18370,6 +19649,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &mut tray_menu_popup,
                                     &mut launcher_popup,
                                     &mut audio_popup,
+                                    &mut calendar_popup,
                                     &mut clipboard_popup,
                                     &mut key_repeat,
                                     &mut backdrop,
@@ -18437,6 +19717,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &tray_menu_popup,
                                                 &launcher_popup,
                                                 &audio_popup,
+                                                &calendar_popup,
                                                 &clipboard_popup,
                                                 &mut client,
                                                 gpu.as_mut(),
@@ -18495,6 +19776,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &tray_menu_popup,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -18514,6 +19796,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &tray_menu_popup,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -18586,6 +19869,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &tray_menu_popup,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -18620,6 +19904,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &tray_menu_popup,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -18640,6 +19925,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &tray_menu_popup,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -18687,6 +19973,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &tray_menu_popup,
                                                 &launcher_popup,
                                                 &audio_popup,
+                                                &calendar_popup,
                                                 &clipboard_popup,
                                                 &mut client,
                                                 gpu.as_mut(),
@@ -18783,6 +20070,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut luks_modal,
                                                 &mut control_center,
                                                 &mut audio_popup,
+                                                &mut calendar_popup,
                                                 &mut tray_menu_popup,
                                                 &mut pending_tray_menu_anchor,
                                                 &mut monitor_popup,
@@ -18869,6 +20157,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &audio_popup,
+                                        &calendar_popup,
                                         &mut client,
                                         gpu.as_mut(),
                                         &config,
@@ -19297,6 +20586,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -19351,6 +20641,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -19381,6 +20672,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -19398,6 +20690,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -19415,6 +20708,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -19455,6 +20749,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         &mut media_hover,
                                                         &mut control_center,
                                                         &mut audio_popup,
+                                                        &mut calendar_popup,
                                                         &mut preview_popup,
                                                         &mut preview_texture_cache,
                                                         &mut switcher_popup,
@@ -19615,10 +20910,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &control_center,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                 );
                                                 spawn_settings(None);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(cal) = calendar_popup
+                            .as_mut()
+                            .filter(|c| c.host.surface_id() == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !cal.closing {
+                                if let Some((x, y)) = cal.host.pointer_pos {
+                                    let scale = effective_scale(&cal.host.ids, cal.host.scale_120);
+                                    if let Some(action) =
+                                        cal.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        if cal.view.apply_action(action) {
+                                            cal.dirty = true;
+                                            if !cal.host.frame_pending {
+                                                if let Some((w, h)) = cal.host.configured {
+                                                    present_calendar_popup(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        cal,
+                                                        &config,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        cal.view.is_animating(),
+                                                    )?;
+                                                }
                                             }
                                         }
                                     }
@@ -19649,6 +20975,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &launcher_popup,
                                             &audio_popup,
+                                            &calendar_popup,
                                             &clipboard_popup,
                                             &mut client,
                                             gpu.as_mut(),
@@ -19795,6 +21122,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                         &mut media_hover,
                                                                         &mut control_center,
                                                                         &mut audio_popup,
+                                                                        &mut calendar_popup,
                                                                         &mut preview_popup,
                                                                         &mut preview_texture_cache,
                                                                         &mut switcher_popup,
@@ -20009,6 +21337,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut monitor_hover,
                                                 &mut control_center,
                                                 &mut audio_popup,
+                                                &mut calendar_popup,
                                                 &mut preview_popup,
                                                 &mut preview_texture_cache,
                                                 &mut tray_menu_popup,
@@ -20072,6 +21401,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -20086,6 +21416,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &control_center,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &calendar_popup,
+                                                    &clipboard_popup,
+                                                    &mut client,
+                                                );
+                                                close_calendar_popup(
+                                                    &mut calendar_popup,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &luks_modal,
+                                                    &control_center,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &audio_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                 );
@@ -20114,6 +21459,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &control_center,
                                                     &launcher_popup,
                                                     &audio_popup,
+                                                    &calendar_popup,
                                                     &clipboard_popup,
                                                     &mut client,
                                                     &dbus,
@@ -20151,6 +21497,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             let audio_state = audio.state();
                                             toggle_audio_popup(
                                                 &mut audio_popup,
+                                                &mut calendar_popup,
                                                 &mut monitor_popup,
                                                 &mut monitor_hover,
                                                 &mut media_popup,
@@ -20209,6 +21556,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut media_hover,
                                                     &mut control_center,
                                                     &mut audio_popup,
+                                                    &mut calendar_popup,
                                                     &mut preview_popup,
                                                     &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
@@ -20244,6 +21592,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 toggle_control_center_with_drawer(
                                                     &mut control_center,
                                                     &mut audio_popup,
+                                                    &mut calendar_popup,
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
                                                     &mut media_popup,
@@ -20286,6 +21635,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 toggle_control_center(
                                                     &mut control_center,
                                                     &mut audio_popup,
+                                                    &mut calendar_popup,
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
                                                     &mut media_popup,
@@ -20312,6 +21662,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &bars,
                                                     Some((output_id, output_name)),
                                                     screenshot_delay_secs,
+                                                    Instant::now(),
+                                                )?;
+                                            }
+                                            BarAction::ToggleCalendar => {
+                                                toggle_calendar_popup(
+                                                    &mut calendar_popup,
+                                                    &mut audio_popup,
+                                                    &mut monitor_popup,
+                                                    &mut monitor_hover,
+                                                    &mut media_popup,
+                                                    &mut media_hover,
+                                                    &mut control_center,
+                                                    &mut preview_popup,
+                                                    &mut preview_texture_cache,
+                                                    &mut tray_menu_popup,
+                                                    &mut pending_tray_menu_anchor,
+                                                    &mut launcher_popup,
+                                                    &mut clipboard_popup,
+                                                    &mut key_repeat,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &luks_modal,
+                                                    &mut collector,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &dbus,
+                                                    &bars,
+                                                    tema_ipc.state().session_locked,
+                                                    Some((output_id, output_name)),
                                                     Instant::now(),
                                                 )?;
                                             }
@@ -20517,6 +21899,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 gpu.as_mut(),
@@ -20583,6 +21966,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &tray_menu_popup,
                                     &launcher_popup,
                                     &audio_popup,
+                                    &calendar_popup,
                                     &clipboard_popup,
                                     &mut client,
                                     gpu.as_mut(),
@@ -20601,6 +21985,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &tray_menu_popup,
                                     &launcher_popup,
                                     &audio_popup,
+                                    &calendar_popup,
                                     &clipboard_popup,
                                     &mut client,
                                     gpu.as_mut(),
@@ -20658,6 +22043,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 gpu.as_mut(),
@@ -20681,6 +22067,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 gpu.as_mut(),
@@ -20753,6 +22140,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut luks_modal,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
                             &mut monitor_popup,
@@ -20814,6 +22202,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -20837,6 +22226,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut tray_menu_popup,
                             &mut launcher_popup,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut clipboard_popup,
                             &mut key_repeat,
                             &mut backdrop,
@@ -20991,6 +22381,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 &dbus,
@@ -21034,6 +22425,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -21056,6 +22448,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(cal) = calendar_popup
+                        .as_mut()
+                        .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        cal.host.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = cal.view.tick(frame_now);
+                        if cal.view.is_close_finished() {
+                            close_calendar_popup(
+                                &mut calendar_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &luks_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &audio_popup,
+                                &clipboard_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let active = cal.view.is_animating();
+                            if changed || active || cal.dirty {
+                                if let Some((w, h)) = cal.host.configured {
+                                    present_calendar_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -21074,6 +22505,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 &dbus,
@@ -21220,6 +22652,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -21278,6 +22711,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -21329,6 +22763,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -21368,6 +22803,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -21419,6 +22855,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                             );
@@ -22705,6 +24142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &launcher_popup,
                         &audio_popup,
+                        &calendar_popup,
                         &clipboard_popup,
                         &mut client,
                         gpu.as_mut(),
@@ -22799,6 +24237,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_hover,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -22838,6 +24277,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_hover,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &launcher_popup,
@@ -23066,6 +24506,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut tray_menu_popup,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut media_popup,
                 &mut media_hover,
                 &mut monitor_popup,
@@ -23124,6 +24565,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut key_repeat,
                     &mut control_center,
                     &mut audio_popup,
+                    &mut calendar_popup,
                     &mut monitor_popup,
                     &mut monitor_hover,
                     &mut media_popup,
@@ -23187,6 +24629,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut tray_menu_popup,
                         &mut control_center,
                         &mut audio_popup,
+                        &mut calendar_popup,
                         &mut media_popup,
                         &mut media_hover,
                         &mut monitor_popup,
@@ -23245,6 +24688,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut key_repeat,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut monitor_popup,
                             &mut monitor_hover,
                             &mut media_popup,
@@ -23284,6 +24728,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -23301,6 +24746,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                         );
                     }
@@ -23320,6 +24766,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut media_hover,
                         &mut control_center,
                         &mut audio_popup,
+                        &mut calendar_popup,
                         &mut preview_popup,
                         &mut preview_texture_cache,
                         &mut tray_menu_popup,
@@ -23358,6 +24805,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &mut client,
                             );
                         }
@@ -23388,6 +24836,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                         );
                     } else {
@@ -23400,6 +24849,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut media_hover,
                             &mut control_center,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -23451,6 +24901,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
+                                &calendar_popup,
                                 &clipboard_popup,
                                 &mut client,
                                 gpu.as_mut(),
@@ -23498,6 +24949,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut media_hover,
                                 &mut control_center,
                                 &mut audio_popup,
+                                &mut calendar_popup,
                                 &mut preview_popup,
                                 &mut preview_texture_cache,
                                 &mut tray_menu_popup,
@@ -23555,6 +25007,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let audio_state = audio.state();
                     toggle_audio_popup(
                         &mut audio_popup,
+                        &mut calendar_popup,
                         &mut monitor_popup,
                         &mut monitor_hover,
                         &mut media_popup,
@@ -23583,6 +25036,67 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         Instant::now(),
                     )?;
                 }
+                CtlRequest::ToggleCalendar => {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                        || is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                    {
+                        log::debug!("ignoring ctl toggle-calendar while modal or lock is active");
+                        continue;
+                    }
+                    let focused_output = tema_ipc
+                        .state()
+                        .focused_window
+                        .as_ref()
+                        .and_then(|w| w.output.as_deref())
+                        .and_then(|name| {
+                            client
+                                .outputs()
+                                .iter()
+                                .find(|o| o.name.as_deref() == Some(name))
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    let target_output = focused_output
+                        .or_else(|| bars.first().map(|b| (b.output_id, b.output_name.clone())))
+                        .or_else(|| {
+                            client
+                                .outputs()
+                                .first()
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    toggle_calendar_popup(
+                        &mut calendar_popup,
+                        &mut audio_popup,
+                        &mut monitor_popup,
+                        &mut monitor_hover,
+                        &mut media_popup,
+                        &mut media_hover,
+                        &mut control_center,
+                        &mut preview_popup,
+                        &mut preview_texture_cache,
+                        &mut tray_menu_popup,
+                        &mut pending_tray_menu_anchor,
+                        &mut launcher_popup,
+                        &mut clipboard_popup,
+                        &mut key_repeat,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &luks_modal,
+                        &mut collector,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &dbus,
+                        &bars,
+                        tema_ipc.state().session_locked,
+                        target_output,
+                        Instant::now(),
+                    )?;
+                }
                 CtlRequest::ToggleControlCenter => {
                     if polkit_modal.is_some()
                         || pinentry_modal.is_some()
@@ -23604,6 +25118,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &clipboard_popup,
                             &mut client,
                         );
@@ -23621,6 +25136,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &calendar_popup,
                             &mut client,
                         );
                     }
@@ -23637,6 +25153,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     toggle_control_center(
                         &mut control_center,
                         &mut audio_popup,
+                        &mut calendar_popup,
                         &mut monitor_popup,
                         &mut monitor_hover,
                         &mut media_popup,
@@ -23678,6 +25195,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let ctl_now = Instant::now();
                     let had_open_popup = control_center.is_some()
                         || audio_popup.is_some()
+                        || calendar_popup.is_some()
                         || tray_menu_popup.is_some()
                         || pending_tray_menu_anchor.is_some()
                         || monitor_popup.is_some()
@@ -23696,6 +25214,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut tray_menu_popup,
                             &mut launcher_popup,
                             &mut audio_popup,
+                            &mut calendar_popup,
                             &mut clipboard_popup,
                             &mut key_repeat,
                             &mut backdrop,
@@ -23844,6 +25363,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &launcher_popup,
                         &audio_popup,
+                        &calendar_popup,
                         &clipboard_popup,
                         &mut client,
                         &dbus,
@@ -23858,6 +25378,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &control_center,
                         &tray_menu_popup,
                         &launcher_popup,
+                        &calendar_popup,
+                        &clipboard_popup,
+                        &mut client,
+                    );
+                    close_calendar_popup(
+                        &mut calendar_popup,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &luks_modal,
+                        &control_center,
+                        &tray_menu_popup,
+                        &launcher_popup,
+                        &audio_popup,
                         &clipboard_popup,
                         &mut client,
                     );
@@ -23882,6 +25417,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &control_center,
                         &launcher_popup,
                         &audio_popup,
+                        &calendar_popup,
                         &clipboard_popup,
                         &mut client,
                         &dbus,
@@ -23899,6 +25435,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &control_center,
                         &tray_menu_popup,
                         &audio_popup,
+                        &calendar_popup,
                         &clipboard_popup,
                         &mut client,
                     );
@@ -23914,6 +25451,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &launcher_popup,
                         &audio_popup,
+                        &calendar_popup,
                         &mut client,
                     );
                     if screenshot_overlay.is_some() {
@@ -23973,6 +25511,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_hover,
                 &mut control_center,
                 &mut audio_popup,
+                &mut calendar_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -24050,6 +25589,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24064,6 +25604,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24077,6 +25618,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24090,6 +25632,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24104,6 +25647,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &tray_menu_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24119,6 +25663,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &mut client,
     );
     close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
@@ -24133,6 +25678,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
         &dbus,
@@ -24147,6 +25693,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
+        &calendar_popup,
+        &clipboard_popup,
+        &mut client,
+    );
+    close_calendar_popup(
+        &mut calendar_popup,
+        &mut backdrop,
+        &polkit_modal,
+        &pinentry_modal,
+        &anr_modal,
+        &luks_modal,
+        &control_center,
+        &tray_menu_popup,
+        &launcher_popup,
+        &audio_popup,
         &clipboard_popup,
         &mut client,
     );
@@ -24162,6 +25723,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &launcher_popup,
         &audio_popup,
+        &calendar_popup,
         &clipboard_popup,
         &mut client,
         &dbus,
@@ -24222,6 +25784,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(switcher_popup);
     drop(control_center);
     drop(audio_popup);
+    drop(calendar_popup);
     drop(monitor_popup);
     drop(media_popup);
     drop(notif_surface);
@@ -24962,6 +26525,59 @@ mod tests {
         assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
         assert_eq!(right_m, 0);
         assert_eq!(left_m, 1920 - AUDIO_POPUP_LOGICAL_W as i32 - 12);
+    }
+
+    #[test]
+    fn calendar_popup_horizontal_alignment_centers_on_pill_and_clamps_to_edges() {
+        use tema_shell::ui::{CALENDAR_POPUP_LOGICAL_W, CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W};
+
+        let (anchor, right_m, left_m) = calendar_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            Some(1920.0),
+            2.0,
+            Some(1920),
+            CALENDAR_POPUP_LOGICAL_W,
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 960 - (CALENDAR_POPUP_LOGICAL_W as i32 / 2));
+
+        let (anchor, right_m, left_m) = calendar_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(40.0),
+            1.0,
+            Some(1920),
+            CALENDAR_POPUP_LOGICAL_W,
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 12);
+
+        let (anchor, right_m, left_m) = calendar_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(1880.0),
+            1.0,
+            Some(1920),
+            CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W,
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1920 - CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W as i32 - 12);
+
+        let (anchor, right_m, left_m) = calendar_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            None,
+            1.0,
+            Some(1920),
+            CALENDAR_POPUP_LOGICAL_W,
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
+        assert_eq!(right_m, 12);
+        assert_eq!(left_m, 0);
     }
 
     #[test]

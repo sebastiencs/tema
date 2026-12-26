@@ -41,6 +41,7 @@ pub enum BarAction {
     ToggleStats,
     ToggleDrives,
     ToggleControlCenter,
+    ToggleCalendar,
 }
 
 struct CachedFocusedWindow {
@@ -150,6 +151,14 @@ impl BarView {
     pub fn stats_pill_center_x(&self) -> Option<f32> {
         self.last_layout.hit_rects.iter().find_map(|hr| {
             matches!(self.hit_actions.get(&hr.id), Some(BarAction::ToggleStats))
+                .then_some(hr.rect.x + hr.rect.width * 0.5)
+        })
+    }
+
+    /// Return the physical center X coordinate of the `Clock` pill from the most recent layout pass.
+    pub fn clock_pill_center_x(&self) -> Option<f32> {
+        self.last_layout.hit_rects.iter().find_map(|hr| {
+            matches!(self.hit_actions.get(&hr.id), Some(BarAction::ToggleCalendar))
                 .then_some(hr.rect.x + hr.rect.width * 0.5)
         })
     }
@@ -567,6 +576,8 @@ impl BarView {
             self.hit_actions.insert(hit_id, BarAction::ToggleStats);
         } else if contains_drives(module) {
             self.hit_actions.insert(hit_id, BarAction::ToggleDrives);
+        } else if contains_clock(module) {
+            self.hit_actions.insert(hit_id, BarAction::ToggleCalendar);
         } else if matches!(module, BarModule::ControlCenter) {
             self.hit_actions
                 .insert(hit_id, BarAction::ToggleControlCenter);
@@ -1246,6 +1257,14 @@ fn contains_drives(module: &BarModule) -> bool {
     }
 }
 
+fn contains_clock(module: &BarModule) -> bool {
+    match module {
+        BarModule::Clock { .. } => true,
+        BarModule::Pill { children, .. } => children.iter().any(contains_clock),
+        _ => false,
+    }
+}
+
 fn contains_media(module: &BarModule) -> bool {
     match module {
         BarModule::Media => true,
@@ -1683,7 +1702,7 @@ mod tests {
         assert!(bar.is_stats_hit(out.hit_rects[8].id));
         assert!(!bar.is_stats_hit(out.hit_rects[7].id));
         assert_eq!(bar.action_for_hit(out.hit_rects[9].id), None); // Pill(Audio, Battery)
-        assert_eq!(bar.action_for_hit(out.hit_rects[10].id), None); // Clock
+        assert_eq!(bar.action_for_hit(out.hit_rects[10].id), Some(BarAction::ToggleCalendar)); // Clock
         assert_eq!(bar.action_for_hit(out.hit_rects[11].id), Some(BarAction::ToggleControlCenter));
 
         // Verify active (1, 7), occupied (2), and empty (3) badge fills and text colors.
@@ -2499,5 +2518,42 @@ mod tests {
             }
             other => panic!("expected Text op, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bar_clock_pill_emits_toggle_calendar_and_reports_center_x() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 1);
+        assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleCalendar));
+        let clock_rect = out.hit_rects[0].rect;
+        assert_eq!(bar.clock_pill_center_x(), Some(clock_rect.x + clock_rect.width * 0.5));
+
+        // Nested inside BarModule::Pill also maps to ToggleCalendar and reports center X.
+        bar_cfg.right = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Clock { format: "%H:%M".to_string() }],
+        }];
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 2.0, &mut text);
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 1);
+        assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleCalendar));
+        let pill_rect = out.hit_rects[0].rect;
+        assert_eq!(bar.clock_pill_center_x(), Some(pill_rect.x + pill_rect.width * 0.5));
+
+        // Removing Clock clears clock_pill_center_x().
+        bar_cfg.right = vec![BarModule::Title];
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.clock_pill_center_x(), None);
     }
 }

@@ -51,6 +51,7 @@ pub enum OsdTriggerKind {
 pub enum CtlRequest {
     Reload,
     ToggleAudio,
+    ToggleCalendar,
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
@@ -123,6 +124,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
     match arg {
         "reload" => Ok(CtlRequest::Reload),
         "toggle-audio" => Ok(CtlRequest::ToggleAudio),
+        "calendar" | "toggle-calendar" => Ok(CtlRequest::ToggleCalendar),
         "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
@@ -131,7 +133,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)"
         )),
     }
 }
@@ -139,7 +141,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
         );
     };
 
@@ -1030,5 +1032,27 @@ mod tests {
         let decoded: CtlRequest =
             serde_json::from_str(&json).expect("deserialize toggle-clipboard");
         assert_eq!(decoded, CtlRequest::ToggleClipboard);
+    }
+
+    #[test]
+    fn calendar_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_ctl_cli_arg("calendar"), Ok(CtlRequest::ToggleCalendar));
+        assert_eq!(parse_ctl_cli_arg("toggle-calendar"), Ok(CtlRequest::ToggleCalendar));
+        assert_eq!(parse_ctl_cli_args(&to_args(&["calendar"])), Ok(CtlRequest::ToggleCalendar));
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-calendar"])),
+            Ok(CtlRequest::ToggleCalendar)
+        );
+        assert!(parse_ctl_cli_args(&to_args(&["calendar", "extra"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-calendar", "extra"])).is_err());
+
+        let json =
+            serde_json::to_string(&CtlRequest::ToggleCalendar).expect("serialize toggle-calendar");
+        assert_eq!(json, r#"{"command":"toggle-calendar"}"#);
+        let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize toggle-calendar");
+        assert_eq!(decoded, CtlRequest::ToggleCalendar);
     }
 }
