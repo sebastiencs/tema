@@ -4,6 +4,7 @@ pub mod h264_bitstream;
 pub mod mux;
 pub mod pipeline;
 pub mod vaapi_ffi;
+pub mod vaapi_h264;
 pub mod vaapi_vpp;
 
 pub use {
@@ -20,6 +21,7 @@ pub use {
         FfmpegFallbackEncoder, RecorderSession, RecordingConfig, RecordingContainer,
         RecordingState,
     },
+    vaapi_h264::{VaapiH264Config, VaapiH264Encoder},
     vaapi_vpp::{
         build_drm_prime_descriptor, build_vpp_source_rect, VaapiCapabilities, VaapiContext,
         VaapiSurface, VaapiVpp,
