@@ -5,6 +5,7 @@ use std::{
         unix::prelude::OsStrExt,
     },
     path::PathBuf,
+    time::Instant,
 };
 
 use nix::{
@@ -631,7 +632,7 @@ impl Udev {
             return;
         }
         self.awaiting_monitor.remove(&devnum);
-        let output_ids = self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
+        let output_ids = self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher, None);
         sync_color_control_globals(state, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             state, dispatcher,
@@ -650,6 +651,7 @@ impl Udev {
         drm_output_ids: Vec<u32>,
         state: &mut State,
         dispatcher: &mut Dispatcher,
+        startup_hold_until: Option<Instant>,
     ) -> Vec<OutputId> {
         let mut output_ids = Vec::with_capacity(drm_output_ids.len());
         for drm_output_id in drm_output_ids {
@@ -662,7 +664,10 @@ impl Udev {
             let output_id = state.insert_output(output);
             self.place_output_automatically(output_id, state);
             publish_output_global(state, dispatcher, output_id);
-            let output_scheduler = state.drm.get(drm_id).make_output_scheduler(output_id);
+            let output_scheduler = state
+                .drm
+                .get(drm_id)
+                .make_output_scheduler(output_id, startup_hold_until);
             let drm_model = state.drm.get(drm_id).make_output_model(drm_id, output_id);
             dispatcher
                 .start_model(crate::scheduler::output_scheduler_id(output_id), output_scheduler);
@@ -1122,7 +1127,9 @@ impl Udev {
         if drm_output_ids.is_empty() {
             log::info!("DRM device {devnum} started with no connected monitor; waiting for one");
         } else {
-            self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
+            let startup_hold_until = (!from_resume && self.initial_drm.contains(&devnum))
+                .then(|| Instant::now() + crate::scheduler::STARTUP_BACKGROUND_HOLD);
+            self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher, startup_hold_until);
         }
         let _ = state.take_output_color_redraws();
         if state.drm.get(drm_id).supports_linux_drm_syncobj() {

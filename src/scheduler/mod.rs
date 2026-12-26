@@ -15,6 +15,7 @@ pub use {
     idle_scheduler::IdleScheduler,
     output_scheduler::{
         output_scheduler_id, OutputScheduler, OutputSchedulerAction, RenderAttemptOutcome,
+        STARTUP_BACKGROUND_HOLD,
     },
     presentation::PresentationSubsystem,
 };

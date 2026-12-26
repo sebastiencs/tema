@@ -32,6 +32,7 @@ const MIN_TIMER_ARM_DURATION: Duration = Duration::from_nanos(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MIN_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(8);
 const FALLBACK_PIPELINE_WATCHDOG: Duration = Duration::from_secs(2);
+pub const STARTUP_BACKGROUND_HOLD: Duration = Duration::from_millis(300);
 
 fn one_shot_expiration(deadline: Instant, now: Instant) -> Expiration {
     Expiration::OneShot(
@@ -92,6 +93,7 @@ pub struct OutputScheduler {
     discarded_frames: u64,
     consecutive_discards: u32,
     retry_backoff_until: Option<Instant>,
+    startup_hold_until: Option<Instant>,
     animation_wakeup: Option<Instant>,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
@@ -187,6 +189,7 @@ impl OutputScheduler {
             discarded_frames: 0,
             consecutive_discards: 0,
             retry_backoff_until: None,
+            startup_hold_until: None,
             animation_wakeup: None,
             watchdog_timeouts: 0,
             last_predicted_present: None,
@@ -195,6 +198,11 @@ impl OutputScheduler {
             mode_transition_count: 0,
             vrr_transition_count: 0,
         }
+    }
+
+    pub fn with_startup_hold(mut self, until: Option<Instant>) -> Self {
+        self.startup_hold_until = until;
+        self
     }
 
     fn snapshot(&self) -> OutputSchedulerSnapshot {
@@ -343,7 +351,15 @@ impl OutputScheduler {
             {
                 self.retry_backoff_until = None;
             }
+            if self
+                .startup_hold_until
+                .is_some_and(|until| Instant::now() >= until)
+            {
+                self.startup_hold_until = None;
+            }
             if let Some(until) = self.retry_backoff_until {
+                one_shot_expiration(until, Instant::now())
+            } else if let Some(until) = self.startup_hold_until {
                 one_shot_expiration(until, Instant::now())
             } else {
                 let next_deadline = match (self.clock.next_deadline(), self.animation_wakeup) {
@@ -372,6 +388,7 @@ impl OutputScheduler {
         self.flip_watchdog_deadline = None;
         self.consecutive_discards = 0;
         self.retry_backoff_until = None;
+        self.startup_hold_until = None;
         self.animation_wakeup = None;
         self.clock.update_mode(FrameClockMode::Passive, 60_000);
         let _ = self.set_expiration(None);
@@ -403,10 +420,16 @@ impl OutputScheduler {
         {
             self.retry_backoff_until = None;
         }
+        if self.startup_hold_until.is_some_and(|until| {
+            Instant::now() >= until || state.output_has_mapped_background_layer(self.output_id)
+        }) {
+            self.startup_hold_until = None;
+        }
         if !self.session_active
             || self.render_dispatched
             || self.blocked_on_pipeline
             || self.retry_backoff_until.is_some()
+            || self.startup_hold_until.is_some()
             || !self.clock.pending_work()
         {
             return;
@@ -1697,5 +1720,106 @@ mod tests {
             )),
             Some(crate::runner::Phase::EventHandling)
         );
+    }
+
+    #[test]
+    fn startup_hold_defers_first_render_until_background_mapped_or_deadline() {
+        use crate::{
+            clients::{Client, ClientId, Resolved},
+            protocol_generated::{WlSurfaceId, ZwlrLayerShellV1Id, ZwlrLayerSurfaceV1Id},
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::WlSurface,
+                zwlr_layer_surface_v1::{LayerShellLayer, ZwlrLayerSurfaceV1},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+
+        let mut scheduler = OutputScheduler::new(output_id)
+            .with_startup_hold(Some(Instant::now() + Duration::from_secs(5)));
+        let mut dispatcher = Dispatcher::default();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::ModeChange },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 0);
+        assert!(scheduler.startup_hold_until.is_some());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_some());
+
+        scheduler.startup_hold_until = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.startup_hold_until.is_none());
+        assert_eq!(render_frames(&dispatcher), 1);
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (surface_resolved, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10u32), client.client_id(), 6),
+        );
+        let manager = Resolved::new(
+            client.client_id(),
+            ZwlrLayerShellV1Id::from(1u32),
+            ObjectId::from(1usize),
+        );
+        let (layer_resolved, _) = client.insert_object(
+            &mut state,
+            ZwlrLayerSurfaceV1::new(
+                ZwlrLayerSurfaceV1Id::from(11u32),
+                manager,
+                4,
+                surface_resolved,
+                Some(output_id),
+                LayerShellLayer::Background,
+                "wallpaper".to_string(),
+            ),
+        );
+        state.register_layer_surface_object(layer_resolved);
+
+        let mut scheduler2 = OutputScheduler::new(output_id)
+            .with_startup_hold(Some(Instant::now() + Duration::from_secs(5)));
+        let mut dispatcher2 = Dispatcher::default();
+        scheduler2
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::ModeChange },
+                &mut dispatcher2,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher2), 0);
+        assert!(scheduler2.startup_hold_until.is_some());
+
+        layer_resolved.ref_mut(&mut state).test_set_mapped(true);
+        scheduler2
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::SurfaceCommit },
+                &mut dispatcher2,
+            )
+            .unwrap();
+        assert!(scheduler2.startup_hold_until.is_none());
+        assert_eq!(render_frames(&dispatcher2), 1);
+
+        let mut scheduler3 = OutputScheduler::new(output_id)
+            .with_startup_hold(Some(Instant::now() + Duration::from_secs(5)));
+        let mut dispatcher3 = Dispatcher::default();
+        scheduler3
+            .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher3)
+            .unwrap();
+        assert!(scheduler3.startup_hold_until.is_none());
     }
 }

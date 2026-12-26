@@ -5771,6 +5771,19 @@ impl State {
             .filter(|layer_surface| layer_surface.exists(self))
     }
 
+    /// Returns `true` if `output_id` currently has at least one mapped `LAYER_BACKGROUND`
+    /// layer surface (i.e. a client has committed a buffer after configure ack).
+    pub fn output_has_mapped_background_layer(&self, output_id: OutputId) -> bool {
+        self.layer_surface_objects.iter().any(|id| {
+            id.try_ref(self).is_some_and(|layer| {
+                layer.is_mapped()
+                    && layer.layer()
+                        == crate::wayland_objects::zwlr_layer_surface_v1::LayerShellLayer::Background
+                    && layer.resolved_output_id(self) == Some(output_id)
+            })
+        })
+    }
+
     pub fn unregister_root_surface(&mut self, surface: Resolved<WlSurfaceId>) {
         let Some(found) = self
             .root_surfaces

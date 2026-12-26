@@ -4194,8 +4194,12 @@ impl Drm {
         DrmOutputModel { drm_id, output_id }
     }
 
-    pub fn make_output_scheduler(&self, output_id: OutputId) -> OutputScheduler {
-        OutputScheduler::new(output_id)
+    pub fn make_output_scheduler(
+        &self,
+        output_id: OutputId,
+        startup_hold_until: Option<Instant>,
+    ) -> OutputScheduler {
+        OutputScheduler::new(output_id).with_startup_hold(startup_hold_until)
     }
 
     pub fn fd(&self) -> DrmFd {
