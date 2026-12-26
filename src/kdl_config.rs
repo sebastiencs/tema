@@ -18,8 +18,9 @@ use crate::{
         InputConfigFile, InputDeviceConfigFile, KeyboardConfigFile, MouseBindingAction,
         NightLightConfigFile, OpacityConfigFile, OutputColorFile, OutputConfigFile,
         OutputScaleSettingFile, PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile,
-        SessionManagementConfigFile, ShadowDecorationConfigFile, TapButtonMapConfig,
-        TilingConfigFile, TilingDragConfigFile, VirtualOutputConfigFile, XwaylandConfigFile,
+        SessionManagementConfigFile, ShadowDecorationConfigFile, ShellThemePreset,
+        TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile, VirtualOutputConfigFile,
+        XwaylandConfigFile,
     },
     window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace},
 };
@@ -579,8 +580,13 @@ fn apply_doc_permissive(
                     errors.push(format!("{err:#}"));
                     continue;
                 }
-                if let Err(err) = require_block(node, "shell") {
-                    errors.push(format!("{err:#}"));
+                match require_block(node, "shell") {
+                    Ok(children) => {
+                        if let Some(preset) = parse_shell_theme_preset(children) {
+                            config.general.shell_theme_preset = preset;
+                        }
+                    }
+                    Err(err) => errors.push(format!("{err:#}")),
                 }
             }
             "window-rule" => match parse_window_rule(node) {
@@ -800,7 +806,10 @@ fn apply_doc(
             }
             "shell" => {
                 mark_seen(&mut seen_sections, name, "config")?;
-                let _ = require_block(node, "shell")?;
+                let children = require_block(node, "shell")?;
+                if let Some(preset) = parse_shell_theme_preset(children) {
+                    config.general.shell_theme_preset = preset;
+                }
             }
             "window-rule" => {
                 config.window_rules.push(parse_window_rule(node)?);
@@ -810,6 +819,56 @@ fn apply_doc(
     }
 
     Ok(())
+}
+
+fn parse_shell_theme_preset_value(raw: &str) -> Option<ShellThemePreset> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "clear_navy" => Some(ShellThemePreset::ClearNavy),
+        "graphite_ice" => Some(ShellThemePreset::GraphiteIce),
+        "tokyo_night" => Some(ShellThemePreset::TokyoNight),
+        _ => None,
+    }
+}
+
+fn parse_shell_theme_preset(children: &KdlDocument) -> Option<ShellThemePreset> {
+    let mut resolved = None;
+    for node in children.nodes() {
+        if node.name().value() != "theme" {
+            continue;
+        }
+        let inline_entry = node
+            .entries()
+            .iter()
+            .rev()
+            .find(|entry| entry.name().is_some_and(|prop| prop.value() == "preset"));
+        let preset = if let Some(entry) = inline_entry {
+            entry
+                .value()
+                .as_string()
+                .and_then(parse_shell_theme_preset_value)
+        } else {
+            node.children().and_then(|theme_children| {
+                let mut found = None;
+                for child in theme_children.nodes() {
+                    if child.name().value() != "preset" {
+                        continue;
+                    }
+                    if let [value] = positional_values(child).as_slice() {
+                        if let Some(preset) =
+                            value.as_string().and_then(parse_shell_theme_preset_value)
+                        {
+                            found = Some(preset);
+                        }
+                    }
+                }
+                found
+            })
+        };
+        if let Some(preset) = preset {
+            resolved = Some(preset);
+        }
+    }
+    resolved
 }
 
 fn parse_include_node(node: &KdlNode) -> anyhow::Result<(String, bool)> {
@@ -4398,5 +4457,78 @@ mod tests {
                 "expected compile error for `{bad_kdl}`"
             );
         }
+    }
+
+    #[test]
+    fn parses_shell_theme_preset_and_ignores_other_shell_nodes() {
+        let tokyo = parse_config_file(
+            r#"
+            shell {
+                switcher style=strip
+                theme preset=tokyo_night
+                launcher layout=palette
+            }
+            "#,
+        )
+        .expect("shell block with unquoted preset should parse");
+        assert_eq!(tokyo.general.shell_theme_preset, ShellThemePreset::TokyoNight);
+
+        let graphite = parse_config_file(
+            r#"
+            shell {
+                theme preset="graphite-ice"
+            }
+            "#,
+        )
+        .expect("shell block with hyphenated preset should parse");
+        assert_eq!(graphite.general.shell_theme_preset, ShellThemePreset::GraphiteIce);
+
+        let clear = parse_config_file(
+            r#"
+            shell {
+                theme {
+                    preset "clear-navy"
+                }
+            }
+            "#,
+        )
+        .expect("shell block with child preset node should parse");
+        assert_eq!(clear.general.shell_theme_preset, ShellThemePreset::ClearNavy);
+
+        let last_wins = parse_config_file(
+            r#"
+            shell {
+                theme preset=tokyo_night
+                theme preset="graphite-ice"
+                theme font="Inter"
+                theme preset="unknown_preset"
+                unknown-child foo="bar" { nested 123; }
+            }
+            "#,
+        )
+        .expect("last valid theme preset should win and unknown nodes/presets are ignored");
+        assert_eq!(last_wins.general.shell_theme_preset, ShellThemePreset::GraphiteIce);
+
+        // Include overlay preservation: root `shell {}` without `theme` preserves included preset.
+        let dir = crate::test_support::Temp::new_dir().unwrap();
+        let inc_path = dir.to_path_buf().join("shell.kdl");
+        let root_path = dir.to_path_buf().join("config.kdl");
+        std::fs::write(&inc_path, "shell {\n    theme preset=\"graphite_ice\"\n}\n").unwrap();
+        let root_kdl = r#"
+            include "shell.kdl"
+            shell {
+                bar position="top" height=40
+                theme preset="nonexistent"
+            }
+        "#;
+        std::fs::write(&root_path, root_kdl).unwrap();
+
+        let (strict_parsed, _) = parse_config_file_with_base(&root_path, root_kdl).unwrap();
+        assert_eq!(strict_parsed.general.shell_theme_preset, ShellThemePreset::GraphiteIce);
+
+        let (perm_parsed, _, perm_errors) =
+            parse_config_file_with_base_permissive(&root_path, root_kdl).unwrap();
+        assert!(perm_errors.is_empty(), "expected no errors, got: {perm_errors:?}");
+        assert_eq!(perm_parsed.general.shell_theme_preset, ShellThemePreset::GraphiteIce);
     }
 }

@@ -34,7 +34,7 @@ use crate::{
 
 const CONFIG_DIR_NAME: &str = "tema";
 const CONFIG_FILE_NAME: &str = "config.kdl";
-const DEFAULT_CURSOR_THEME: &str = "default";
+const DEFAULT_CURSOR_THEME: &str = "tema";
 const DEFAULT_CURSOR_SIZE: u32 = 24;
 const INOTIFY_BUFFER_SIZE: usize = 4096;
 const BTN_LEFT: u32 = 0x110;
@@ -511,10 +511,19 @@ pub const DEFAULT_WORKSPACES_PER_OUTPUT: usize = 10;
 pub const MIN_WORKSPACES_PER_OUTPUT: usize = 1;
 pub const MAX_WORKSPACES_PER_OUTPUT: usize = 32;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ShellThemePreset {
+    #[default]
+    ClearNavy,
+    GraphiteIce,
+    TokyoNight,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralConfig {
     pub cursor_theme: String,
     pub cursor_size: u32,
+    pub shell_theme_preset: ShellThemePreset,
     pub outer_gap: i32,
     pub inner_gap: i32,
     pub renderer: RendererSelection,
@@ -1348,6 +1357,7 @@ pub(crate) struct SessionManagementConfigFile {
 pub(crate) struct GeneralConfigFile {
     pub(crate) cursor_theme: String,
     pub(crate) cursor_size: u32,
+    pub(crate) shell_theme_preset: ShellThemePreset,
     pub(crate) outer_gap: i32,
     pub(crate) inner_gap: i32,
     pub(crate) renderer: String,
@@ -1682,6 +1692,7 @@ impl RuntimeConfig {
             general: GeneralConfig {
                 cursor_theme: sanitize_cursor_theme(parsed.general.cursor_theme),
                 cursor_size: sanitize_cursor_size(parsed.general.cursor_size),
+                shell_theme_preset: parsed.general.shell_theme_preset,
                 outer_gap: sanitize_non_negative_i32(parsed.general.outer_gap),
                 inner_gap: sanitize_non_negative_i32(parsed.general.inner_gap),
                 renderer: parse_renderer(&parsed.general.renderer)?,
@@ -2200,6 +2211,7 @@ impl RuntimeConfig {
             general: GeneralConfig {
                 cursor_theme: sanitize_cursor_theme(parsed.general.cursor_theme),
                 cursor_size: sanitize_cursor_size(parsed.general.cursor_size),
+                shell_theme_preset: parsed.general.shell_theme_preset,
                 outer_gap: sanitize_non_negative_i32(parsed.general.outer_gap),
                 inner_gap: sanitize_non_negative_i32(parsed.general.inner_gap),
                 renderer,
@@ -2265,6 +2277,7 @@ impl RuntimeConfig {
             general: GeneralConfig {
                 cursor_theme: DEFAULT_CURSOR_THEME.to_string(),
                 cursor_size: DEFAULT_CURSOR_SIZE,
+                shell_theme_preset: ShellThemePreset::default(),
                 outer_gap: 0,
                 inner_gap: 0,
                 renderer: RendererSelection::OpenGl,
@@ -2652,6 +2665,7 @@ impl Default for GeneralConfigFile {
         Self {
             cursor_theme: GeneralConfig::default_cursor_theme(),
             cursor_size: GeneralConfig::default_cursor_size(),
+            shell_theme_preset: ShellThemePreset::default(),
             outer_gap: GeneralConfig::default_outer_gap(),
             inner_gap: GeneralConfig::default_inner_gap(),
             renderer: RendererSelection::default().to_string(),
@@ -3318,7 +3332,7 @@ pub fn dispatch_cursor_environment(general: &GeneralConfig, dispatcher: &mut Dis
         key: "XCURSOR_SIZE".to_string(),
         value: Some(size),
     });
-    if !theme.is_empty() {
+    if !theme.is_empty() && !theme.eq_ignore_ascii_case("tema") {
         let theme = theme.to_string();
         dispatcher.dispatch(ProcessManagerAction::SetEnv {
             key: "XCURSOR_THEME".to_string(),
@@ -6461,6 +6475,7 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
+        apply_general_settings(&mut state, &mut Dispatcher::default());
         state.config.path = path.clone();
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
@@ -9302,5 +9317,50 @@ mod tests {
                 adaptive_sync: None,
             }
         );
+    }
+
+    #[test]
+    fn default_cursor_theme_is_tema_and_omits_xcursor_theme_env() {
+        assert_eq!(GeneralConfig::default_cursor_theme(), "tema");
+
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.general.cursor_theme, "tema");
+        assert_eq!(defaults.general.shell_theme_preset, ShellThemePreset::ClearNavy);
+
+        let mut dispatcher = Dispatcher::default();
+        dispatch_cursor_environment(&defaults.general, &mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::SetEnv { key, value: Some(v) }
+                if key == "XCURSOR_SIZE" && v == "24"
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::SetEnv { key, .. } if key == "XCURSOR_THEME"
+        )));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::ExportEnv { vars }
+                if vars == &[("XCURSOR_SIZE".to_string(), "24".to_string())]
+        )));
+
+        let mut custom = defaults.general.clone();
+        custom.cursor_theme = "Bibata".to_string();
+        let mut custom_dispatcher = Dispatcher::default();
+        dispatch_cursor_environment(&custom, &mut custom_dispatcher);
+        let custom_actions = custom_dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert!(custom_actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::SetEnv { key, value: Some(v) }
+                if key == "XCURSOR_THEME" && v == "Bibata"
+        )));
+        assert!(custom_actions.iter().any(|action| matches!(
+            action,
+            ProcessManagerAction::ExportEnv { vars }
+                if vars.iter().any(|(k, v)| k == "XCURSOR_SIZE" && v == "24")
+                    && vars.iter().any(|(k, v)| k == "XCURSOR_THEME" && v == "Bibata")
+        )));
     }
 }
