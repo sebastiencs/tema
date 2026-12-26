@@ -1,6 +1,12 @@
-use std::time::{Duration, Instant};
+use std::{
+    f32::consts::PI,
+    time::{Duration, Instant},
+};
 
-use crate::config::{AnimationStyle, Rgba};
+use crate::{
+    config::{AnimationStyle, Rgba},
+    ui::layout::LayoutOutput,
+};
 
 /// Cubic-Bezier timing function from `(0, 0)` to `(1, 1)`.
 #[derive(Clone, Copy, Debug)]
@@ -383,6 +389,169 @@ pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
     Rgba::new(lerp_ch(a.r, b.r), lerp_ch(a.g, b.g), lerp_ch(a.b, b.b), lerp_ch(a.a, b.a))
 }
 
+const MODAL_OPEN_DURATION: Duration = Duration::from_millis(175);
+const MODAL_CLOSE_DURATION: Duration = Duration::from_millis(135);
+const MODAL_NUDGE_DURATION: Duration = Duration::from_millis(240);
+const MODAL_SHAKE_DURATION: Duration = Duration::from_millis(380);
+
+/// Shared motion controller for centered system modals (Polkit, Pinentry, ANR).
+///
+/// Combines Option A entrance/exit (`scale 0.96 -> 1.0`, `dy -10px -> 0`, `alpha 0 -> 1`)
+/// with micro-feedback animations for absorbed outside clicks (nudge pulse) and
+/// authentication errors (horizontal damped shake).
+#[derive(Clone, Copy, Debug)]
+pub struct ModalMotion {
+    open_anim: MotionFloat,
+    closing: bool,
+    nudge_start: Option<Instant>,
+    shake_start: Option<Instant>,
+    last_now: Instant,
+}
+
+impl Default for ModalMotion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModalMotion {
+    /// Create a settled [`ModalMotion`] at full open state (`1.0`).
+    pub fn new() -> Self {
+        Self {
+            open_anim: MotionFloat::new(
+                1.0,
+                AnimationStyle::Smooth,
+                MODAL_OPEN_DURATION,
+                MODAL_CLOSE_DURATION,
+            ),
+            closing: false,
+            nudge_start: None,
+            shake_start: None,
+            last_now: Instant::now(),
+        }
+    }
+
+    /// Start the open animation from `0.0 -> 1.0` with `style` at `now`.
+    pub fn start_open(&mut self, style: AnimationStyle, now: Instant) {
+        self.closing = false;
+        self.nudge_start = None;
+        self.shake_start = None;
+        self.last_now = now;
+        self.open_anim.set_style(style);
+        self.open_anim.snap(0.0);
+        self.open_anim.set_target(1.0, now);
+    }
+
+    /// Start the close animation toward `0.0` with `style` at `now`.
+    pub fn start_close(&mut self, style: AnimationStyle, now: Instant) {
+        self.closing = true;
+        self.nudge_start = None;
+        self.shake_start = None;
+        self.last_now = now;
+        self.open_anim.set_style(style);
+        self.open_anim.set_target(0.0, now);
+    }
+
+    /// Trigger a brief scale pulse when an outside click is absorbed by the modal backdrop.
+    pub fn trigger_nudge(&mut self, now: Instant) {
+        if self.closing {
+            return;
+        }
+        self.nudge_start = Some(now);
+        self.last_now = now;
+    }
+
+    /// Trigger a short horizontal damped shake on authentication failure or mismatch.
+    pub fn trigger_shake(&mut self, now: Instant) {
+        if self.closing {
+            return;
+        }
+        self.shake_start = Some(now);
+        self.last_now = now;
+    }
+
+    /// Advance all active modal animations to `now`, returning `true` while still animating.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.last_now = now;
+        let _ = self.open_anim.step(now);
+
+        if let Some(start) = self.nudge_start {
+            if now.saturating_duration_since(start) >= MODAL_NUDGE_DURATION {
+                self.nudge_start = None;
+            }
+        }
+        if let Some(start) = self.shake_start {
+            if now.saturating_duration_since(start) >= MODAL_SHAKE_DURATION {
+                self.shake_start = None;
+            }
+        }
+
+        self.is_animating()
+    }
+
+    /// Whether any open/close, nudge, or shake animation is currently active.
+    pub fn is_animating(&self) -> bool {
+        self.open_anim.is_active() || self.nudge_start.is_some() || self.shake_start.is_some()
+    }
+
+    /// Whether the modal is currently playing its close transition.
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Whether the close animation has finished and the surface can be destroyed.
+    pub fn close_complete(&self) -> bool {
+        self.closing && !self.open_anim.is_active() && self.open_anim.value() <= 0.01
+    }
+
+    /// Normalized `[0.0, 1.0]` open progress used to drive synced backdrop dim fade.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Compute `(dx_px, dy_px, scale, alpha)` for Option A + active micro-animations.
+    pub fn transform(&self, scale: f32) -> (f32, f32, f32, f32) {
+        let t = self.open_anim.value();
+        let alpha = t.clamp(0.0, 1.0);
+        let mut card_scale = 0.96 + 0.04 * t;
+        let dy = (1.0 - t) * -10.0 * scale;
+        let mut dx = 0.0_f32;
+
+        if let Some(start) = self.nudge_start {
+            let u = self.last_now.saturating_duration_since(start).as_secs_f32()
+                / MODAL_NUDGE_DURATION.as_secs_f32();
+            if u < 1.0 {
+                let pulse = (u * PI).sin() * (-u * 1.4).exp();
+                card_scale *= 1.0 - 0.024 * pulse;
+            }
+        }
+
+        if let Some(start) = self.shake_start {
+            let u = self.last_now.saturating_duration_since(start).as_secs_f32()
+                / MODAL_SHAKE_DURATION.as_secs_f32();
+            if u < 1.0 {
+                let decay = 1.0 - u;
+                card_scale *= 1.0 - 0.038 * decay;
+                dx += (u * PI * 5.0).sin() * decay * 7.0 * scale;
+            }
+        }
+
+        (dx, dy, card_scale, alpha)
+    }
+
+    /// Apply the current modal motion transform to `layout` in place.
+    pub fn apply_to_layout(&self, layout: &mut LayoutOutput, w: f32, h: f32, scale: f32) {
+        let (dx, dy, card_scale, alpha) = self.transform(scale);
+        if (alpha - 1.0).abs() > 1e-4
+            || (card_scale - 1.0).abs() > 1e-4
+            || dx.abs() > 1e-3
+            || dy.abs() > 1e-3
+        {
+            layout.apply_motion_transform(w, h, dx, dy, card_scale, alpha);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +707,50 @@ mod tests {
         }
         assert!(!spring.is_active());
         assert_eq!(spring.value(), 0.0);
+    }
+
+    #[test]
+    fn modal_motion_open_close_nudge_and_shake() {
+        let t0 = Instant::now();
+        let mut motion = ModalMotion::new();
+        assert!(!motion.is_animating());
+        assert!(!motion.is_closing());
+        assert!(!motion.close_complete());
+        assert_eq!(motion.open_progress(), 1.0);
+
+        motion.start_open(AnimationStyle::Smooth, t0);
+        assert!(motion.is_animating());
+        assert_eq!(motion.open_progress(), 0.0);
+
+        assert!(motion.tick(t0 + Duration::from_millis(80)));
+        assert!(motion.open_progress() > 0.0 && motion.open_progress() < 1.0);
+
+        assert!(!motion.tick(t0 + MODAL_OPEN_DURATION));
+        assert_eq!(motion.open_progress(), 1.0);
+
+        let t1 = t0 + Duration::from_millis(250);
+        motion.trigger_nudge(t1);
+        assert!(motion.is_animating());
+        assert!(motion.tick(t1 + Duration::from_millis(60)));
+        let (_, _, scale_mid, _) = motion.transform(1.0);
+        assert!(scale_mid < 1.0);
+        assert!(!motion.tick(t1 + MODAL_NUDGE_DURATION));
+
+        let t2 = t1 + Duration::from_millis(300);
+        motion.trigger_shake(t2);
+        assert!(motion.is_animating());
+        assert!(motion.tick(t2 + Duration::from_millis(40)));
+        let (dx_mid, _, _, _) = motion.transform(1.0);
+        assert!(dx_mid.abs() > 0.5);
+        assert!(!motion.tick(t2 + MODAL_SHAKE_DURATION));
+
+        let t3 = t2 + Duration::from_millis(450);
+        motion.start_close(AnimationStyle::Smooth, t3);
+        assert!(motion.is_closing());
+        assert!(motion.is_animating());
+        assert!(!motion.close_complete());
+        assert!(!motion.tick(t3 + MODAL_CLOSE_DURATION));
+        assert!(motion.close_complete());
+        assert_eq!(motion.open_progress(), 0.0);
     }
 }

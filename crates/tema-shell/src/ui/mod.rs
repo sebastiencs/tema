@@ -23,7 +23,7 @@ pub mod window_inspector;
 pub mod window_switcher;
 
 pub use {
-    anim::{lerp_rgba, AnimFloat, CubicBezier, MotionFloat, SpringFloat},
+    anim::{lerp_rgba, AnimFloat, CubicBezier, ModalMotion, MotionFloat, SpringFloat},
     anr_modal::{AnrModalAction, AnrModalView, ANR_LOGICAL_H, ANR_LOGICAL_W},
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},

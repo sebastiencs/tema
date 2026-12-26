@@ -1,16 +1,18 @@
+use std::time::Instant;
+
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
     LengthPercentage, LengthPercentageAuto, Position, Size, Style,
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
     polkit::PolkitRequest,
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     ui::{
         fade_rgba,
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
-        lerp_rgba, PasswordInput,
+        lerp_rgba, ModalMotion, PasswordInput,
     },
 };
 
@@ -38,6 +40,7 @@ pub enum PolkitModalAction {
 pub struct PolkitModalView {
     last_layout: LayoutOutput,
     reveal_password: bool,
+    motion: ModalMotion,
 }
 
 impl Default for PolkitModalView {
@@ -49,7 +52,56 @@ impl Default for PolkitModalView {
 impl PolkitModalView {
     /// Create an empty [`PolkitModalView`].
     pub fn new() -> Self {
-        Self { last_layout: LayoutOutput::default(), reveal_password: false }
+        Self {
+            last_layout: LayoutOutput::default(),
+            reveal_password: false,
+            motion: ModalMotion::new(),
+        }
+    }
+
+    /// Start the open animation from `0.0 -> 1.0` with `style` at `now`.
+    pub fn start_open(&mut self, style: AnimationStyle, now: Instant) {
+        self.motion.start_open(style, now);
+    }
+
+    /// Start the close animation toward `0.0` with `style` at `now`.
+    pub fn start_close(&mut self, style: AnimationStyle, now: Instant) {
+        self.motion.start_close(style, now);
+    }
+
+    /// Trigger the outside-click nudge pulse at `now`.
+    pub fn trigger_nudge(&mut self, now: Instant) {
+        self.motion.trigger_nudge(now);
+    }
+
+    /// Trigger the wrong-password horizontal shake at `now`.
+    pub fn trigger_shake(&mut self, now: Instant) {
+        self.motion.trigger_shake(now);
+    }
+
+    /// Advance modal animations to `now`, returning `true` while still animating.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.motion.tick(now)
+    }
+
+    /// Whether any modal motion animation is currently active.
+    pub fn is_animating(&self) -> bool {
+        self.motion.is_animating()
+    }
+
+    /// Whether the modal is currently playing its close animation.
+    pub fn is_closing(&self) -> bool {
+        self.motion.is_closing()
+    }
+
+    /// Whether the close animation has finished and the surface can be destroyed.
+    pub fn close_complete(&self) -> bool {
+        self.motion.close_complete()
+    }
+
+    /// Normalized `[0.0, 1.0]` open progress for syncing the dimmed backdrop.
+    pub fn open_progress(&self) -> f32 {
+        self.motion.open_progress()
     }
 
     /// Toggle plaintext reveal for the password field.
@@ -136,6 +188,7 @@ impl PolkitModalView {
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
+        self.motion.apply_to_layout(&mut self.last_layout, w, h, s);
     }
 
     /// Recompute layout and paint the Polkit authentication modal via `renderer`.
@@ -157,6 +210,9 @@ impl PolkitModalView {
 
     /// Hit-test `Cancel`, `Authenticate`, and eye-toggle buttons at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<PolkitModalAction> {
+        if self.motion.is_closing() {
+            return None;
+        }
         match self.last_layout.hit_test(phys_x, phys_y) {
             Some(HIT_CANCEL) => Some(PolkitModalAction::Cancel),
             Some(HIT_SUBMIT) => Some(PolkitModalAction::Submit),

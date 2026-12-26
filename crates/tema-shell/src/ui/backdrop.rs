@@ -8,14 +8,24 @@ use crate::{
     },
 };
 
+/// Default scrim color used to dim the output behind system modals
+/// (polkit, pinentry, and ANR).
+pub const MODAL_DIM_COLOR: Rgba = Rgba::new(0, 0, 0, 120);
+
 struct BackdropState {
     ids: LayerSurfaceIds,
     buffer: Option<ShmBuffer>,
+    target_color: Rgba,
+    opacity: f32,
+    configured: Option<(u32, u32)>,
+    rendered_alpha: Option<u8>,
 }
 
-/// Transient full-output `WlrLayer.Overlay` click-outside/Escape dismissal surface.
+/// Transient full-output `WlrLayer.Overlay` backdrop surface.
 ///
-/// Mapped only while a popup is open and destroyed immediately on close.
+/// Mapped only while a popup or system modal is open and destroyed immediately on close.
+/// Transient popups use a transparent backdrop for click-outside dismissal, while system
+/// modals (polkit, pinentry, ANR) use a dimmed backdrop that absorbs outside clicks.
 pub struct PopupBackdrop {
     active: Option<BackdropState>,
 }
@@ -42,12 +52,45 @@ impl PopupBackdrop {
         self.active.as_ref().map(|state| state.ids.surface_id)
     }
 
-    /// Open the backdrop overlay on `output_id` (or compositor-chosen output when `None`),
+    /// Open a transparent backdrop overlay on `output_id` (or compositor-chosen output when `None`),
     /// closing any previously open backdrop first so repeated calls never leak a layer surface.
     pub fn open(
         &mut self,
         client: &mut WaylandClient,
         output_id: Option<u32>,
+    ) -> Result<u32, WireError> {
+        self.open_with_color(client, output_id, Rgba::new(0, 0, 0, 0))
+    }
+
+    /// Open a dimmed backdrop overlay (using [`MODAL_DIM_COLOR`]) on `output_id`
+    /// (or compositor-chosen output when `None`), starting at `0.0` opacity so it can
+    /// fade in smoothly via [`Self::set_opacity`].
+    pub fn open_dimmed(
+        &mut self,
+        client: &mut WaylandClient,
+        output_id: Option<u32>,
+    ) -> Result<u32, WireError> {
+        self.open_with_color_and_opacity(client, output_id, MODAL_DIM_COLOR, 0.0)
+    }
+
+    /// Open a backdrop overlay filled with `color` at full opacity on `output_id`
+    /// (or compositor-chosen output when `None`), closing any previously open backdrop first
+    /// so repeated calls never leak a layer surface.
+    pub fn open_with_color(
+        &mut self,
+        client: &mut WaylandClient,
+        output_id: Option<u32>,
+        color: Rgba,
+    ) -> Result<u32, WireError> {
+        self.open_with_color_and_opacity(client, output_id, color, 1.0)
+    }
+
+    fn open_with_color_and_opacity(
+        &mut self,
+        client: &mut WaylandClient,
+        output_id: Option<u32>,
+        target_color: Rgba,
+        opacity: f32,
     ) -> Result<u32, WireError> {
         self.close(client);
 
@@ -62,8 +105,69 @@ impl PopupBackdrop {
             zwlr_layer_surface_v1::KB_ON_DEMAND,
         )?;
         let surface_id = ids.surface_id;
-        self.active = Some(BackdropState { ids, buffer: None });
+        self.active = Some(BackdropState {
+            ids,
+            buffer: None,
+            target_color,
+            opacity: opacity.clamp(0.0, 1.0),
+            configured: None,
+            rendered_alpha: None,
+        });
         Ok(surface_id)
+    }
+
+    /// Update the backdrop scrim opacity in `[0.0, 1.0]`, re-presenting a 1×1 solid buffer
+    /// only when the resulting alpha byte changes and the surface has been configured.
+    pub fn set_opacity(
+        &mut self,
+        client: &mut WaylandClient,
+        opacity: f32,
+    ) -> Result<(), WireError> {
+        let Some(state) = self.active.as_mut() else {
+            return Ok(());
+        };
+        state.opacity = opacity.clamp(0.0, 1.0);
+        let Some((logical_w, logical_h)) = state.configured else {
+            return Ok(());
+        };
+
+        let alpha = Self::scaled_alpha(state.target_color, state.opacity);
+        if state.rendered_alpha == Some(alpha) {
+            return Ok(());
+        }
+
+        let color =
+            Rgba::new(state.target_color.r, state.target_color.g, state.target_color.b, alpha);
+        let ids = state.ids;
+        let new_buf = Self::present_solid(client, &ids, None, logical_w, logical_h, color)?;
+        if let Some(prev) = state.buffer.replace(new_buf) {
+            client.destroy_buffer(prev.buffer_id);
+        }
+        state.rendered_alpha = Some(alpha);
+        Ok(())
+    }
+
+    fn scaled_alpha(color: Rgba, opacity: f32) -> u8 {
+        ((color.a as f32) * opacity.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    }
+
+    fn present_solid(
+        client: &mut WaylandClient,
+        ids: &LayerSurfaceIds,
+        serial: Option<u32>,
+        logical_w: u32,
+        logical_h: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        if ids.viewport_id.is_some() {
+            let buf = client.create_solid_shm_buffer(1, 1, color)?;
+            client.present_buffer(ids, serial, buf.buffer_id, logical_w, logical_h, 1, 1);
+            Ok(buf)
+        } else {
+            client.ack_and_present_solid(ids, serial, logical_w, logical_h, 120, color)
+        }
     }
 
     /// Handle a `zwlr_layer_surface_v1.configure` event for `surface_id`.
@@ -84,30 +188,19 @@ impl PopupBackdrop {
             return Ok(false);
         }
 
-        if let Some(prev) = state.buffer.take() {
-            client.destroy_buffer(prev.buffer_id);
-        }
-
         let ids = state.ids;
         let logical_w = width.max(1);
         let logical_h = height.max(1);
-        let transparent = Rgba::new(0, 0, 0, 0);
+        let alpha = Self::scaled_alpha(state.target_color, state.opacity);
+        let color =
+            Rgba::new(state.target_color.r, state.target_color.g, state.target_color.b, alpha);
 
-        let buf = if ids.viewport_id.is_some() {
-            let buf = client.create_solid_shm_buffer(1, 1, transparent)?;
-            client.present_buffer(&ids, Some(serial), buf.buffer_id, logical_w, logical_h, 1, 1);
-            buf
-        } else {
-            client.ack_and_present_solid(
-                &ids,
-                Some(serial),
-                logical_w,
-                logical_h,
-                120,
-                transparent,
-            )?
-        };
-        state.buffer = Some(buf);
+        let new_buf = Self::present_solid(client, &ids, Some(serial), logical_w, logical_h, color)?;
+        if let Some(prev) = state.buffer.replace(new_buf) {
+            client.destroy_buffer(prev.buffer_id);
+        }
+        state.configured = Some((logical_w, logical_h));
+        state.rendered_alpha = Some(alpha);
         Ok(true)
     }
 

@@ -1,4 +1,5 @@
 use {
+    std::time::Instant,
     taffy::{
         prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection,
         JustifyContent, LengthPercentage, LengthPercentageAuto, Size, Style,
@@ -7,12 +8,12 @@ use {
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     ui::{
         fade_rgba,
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
-        lerp_rgba,
+        lerp_rgba, ModalMotion,
     },
 };
 
@@ -36,6 +37,7 @@ pub enum AnrModalAction {
 /// Centered Hero Sheet modal for unresponsive applications, laid out with `taffy`.
 pub struct AnrModalView {
     last_layout: LayoutOutput,
+    motion: ModalMotion,
 }
 
 impl Default for AnrModalView {
@@ -47,7 +49,50 @@ impl Default for AnrModalView {
 impl AnrModalView {
     /// Create an empty [`AnrModalView`].
     pub fn new() -> Self {
-        Self { last_layout: LayoutOutput::default() }
+        Self {
+            last_layout: LayoutOutput::default(),
+            motion: ModalMotion::new(),
+        }
+    }
+
+    /// Start the open animation from `0.0 -> 1.0` with `style` at `now`.
+    pub fn start_open(&mut self, style: AnimationStyle, now: Instant) {
+        self.motion.start_open(style, now);
+    }
+
+    /// Start the close animation toward `0.0` with `style` at `now`.
+    pub fn start_close(&mut self, style: AnimationStyle, now: Instant) {
+        self.motion.start_close(style, now);
+    }
+
+    /// Trigger the outside-click nudge pulse at `now`.
+    pub fn trigger_nudge(&mut self, now: Instant) {
+        self.motion.trigger_nudge(now);
+    }
+
+    /// Advance modal animations to `now`, returning `true` while still animating.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.motion.tick(now)
+    }
+
+    /// Whether any modal motion animation is currently active.
+    pub fn is_animating(&self) -> bool {
+        self.motion.is_animating()
+    }
+
+    /// Whether the modal is currently playing its close animation.
+    pub fn is_closing(&self) -> bool {
+        self.motion.is_closing()
+    }
+
+    /// Whether the close animation has finished and the surface can be destroyed.
+    pub fn close_complete(&self) -> bool {
+        self.motion.close_complete()
+    }
+
+    /// Normalized `[0.0, 1.0]` open progress for syncing the dimmed backdrop.
+    pub fn open_progress(&self) -> f32 {
+        self.motion.open_progress()
     }
 
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`.
@@ -113,6 +158,7 @@ impl AnrModalView {
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
+        self.motion.apply_to_layout(&mut self.last_layout, w, h, s);
     }
 
     /// Recompute layout and paint the ANR modal via `renderer`.
@@ -133,6 +179,9 @@ impl AnrModalView {
 
     /// Hit-test `Wait` and `Force Quit` buttons at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<AnrModalAction> {
+        if self.motion.is_closing() {
+            return None;
+        }
         match self.last_layout.hit_test(phys_x, phys_y) {
             Some(HIT_WAIT) => Some(AnrModalAction::Wait),
             Some(HIT_FORCE_QUIT) => Some(AnrModalAction::ForceQuit),
