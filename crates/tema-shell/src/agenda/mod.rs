@@ -1,4 +1,5 @@
 pub mod caldav;
+pub mod eds;
 pub mod ics;
 
 use std::{
