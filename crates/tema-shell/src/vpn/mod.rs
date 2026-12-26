@@ -99,4 +99,10 @@ pub enum VpnCommand {
     RefreshAll,
     TailscaleSetRunning(bool),
     TailscaleLoginInteractive,
+    TailscaleSetExitNode(Option<String>),
+    TailscaleSetExitNodeAllowLan(bool),
+    TailscaleSetCorpDns(bool),
+    TailscaleSetRouteAll(bool),
+    TailscaleSetShieldsUp(bool),
+    TailscaleSwitchProfile(String),
 }

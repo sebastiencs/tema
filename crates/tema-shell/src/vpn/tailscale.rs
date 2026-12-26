@@ -9,7 +9,9 @@ use std::{
 
 use serde::Deserialize;
 
-use super::{TailscaleBackendState, TailscaleExitNode, TailscalePeer, TailscaleState};
+use super::{
+    TailscaleBackendState, TailscaleExitNode, TailscalePeer, TailscaleProfile, TailscaleState,
+};
 
 const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -111,6 +113,16 @@ struct ApiPrefs {
     shields_up: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ApiLoginProfile {
+    #[serde(rename = "ID", default)]
+    id: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "UserProfile", default)]
+    user_profile: Option<ApiUserProfile>,
+}
+
 /// Sends an HTTP/1.1 request over the `tailscaled` Unix domain socket and returns `(status, body)`.
 pub fn localapi_request(
     socket_path: &Path,
@@ -155,7 +167,8 @@ pub fn localapi_request(
     read_http_response(&mut stream)
 }
 
-/// Queries `/localapi/v0/status` and `/localapi/v0/prefs` and merges them into `TailscaleState`.
+/// Queries `/localapi/v0/status`, `/localapi/v0/prefs`, and (best-effort) `/localapi/v0/profiles/*`
+/// and merges them into `TailscaleState`.
 pub fn fetch_state(socket_path: &Path) -> Result<TailscaleState, TailscaleError> {
     let (status_code, status_body) =
         localapi_request(socket_path, "GET", "/localapi/v0/status", None)?;
@@ -178,14 +191,119 @@ pub fn fetch_state(socket_path: &Path) -> Result<TailscaleState, TailscaleError>
         Err(err) => return Err(err),
     }
 
+    if let Ok((code, profiles_body)) =
+        localapi_request(socket_path, "GET", "/localapi/v0/profiles/", None)
+    {
+        if (200..300).contains(&code) {
+            if let Ok(profiles) = parse_profiles_json(&profiles_body) {
+                state.profiles = profiles;
+            }
+        }
+    }
+
+    if let Ok((code, current_body)) =
+        localapi_request(socket_path, "GET", "/localapi/v0/profiles/current", None)
+    {
+        if (200..300).contains(&code) {
+            if let Ok(current_id) = parse_current_profile_json(&current_body) {
+                state.current_profile_id = current_id;
+            }
+        }
+    }
+
     Ok(state)
+}
+
+fn patch_prefs(socket_path: &Path, payload: &serde_json::Value) -> Result<(), TailscaleError> {
+    let body = payload.to_string();
+    let (status, resp_body) =
+        localapi_request(socket_path, "PATCH", "/localapi/v0/prefs", Some(&body))?;
+    check_write_response(status, resp_body)
 }
 
 /// Updates `WantRunning` via `PATCH /localapi/v0/prefs`.
 pub fn set_want_running(socket_path: &Path, running: bool) -> Result<(), TailscaleError> {
-    let payload = format!(r#"{{"WantRunning":{running},"WantRunningSet":true}}"#);
-    let (status, body) =
-        localapi_request(socket_path, "PATCH", "/localapi/v0/prefs", Some(&payload))?;
+    patch_prefs(
+        socket_path,
+        &serde_json::json!({
+            "WantRunning": running,
+            "WantRunningSet": true,
+        }),
+    )
+}
+
+/// Updates `ExitNodeID` (and clears `ExitNodeIP` on unset) via `PATCH /localapi/v0/prefs`.
+pub fn set_exit_node(socket_path: &Path, exit_node_id: Option<&str>) -> Result<(), TailscaleError> {
+    let payload = match exit_node_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => serde_json::json!({
+            "ExitNodeID": id,
+            "ExitNodeIDSet": true,
+        }),
+        None => serde_json::json!({
+            "ExitNodeID": "",
+            "ExitNodeIDSet": true,
+            "ExitNodeIP": "",
+            "ExitNodeIPSet": true,
+        }),
+    };
+    patch_prefs(socket_path, &payload)
+}
+
+/// Updates `ExitNodeAllowLANAccess` via `PATCH /localapi/v0/prefs`.
+pub fn set_exit_node_allow_lan(socket_path: &Path, allow: bool) -> Result<(), TailscaleError> {
+    patch_prefs(
+        socket_path,
+        &serde_json::json!({
+            "ExitNodeAllowLANAccess": allow,
+            "ExitNodeAllowLANAccessSet": true,
+        }),
+    )
+}
+
+/// Updates `CorpDNS` via `PATCH /localapi/v0/prefs`.
+pub fn set_corp_dns(socket_path: &Path, enabled: bool) -> Result<(), TailscaleError> {
+    patch_prefs(
+        socket_path,
+        &serde_json::json!({
+            "CorpDNS": enabled,
+            "CorpDNSSet": true,
+        }),
+    )
+}
+
+/// Updates `RouteAll` via `PATCH /localapi/v0/prefs`.
+pub fn set_route_all(socket_path: &Path, enabled: bool) -> Result<(), TailscaleError> {
+    patch_prefs(
+        socket_path,
+        &serde_json::json!({
+            "RouteAll": enabled,
+            "RouteAllSet": true,
+        }),
+    )
+}
+
+/// Updates `ShieldsUp` via `PATCH /localapi/v0/prefs`.
+pub fn set_shields_up(socket_path: &Path, enabled: bool) -> Result<(), TailscaleError> {
+    patch_prefs(
+        socket_path,
+        &serde_json::json!({
+            "ShieldsUp": enabled,
+            "ShieldsUpSet": true,
+        }),
+    )
+}
+
+/// Switches the active Tailscale profile via `POST /localapi/v0/profiles/{profile_id}`.
+pub fn switch_profile(socket_path: &Path, profile_id: &str) -> Result<(), TailscaleError> {
+    if profile_id.is_empty()
+        || profile_id
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return Err(TailscaleError::Parse(format!("invalid Tailscale profile ID: {profile_id:?}")));
+    }
+    let path = format!("/localapi/v0/profiles/{profile_id}");
+    let (status, body) = localapi_request(socket_path, "POST", &path, None)?;
     check_write_response(status, body)
 }
 
@@ -321,6 +439,35 @@ pub fn parse_prefs_json(json: &str) -> Result<TailscalePrefs, TailscaleError> {
         route_all: raw.route_all.unwrap_or(false),
         shields_up: raw.shields_up.unwrap_or(false),
     })
+}
+
+/// Parses `/localapi/v0/profiles/` JSON into `Vec<TailscaleProfile>`.
+pub fn parse_profiles_json(json: &str) -> Result<Vec<TailscaleProfile>, TailscaleError> {
+    let raw: Option<Vec<Option<ApiLoginProfile>>> = serde_json::from_str(json)
+        .map_err(|e| TailscaleError::Parse(format!("invalid profiles JSON: {e}")))?;
+
+    let mut profiles = Vec::new();
+    if let Some(items) = raw {
+        for item in items.into_iter().flatten() {
+            let Some(id) = non_empty(item.id) else {
+                continue;
+            };
+            let name = non_empty(item.name).unwrap_or_default();
+            let login_name = item
+                .user_profile
+                .and_then(|u| non_empty(u.login_name).or_else(|| non_empty(u.display_name)))
+                .unwrap_or_default();
+            profiles.push(TailscaleProfile { id, name, login_name });
+        }
+    }
+    Ok(profiles)
+}
+
+/// Parses `/localapi/v0/profiles/current` JSON into `Option<String>` (profile ID).
+pub fn parse_current_profile_json(json: &str) -> Result<Option<String>, TailscaleError> {
+    let raw: Option<ApiLoginProfile> = serde_json::from_str(json)
+        .map_err(|e| TailscaleError::Parse(format!("invalid current profile JSON: {e}")))?;
+    Ok(raw.and_then(|p| non_empty(p.id)))
 }
 
 fn apply_prefs(state: &mut TailscaleState, prefs: TailscalePrefs) {
@@ -926,53 +1073,97 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
 
         let server = thread::spawn(move || {
-            // 1. GET /status -> 200 Content-Length
-            let (mut s1, _) = listener.accept().expect("accept 1");
-            let (head1, _) = read_mock_request(&mut s1);
-            assert!(head1.starts_with("GET /localapi/v0/status HTTP/1.1"));
-            assert!(head1.contains("Host: local-tailscaled.sock"));
-            let resp1 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-                STATUS_FIXTURE.len(),
-                STATUS_FIXTURE
-            );
-            s1.write_all(resp1.as_bytes()).expect("write 1");
+            let profiles_fixture = r#"[{"ID":"prof-1","Name":"work","UserProfile":{"LoginName":"alice@example.com"}}]"#;
+            let current_fixture = r#"{"ID":"prof-1","Name":"work"}"#;
+            let mut second_fetch = false;
 
-            // 2. GET /prefs -> 200 Transfer-Encoding: chunked
-            let (mut s2, _) = listener.accept().expect("accept 2");
-            let (head2, _) = read_mock_request(&mut s2);
-            assert!(head2.starts_with("GET /localapi/v0/prefs HTTP/1.1"));
-            let chunk = format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-                PREFS_FIXTURE.len(),
-                PREFS_FIXTURE
-            );
-            s2.write_all(chunk.as_bytes()).expect("write 2");
+            // Expect 10 requests:
+            //   1..=4: first fetch_state (status, prefs, profiles, current)
+            //   5:     set_want_running
+            //   6:     login_interactive -> 403
+            //   7..=10: second fetch_state (status 200, prefs 403, profiles 403, current 404)
+            for _ in 0..10 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let (head, body) = read_mock_request(&mut stream);
+                let req_line = head.lines().next().unwrap_or("");
+                let mut parts = req_line.split_ascii_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
 
-            // 3. PATCH /prefs -> 200 OK
-            let (mut s3, _) = listener.accept().expect("accept 3");
-            let (head3, body3) = read_mock_request(&mut s3);
-            assert!(head3.starts_with("PATCH /localapi/v0/prefs HTTP/1.1"));
-            assert_eq!(body3, r#"{"WantRunning":true,"WantRunningSet":true}"#);
-            s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .expect("write 3");
-
-            // 4. POST /login-interactive -> 403 Forbidden
-            let (mut s4, _) = listener.accept().expect("accept 4");
-            let (head4, _) = read_mock_request(&mut s4);
-            assert!(head4.starts_with("POST /localapi/v0/login-interactive HTTP/1.1"));
-            s4.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied")
-                .expect("write 4");
-
-            // 5. GET /status -> 200, GET /prefs -> 403 Forbidden (keeps status, sets operator_required)
-            let (mut s5, _) = listener.accept().expect("accept 5");
-            let _ = read_mock_request(&mut s5);
-            s5.write_all(resp1.as_bytes()).expect("write 5");
-
-            let (mut s6, _) = listener.accept().expect("accept 6");
-            let _ = read_mock_request(&mut s6);
-            s6.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied")
-                .expect("write 6");
+                match (method, path) {
+                    ("GET", "/localapi/v0/status") => {
+                        assert!(head.contains("Host: local-tailscaled.sock"));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            STATUS_FIXTURE.len(),
+                            STATUS_FIXTURE
+                        );
+                        stream.write_all(resp.as_bytes()).expect("write status");
+                    }
+                    ("GET", "/localapi/v0/prefs") if !second_fetch => {
+                        let chunk = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            PREFS_FIXTURE.len(),
+                            PREFS_FIXTURE
+                        );
+                        stream.write_all(chunk.as_bytes()).expect("write prefs");
+                    }
+                    ("GET", "/localapi/v0/prefs") => {
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied",
+                            )
+                            .expect("write 403 prefs");
+                    }
+                    ("GET", "/localapi/v0/profiles/") if !second_fetch => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            profiles_fixture.len(),
+                            profiles_fixture
+                        );
+                        stream.write_all(resp.as_bytes()).expect("write profiles");
+                    }
+                    ("GET", "/localapi/v0/profiles/") => {
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied",
+                            )
+                            .expect("write 403 profiles");
+                    }
+                    ("GET", "/localapi/v0/profiles/current") if !second_fetch => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            current_fixture.len(),
+                            current_fixture
+                        );
+                        stream
+                            .write_all(resp.as_bytes())
+                            .expect("write current profile");
+                    }
+                    ("GET", "/localapi/v0/profiles/current") => {
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found",
+                            )
+                            .expect("write 404 current profile");
+                    }
+                    ("PATCH", "/localapi/v0/prefs") => {
+                        assert_eq!(body, r#"{"WantRunning":true,"WantRunningSet":true}"#);
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .expect("write patch prefs");
+                    }
+                    ("POST", "/localapi/v0/login-interactive") => {
+                        second_fetch = true;
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied",
+                            )
+                            .expect("write 403 login");
+                    }
+                    other => panic!("unexpected LocalAPI request: {other:?}"),
+                }
+            }
         });
 
         let state = fetch_state(&sock_path).expect("fetch_state");
@@ -981,6 +1172,15 @@ mod tests {
         assert_eq!(state.backend_state, TailscaleBackendState::Running);
         assert!(state.want_running);
         assert_eq!(state.self_ipv4.as_deref(), Some("100.64.0.10"));
+        assert_eq!(
+            state.profiles,
+            vec![TailscaleProfile {
+                id: "prof-1".to_string(),
+                name: "work".to_string(),
+                login_name: "alice@example.com".to_string(),
+            }]
+        );
+        assert_eq!(state.current_profile_id.as_deref(), Some("prof-1"));
 
         set_want_running(&sock_path, true).expect("set_want_running");
 
@@ -992,10 +1192,147 @@ mod tests {
         assert!(partial.operator_required);
         assert_eq!(partial.backend_state, TailscaleBackendState::Running);
         assert_eq!(partial.self_ipv4.as_deref(), Some("100.64.0.10"));
+        assert!(partial.profiles.is_empty());
+        assert_eq!(partial.current_profile_id, None);
 
         server.join().expect("server thread");
 
         let missing = temp.dir.join("nonexistent.sock");
         assert!(matches!(fetch_state(&missing), Err(TailscaleError::Unavailable(_))));
+    }
+
+    #[test]
+    fn parses_profiles_and_current_profile_json() {
+        let profiles_json = r#"[
+            {"ID":"p1","Name":"work","UserProfile":{"LoginName":"alice@corp.com","DisplayName":"Alice"}},
+            {"ID":"p2","Name":"","UserProfile":{"LoginName":"","DisplayName":"Bob"}},
+            {"ID":"p3","Name":"minimal","UserProfile":null},
+            {"ID":"","Name":"ignored"},
+            null
+        ]"#;
+        let profiles = parse_profiles_json(profiles_json).expect("parse profiles");
+        assert_eq!(
+            profiles,
+            vec![
+                TailscaleProfile {
+                    id: "p1".to_string(),
+                    name: "work".to_string(),
+                    login_name: "alice@corp.com".to_string(),
+                },
+                TailscaleProfile {
+                    id: "p2".to_string(),
+                    name: String::new(),
+                    login_name: "Bob".to_string(),
+                },
+                TailscaleProfile {
+                    id: "p3".to_string(),
+                    name: "minimal".to_string(),
+                    login_name: String::new(),
+                },
+            ]
+        );
+
+        assert!(parse_profiles_json("null")
+            .expect("null profiles")
+            .is_empty());
+        assert!(matches!(parse_profiles_json("{"), Err(TailscaleError::Parse(_))));
+
+        assert_eq!(
+            parse_current_profile_json(r#"{"ID":"p1","Name":"work"}"#).expect("parse current"),
+            Some("p1".to_string())
+        );
+        assert_eq!(parse_current_profile_json(r#"{"ID":""}"#).expect("empty current ID"), None);
+        assert_eq!(parse_current_profile_json("null").expect("null current"), None);
+        assert_eq!(parse_current_profile_json("{}").expect("empty obj current"), None);
+        assert!(matches!(parse_current_profile_json("{"), Err(TailscaleError::Parse(_))));
+    }
+
+    #[test]
+    fn exit_node_clear_and_prefs_patch_payloads() {
+        let temp = TempSocketDir::new("prefs-patches");
+        let sock_path = temp.sock_path();
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let (head, body) = read_mock_request(&mut stream);
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                captured.push((req_line, body));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .expect("write ok");
+            }
+            captured
+        });
+
+        set_exit_node(&sock_path, Some("nExit1")).expect("set_exit_node some");
+        set_exit_node(&sock_path, None).expect("set_exit_node none");
+        set_exit_node(&sock_path, Some("  ")).expect("set_exit_node blank");
+        set_exit_node_allow_lan(&sock_path, true).expect("set_exit_node_allow_lan");
+        set_corp_dns(&sock_path, false).expect("set_corp_dns");
+        set_route_all(&sock_path, true).expect("set_route_all");
+        set_shields_up(&sock_path, true).expect("set_shields_up");
+        switch_profile(&sock_path, "prof-2").expect("switch_profile");
+
+        for invalid in ["", "a/b", "a?b", "a#b", "a b", "prof\n2", "prof\0"] {
+            assert!(
+                matches!(switch_profile(&sock_path, invalid), Err(TailscaleError::Parse(_))),
+                "expected Parse error for profile_id {invalid:?}"
+            );
+        }
+
+        let captured = server.join().expect("server thread");
+        assert_eq!(captured.len(), 8);
+
+        // 1. set_exit_node(Some("nExit1"))
+        assert!(captured[0]
+            .0
+            .starts_with("PATCH /localapi/v0/prefs HTTP/1.1"));
+        let v0: serde_json::Value = serde_json::from_str(&captured[0].1).unwrap();
+        assert_eq!(v0, serde_json::json!({"ExitNodeID": "nExit1", "ExitNodeIDSet": true}));
+
+        // 2 & 3. set_exit_node(None) and blank clear both ExitNodeID and ExitNodeIP
+        for idx in [1, 2] {
+            assert!(captured[idx]
+                .0
+                .starts_with("PATCH /localapi/v0/prefs HTTP/1.1"));
+            let v: serde_json::Value = serde_json::from_str(&captured[idx].1).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "ExitNodeID": "",
+                    "ExitNodeIDSet": true,
+                    "ExitNodeIP": "",
+                    "ExitNodeIPSet": true,
+                })
+            );
+        }
+
+        // 4. set_exit_node_allow_lan(true)
+        let v3: serde_json::Value = serde_json::from_str(&captured[3].1).unwrap();
+        assert_eq!(
+            v3,
+            serde_json::json!({"ExitNodeAllowLANAccess": true, "ExitNodeAllowLANAccessSet": true})
+        );
+
+        // 5. set_corp_dns(false)
+        let v4: serde_json::Value = serde_json::from_str(&captured[4].1).unwrap();
+        assert_eq!(v4, serde_json::json!({"CorpDNS": false, "CorpDNSSet": true}));
+
+        // 6. set_route_all(true)
+        let v5: serde_json::Value = serde_json::from_str(&captured[5].1).unwrap();
+        assert_eq!(v5, serde_json::json!({"RouteAll": true, "RouteAllSet": true}));
+
+        // 7. set_shields_up(true)
+        let v6: serde_json::Value = serde_json::from_str(&captured[6].1).unwrap();
+        assert_eq!(v6, serde_json::json!({"ShieldsUp": true, "ShieldsUpSet": true}));
+
+        // 8. switch_profile("prof-2")
+        assert!(captured[7]
+            .0
+            .starts_with("POST /localapi/v0/profiles/prof-2 HTTP/1.1"));
+        assert!(captured[7].1.is_empty());
     }
 }

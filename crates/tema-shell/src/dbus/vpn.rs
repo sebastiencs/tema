@@ -54,6 +54,30 @@ pub(super) fn execute_vpn_command(
             let res = tailscale::login_interactive(socket_path);
             handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
         }
+        VpnCommand::TailscaleSetExitNode(exit_node_id) => {
+            let res = tailscale::set_exit_node(socket_path, exit_node_id.as_deref());
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::TailscaleSetExitNodeAllowLan(allow) => {
+            let res = tailscale::set_exit_node_allow_lan(socket_path, allow);
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::TailscaleSetCorpDns(enabled) => {
+            let res = tailscale::set_corp_dns(socket_path, enabled);
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::TailscaleSetRouteAll(enabled) => {
+            let res = tailscale::set_route_all(socket_path, enabled);
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::TailscaleSetShieldsUp(enabled) => {
+            let res = tailscale::set_shields_up(socket_path, enabled);
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
+        VpnCommand::TailscaleSwitchProfile(profile_id) => {
+            let res = tailscale::switch_profile(socket_path, &profile_id);
+            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        }
     }
 }
 
@@ -186,16 +210,23 @@ mod tests {
 
     fn spawn_mock_localapi(
         sock_path: &Path,
-        responses: Vec<(&'static str, &'static str)>,
+        expected_requests: usize,
+        responder: impl Fn(&str, &str) -> (&'static str, &'static str) + Send + 'static,
     ) -> thread::JoinHandle<()> {
         let _ = std::fs::remove_file(sock_path);
         let listener = UnixListener::bind(sock_path).expect("bind mock tailscaled socket");
         thread::spawn(move || {
-            for (status_line, body) in responses {
+            for _ in 0..expected_requests {
                 let (mut stream, _) = listener.accept().expect("accept client");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf);
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).expect("read request");
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let req_line = req.lines().next().unwrap_or("");
+                let mut parts = req_line.split_ascii_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status_line, body) = responder(method, path);
                 let resp = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -233,15 +264,18 @@ mod tests {
         let sock = temp_socket_path("ops");
         let status_json = r#"{"BackendState":"Running","Self":{"HostName":"workstation","DNSName":"workstation.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}"#;
         let prefs_json = r#"{"WantRunning":true}"#;
-        let server = spawn_mock_localapi(
-            &sock,
-            vec![
-                ("200 OK", "{}"),
-                ("200 OK", status_json),
-                ("200 OK", prefs_json),
-                ("403 Forbidden", "Access denied"),
-            ],
-        );
+        let profiles_json =
+            r#"[{"ID":"prof-1","Name":"work","UserProfile":{"LoginName":"alice@example.com"}}]"#;
+        let current_json = r#"{"ID":"prof-1"}"#;
+        let server = spawn_mock_localapi(&sock, 6, move |method, path| match (method, path) {
+            ("PATCH", "/localapi/v0/prefs") => ("200 OK", "{}"),
+            ("GET", "/localapi/v0/status") => ("200 OK", status_json),
+            ("GET", "/localapi/v0/prefs") => ("200 OK", prefs_json),
+            ("GET", "/localapi/v0/profiles/") => ("200 OK", profiles_json),
+            ("GET", "/localapi/v0/profiles/current") => ("200 OK", current_json),
+            ("POST", "/localapi/v0/login-interactive") => ("403 Forbidden", "Access denied"),
+            other => panic!("unexpected mock LocalAPI request: {other:?}"),
+        });
 
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
@@ -258,6 +292,8 @@ mod tests {
             assert_eq!(snap.vpn.tailscale.backend_state, TailscaleBackendState::Running);
             assert!(snap.vpn.tailscale.want_running);
             assert_eq!(snap.vpn.tailscale.self_ipv4.as_deref(), Some("100.64.0.1"));
+            assert_eq!(snap.vpn.tailscale.profiles.len(), 1);
+            assert_eq!(snap.vpn.tailscale.current_profile_id.as_deref(), Some("prof-1"));
             assert!(!snap.vpn.tailscale.operator_required);
             assert_eq!(snap.vpn.tailscale.last_error, None);
         }
@@ -280,6 +316,52 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("sudo tailscale set --operator=$USER")));
         }
+        assert!(drain_fd(&read_fd) > 0);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn advanced_tailscale_commands_dispatch_and_refresh() {
+        let sock = temp_socket_path("adv-ops");
+        let status_json = r#"{"BackendState":"Running","Self":{"HostName":"workstation","DNSName":"workstation.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}"#;
+        let prefs_json = r#"{"WantRunning":true,"ExitNodeID":"nExit1","ExitNodeAllowLANAccess":true,"CorpDNS":true,"RouteAll":true,"ShieldsUp":true}"#;
+        let profiles_json = r#"[{"ID":"prof-2","Name":"personal","UserProfile":{"LoginName":"alice@example.org"}}]"#;
+        let current_json = r#"{"ID":"prof-2"}"#;
+
+        // 6 commands * (1 mutation + 4 refresh GETs) = 30 requests
+        let server = spawn_mock_localapi(&sock, 30, move |method, path| match (method, path) {
+            ("PATCH", "/localapi/v0/prefs") => ("200 OK", "{}"),
+            ("POST", "/localapi/v0/profiles/prof-2") => ("200 OK", "{}"),
+            ("GET", "/localapi/v0/status") => ("200 OK", status_json),
+            ("GET", "/localapi/v0/prefs") => ("200 OK", prefs_json),
+            ("GET", "/localapi/v0/profiles/") => ("200 OK", profiles_json),
+            ("GET", "/localapi/v0/profiles/current") => ("200 OK", current_json),
+            other => panic!("unexpected mock LocalAPI request: {other:?}"),
+        });
+
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        for cmd in [
+            VpnCommand::TailscaleSetExitNode(Some("nExit1".to_string())),
+            VpnCommand::TailscaleSetExitNodeAllowLan(true),
+            VpnCommand::TailscaleSetCorpDns(true),
+            VpnCommand::TailscaleSetRouteAll(true),
+            VpnCommand::TailscaleSetShieldsUp(true),
+            VpnCommand::TailscaleSwitchProfile("prof-2".to_string()),
+        ] {
+            execute_vpn_command(&sock, &snapshot, Some(&write_fd), cmd);
+        }
+
+        let snap = snapshot.lock().unwrap();
+        assert_eq!(snap.vpn.tailscale.exit_node_id.as_deref(), Some("nExit1"));
+        assert!(snap.vpn.tailscale.exit_node_allow_lan);
+        assert!(snap.vpn.tailscale.corp_dns);
+        assert!(snap.vpn.tailscale.route_all);
+        assert!(snap.vpn.tailscale.shields_up);
+        assert_eq!(snap.vpn.tailscale.current_profile_id.as_deref(), Some("prof-2"));
         assert!(drain_fd(&read_fd) > 0);
 
         server.join().unwrap();
