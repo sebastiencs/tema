@@ -570,6 +570,17 @@ fn cycle_filter(current: EmojiFilter, backward: bool) -> EmojiFilter {
     filters[next]
 }
 
+fn skin_tone_swatch_color(tone: SkinTone) -> Rgba {
+    match tone {
+        SkinTone::Default => Rgba::new(255, 212, 59, 255),
+        SkinTone::Light => Rgba::new(250, 220, 188, 255),
+        SkinTone::MediumLight => Rgba::new(224, 187, 149, 255),
+        SkinTone::Medium => Rgba::new(191, 143, 104, 255),
+        SkinTone::MediumDark => Rgba::new(155, 100, 61, 255),
+        SkinTone::Dark => Rgba::new(89, 69, 57, 255),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_header(
     theme: &ThemeConfig,
@@ -719,12 +730,25 @@ fn build_header(
                     border_color,
                 )),
                 hit_id: Some(hit_id),
-                content: UiContent::Container(vec![icon_node(
-                    tone.swatch_glyph(),
-                    theme,
-                    15.0 * s,
-                    theme.text,
-                )]),
+                content: UiContent::Container(vec![UiNode {
+                    style: Style {
+                        box_sizing: BoxSizing::BorderBox,
+                        flex_shrink: 0.0,
+                        size: Size {
+                            width: Dimension::length(12.0 * s),
+                            height: Dimension::length(12.0 * s),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(rounded_style(
+                        skin_tone_swatch_color(tone),
+                        6.0 * s,
+                        1.0 * s,
+                        fade_rgba(theme.text, 0.25),
+                    )),
+                    hit_id: None,
+                    content: UiContent::Container(Vec::new()),
+                }]),
             }
         })
         .collect();
@@ -1752,5 +1776,34 @@ mod tests {
         assert_eq!(view.filter(), EmojiFilter::All);
         assert_eq!(view.selected_idx(), 0);
         assert_eq!(view.scroll_y(), 0.0);
+    }
+
+    #[test]
+    fn skin_tone_swatches_render_as_colored_circles() {
+        let ds = EmojiDataset::global();
+        let frecency = EmojiFrecencyStore::default();
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let mut view = EmojiView::new();
+        view.refresh_results(ds, &frecency, 1_000);
+
+        view.layout(&mut text, ds, &theme, EMOJI_LOGICAL_W as f32, EMOJI_LOGICAL_H as f32, 1.0);
+
+        for &tone in SkinTone::ALL {
+            let expected_fill = skin_tone_swatch_color(tone);
+            let found = view.last_layout().draw_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DrawOp::RoundedRect { rect, style }
+                        if (rect.width - 12.0).abs() < 0.01
+                            && (rect.height - 12.0).abs() < 0.01
+                            && (style.radius - 6.0).abs() < 0.01
+                            && (style.border_width - 1.0).abs() < 0.01
+                            && style.fill == expected_fill
+                            && style.border_color == fade_rgba(theme.text, 0.25)
+                )
+            });
+            assert!(found, "missing circular swatch draw op for {tone:?}");
+        }
     }
 }
