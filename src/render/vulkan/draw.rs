@@ -7,6 +7,8 @@
 use ash::vk;
 
 use std::{
+    any::Any,
+    cell::Cell,
     collections::HashMap,
     os::fd::{AsFd, AsRawFd},
     rc::Rc,
@@ -154,6 +156,81 @@ struct BlendPass {
     ops: Vec<FrameOp>,
     clears: Vec<vk::Rect2D>,
     output_tf: crate::color::TransferFunction,
+}
+
+struct BlendImageTarget {
+    image: Rc<super::resources::BlendImage>,
+    render_pass: vk::RenderPass,
+    clear_color: [f32; 4],
+}
+
+impl PaintedTarget for BlendImageTarget {
+    fn image(&self) -> vk::Image {
+        self.image.image()
+    }
+
+    fn framebuffer(&self) -> vk::Framebuffer {
+        self.image.framebuffer()
+    }
+
+    fn render_pass(&self) -> vk::RenderPass {
+        self.render_pass
+    }
+
+    fn width(&self) -> i32 {
+        self.image.width
+    }
+
+    fn height(&self) -> i32 {
+        self.image.height
+    }
+
+    fn layout(&self) -> &Cell<vk::ImageLayout> {
+        &self.image.layout
+    }
+
+    fn clear_color(&self) -> [f32; 4] {
+        self.clear_color
+    }
+
+    fn can_readback(&self) -> bool {
+        false
+    }
+
+    fn external(&self) -> bool {
+        false
+    }
+
+    fn attachment_format(&self) -> vk::Format {
+        vk::Format::R16G16B16A16_SFLOAT
+    }
+
+    fn readback_opaque(&self) -> bool {
+        false
+    }
+
+    fn keep_alive(&self) -> Rc<dyn Any> {
+        Rc::clone(&self.image) as Rc<dyn Any>
+    }
+}
+
+struct DownsampleStep {
+    pipeline: vk::Pipeline,
+    set: vk::DescriptorSet,
+    push: super::pipeline::DownsamplePush,
+    width: i32,
+    height: i32,
+}
+
+struct SupersamplePass {
+    full_image: Rc<super::resources::BlendImage>,
+    horiz_image: Rc<super::resources::BlendImage>,
+    full_render_pass: vk::RenderPass,
+    scene_ops: Vec<FrameOp>,
+    scene_clears: Vec<vk::Rect2D>,
+    linear_clear: [f32; 4],
+    horiz: DownsampleStep,
+    vert: DownsampleStep,
 }
 
 fn prepare_linear_pass(
@@ -395,61 +472,50 @@ fn append_elements(
     Ok(())
 }
 
-fn record_blend_pass(
+fn record_pass_ops(
     vulkan: &ash::Device,
     command: vk::CommandBuffer,
     draw: &DrawState,
-    target: &dyn PaintedTarget,
-    pass: &BlendPass,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    image: vk::Image,
+    width: i32,
+    height: i32,
+    clears: &[vk::Rect2D],
+    clear_color: [f32; 4],
+    ops: &[FrameOp],
 ) {
-    let old = pass.blend_image.layout.get();
-    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
-        (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
-    } else {
-        (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ)
-    };
-    command::image_barrier(
-        vulkan,
-        command,
-        pass.blend_image.image(),
-        old,
-        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        src_stage,
-        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-        src_access,
-        vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-    );
     let mut cleared = false;
     begin_pass(
         vulkan,
         command,
         draw,
-        pass.render_pass,
-        pass.blend_image.framebuffer(),
-        target.width(),
-        target.height(),
-        &pass.clears,
-        [0.0, 0.0, 0.0, 0.0],
+        render_pass,
+        framebuffer,
+        width,
+        height,
+        clears,
+        clear_color,
         &mut cleared,
     );
-    for op in &pass.ops {
+    for op in ops {
         match op {
             FrameOp::Quad(quad) => draw_quad(vulkan, command, quad),
             FrameOp::Blur { job, results } => {
                 unsafe { vulkan.cmd_end_render_pass(command) };
                 let mut layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                job.record(vulkan, command, draw, pass.blend_image.image(), &mut layout);
+                job.record(vulkan, command, draw, image, &mut layout);
                 cleared = true;
                 begin_pass(
                     vulkan,
                     command,
                     draw,
-                    pass.render_pass,
-                    pass.blend_image.framebuffer(),
-                    target.width(),
-                    target.height(),
-                    &pass.clears,
-                    [0.0, 0.0, 0.0, 0.0],
+                    render_pass,
+                    framebuffer,
+                    width,
+                    height,
+                    clears,
+                    clear_color,
                     &mut cleared,
                 );
                 for result in results {
@@ -459,16 +525,331 @@ fn record_blend_pass(
         }
     }
     unsafe { vulkan.cmd_end_render_pass(command) };
+}
+
+fn transition_blend_to_attachment(
+    vulkan: &ash::Device,
+    command: vk::CommandBuffer,
+    image: &super::resources::BlendImage,
+) {
+    let old = image.layout.get();
+    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
+        (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
+    } else {
+        (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ)
+    };
     command::image_barrier(
         vulkan,
         command,
-        pass.blend_image.image(),
+        image.image(),
+        old,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        src_stage,
+        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        src_access,
+        vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    );
+}
+
+fn transition_attachment_to_shader_read(
+    vulkan: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+) {
+    command::image_barrier(
+        vulkan,
+        command,
+        image,
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
         vk::PipelineStageFlags::FRAGMENT_SHADER,
         vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
         vk::AccessFlags::SHADER_READ,
+    );
+}
+
+fn record_blend_pass(
+    vulkan: &ash::Device,
+    command: vk::CommandBuffer,
+    draw: &DrawState,
+    target: &dyn PaintedTarget,
+    pass: &BlendPass,
+) {
+    transition_blend_to_attachment(vulkan, command, &pass.blend_image);
+    record_pass_ops(
+        vulkan,
+        command,
+        draw,
+        pass.render_pass,
+        pass.blend_image.framebuffer(),
+        pass.blend_image.image(),
+        target.width(),
+        target.height(),
+        &pass.clears,
+        [0.0, 0.0, 0.0, 0.0],
+        &pass.ops,
+    );
+    transition_attachment_to_shader_read(vulkan, command, pass.blend_image.image());
+}
+
+fn write_downsample_set(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    sampler: vk::Sampler,
+    view: vk::ImageView,
+) {
+    let image = vk::DescriptorImageInfo {
+        sampler,
+        image_view: view,
+        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    };
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(std::slice::from_ref(&image));
+    unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+}
+
+fn prepare_supersample_pass(
+    device: &Rc<VulkanDevice>,
+    draw: &mut DrawState,
+    arena: &mut UniformArena,
+    target: &dyn PaintedTarget,
+    frame: &RenderFrame<'_>,
+    ss: crate::render::GpuSupersampleFrame,
+    kept_textures: &mut Vec<Rc<dyn Texture>>,
+    foreign_images: &mut Vec<vk::Image>,
+    foreign_textures: &mut Vec<Rc<dyn Texture>>,
+) -> Result<SupersamplePass, RendererError> {
+    let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
+        log::error!("vulkan supersample target has no positive size");
+        return Err(RendererError::RenderFailed);
+    };
+    let output_format = target.attachment_format();
+    draw.use_attachment(vk::Format::R16G16B16A16_SFLOAT)
+        .map_err(|error| {
+            log::error!("{error}");
+            device.map_error(RendererError::RenderFailed)
+        })?;
+    let full_image = draw
+        .ensure_blend_image(ss.render_width, ss.render_height)
+        .map_err(|error| {
+            log::error!("{error}");
+            device.map_error(RendererError::RenderFailed)
+        })?;
+    let horiz_image = draw
+        .ensure_blend_image(target.width(), ss.render_height)
+        .map_err(|error| {
+            log::error!("{error}");
+            device.map_error(RendererError::RenderFailed)
+        })?;
+    let full_render_pass = draw.active_render_pass();
+    let h_pipeline = draw.downsample_pipeline().map_err(|error| {
+        log::error!("{error}");
+        device.map_error(RendererError::RenderFailed)
+    })?;
+    let [r, g, b, a] = frame.clear_color.unwrap_or_else(|| target.clear_color());
+    let linear_clear = [
+        ss.output_tf.decode(f64::from(r)) as f32,
+        ss.output_tf.decode(f64::from(g)) as f32,
+        ss.output_tf.decode(f64::from(b)) as f32,
+        a,
+    ];
+    let full_target = BlendImageTarget {
+        image: Rc::clone(&full_image),
+        render_pass: full_render_pass,
+        clear_color: linear_clear,
+    };
+    let scene_damage = DamageRegion::from_rect(full_bounds);
+    let elements = crate::render::blend::retarget_elements(&frame.recipe.elements, ss.output_tf);
+    let recipe = OutputFrameRecipe { elements };
+    let scene_frame = RenderFrame {
+        recipe: &recipe,
+        damage: &scene_damage,
+        preserve_contents: false,
+        presentation_transform: frame.presentation_transform,
+        sync_mode: frame.sync_mode,
+        clear_color: Some(linear_clear),
+        blur_reference: frame.blur_reference,
+        linear_blend: Some(ss.output_tf),
+        supersample: None,
+    };
+    let mut scene_ops = Vec::new();
+    append_elements(
+        device,
+        draw,
+        arena,
+        &full_target,
+        &scene_frame,
+        &mut scene_ops,
+        kept_textures,
+        foreign_images,
+        foreign_textures,
+        true,
+    )?;
+    let scene_clears =
+        clear_rects(&full_target, &scene_damage, false, frame.presentation_transform);
+    draw.use_attachment(output_format).map_err(|error| {
+        log::error!("{error}");
+        device.map_error(RendererError::RenderFailed)
+    })?;
+    let v_pipeline = draw.downsample_pipeline().map_err(|error| {
+        log::error!("{error}");
+        device.map_error(RendererError::RenderFailed)
+    })?;
+    let h_set = draw
+        .allocate_set_for(draw.downsample_set_layout())
+        .map_err(|error| {
+            log::error!("{error}");
+            device.map_error(RendererError::RenderFailed)
+        })?;
+    write_downsample_set(&device.device, h_set, draw.nearest_sampler(), full_image.view());
+    let v_set = draw
+        .allocate_set_for(draw.downsample_set_layout())
+        .map_err(|error| {
+            log::error!("{error}");
+            device.map_error(RendererError::RenderFailed)
+        })?;
+    write_downsample_set(&device.device, v_set, draw.nearest_sampler(), horiz_image.view());
+    let filter = super::pipeline::downsample_filter_id(ss.filter);
+    let encode_tf = crate::render::color_pipeline::shader_tf(ss.output_tf);
+    let dst_color = color_uniforms(Some(&crate::render::blend::encode_from_linear(ss.output_tf)));
+    Ok(SupersamplePass {
+        full_image,
+        horiz_image,
+        full_render_pass,
+        scene_ops,
+        scene_clears,
+        linear_clear,
+        horiz: DownsampleStep {
+            pipeline: h_pipeline,
+            set: h_set,
+            push: super::pipeline::DownsamplePush {
+                src_size: [ss.render_width as f32, ss.render_height as f32],
+                dst_size: [target.width() as f32, ss.render_height as f32],
+                axis: [1.0, 0.0],
+                filter,
+                encode_tf: 0,
+                dst_bt1886_lb_over_lw: 0.0,
+                dst_power_exponent: 1.0,
+            },
+            width: target.width(),
+            height: ss.render_height,
+        },
+        vert: DownsampleStep {
+            pipeline: v_pipeline,
+            set: v_set,
+            push: super::pipeline::DownsamplePush {
+                src_size: [target.width() as f32, ss.render_height as f32],
+                dst_size: [target.width() as f32, target.height() as f32],
+                axis: [0.0, 1.0],
+                filter,
+                encode_tf,
+                dst_bt1886_lb_over_lw: dst_color.dst_bt1886_lb_over_lw,
+                dst_power_exponent: dst_color.dst_power_exponent,
+            },
+            width: target.width(),
+            height: target.height(),
+        },
+    })
+}
+
+fn record_downsample_step(
+    vulkan: &ash::Device,
+    command: vk::CommandBuffer,
+    draw: &DrawState,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    step: &DownsampleStep,
+) {
+    let extent = vk::Extent2D { width: step.width as u32, height: step.height as u32 };
+    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+    let begin = vk::RenderPassBeginInfo::default()
+        .render_pass(render_pass)
+        .framebuffer(framebuffer)
+        .render_area(area);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: step.width as f32,
+        height: step.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let push_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&step.push as *const super::pipeline::DownsamplePush).cast::<u8>(),
+            std::mem::size_of::<super::pipeline::DownsamplePush>(),
+        )
+    };
+    unsafe {
+        vulkan.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+        vulkan.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
+        vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(&area));
+        vulkan.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, step.pipeline);
+        vulkan.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            draw.downsample_pipeline_layout(),
+            0,
+            std::slice::from_ref(&step.set),
+            &[],
+        );
+        vulkan.cmd_push_constants(
+            command,
+            draw.downsample_pipeline_layout(),
+            vk::ShaderStageFlags::FRAGMENT,
+            0,
+            push_bytes,
+        );
+        vulkan.cmd_draw(command, 3, 1, 0, 0);
+        vulkan.cmd_end_render_pass(command);
+    }
+}
+
+fn record_supersample_pass(
+    vulkan: &ash::Device,
+    command: vk::CommandBuffer,
+    draw: &DrawState,
+    target: &dyn PaintedTarget,
+    pass: &SupersamplePass,
+) {
+    transition_blend_to_attachment(vulkan, command, &pass.full_image);
+    record_pass_ops(
+        vulkan,
+        command,
+        draw,
+        pass.full_render_pass,
+        pass.full_image.framebuffer(),
+        pass.full_image.image(),
+        pass.full_image.width,
+        pass.full_image.height,
+        &pass.scene_clears,
+        pass.linear_clear,
+        &pass.scene_ops,
+    );
+    transition_attachment_to_shader_read(vulkan, command, pass.full_image.image());
+
+    transition_blend_to_attachment(vulkan, command, &pass.horiz_image);
+    record_downsample_step(
+        vulkan,
+        command,
+        draw,
+        pass.full_render_pass,
+        pass.horiz_image.framebuffer(),
+        &pass.horiz,
+    );
+    transition_attachment_to_shader_read(vulkan, command, pass.horiz_image.image());
+
+    record_downsample_step(
+        vulkan,
+        command,
+        draw,
+        target.render_pass(),
+        target.framebuffer(),
+        &pass.vert,
     );
 }
 
@@ -499,38 +880,45 @@ pub(super) fn paint(
         log::error!("vulkan render target has no positive size");
         return Err(RendererError::RenderFailed);
     }
-    let output_bounds =
-        RectI::new(0, 0, target.width(), target.height()).ok_or(RendererError::RenderFailed)?;
-    let effective_damage =
-        crate::render::effective_frame_damage(frame.damage, output_bounds, frame.preserve_contents);
-    let effective_frame = RenderFrame { damage: &effective_damage, ..frame };
     draw.reset_descriptors().map_err(|error| {
         log::error!("{error}");
         device.map_error(RendererError::RenderFailed)
     })?;
-    draw.use_attachment(target.attachment_format())
-        .map_err(|error| {
-            log::error!("{error}");
-            device.map_error(RendererError::RenderFailed)
-        })?;
     let mut ubo_arena = UniformArena::new(device.min_uniform_buffer_offset_alignment);
     let mut ops = Vec::new();
     let mut kept_textures = Vec::new();
     let mut foreign_images: Vec<vk::Image> = Vec::new();
     let mut foreign_textures = Vec::new();
-    let mut blend_pass = prepare_linear_pass(
-        device,
-        draw,
-        &mut ubo_arena,
-        target,
-        &effective_frame,
-        &mut ops,
-        &mut kept_textures,
-        &mut foreign_images,
-        &mut foreign_textures,
-    )?;
-    if blend_pass.is_none() {
-        append_elements(
+    let mut blend_pass = None;
+    let mut supersample_pass = None;
+    let (clear_rects, clear_color) = if let Some(ss) = frame.supersample {
+        supersample_pass = Some(prepare_supersample_pass(
+            device,
+            draw,
+            &mut ubo_arena,
+            target,
+            &frame,
+            ss,
+            &mut kept_textures,
+            &mut foreign_images,
+            &mut foreign_textures,
+        )?);
+        (Vec::new(), [0.0; 4])
+    } else {
+        draw.use_attachment(target.attachment_format())
+            .map_err(|error| {
+                log::error!("{error}");
+                device.map_error(RendererError::RenderFailed)
+            })?;
+        let output_bounds =
+            RectI::new(0, 0, target.width(), target.height()).ok_or(RendererError::RenderFailed)?;
+        let effective_damage = crate::render::effective_frame_damage(
+            frame.damage,
+            output_bounds,
+            frame.preserve_contents,
+        );
+        let effective_frame = RenderFrame { damage: &effective_damage, ..frame };
+        blend_pass = prepare_linear_pass(
             device,
             draw,
             &mut ubo_arena,
@@ -540,20 +928,34 @@ pub(super) fn paint(
             &mut kept_textures,
             &mut foreign_images,
             &mut foreign_textures,
-            true,
         )?;
-    }
+        if blend_pass.is_none() {
+            append_elements(
+                device,
+                draw,
+                &mut ubo_arena,
+                target,
+                &effective_frame,
+                &mut ops,
+                &mut kept_textures,
+                &mut foreign_images,
+                &mut foreign_textures,
+                true,
+            )?;
+        }
+        let clears = clear_rects(
+            target,
+            &effective_damage,
+            frame.preserve_contents,
+            frame.presentation_transform,
+        );
+        let clear = frame.clear_color.unwrap_or_else(|| target.clear_color());
+        (clears, clear)
+    };
     ubo_arena.flush().map_err(|error| {
         log::error!("{error}");
         device.map_error(RendererError::RenderFailed)
     })?;
-    let clear_rects = clear_rects(
-        target,
-        &effective_damage,
-        frame.preserve_contents,
-        frame.presentation_transform,
-    );
-    let clear_color = frame.clear_color.unwrap_or_else(|| target.clear_color());
     let explicit = frame.sync_mode == RenderSyncMode::ExplicitInFence;
     let foreign_planes = foreign_plane_fds(&foreign_textures, device.device_id());
     let implicit = super::sync::implicit_read_waits(device, &foreign_planes)?;
@@ -704,16 +1106,46 @@ pub(super) fn paint(
             );
             command::record_barrier(vulkan, command, *image, spec);
         }
-        if let Some(pass) = &blend_pass {
-            record_blend_pass(vulkan, command, draw, target, pass);
-        }
-        let mut layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let mut pass_open = false;
-        let mut cleared = false;
-        for op in &ops {
-            match op {
-                FrameOp::Quad(quad) => {
-                    if !pass_open {
+        if let Some(pass) = &supersample_pass {
+            record_supersample_pass(vulkan, command, draw, target, pass);
+        } else {
+            if let Some(pass) = &blend_pass {
+                record_blend_pass(vulkan, command, draw, target, pass);
+            }
+            let mut layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            let mut pass_open = false;
+            let mut cleared = false;
+            for op in &ops {
+                match op {
+                    FrameOp::Quad(quad) => {
+                        if !pass_open {
+                            begin_output_pass(
+                                vulkan,
+                                command,
+                                draw,
+                                target,
+                                &clear_rects,
+                                clear_color,
+                                &mut cleared,
+                            );
+                            pass_open = true;
+                        }
+                        draw_quad(vulkan, command, quad);
+                    }
+                    FrameOp::Blur { job, results } => {
+                        if !pass_open {
+                            begin_output_pass(
+                                vulkan,
+                                command,
+                                draw,
+                                target,
+                                &clear_rects,
+                                clear_color,
+                                &mut cleared,
+                            );
+                        }
+                        unsafe { vulkan.cmd_end_render_pass(command) };
+                        job.record(vulkan, command, draw, target.image(), &mut layout);
                         begin_output_pass(
                             vulkan,
                             command,
@@ -724,51 +1156,25 @@ pub(super) fn paint(
                             &mut cleared,
                         );
                         pass_open = true;
-                    }
-                    draw_quad(vulkan, command, quad);
-                }
-                FrameOp::Blur { job, results } => {
-                    if !pass_open {
-                        begin_output_pass(
-                            vulkan,
-                            command,
-                            draw,
-                            target,
-                            &clear_rects,
-                            clear_color,
-                            &mut cleared,
-                        );
-                    }
-                    unsafe { vulkan.cmd_end_render_pass(command) };
-                    job.record(vulkan, command, draw, target.image(), &mut layout);
-                    begin_output_pass(
-                        vulkan,
-                        command,
-                        draw,
-                        target,
-                        &clear_rects,
-                        clear_color,
-                        &mut cleared,
-                    );
-                    pass_open = true;
-                    for result in results {
-                        draw_quad(vulkan, command, result);
+                        for result in results {
+                            draw_quad(vulkan, command, result);
+                        }
                     }
                 }
             }
+            if !pass_open {
+                begin_output_pass(
+                    vulkan,
+                    command,
+                    draw,
+                    target,
+                    &clear_rects,
+                    clear_color,
+                    &mut cleared,
+                );
+            }
+            unsafe { vulkan.cmd_end_render_pass(command) };
         }
-        if !pass_open {
-            begin_output_pass(
-                vulkan,
-                command,
-                draw,
-                target,
-                &clear_rects,
-                clear_color,
-                &mut cleared,
-            );
-        }
-        unsafe { vulkan.cmd_end_render_pass(command) };
         for image in &foreign_images {
             let spec = command::foreign_release(
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -825,8 +1231,16 @@ pub(super) fn paint(
             .layout
             .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
+    if let Some(pass) = &supersample_pass {
+        pass.full_image
+            .layout
+            .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        pass.horiz_image
+            .layout
+            .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
     let mut blur_scratches = Vec::new();
-    collect_blur_scratches(&mut ops, &mut blend_pass, &mut blur_scratches);
+    collect_blur_scratches(&mut ops, &mut blend_pass, &mut supersample_pass, &mut blur_scratches);
     let ubo_buffers = ubo_arena.into_buffers();
     let recycle = FrameRecycle { ubo_buffers, blur_scratches };
     match submitted {
@@ -873,7 +1287,14 @@ pub(super) fn paint(
                 device,
                 waits.into_handles(),
                 pools,
-                Box::new((ops, blend_pass, kept_textures, target_keep_alive, flushed)),
+                Box::new((
+                    ops,
+                    blend_pass,
+                    supersample_pass,
+                    kept_textures,
+                    target_keep_alive,
+                    flushed,
+                )),
                 Some(Box::new(recycle)),
             );
             if crate::logger::ENABLE_NOISY_LOG {
@@ -888,23 +1309,24 @@ pub(super) fn paint(
 fn collect_blur_scratches(
     ops: &mut [FrameOp],
     blend_pass: &mut Option<BlendPass>,
+    supersample_pass: &mut Option<SupersamplePass>,
     out: &mut Vec<BlurScratch>,
 ) {
-    for op in ops {
-        if let FrameOp::Blur { job, .. } = op {
-            if let Some(scratch) = job.take_scratch() {
-                out.push(scratch);
-            }
-        }
-    }
-    if let Some(pass) = blend_pass {
-        for op in &mut pass.ops {
+    let mut drain = |list: &mut [FrameOp]| {
+        for op in list {
             if let FrameOp::Blur { job, .. } = op {
                 if let Some(scratch) = job.take_scratch() {
                     out.push(scratch);
                 }
             }
         }
+    };
+    drain(ops);
+    if let Some(pass) = blend_pass {
+        drain(&mut pass.ops);
+    }
+    if let Some(pass) = supersample_pass {
+        drain(&mut pass.scene_ops);
     }
 }
 
