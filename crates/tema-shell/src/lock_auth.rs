@@ -4,12 +4,25 @@ use std::{os::fd::OwnedFd, sync::mpsc::TryRecvError, time::Instant};
 use std::sync::mpsc;
 
 use crate::{
+    fprintd::{FprintVerifyEvent, FprintVerifySession},
     pam::{AuthResult, PamEvent, PamPromptKind, PamSession},
     ui::{PasswordEvent, PasswordInput},
 };
 
 #[cfg(test)]
-use crate::pam::PamReply;
+use crate::{fprintd::FprintVerifyCommand, pam::PamReply};
+
+struct ZeroizingPassword(String);
+
+impl Drop for ZeroizingPassword {
+    fn drop(&mut self) {
+        // SAFETY: zeroizes valid UTF-8 bytes before `clear()` truncates length to 0.
+        unsafe {
+            self.0.as_bytes_mut().fill(0);
+        }
+        self.0.clear();
+    }
+}
 
 /// Maximum delta time (in seconds) applied per shake animation step.
 pub const MAX_ANIM_DT_SECS: f32 = 0.05;
@@ -24,7 +37,7 @@ pub enum LockAuthOutcome {
     UnlockNow,
 }
 
-/// Encapsulates lockscreen password input, PAM session polling, shake timing, and unlock gating.
+/// Encapsulates lockscreen password input, fingerprint verification, PAM session polling, shake timing, and unlock gating.
 pub struct LockAuthController {
     pam_service: String,
     username: String,
@@ -35,6 +48,9 @@ pub struct LockAuthController {
     awaiting_prompt: bool,
     prompt_text: Option<String>,
     last_anim_tick: Instant,
+    fprint: Option<FprintVerifySession>,
+    fprint_suspended: bool,
+    pending_pam_submit: Option<(ZeroizingPassword, Option<OwnedFd>)>,
 }
 
 impl LockAuthController {
@@ -50,7 +66,17 @@ impl LockAuthController {
             awaiting_prompt: false,
             prompt_text: None,
             last_anim_tick: Instant::now(),
+            fprint: None,
+            fprint_suspended: false,
+            pending_pam_submit: None,
         }
+    }
+
+    /// Starts background `fprintd` verification if a sensor and enrolled prints are available.
+    pub fn start_fprint(&mut self, wakeup_fd: Option<&OwnedFd>) {
+        let cloned_fd = wakeup_fd.and_then(|fd| fd.try_clone().ok());
+        self.fprint_suspended = false;
+        self.fprint = Some(FprintVerifySession::start(self.username.clone(), cloned_fd));
     }
 
     /// Returns a read-only view of the underlying password input state.
@@ -68,13 +94,18 @@ impl LockAuthController {
         self.awaiting_prompt
     }
 
-    /// Cancels and drops any active interactive PAM session, resetting prompt UI state.
+    /// Cancels and drops any active interactive PAM session or pending submit, resetting prompt UI state.
     pub fn cancel_active_session(&mut self) -> LockAuthOutcome {
-        let Some(session) = self.session.take() else {
+        let session = self.session.take();
+        let had_session = session.is_some();
+        let had_pending = self.pending_pam_submit.take().is_some();
+        if !had_session && !had_pending {
             return LockAuthOutcome::None;
-        };
-        session.cancel();
-        drop(session);
+        }
+        if let Some(session) = session {
+            session.cancel();
+            drop(session);
+        }
         self.awaiting_prompt = false;
         self.prompt_text = None;
         self.password.clear();
@@ -83,6 +114,12 @@ impl LockAuthController {
         self.password.set_allow_empty_submit(false);
         self.password.set_info_message(None);
         self.password.set_error_message(None);
+        if let Some(fp) = &self.fprint {
+            if self.fprint_suspended {
+                self.fprint_suspended = false;
+                fp.resume();
+            }
+        }
         LockAuthOutcome::Redraw
     }
 
@@ -114,7 +151,10 @@ impl LockAuthController {
         pressed: bool,
         wakeup_fd: Option<&OwnedFd>,
     ) -> LockAuthOutcome {
-        if pressed && keysym == XKB_KEY_ESCAPE && self.session.is_some() {
+        if pressed
+            && keysym == XKB_KEY_ESCAPE
+            && (self.session.is_some() || self.pending_pam_submit.is_some())
+        {
             return self.cancel_active_session();
         }
         match self.password.handle_key(keysym, utf8, pressed) {
@@ -127,16 +167,21 @@ impl LockAuthController {
                     }
                     self.awaiting_prompt = false;
                     self.prompt_text = None;
-                } else {
+                } else if self.session.is_none() && self.pending_pam_submit.is_none() {
                     let wakeup = wakeup_fd.and_then(|fd| fd.try_clone().ok());
                     self.awaiting_prompt = false;
                     self.prompt_text = None;
-                    self.session = Some(PamSession::start(
-                        self.pam_service.clone(),
-                        self.username.clone(),
-                        Some(pw),
-                        wakeup,
-                    ));
+                    if let Some(fp) = self.fprint.as_ref().filter(|_| !self.fprint_suspended) {
+                        self.pending_pam_submit = Some((ZeroizingPassword(pw), wakeup));
+                        fp.suspend_for_pam();
+                    } else {
+                        self.session = Some(PamSession::start(
+                            self.pam_service.clone(),
+                            self.username.clone(),
+                            Some(pw),
+                            wakeup,
+                        ));
+                    }
                 }
                 LockAuthOutcome::Redraw
             }
@@ -144,13 +189,84 @@ impl LockAuthController {
         }
     }
 
-    /// Polls any in-flight PAM session events without blocking.
+    /// Polls any in-flight fingerprint or PAM session events without blocking.
     pub fn poll_auth(&mut self, now: Instant) -> LockAuthOutcome {
-        if self.session.is_none() {
-            return LockAuthOutcome::None;
+        let mut redraw = false;
+
+        loop {
+            let fp_event = match self.fprint.as_ref() {
+                Some(fp) => fp.try_recv(),
+                None => break,
+            };
+            match fp_event {
+                Ok(FprintVerifyEvent::Ready) => {
+                    self.fprint_suspended = false;
+                    if !self.password.is_submitting() && self.password.error_message().is_none() {
+                        self.password.set_info_message(Some(
+                            "Touch fingerprint sensor or enter password".into(),
+                        ));
+                    }
+                    redraw = true;
+                }
+                Ok(FprintVerifyEvent::Matched) => {
+                    self.fprint_suspended = true;
+                    self.fprint = None;
+                    self.pending_pam_submit = None;
+                    if let Some(session) = self.session.take() {
+                        session.cancel();
+                        drop(session);
+                    }
+                    self.awaiting_prompt = false;
+                    self.prompt_text = None;
+                    if self.session_locked {
+                        return LockAuthOutcome::UnlockNow;
+                    }
+                    self.pending_unlock = true;
+                    return LockAuthOutcome::Redraw;
+                }
+                Ok(FprintVerifyEvent::Status(msg)) => {
+                    self.password.set_info_message(Some(msg));
+                    redraw = true;
+                }
+                Ok(FprintVerifyEvent::ReleasedForPam) => {
+                    self.fprint_suspended = true;
+                    if let Some((mut zpw, wfd)) = self.pending_pam_submit.take() {
+                        let pw = std::mem::take(&mut zpw.0);
+                        self.awaiting_prompt = false;
+                        self.prompt_text = None;
+                        self.session = Some(PamSession::start(
+                            self.pam_service.clone(),
+                            self.username.clone(),
+                            Some(pw),
+                            wfd,
+                        ));
+                    } else if self.session.is_none() {
+                        if let Some(fp) = &self.fprint {
+                            self.fprint_suspended = false;
+                            fp.resume();
+                        }
+                    }
+                }
+                Ok(FprintVerifyEvent::Unavailable) | Err(TryRecvError::Disconnected) => {
+                    self.fprint_suspended = true;
+                    self.fprint = None;
+                    if let Some((mut zpw, wfd)) = self.pending_pam_submit.take() {
+                        let pw = std::mem::take(&mut zpw.0);
+                        self.awaiting_prompt = false;
+                        self.prompt_text = None;
+                        self.session = Some(PamSession::start(
+                            self.pam_service.clone(),
+                            self.username.clone(),
+                            Some(pw),
+                            wfd,
+                        ));
+                    }
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
         }
 
-        let mut redraw = false;
         loop {
             let Some(session) = self.session.as_ref() else {
                 break;
@@ -176,6 +292,9 @@ impl LockAuthController {
                 }
                 Ok(PamEvent::Finished(AuthResult::Authenticated)) => {
                     self.session = None;
+                    self.fprint_suspended = true;
+                    self.fprint = None;
+                    self.pending_pam_submit = None;
                     self.awaiting_prompt = false;
                     self.prompt_text = None;
                     if self.session_locked {
@@ -212,6 +331,12 @@ impl LockAuthController {
         self.password.set_allow_empty_submit(false);
         self.password.trigger_error(message);
         self.last_anim_tick = now;
+        if let Some(fp) = &self.fprint {
+            if self.fprint_suspended {
+                self.fprint_suspended = false;
+                fp.resume();
+            }
+        }
         LockAuthOutcome::Redraw
     }
 
@@ -242,6 +367,13 @@ impl LockAuthController {
         self.session = Some(PamSession::from_channels_for_test(event_rx, reply_tx));
         self.awaiting_prompt = false;
         self.prompt_text = None;
+    }
+
+    /// Injects a custom `FprintVerifySession` for deterministic unit testing.
+    #[cfg(test)]
+    pub(crate) fn attach_fprint_for_test(&mut self, session: FprintVerifySession, suspended: bool) {
+        self.fprint = Some(session);
+        self.fprint_suspended = suspended;
     }
 }
 
@@ -471,5 +603,189 @@ mod tests {
         assert_eq!(controller.password().info_message(), None);
         assert_eq!(controller.password().error_message(), None);
         assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
+    }
+
+    #[test]
+    fn fprint_match_unlocks_immediately_when_locked() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        assert_eq!(controller.on_session_locked(), LockAuthOutcome::None);
+
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        event_tx.send(FprintVerifyEvent::Ready).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert_eq!(
+            controller.password().info_message(),
+            Some("Touch fingerprint sensor or enter password")
+        );
+
+        event_tx.send(FprintVerifyEvent::Matched).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::UnlockNow);
+        assert!(controller.fprint.is_none());
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Stop)));
+    }
+
+    #[test]
+    fn fprint_match_before_locked_defers_until_on_session_locked() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        event_tx.send(FprintVerifyEvent::Matched).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert!(!controller.is_session_locked());
+        assert_eq!(controller.on_session_locked(), LockAuthOutcome::UnlockNow);
+    }
+
+    #[test]
+    fn password_submit_waits_for_fprint_release_before_starting_pam() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        assert_eq!(controller.handle_key(0x0061, "a", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(controller.password().is_submitting());
+        assert!(controller.pending_pam_submit.is_some());
+        assert!(controller.session.is_none());
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::SuspendForPam)));
+
+        // Polling without ReleasedForPam does not start PAM yet.
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
+        assert!(controller.pending_pam_submit.is_some());
+        assert!(controller.session.is_none());
+
+        // Emitting ReleasedForPam hands off to PamSession::start (which fails synchronously for "log\0in")
+        // and then re-arms fingerprint verification on PAM failure.
+        event_tx.send(FprintVerifyEvent::ReleasedForPam).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert!(controller.pending_pam_submit.is_none());
+        assert_eq!(controller.password().error_message(), Some("invalid PAM service name"));
+        assert!(!controller.fprint_suspended);
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Resume)));
+    }
+
+    #[test]
+    fn fprint_unavailable_unblocks_pending_pam_submit() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        assert_eq!(controller.handle_key(0x0061, "a", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(controller.pending_pam_submit.is_some());
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::SuspendForPam)));
+
+        event_tx.send(FprintVerifyEvent::Unavailable).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert!(controller.fprint.is_none());
+        assert!(controller.fprint_suspended);
+        assert!(controller.pending_pam_submit.is_none());
+        assert_eq!(controller.password().error_message(), Some("invalid PAM service name"));
+    }
+
+    #[test]
+    fn fprint_disconnected_unblocks_pending_pam_submit() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        assert_eq!(controller.handle_key(0x0061, "a", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(controller.pending_pam_submit.is_some());
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::SuspendForPam)));
+
+        drop(event_tx);
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert!(controller.fprint.is_none());
+        assert!(controller.fprint_suspended);
+        assert!(controller.pending_pam_submit.is_none());
+        assert_eq!(controller.password().error_message(), Some("invalid PAM service name"));
+    }
+
+    #[test]
+    fn escape_cancels_pending_pam_submit_and_rearms_on_release() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
+            false,
+        );
+
+        assert_eq!(controller.handle_key(0x0061, "a", true, None), LockAuthOutcome::Redraw);
+        assert_eq!(controller.handle_key(0xff0d, "\r", true, None), LockAuthOutcome::Redraw);
+        assert!(controller.pending_pam_submit.is_some());
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::SuspendForPam)));
+
+        // Escape cancels pending submit before ReleasedForPam arrives.
+        assert_eq!(
+            controller.handle_key(XKB_KEY_ESCAPE, "\x1b", true, None),
+            LockAuthOutcome::Redraw
+        );
+        assert!(controller.pending_pam_submit.is_none());
+        assert!(!controller.password().is_submitting());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // When ReleasedForPam subsequently arrives with no active PAM session, fprint re-arms.
+        event_tx.send(FprintVerifyEvent::ReleasedForPam).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::None);
+        assert!(!controller.fprint_suspended);
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Resume)));
+    }
+
+    #[test]
+    fn pam_failure_rearms_fprint_session() {
+        let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (fp_event_tx, fp_event_rx) = mpsc::channel();
+        controller.attach_fprint_for_test(
+            FprintVerifySession::from_channels_for_test(cmd_tx, fp_event_rx),
+            true,
+        );
+
+        let (pam_event_tx, pam_event_rx) = mpsc::channel();
+        let (pam_reply_tx, _pam_reply_rx) = mpsc::channel();
+        controller.attach_session_for_test(pam_event_rx, pam_reply_tx);
+
+        pam_event_tx
+            .send(PamEvent::Finished(AuthResult::Failed("Incorrect password".into())))
+            .unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert_eq!(controller.password().error_message(), Some("Incorrect password"));
+        assert!(!controller.fprint_suspended);
+        assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Resume)));
+
+        fp_event_tx.send(FprintVerifyEvent::Ready).unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert_eq!(controller.password().info_message(), None);
+
+        // Once user clears error by typing or status updates, info message shows.
+        fp_event_tx
+            .send(FprintVerifyEvent::Status("Scan failed — try again".into()))
+            .unwrap();
+        assert_eq!(controller.poll_auth(Instant::now()), LockAuthOutcome::Redraw);
+        assert_eq!(controller.password().info_message(), Some("Scan failed — try again"));
     }
 }

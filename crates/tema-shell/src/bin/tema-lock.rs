@@ -1268,6 +1268,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
     }
 
     let mut auth = LockAuthController::new(opts.pam_service.clone(), username.clone());
+    auth.start_fprint(Some(&wakeup_write));
     let mut last_clock_minute = format_local_time(b"%H:%M\0");
     let notif_poller = LockNotifPoller::start(config.notifications.lock_screen, &wakeup_write);
     let mut lock_notifs = LockNotificationsSnapshot::default();

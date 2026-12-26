@@ -60,6 +60,7 @@ pub(super) fn build_page_content(
         None,
         None,
         false,
+        "right-index-finger",
         None,
         &mut dropdowns,
         hits,
@@ -83,6 +84,7 @@ pub(super) fn build_page_content_with_options(
     confirming_remove_printer: Option<&str>,
     confirm_remove_vpn: Option<&str>,
     tailscale_peers_expanded: bool,
+    selected_enroll_finger: &str,
     open_dropdown: Option<DropdownId>,
     dropdowns: &mut DropdownRegistry,
     hits: &mut HashMap<HitId, SettingsAction>,
@@ -728,15 +730,32 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
-        SettingsPage::UsersAbout => super::about::build_about_page(
-            theme,
-            about,
-            hovered,
-            s,
-            border_w,
-            &mut next_hit_id,
-            hits,
-        ),
+        SettingsPage::UsersAbout => {
+            let mut sections = super::about::build_about_page(
+                theme,
+                about,
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            if let Some(fp_section) = super::fingerprint::build_fingerprint_section(
+                &dbus.fingerprint,
+                selected_enroll_finger,
+                theme,
+                hovered,
+                s,
+                border_w,
+                open_dropdown,
+                dropdowns,
+                &mut next_hit_id,
+                hits,
+            ) {
+                sections.push(fp_section);
+            }
+            sections
+        }
     }
 }
 

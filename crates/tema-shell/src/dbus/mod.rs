@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod bluetooth;
+pub mod fprintd;
 pub mod locale;
 mod mpris;
 mod network;
@@ -46,6 +47,7 @@ mod tray;
 mod vpn;
 
 pub use {
+    fprintd::{FingerprintCommand, FingerprintEnrollPhase, FingerprintState},
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
@@ -90,6 +92,7 @@ pub struct DbusSnapshot {
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
     pub locale: LocaleState,
+    pub fingerprint: FingerprintState,
 }
 
 enum RuntimeCommand {
@@ -104,6 +107,7 @@ enum RuntimeCommand {
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
+    Fingerprint(FingerprintCommand),
     Shutdown,
 }
 
@@ -122,6 +126,7 @@ enum LoopEvent {
     UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Storage(Option<storage::StorageLoopEvent>),
+    FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -154,6 +159,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy locale & IME backend (`SettingsClient` only).
     pub fn supports_locale(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the `fprintd` fingerprint enrollment backend (`SettingsClient` only).
+    pub fn supports_fingerprint(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -381,6 +391,11 @@ impl DbusRuntime {
     /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
     pub fn send_locale(&self, cmd: LocaleCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
+    }
+
+    /// Queue a `fprintd` fingerprint enrollment or management command (handled in `SettingsClient` mode).
+    pub fn send_fingerprint(&self, cmd: FingerprintCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Fingerprint(cmd));
     }
 }
 
@@ -661,6 +676,7 @@ async fn run_dbus_loop(
         (None, None)
     };
     let mut storage_feedback_seq: u64 = 0;
+    let mut fprint_actor = fprintd::FprintSettingsActor::new();
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -791,6 +807,17 @@ async fn run_dbus_loop(
                         locale_cmd,
                     );
                 }
+                RuntimeCommand::Fingerprint(fprint_cmd) => {
+                    dispatch_fingerprint_command(
+                        mode,
+                        &mut fprint_actor,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        fprint_cmd,
+                    )
+                    .await;
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -875,11 +902,20 @@ async fn run_dbus_loop(
                                                                     next_opt(&mut ppd_stream).await,
                                                                 )
                                                             },
-                                                            async {
-                                                                LoopEvent::Storage(
-                                                                    recv_opt(&storage_rx).await,
-                                                                )
-                                                            },
+                                                            future::or(
+                                                                async {
+                                                                    LoopEvent::Storage(
+                                                                        recv_opt(&storage_rx).await,
+                                                                    )
+                                                                },
+                                                                async {
+                                                                    LoopEvent::FprintEnroll(
+                                                                        fprint_actor
+                                                                            .next_enroll_signal()
+                                                                            .await,
+                                                                    )
+                                                                },
+                                                            ),
                                                         ),
                                                     ),
                                                 ),
@@ -1033,6 +1069,30 @@ async fn run_dbus_loop(
                     wakeup_write_fd.as_ref(),
                     locale_cmd,
                 );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Fingerprint(fprint_cmd))) => {
+                dispatch_fingerprint_command(
+                    mode,
+                    &mut fprint_actor,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    fprint_cmd,
+                )
+                .await;
+            }
+            LoopEvent::FprintEnroll(None) => {
+                fprint_actor.clear_enroll_stream();
+            }
+            LoopEvent::FprintEnroll(Some(Err(err))) => {
+                log::debug!("fprintd EnrollStatus stream error: {err}");
+            }
+            LoopEvent::FprintEnroll(Some(Ok(msg))) => {
+                if let Some(conn) = system_conn.as_ref() {
+                    fprint_actor
+                        .handle_enroll_signal(msg, conn, &snapshot, wakeup_write_fd.as_deref())
+                        .await;
+                }
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
                 polkit::handle_polkit_helper_event(
@@ -1333,6 +1393,7 @@ async fn run_dbus_loop(
         }
     }
 
+    fprint_actor.shutdown(system_conn.as_ref()).await;
     if bluez_agent_registered {
         bluetooth::unregister_bluez_agent(
             system_conn.as_ref(),
@@ -1396,6 +1457,23 @@ fn dispatch_locale_command(
             cmd,
         );
     }
+}
+
+async fn dispatch_fingerprint_command(
+    mode: DbusMode,
+    actor: &mut fprintd::FprintSettingsActor,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: FingerprintCommand,
+) {
+    if !mode.supports_fingerprint() {
+        log::debug!("ignoring fingerprint command in daemon mode");
+        return;
+    }
+    actor
+        .handle_command(system_conn, snapshot, wakeup_write_fd, cmd)
+        .await;
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -1963,6 +2041,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_locale());
         assert!(!DbusMode::Daemon.supports_locale());
         assert_eq!(DbusSnapshot::default().locale, LocaleState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_fingerprint_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_fingerprint());
+        assert!(!DbusMode::Daemon.supports_fingerprint());
+        assert_eq!(DbusSnapshot::default().fingerprint, FingerprintState::default());
     }
 
     #[test]
