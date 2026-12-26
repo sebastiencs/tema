@@ -694,6 +694,17 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::StartupApps => super::autostart::build_autostart_page(
+            theme,
+            desktop,
+            hovered,
+            s,
+            border_w,
+            open_dropdown,
+            dropdowns,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::DateTime => super::datetime::build_datetime_page(
             theme,
             &config.bar,

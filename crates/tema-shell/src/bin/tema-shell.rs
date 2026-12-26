@@ -12825,6 +12825,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         gpu.as_mut(),
     )?;
 
+    if config.autostart.enabled {
+        let terminal_override = config.launcher.terminal.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("tema-autostart".into())
+            .spawn(move || {
+                match tema_shell::autostart::run_session_autostart_once(
+                    terminal_override.as_deref(),
+                ) {
+                    Ok(count) => {
+                        log::info!("xdg autostart finished: launched {count} application(s)");
+                    }
+                    Err(err) => log::warn!("xdg autostart failed: {err}"),
+                }
+            })
+        {
+            log::warn!("failed to spawn tema-autostart thread: {err}");
+        }
+    }
+
     'main_loop: while RUNNING.load(Ordering::SeqCst) {
         client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
 

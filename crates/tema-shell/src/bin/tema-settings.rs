@@ -20,6 +20,7 @@ use nix::{
 use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
+    autostart::{self, current_desktops, system_autostart_dirs, user_autostart_dir},
     bluetooth::BluetoothCommand,
     config::{
         self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig,
@@ -28,6 +29,7 @@ use tema_shell::{
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState},
     ipc::TemaIpcClient,
+    launcher::desktop,
     network::NetworkCommand,
     printers::PrinterCommand,
     render::{
@@ -772,6 +774,12 @@ fn apply_shell_action(
         | SettingsAction::SubmitNotificationSoundFile
         | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
+        | SettingsAction::ToggleAutostartEntry { .. }
+        | SettingsAction::RemoveAutostartEntry(_)
+        | SettingsAction::AddAutostartFromApp { .. }
+        | SettingsAction::OpenAddAutostartModal
+        | SettingsAction::FocusAddAutostartField(_)
+        | SettingsAction::SubmitAddAutostart
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
         | SettingsAction::RefreshPrinters
@@ -1274,6 +1282,12 @@ fn apply_compositor_action(
         | SettingsAction::SubmitNotificationSoundFile
         | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
+        | SettingsAction::ToggleAutostartEntry { .. }
+        | SettingsAction::RemoveAutostartEntry(_)
+        | SettingsAction::AddAutostartFromApp { .. }
+        | SettingsAction::OpenAddAutostartModal
+        | SettingsAction::FocusAddAutostartField(_)
+        | SettingsAction::SubmitAddAutostart
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
         | SettingsAction::SetBarClockFormat(_)
@@ -1599,6 +1613,137 @@ fn send_ctl_ack_action(
     }
     window.dirty = true;
     window.layout_dirty = true;
+}
+
+fn refresh_autostart_entries(desktop_ui: &mut DesktopUiData) {
+    desktop_ui.autostart_entries = autostart::scan_autostart_entries(
+        &user_autostart_dir(),
+        &system_autostart_dirs(),
+        &current_desktops(),
+    );
+}
+
+fn load_startup_apps_data(desktop_ui: &mut DesktopUiData) {
+    refresh_autostart_entries(desktop_ui);
+    if desktop_ui.installed_apps.is_empty() {
+        desktop_ui.installed_apps = desktop::scan_desktop_dirs(&desktop::xdg_application_dirs());
+    }
+}
+
+fn find_autostart_entry(
+    entries: &[autostart::AutostartEntry],
+    filename: &str,
+    status: &mut SettingsStatus,
+) -> Option<autostart::AutostartEntry> {
+    if let Some(entry) = entries.iter().find(|e| e.filename == filename) {
+        Some(entry.clone())
+    } else {
+        *status = SettingsStatus {
+            message: Some(format!("Autostart entry `{filename}` not found")),
+            is_error: true,
+        };
+        None
+    }
+}
+
+fn finish_autostart_mutation(
+    result: Result<(), String>,
+    desktop_ui: &mut DesktopUiData,
+    status: &mut SettingsStatus,
+) {
+    match result {
+        Ok(()) => {
+            refresh_autostart_entries(desktop_ui);
+            *status = SettingsStatus { message: Some("Saved".into()), is_error: false };
+        }
+        Err(err) => {
+            *status = SettingsStatus { message: Some(err), is_error: true };
+        }
+    }
+}
+
+fn handle_autostart_action(
+    action: SettingsAction,
+    desktop_ui: &mut DesktopUiData,
+    window: &mut WindowState,
+) {
+    match action {
+        SettingsAction::ToggleAutostartEntry { filename, enabled } => {
+            let Some(entry) =
+                find_autostart_entry(&desktop_ui.autostart_entries, &filename, &mut window.status)
+            else {
+                return;
+            };
+            let res = autostart::set_entry_enabled(&user_autostart_dir(), &entry, enabled);
+            finish_autostart_mutation(res, desktop_ui, &mut window.status);
+        }
+        SettingsAction::RemoveAutostartEntry(filename) => {
+            let Some(entry) =
+                find_autostart_entry(&desktop_ui.autostart_entries, &filename, &mut window.status)
+            else {
+                return;
+            };
+            let res = autostart::remove_user_entry(&user_autostart_dir(), &entry);
+            finish_autostart_mutation(res, desktop_ui, &mut window.status);
+        }
+        SettingsAction::AddAutostartFromApp { name, exec, comment, icon, terminal } => {
+            let res = autostart::add_custom_entry(
+                &user_autostart_dir(),
+                &name,
+                &exec,
+                comment.as_deref(),
+                icon.as_deref(),
+                terminal,
+            )
+            .map(|_| ());
+            finish_autostart_mutation(res, desktop_ui, &mut window.status);
+        }
+        SettingsAction::OpenAddAutostartModal => {
+            window.dragging_slider = None;
+            window.view.open_add_autostart_modal();
+        }
+        SettingsAction::FocusAddAutostartField(field) => {
+            window.view.focus_add_autostart_field(field);
+        }
+        SettingsAction::SubmitAddAutostart => {
+            let Some((name, command)) = window.view.add_autostart_fields() else {
+                return;
+            };
+            let name = name.trim().to_string();
+            let command = command.trim().to_string();
+            if name.is_empty() {
+                window
+                    .view
+                    .set_modal_error(Some("Enter an application name".into()));
+                return;
+            }
+            if command.is_empty() {
+                window
+                    .view
+                    .set_modal_error(Some("Enter a command to run".into()));
+                return;
+            }
+            match autostart::add_custom_entry(
+                &user_autostart_dir(),
+                &name,
+                &command,
+                None,
+                None,
+                false,
+            ) {
+                Ok(_) => {
+                    window.view.close_modal();
+                    refresh_autostart_entries(desktop_ui);
+                    window.status =
+                        SettingsStatus { message: Some("Saved".into()), is_error: false };
+                }
+                Err(err) => {
+                    window.view.set_modal_error(Some(err));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2410,7 +2555,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dnd: query_shell_dnd(),
         default_apps: default_apps::read_default_apps(),
         notification_apps: query_shell_notification_apps(),
+        ..Default::default()
     };
+    if opts.initial_page == Some(SettingsPage::StartupApps) {
+        load_startup_apps_data(&mut desktop_ui);
+    }
 
     let mut last_scroll_tick = Instant::now();
     let mut last_spinner_tick = Instant::now();
@@ -2675,6 +2824,14 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SubmitPrinterDetails) => {
                                     handle_printer_action(act, &dbus, &dbus_snap, &mut window);
                                 }
+                                act @ (SettingsAction::ToggleAutostartEntry { .. }
+                                | SettingsAction::RemoveAutostartEntry(_)
+                                | SettingsAction::AddAutostartFromApp { .. }
+                                | SettingsAction::OpenAddAutostartModal
+                                | SettingsAction::FocusAddAutostartField(_)
+                                | SettingsAction::SubmitAddAutostart) => {
+                                    handle_autostart_action(act, &mut desktop_ui, &mut window);
+                                }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
@@ -2836,6 +2993,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                             query_shell_notification_apps();
                                     } else if page == SettingsPage::DefaultApps {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
+                                    } else if page == SettingsPage::StartupApps {
+                                        load_startup_apps_data(&mut desktop_ui);
                                     }
                                     window.dirty = true;
                                     window.layout_dirty = true;
@@ -3092,6 +3251,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                             };
                                         }
                                     }
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                act @ (SettingsAction::ToggleAutostartEntry { .. }
+                                | SettingsAction::RemoveAutostartEntry(_)
+                                | SettingsAction::AddAutostartFromApp { .. }
+                                | SettingsAction::OpenAddAutostartModal
+                                | SettingsAction::FocusAddAutostartField(_)
+                                | SettingsAction::SubmitAddAutostart) => {
+                                    handle_autostart_action(act, &mut desktop_ui, &mut window);
                                     window.dirty = true;
                                     window.layout_dirty = true;
                                 }
@@ -3576,6 +3745,15 @@ mod tests {
 
         assert!(parse_cli_args_from([OsString::from("--page")]).is_err());
         assert!(parse_cli_args_from([OsString::from("--page"), OsString::from("bogus")]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_startup_apps_page_flag() {
+        for flag in ["startup", "autostart", "startup_apps", "startup-apps"] {
+            let parsed = parse_cli_args_from([OsString::from("--page"), OsString::from(flag)])
+                .unwrap_or_else(|err| panic!("failed to parse --page {flag}: {err}"));
+            assert_eq!(parsed.initial_page, Some(SettingsPage::StartupApps));
+        }
     }
 
     #[test]
