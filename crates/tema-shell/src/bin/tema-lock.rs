@@ -609,6 +609,7 @@ fn build_lock_card_tree(
     config: &ShellConfig,
     username: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
     clock_time: &str,
     clock_date: &str,
     lock_notifs: &LockNotificationsSnapshot,
@@ -630,7 +631,7 @@ fn build_lock_card_tree(
     } else if !password.is_empty() {
         (password.display_text(), theme.text)
     } else {
-        ("Enter password".to_string(), theme.muted)
+        (prompt_placeholder.unwrap_or("Enter password").to_string(), theme.muted)
     };
 
     let pill_border_color = if password.error_message().is_some() {
@@ -1082,6 +1083,7 @@ fn present_lock_surface(
     config: &ShellConfig,
     username: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
     lock_notifs: &LockNotificationsSnapshot,
 ) -> Result<(), String> {
     let Some((logical_w, logical_h)) = surface.configured else {
@@ -1126,6 +1128,7 @@ fn present_lock_surface(
             config,
             username,
             password,
+            prompt_placeholder,
             &clock_time,
             &clock_date,
             lock_notifs,
@@ -1178,6 +1181,7 @@ fn present_lock_surface(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn redraw_configured_surfaces(
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -1185,6 +1189,7 @@ fn redraw_configured_surfaces(
     config: &ShellConfig,
     username: &str,
     password: &PasswordInput,
+    prompt_placeholder: Option<&str>,
     lock_notifs: &LockNotificationsSnapshot,
 ) -> Result<(), String> {
     for surface in surfaces.iter_mut() {
@@ -1196,6 +1201,7 @@ fn redraw_configured_surfaces(
                 config,
                 username,
                 password,
+                prompt_placeholder,
                 lock_notifs,
             )?;
         }
@@ -1302,6 +1308,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &config,
                         &username,
                         auth.password(),
+                        auth.prompt_placeholder(),
                         &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
@@ -1377,6 +1384,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                             &config,
                             &username,
                             auth.password(),
+                            auth.prompt_placeholder(),
                             &lock_notifs,
                         ) {
                             break 'main_loop Err(err);
@@ -1396,6 +1404,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 auth.password(),
+                                auth.prompt_placeholder(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
@@ -1440,6 +1449,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 auth.password(),
+                                auth.prompt_placeholder(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
@@ -1457,6 +1467,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 &config,
                                 &username,
                                 auth.password(),
+                                auth.prompt_placeholder(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
@@ -1516,6 +1527,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                     &config,
                     &username,
                     auth.password(),
+                    auth.prompt_placeholder(),
                     &lock_notifs,
                 ) {
                     break 'main_loop Err(err);
@@ -1545,6 +1557,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 &config,
                 &username,
                 auth.password(),
+                auth.prompt_placeholder(),
                 &lock_notifs,
             ) {
                 break 'main_loop Err(err);
@@ -1569,6 +1582,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &config,
                         &username,
                         auth.password(),
+                        auth.prompt_placeholder(),
                         &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
@@ -1680,6 +1694,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -1705,6 +1720,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -1724,6 +1740,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -1745,6 +1762,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -1788,6 +1806,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty,
@@ -1831,6 +1850,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &private,
@@ -1880,6 +1900,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &full,
@@ -1931,6 +1952,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &overflow,
@@ -1983,6 +2005,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -2005,6 +2028,7 @@ mod tests {
             &config,
             "alice",
             &pw,
+            None,
             "12:34",
             "Monday, May 04",
             &empty_notifs,
@@ -2022,5 +2046,45 @@ mod tests {
         assert!(err_texts.contains(&"Verification failed".to_string()));
         assert!(!err_texts.contains(&"Touch security key".to_string()));
         assert_eq!(pw.info_message(), Some("Touch security key"));
+    }
+
+    #[test]
+    fn lock_card_layout_uses_prompt_placeholder_when_empty() {
+        let config = ShellConfig::default();
+        let pw = PasswordInput::new();
+        let empty_notifs = LockNotificationsSnapshot::default();
+
+        let default_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            None,
+            "12:34",
+            "Monday, May 04",
+            &empty_notifs,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let mut default_texts = Vec::new();
+        collect_node_texts(&default_tree, &mut default_texts);
+        assert!(default_texts.contains(&"Enter password".to_string()));
+
+        let custom_tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            Some("Enter OTP"),
+            "12:34",
+            "Monday, May 04",
+            &empty_notifs,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let mut custom_texts = Vec::new();
+        collect_node_texts(&custom_tree, &mut custom_texts);
+        assert!(custom_texts.contains(&"Enter OTP".to_string()));
+        assert!(!custom_texts.contains(&"Enter password".to_string()));
     }
 }
