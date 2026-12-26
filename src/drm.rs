@@ -8955,10 +8955,14 @@ fn reconcile_output_supersample(
     let actual = {
         let drm = state.drm.get_mut(drm_id);
         let drm_max = drm.max_fb_size();
+        // Only Apple Silicon's DCP (`apple` KMS driver) reliably supports >4K -> 4K primary-plane
+        // hardware downscaling; desktop drivers like `amdgpu` accept `TEST_ONLY` even when DCN
+        // hits silent split-pipe / line-buffer scanout glitches.
+        let allow_hw_kms = drm.driver.name == "apple";
         let caps = drm.renderer.capabilities();
         let gpu_max = caps.max_render_target_size;
         let supports_gpu_supersample = caps.supports_gpu_supersample;
-        let desired = if is_mirror {
+        let desired = if is_mirror || !allow_hw_kms {
             None
         } else {
             resolve_hw_kms_target_size(policy, candidate, drm_max, gpu_max)

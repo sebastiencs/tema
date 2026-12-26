@@ -108,6 +108,12 @@ pub(super) fn build_frame_plan(
     protected: bool,
     live_workspace_transition: bool,
 ) -> super::FramePlan {
+    // `gpu-2pass` clears and redraws its shared FP16 offscreen target in full every frame,
+    // so every visible element (wallpaper, windows, bars) must carry full `output_bounds`
+    // damage rather than partial swapchain-preserved rects.
+    if output.gpu_supersample_size.is_some() {
+        output.pipeline.set_force_full_redraw(true);
+    }
     build_frame_plan_with_core(
         output.output_bounds(),
         output.crtc_bounds(),
