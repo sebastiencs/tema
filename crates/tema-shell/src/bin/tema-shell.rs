@@ -41,6 +41,7 @@ use tema_shell::{
     },
     dbus::{DbusRuntime, DbusSnapshot, PeripheralBattery},
     device_rules::{DeviceEventContext, DeviceRuleEngine},
+    emoji::{apply_skin_tone, default_emoji_frecency_path, EmojiDataset, EmojiFrecencyStore},
     hotplug_udev::{
         spawn_gio_mount_and_open, HotplugEventAction, UdevHotplugEvent, UdevHotplugMonitor,
     },
@@ -83,20 +84,21 @@ use tema_shell::{
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
         BentoMonitorView, ClipboardKeyOutcome, ClipboardUiAction, ClipboardView,
         ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
-        ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, LuksModalAction,
-        LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView, MonitorAction,
-        NotificationStackView, OsdController, OsdPayload, OsdTickOutcome, PasswordEvent,
-        PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
-        PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        ControlCenterView, EmojiKeyOutcome, EmojiUiAction, EmojiView, LauncherIconCache,
+        LauncherUiAction, LauncherView, LuksModalAction, LuksModalView, LuksUnlockRequest,
+        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, OsdController,
+        OsdPayload, OsdTickOutcome, PasswordEvent, PasswordInput, PinentryKeyOutcome,
+        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
         CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H,
-        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W,
-        OSD_LOGICAL_H, OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W,
+        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W,
+        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
     },
     wayland::{
         client::{
@@ -966,6 +968,18 @@ struct ClipboardSurface {
     host: OverlaySurfaceHost,
     output_id: Option<u32>,
     view: ClipboardView,
+}
+
+struct EmojiSurface {
+    host: OverlaySurfaceHost,
+    output_id: Option<u32>,
+    view: EmojiView,
+}
+
+#[derive(Clone, Debug)]
+enum ActiveOwnSelection {
+    HistoryEntry(u64),
+    InlineText(Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3200,6 +3214,7 @@ fn any_backdrop_owner_open(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
 ) -> bool {
     any_modal_open(polkit_modal, pinentry_modal, anr_modal, luks_modal)
         || control_center.is_some()
@@ -3207,6 +3222,7 @@ fn any_backdrop_owner_open(
         || launcher_popup.is_some()
         || audio_popup.is_some()
         || clipboard_popup.is_some()
+        || emoji_popup.is_some()
 }
 
 fn close_monitor_popup(
@@ -3280,6 +3296,7 @@ fn close_tray_menu_popup(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_anchor: &mut Option<TrayMenuAnchor>,
@@ -3300,6 +3317,7 @@ fn close_tray_menu_popup(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -3324,6 +3342,7 @@ fn request_close_tray_menu(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3351,6 +3370,7 @@ fn request_close_tray_menu(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
             pending_anchor,
@@ -3381,6 +3401,7 @@ fn request_close_tray_menu(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
             pending_anchor,
@@ -3518,6 +3539,7 @@ fn close_polkit_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = polkit_modal.take() {
@@ -3534,6 +3556,7 @@ fn close_polkit_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -3552,6 +3575,7 @@ fn request_close_polkit_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3585,6 +3609,7 @@ fn request_close_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -3607,6 +3632,7 @@ fn close_luks_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = luks_modal.take() {
@@ -3623,6 +3649,7 @@ fn close_luks_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -3641,6 +3668,7 @@ fn request_close_luks_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3674,6 +3702,7 @@ fn request_close_luks_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -3697,6 +3726,7 @@ fn finish_pinentry_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = pinentry_modal.take() {
@@ -3713,6 +3743,7 @@ fn finish_pinentry_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -3737,6 +3768,7 @@ fn request_close_pinentry_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3776,6 +3808,7 @@ fn request_close_pinentry_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -3798,6 +3831,7 @@ fn close_anr_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = anr_modal.take() {
@@ -3814,6 +3848,7 @@ fn close_anr_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -3832,6 +3867,7 @@ fn request_close_anr_modal(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3865,6 +3901,7 @@ fn request_close_anr_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -3886,6 +3923,7 @@ fn dismiss_anr_wait(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3905,6 +3943,7 @@ fn dismiss_anr_wait(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         gpu,
         config,
@@ -3927,6 +3966,7 @@ fn dismiss_anr_force_quit(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3946,6 +3986,7 @@ fn dismiss_anr_force_quit(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         gpu,
         config,
@@ -3998,6 +4039,7 @@ fn close_control_center(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
 ) {
@@ -4016,6 +4058,7 @@ fn close_control_center(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -4034,6 +4077,7 @@ fn request_close_control_center(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4058,6 +4102,7 @@ fn request_close_control_center(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
         );
@@ -4081,6 +4126,7 @@ fn request_close_control_center(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
         );
@@ -4128,6 +4174,7 @@ fn close_audio_popup(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut ap) = audio_popup.take() {
@@ -4145,6 +4192,7 @@ fn close_audio_popup(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -4163,6 +4211,7 @@ fn request_close_audio_popup(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4184,6 +4233,7 @@ fn request_close_audio_popup(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         return Ok(());
@@ -4206,6 +4256,7 @@ fn request_close_audio_popup(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         return Ok(());
@@ -4230,6 +4281,7 @@ fn close_launcher(
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     key_repeat.clear();
@@ -4247,6 +4299,7 @@ fn close_launcher(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -4302,6 +4355,7 @@ fn request_close_launcher(
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4325,6 +4379,7 @@ fn request_close_launcher(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         return Ok(());
@@ -4347,6 +4402,7 @@ fn request_close_launcher(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         return Ok(());
@@ -4372,6 +4428,7 @@ fn close_clipboard_popup(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
 ) {
     key_repeat.clear();
@@ -4389,6 +4446,7 @@ fn close_clipboard_popup(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
             ),
             client,
         );
@@ -4432,6 +4490,7 @@ fn present_clipboard_popup(
 #[allow(clippy::too_many_arguments)]
 fn open_clipboard_popup(
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
@@ -4478,6 +4537,24 @@ fn open_clipboard_popup(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+        );
+    }
+    if emoji_popup.is_some() {
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
         );
     }
@@ -4506,6 +4583,7 @@ fn open_clipboard_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -4520,6 +4598,7 @@ fn open_clipboard_popup(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -4533,6 +4612,7 @@ fn open_clipboard_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -4550,6 +4630,7 @@ fn open_clipboard_popup(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
 
@@ -4596,6 +4677,7 @@ fn open_clipboard_popup(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -4632,7 +4714,7 @@ fn handle_clipboard_ui_action(
     clipboard_history_path: &Path,
     data_control_device_id: Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -4643,6 +4725,7 @@ fn handle_clipboard_ui_action(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4661,12 +4744,12 @@ fn handle_clipboard_ui_action(
                 if let Some(dev_id) = data_control_device_id {
                     if let Some(old_src) = active_own_source_id.take() {
                         client.destroy_data_control_source(old_src);
-                        *active_own_entry_id = None;
+                        *active_own_selection = None;
                     }
                     match client.set_data_control_selection(dev_id, &mimes) {
                         Ok(source_id) => {
                             *active_own_source_id = Some(source_id);
-                            *active_own_entry_id = Some(id);
+                            *active_own_selection = Some(ActiveOwnSelection::HistoryEntry(id));
                         }
                         Err(err) => {
                             log::warn!("failed to set clipboard selection: {err}");
@@ -4686,6 +4769,7 @@ fn handle_clipboard_ui_action(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                emoji_popup,
                 client,
             );
         }
@@ -4714,8 +4798,11 @@ fn handle_clipboard_ui_action(
         }
         ClipboardUiAction::Delete(id) => {
             if clipboard_history.delete(id) {
-                if *active_own_entry_id == Some(id) {
-                    *active_own_entry_id = None;
+                if matches!(
+                    *active_own_selection,
+                    Some(ActiveOwnSelection::HistoryEntry(active_id)) if active_id == id
+                ) {
+                    *active_own_selection = None;
                 }
                 save_clipboard_history_if_persisted(
                     config.clipboard.persist,
@@ -4740,9 +4827,9 @@ fn handle_clipboard_ui_action(
         }
         ClipboardUiAction::ClearUnpinned => {
             clipboard_history.clear_unpinned();
-            if let Some(id) = *active_own_entry_id {
+            if let Some(ActiveOwnSelection::HistoryEntry(id)) = *active_own_selection {
                 if clipboard_history.get(id).is_none() {
-                    *active_own_entry_id = None;
+                    *active_own_selection = None;
                 }
             }
             save_clipboard_history_if_persisted(
@@ -4778,6 +4865,7 @@ fn handle_clipboard_ui_action(
                 tray_menu_popup,
                 launcher_popup,
                 audio_popup,
+                emoji_popup,
                 client,
             );
         }
@@ -4795,7 +4883,7 @@ fn handle_clipboard_key_dispatch(
     clipboard_history_path: &Path,
     data_control_device_id: Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -4806,6 +4894,7 @@ fn handle_clipboard_key_dispatch(
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4847,7 +4936,7 @@ fn handle_clipboard_key_dispatch(
             clipboard_history_path,
             data_control_device_id,
             active_own_source_id,
-            active_own_entry_id,
+            active_own_selection,
             key_repeat,
             backdrop,
             polkit_modal,
@@ -4858,6 +4947,489 @@ fn handle_clipboard_key_dispatch(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+            gpu,
+            config,
+        ),
+    }
+}
+
+fn cleanup_emoji_popup(popup: &mut EmojiSurface, client: &mut WaylandClient) {
+    popup.view.reset();
+    popup.host.destroy(client);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_emoji_popup(
+    emoji_popup: &mut Option<EmojiSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    clipboard_popup: &Option<ClipboardSurface>,
+    client: &mut WaylandClient,
+) {
+    key_repeat.clear();
+    if let Some(mut popup) = emoji_popup.take() {
+        cleanup_emoji_popup(&mut popup, client);
+        close_backdrop_if_idle(
+            backdrop,
+            any_backdrop_owner_open(
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                clipboard_popup,
+                emoji_popup,
+            ),
+            client,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_emoji_popup(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    popup: &mut EmojiSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let dataset = EmojiDataset::global();
+    let _ = popup.host.present(
+        client,
+        gpu.map(GpuState::overlay_parts),
+        serial,
+        logical_w,
+        logical_h,
+        false,
+        config.theme.background,
+        |renderer, text, scale, phys_w, phys_h| {
+            popup
+                .view
+                .paint(renderer, text, dataset, &config.theme, phys_w, phys_h, scale);
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_emoji_popup(
+    emoji_popup: &mut Option<EmojiSurface>,
+    clipboard_popup: &mut Option<ClipboardSurface>,
+    key_repeat: &mut KeyRepeatState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    window_inspector: &mut Option<WindowInspectorSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    dbus: &DbusRuntime,
+    tema: &TemaState,
+    bars: &[BarSurface],
+    emoji_frecency: &EmojiFrecencyStore,
+) -> Result<(), String> {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
+        return Ok(());
+    }
+
+    if emoji_popup.is_some() {
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
+            client,
+        );
+    }
+    if clipboard_popup.is_some() {
+        close_clipboard_popup(
+            clipboard_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            emoji_popup,
+            client,
+        );
+    }
+
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
+    }
+    if screenshot_overlay.is_some() {
+        cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+    if window_inspector.is_some() {
+        cleanup_window_inspector(window_inspector, client);
+    }
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
+        emoji_popup,
+        client,
+        dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        clipboard_popup,
+        emoji_popup,
+        client,
+    );
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
+        emoji_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        audio_popup,
+        clipboard_popup,
+        emoji_popup,
+        client,
+    );
+
+    let focused_output_id = tema
+        .focused_window
+        .as_ref()
+        .and_then(|w| w.output.as_deref())
+        .and_then(|name| {
+            client
+                .outputs()
+                .iter()
+                .find(|o| o.name.as_deref() == Some(name))
+                .map(|o| o.wl_output_id)
+        });
+    let output_id = focused_output_id
+        .or_else(|| bars.first().map(|b| b.output_id))
+        .or_else(|| client.outputs().first().map(|o| o.wl_output_id));
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open emoji backdrop: {e}"))?;
+
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-emoji",
+        EMOJI_LOGICAL_W,
+        EMOJI_LOGICAL_H,
+        Anchor::empty(),
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_idle(
+                backdrop,
+                any_backdrop_owner_open(
+                    polkit_modal,
+                    pinentry_modal,
+                    anr_modal,
+                    luks_modal,
+                    control_center,
+                    tray_menu_popup,
+                    launcher_popup,
+                    audio_popup,
+                    clipboard_popup,
+                    emoji_popup,
+                ),
+                client,
+            );
+            return Err(format!("create_layer_surface emoji: {err}"));
+        }
+    };
+
+    let initial_scale_120 = resolved_output_scale_120(output_id, None, bars, tema, client);
+    let mut view = EmojiView::new();
+    view.refresh_results(EmojiDataset::global(), emoji_frecency, unix_now_secs());
+    *emoji_popup = Some(EmojiSurface {
+        host: OverlaySurfaceHost::new(ids, initial_scale_120),
+        output_id,
+        view,
+    });
+
+    log::info!("opened emoji popup output={output_id:?} {EMOJI_LOGICAL_W}x{EMOJI_LOGICAL_H}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_emoji_ui_action(
+    action: EmojiUiAction,
+    emoji_popup: &mut Option<EmojiSurface>,
+    emoji_frecency: &mut EmojiFrecencyStore,
+    emoji_frecency_path: &Path,
+    data_control_device_id: &mut Option<u32>,
+    active_own_source_id: &mut Option<u32>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    clipboard_popup: &Option<ClipboardSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    match action {
+        EmojiUiAction::Pick { index, keep_open } => {
+            let dataset = EmojiDataset::global();
+            if let Some(entry) = dataset.get(index) {
+                let tone = emoji_popup
+                    .as_ref()
+                    .map_or_else(Default::default, |p| p.view.skin_tone());
+                let composed = apply_skin_tone(entry, tone);
+                let text: Arc<str> = Arc::from(composed.as_ref());
+
+                if data_control_device_id.is_none() && client.has_data_control() {
+                    *data_control_device_id = client.create_data_control_device().ok();
+                }
+                if let Some(dev_id) = *data_control_device_id {
+                    if let Some(old_src) = active_own_source_id.take() {
+                        client.destroy_data_control_source(old_src);
+                    }
+                    *active_own_selection = None;
+                    let mimes: Vec<String> =
+                        ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                    match client.set_data_control_selection(dev_id, &mimes) {
+                        Ok(source_id) => {
+                            *active_own_source_id = Some(source_id);
+                            *active_own_selection =
+                                Some(ActiveOwnSelection::InlineText(Arc::clone(&text)));
+                        }
+                        Err(err) => {
+                            log::warn!("failed to set emoji clipboard selection: {err}");
+                        }
+                    }
+                } else {
+                    log::warn!("ext-data-control unavailable; could not copy emoji");
+                }
+
+                emoji_frecency.record_use(entry.glyph, unix_now_secs());
+                if let Err(err) = emoji_frecency.save(emoji_frecency_path) {
+                    log::warn!("failed to save emoji frecency: {err}");
+                }
+            }
+            if !keep_open {
+                close_emoji_popup(
+                    emoji_popup,
+                    key_repeat,
+                    backdrop,
+                    polkit_modal,
+                    pinentry_modal,
+                    anr_modal,
+                    luks_modal,
+                    control_center,
+                    tray_menu_popup,
+                    launcher_popup,
+                    audio_popup,
+                    clipboard_popup,
+                    client,
+                );
+            }
+        }
+        EmojiUiAction::SelectFilter(filter) => {
+            if let Some(popup) = emoji_popup.as_mut() {
+                popup.view.set_filter(filter);
+                popup
+                    .view
+                    .refresh_results(EmojiDataset::global(), emoji_frecency, unix_now_secs());
+                if let Some((w, h)) = popup.host.configured {
+                    present_emoji_popup(client, gpu, popup, config, None, w, h)?;
+                }
+            }
+        }
+        EmojiUiAction::SelectSkinTone(tone) => {
+            if let Some(popup) = emoji_popup.as_mut() {
+                popup.view.set_skin_tone(tone);
+                if let Some((w, h)) = popup.host.configured {
+                    present_emoji_popup(client, gpu, popup, config, None, w, h)?;
+                }
+            }
+        }
+        EmojiUiAction::Close => {
+            close_emoji_popup(
+                emoji_popup,
+                key_repeat,
+                backdrop,
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                clipboard_popup,
+                client,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_emoji_key_dispatch(
+    keysym: u32,
+    utf8: &str,
+    modifiers: KeyModifiers,
+    emoji_popup: &mut Option<EmojiSurface>,
+    emoji_frecency: &mut EmojiFrecencyStore,
+    emoji_frecency_path: &Path,
+    data_control_device_id: &mut Option<u32>,
+    active_own_source_id: &mut Option<u32>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    clipboard_popup: &Option<ClipboardSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    let outcome = {
+        let Some(popup) = emoji_popup.as_mut() else {
+            return Ok(());
+        };
+        popup.view.handle_key(
+            keysym,
+            utf8,
+            modifiers,
+            EmojiDataset::global(),
+            emoji_frecency,
+            unix_now_secs(),
+        )
+    };
+    match outcome {
+        EmojiKeyOutcome::None => Ok(()),
+        EmojiKeyOutcome::Redraw => {
+            if let Some(popup) = emoji_popup.as_mut() {
+                if let Some((w, h)) = popup.host.configured {
+                    present_emoji_popup(client, gpu, popup, config, None, w, h)?;
+                }
+            }
+            Ok(())
+        }
+        EmojiKeyOutcome::Action(action) => handle_emoji_ui_action(
+            action,
+            emoji_popup,
+            emoji_frecency,
+            emoji_frecency_path,
+            data_control_device_id,
+            active_own_source_id,
+            active_own_selection,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
             gpu,
             config,
@@ -5052,6 +5624,7 @@ fn close_backdrop_popups(
     launcher_popup: &mut Option<LauncherSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -5074,6 +5647,7 @@ fn close_backdrop_popups(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
         );
@@ -5090,6 +5664,7 @@ fn close_backdrop_popups(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -5109,6 +5684,7 @@ fn close_backdrop_popups(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -5124,6 +5700,7 @@ fn close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -5140,6 +5717,24 @@ fn close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+        );
+    }
+    if emoji_popup.is_some() {
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
         );
     }
@@ -5155,6 +5750,7 @@ fn request_close_backdrop_popups(
     launcher_popup: &mut Option<LauncherSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -5184,6 +5780,7 @@ fn request_close_backdrop_popups(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -5206,6 +5803,7 @@ fn request_close_backdrop_popups(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -5228,6 +5826,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -5247,6 +5846,7 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu,
             config,
@@ -5267,6 +5867,24 @@ fn request_close_backdrop_popups(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+        );
+    }
+    if emoji_popup.is_some() {
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
         );
     }
@@ -5282,6 +5900,7 @@ fn request_close_backdrop_popups(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
         ),
         client,
     );
@@ -6243,6 +6862,7 @@ fn sync_anr_modal(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     window_inspector: &mut Option<WindowInspectorSurface>,
@@ -6265,6 +6885,7 @@ fn sync_anr_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         return Ok(());
@@ -6284,6 +6905,7 @@ fn sync_anr_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
                 client,
                 gpu,
                 config,
@@ -6329,6 +6951,7 @@ fn sync_anr_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
 
@@ -6345,6 +6968,7 @@ fn sync_anr_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -6359,6 +6983,7 @@ fn sync_anr_modal(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -6374,6 +6999,7 @@ fn sync_anr_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -6391,6 +7017,7 @@ fn sync_anr_modal(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_clipboard_popup(
@@ -6405,6 +7032,22 @@ fn sync_anr_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        emoji_popup,
+        client,
+    );
+    close_emoji_popup(
+        emoji_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -6442,6 +7085,7 @@ fn sync_anr_modal(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -6487,6 +7131,7 @@ fn open_pinentry_modal(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     window_inspector: &mut Option<WindowInspectorSurface>,
@@ -6509,6 +7154,7 @@ fn open_pinentry_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -6531,6 +7177,7 @@ fn open_pinentry_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -6546,6 +7193,7 @@ fn open_pinentry_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -6560,6 +7208,7 @@ fn open_pinentry_modal(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -6575,6 +7224,7 @@ fn open_pinentry_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -6592,6 +7242,7 @@ fn open_pinentry_modal(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_clipboard_popup(
@@ -6606,6 +7257,22 @@ fn open_pinentry_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        emoji_popup,
+        client,
+    );
+    close_emoji_popup(
+        emoji_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -6676,6 +7343,7 @@ fn handle_pinentry_submit(
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -6700,6 +7368,7 @@ fn handle_pinentry_submit(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
                 client,
                 gpu,
                 config,
@@ -7050,6 +7719,7 @@ fn open_luks_modal(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     window_inspector: &mut Option<WindowInspectorSurface>,
@@ -7077,6 +7747,7 @@ fn open_luks_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -7092,6 +7763,7 @@ fn open_luks_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -7107,6 +7779,7 @@ fn open_luks_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -7121,6 +7794,7 @@ fn open_luks_modal(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -7136,6 +7810,7 @@ fn open_luks_modal(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -7153,6 +7828,7 @@ fn open_luks_modal(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_clipboard_popup(
@@ -7167,6 +7843,22 @@ fn open_luks_modal(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        emoji_popup,
+        client,
+    );
+    close_emoji_popup(
+        emoji_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -7204,6 +7896,7 @@ fn open_luks_modal(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -7248,6 +7941,7 @@ fn sync_polkit_modal(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
@@ -7270,6 +7964,7 @@ fn sync_polkit_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
                 client,
                 gpu,
                 config,
@@ -7300,6 +7995,7 @@ fn sync_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         if pinentry_modal.is_some() {
@@ -7315,6 +8011,7 @@ fn sync_polkit_modal(
                 launcher_popup,
                 audio_popup,
                 clipboard_popup,
+                emoji_popup,
                 client,
             );
         }
@@ -7329,6 +8026,7 @@ fn sync_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         close_luks_modal(
@@ -7342,6 +8040,7 @@ fn sync_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -7357,6 +8056,7 @@ fn sync_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
         );
@@ -7371,6 +8071,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -7386,6 +8087,7 @@ fn sync_polkit_modal(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -7403,6 +8105,7 @@ fn sync_polkit_modal(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
         close_clipboard_popup(
@@ -7417,6 +8120,22 @@ fn sync_polkit_modal(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+        );
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
         );
 
@@ -7837,6 +8556,7 @@ fn sync_window_switcher(
     luks_modal: &Option<LuksModalSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
@@ -7935,6 +8655,7 @@ fn sync_window_switcher(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_clipboard_popup(
@@ -7949,6 +8670,22 @@ fn sync_window_switcher(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        emoji_popup,
+        client,
+    );
+    close_emoji_popup(
+        emoji_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -7969,6 +8706,7 @@ fn sync_window_switcher(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -7983,6 +8721,7 @@ fn sync_window_switcher(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -7996,6 +8735,7 @@ fn sync_window_switcher(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -8282,6 +9022,7 @@ fn handle_bar_monitor_hover(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -8318,6 +9059,7 @@ fn handle_bar_monitor_hover(
                 pending_tray_menu_anchor,
                 launcher_popup,
                 clipboard_popup,
+                emoji_popup,
                 backdrop,
                 polkit_modal,
                 pinentry_modal,
@@ -8458,6 +9200,7 @@ fn open_monitor_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -8507,6 +9250,7 @@ fn open_monitor_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -8521,6 +9265,7 @@ fn open_monitor_popup(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -8534,6 +9279,7 @@ fn open_monitor_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -8672,6 +9418,7 @@ fn toggle_monitor_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -8732,6 +9479,7 @@ fn toggle_monitor_popup(
         pending_tray_menu_anchor,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         backdrop,
         polkit_modal,
         pinentry_modal,
@@ -8771,6 +9519,7 @@ fn handle_bar_media_hover(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -8807,6 +9556,7 @@ fn handle_bar_media_hover(
                 pending_tray_menu_anchor,
                 launcher_popup,
                 clipboard_popup,
+                emoji_popup,
                 backdrop,
                 polkit_modal,
                 pinentry_modal,
@@ -8845,6 +9595,7 @@ fn open_media_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -8896,6 +9647,7 @@ fn open_media_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -8910,6 +9662,7 @@ fn open_media_popup(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -8923,6 +9676,7 @@ fn open_media_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -9054,6 +9808,7 @@ fn toggle_media_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -9117,6 +9872,7 @@ fn toggle_media_popup(
         pending_tray_menu_anchor,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         backdrop,
         polkit_modal,
         pinentry_modal,
@@ -9150,6 +9906,7 @@ fn toggle_control_center(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -9181,6 +9938,7 @@ fn toggle_control_center(
         pending_tray_menu_anchor,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         backdrop,
         polkit_modal,
         pinentry_modal,
@@ -9216,6 +9974,7 @@ fn toggle_control_center_with_drawer(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
@@ -9280,6 +10039,7 @@ fn toggle_control_center_with_drawer(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu,
             config,
@@ -9309,6 +10069,7 @@ fn toggle_control_center_with_drawer(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -9322,6 +10083,7 @@ fn toggle_control_center_with_drawer(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -9409,6 +10171,7 @@ fn toggle_control_center_with_drawer(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -9460,6 +10223,7 @@ fn open_audio_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -9504,6 +10268,7 @@ fn open_audio_popup(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -9548,6 +10313,7 @@ fn open_audio_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -9562,6 +10328,7 @@ fn open_audio_popup(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -9579,6 +10346,7 @@ fn open_audio_popup(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_clipboard_popup(
@@ -9593,6 +10361,22 @@ fn open_audio_popup(
         tray_menu_popup,
         launcher_popup,
         audio_popup,
+        emoji_popup,
+        client,
+    );
+    close_emoji_popup(
+        emoji_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        clipboard_popup,
         client,
     );
 
@@ -9632,6 +10416,7 @@ fn open_audio_popup(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -9687,6 +10472,7 @@ fn toggle_audio_popup(
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -9722,6 +10508,7 @@ fn toggle_audio_popup(
             tray_menu_popup,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu,
             config,
@@ -9743,6 +10530,7 @@ fn toggle_audio_popup(
         pending_tray_menu_anchor,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         key_repeat,
         backdrop,
         polkit_modal,
@@ -9852,6 +10640,7 @@ fn sync_open_tray_menu(
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     launcher_popup: &Option<LauncherSurface>,
     clipboard_popup: &Option<ClipboardSurface>,
+    emoji_popup: &Option<EmojiSurface>,
     backdrop: &mut PopupBackdrop,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
@@ -9880,6 +10669,7 @@ fn sync_open_tray_menu(
             launcher_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu,
             config,
@@ -9931,6 +10721,7 @@ fn sync_open_tray_menu(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         &mut None,
@@ -9948,6 +10739,7 @@ fn sync_open_tray_menu(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -9962,6 +10754,7 @@ fn sync_open_tray_menu(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     if monitor_popup.is_some() {
@@ -10031,6 +10824,7 @@ fn sync_open_tray_menu(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -10084,12 +10878,13 @@ fn reload_config(
     media_hover: &mut MonitorHoverState,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     clipboard_history: &mut ClipboardHistory,
     clipboard_history_path: &Path,
     data_control_device_id: &mut Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     current_offer_id: &mut Option<u32>,
     pending_hint_offer: &mut Option<(u32, Vec<String>)>,
     launcher_icons: &mut LauncherIconCache,
@@ -10216,6 +11011,7 @@ fn reload_config(
                         launcher_popup,
                         audio_popup,
                         clipboard_popup,
+                        emoji_popup,
                         client,
                         dbus,
                         pending_tray_menu_anchor,
@@ -10264,6 +11060,7 @@ fn reload_config(
                         launcher_popup,
                         audio_popup,
                         clipboard_popup,
+                        emoji_popup,
                         client,
                         dbus,
                     );
@@ -10313,6 +11110,7 @@ fn reload_config(
                         tray_menu_popup,
                         launcher_popup,
                         clipboard_popup,
+                        emoji_popup,
                         client,
                     );
                 } else {
@@ -10448,15 +11246,20 @@ fn reload_config(
                     tray_menu_popup,
                     launcher_popup,
                     audio_popup,
+                    emoji_popup,
                     client,
                 );
-                if let Some(dev_id) = data_control_device_id.take() {
-                    client.destroy_data_control_device(dev_id);
+                let has_inline_selection =
+                    matches!(*active_own_selection, Some(ActiveOwnSelection::InlineText(_)));
+                if !has_inline_selection {
+                    if let Some(dev_id) = data_control_device_id.take() {
+                        client.destroy_data_control_device(dev_id);
+                    }
+                    if let Some(src_id) = active_own_source_id.take() {
+                        client.destroy_data_control_source(src_id);
+                    }
+                    *active_own_selection = None;
                 }
-                if let Some(src_id) = active_own_source_id.take() {
-                    client.destroy_data_control_source(src_id);
-                }
-                *active_own_entry_id = None;
                 if let Some(offer_id) = current_offer_id.take() {
                     client.destroy_data_control_offer(offer_id);
                 }
@@ -10489,6 +11292,11 @@ fn reload_config(
                     }
                 }
             }
+            if let Some(popup) = emoji_popup.as_mut() {
+                if let Some((w, h)) = popup.host.configured {
+                    present_emoji_popup(client, gpu.as_deref_mut(), popup, config, None, w, h)?;
+                }
+            }
             Ok(true)
         }
         Err(err) => {
@@ -10502,6 +11310,7 @@ fn reload_config(
 fn open_launcher(
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
@@ -10552,6 +11361,7 @@ fn open_launcher(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
         );
     }
@@ -10568,6 +11378,24 @@ fn open_launcher(
             tray_menu_popup,
             launcher_popup,
             audio_popup,
+            emoji_popup,
+            client,
+        );
+    }
+    if emoji_popup.is_some() {
+        close_emoji_popup(
+            emoji_popup,
+            key_repeat,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            clipboard_popup,
             client,
         );
     }
@@ -10598,6 +11426,7 @@ fn open_launcher(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
     );
@@ -10612,6 +11441,7 @@ fn open_launcher(
         tray_menu_popup,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     close_tray_menu_popup(
@@ -10625,6 +11455,7 @@ fn open_launcher(
         launcher_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -10675,6 +11506,7 @@ fn open_launcher(
                     launcher_popup,
                     audio_popup,
                     clipboard_popup,
+                    emoji_popup,
                 ),
                 client,
             );
@@ -10730,12 +11562,13 @@ fn apply_reload_config(
     monitor_popup: &mut Option<MonitorSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     clipboard_history: &mut ClipboardHistory,
     clipboard_history_path: &Path,
     data_control_device_id: &mut Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     current_offer_id: &mut Option<u32>,
     pending_hint_offer: &mut Option<(u32, Vec<String>)>,
     launcher_icons: &mut LauncherIconCache,
@@ -10777,12 +11610,13 @@ fn apply_reload_config(
         media_hover,
         launcher_popup,
         clipboard_popup,
+        emoji_popup,
         key_repeat,
         clipboard_history,
         clipboard_history_path,
         data_control_device_id,
         active_own_source_id,
-        active_own_entry_id,
+        active_own_selection,
         current_offer_id,
         pending_hint_offer,
         launcher_icons,
@@ -10890,12 +11724,13 @@ fn execute_launcher_activation(
     action_idx: Option<usize>,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     clipboard_history: &mut ClipboardHistory,
     clipboard_history_path: &Path,
     data_control_device_id: &mut Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     current_offer_id: &mut Option<u32>,
     pending_hint_offer: &mut Option<(u32, Vec<String>)>,
     backdrop: &mut PopupBackdrop,
@@ -10960,6 +11795,7 @@ fn execute_launcher_activation(
         tray_menu_popup,
         audio_popup,
         clipboard_popup,
+        emoji_popup,
         client,
     );
     let _ = client.flush();
@@ -11090,6 +11926,7 @@ fn execute_launcher_activation(
                     pending_tray_menu_anchor,
                     launcher_popup,
                     clipboard_popup,
+                    emoji_popup,
                     backdrop,
                     polkit_modal,
                     pinentry_modal,
@@ -11123,6 +11960,7 @@ fn execute_launcher_activation(
                     pending_tray_menu_anchor,
                     launcher_popup,
                     clipboard_popup,
+                    emoji_popup,
                     backdrop,
                     polkit_modal,
                     pinentry_modal,
@@ -11158,12 +11996,13 @@ fn execute_launcher_activation(
                     monitor_popup,
                     launcher_popup,
                     clipboard_popup,
+                    emoji_popup,
                     key_repeat,
                     clipboard_history,
                     clipboard_history_path,
                     data_control_device_id,
                     active_own_source_id,
-                    active_own_entry_id,
+                    active_own_selection,
                     current_offer_id,
                     pending_hint_offer,
                     launcher_icons,
@@ -11203,12 +12042,13 @@ fn handle_launcher_key_dispatch(
     modifiers: KeyModifiers,
     launcher_popup: &mut Option<LauncherSurface>,
     clipboard_popup: &mut Option<ClipboardSurface>,
+    emoji_popup: &mut Option<EmojiSurface>,
     key_repeat: &mut KeyRepeatState,
     clipboard_history: &mut ClipboardHistory,
     clipboard_history_path: &Path,
     data_control_device_id: &mut Option<u32>,
     active_own_source_id: &mut Option<u32>,
-    active_own_entry_id: &mut Option<u64>,
+    active_own_selection: &mut Option<ActiveOwnSelection>,
     current_offer_id: &mut Option<u32>,
     pending_hint_offer: &mut Option<(u32, Vec<String>)>,
     backdrop: &mut PopupBackdrop,
@@ -11302,6 +12142,7 @@ fn handle_launcher_key_dispatch(
             tray_menu_popup,
             audio_popup,
             clipboard_popup,
+            emoji_popup,
             client,
             gpu,
             config,
@@ -11313,12 +12154,13 @@ fn handle_launcher_key_dispatch(
             action_idx,
             launcher_popup,
             clipboard_popup,
+            emoji_popup,
             key_repeat,
             clipboard_history,
             clipboard_history_path,
             data_control_device_id,
             active_own_source_id,
-            active_own_entry_id,
+            active_own_selection,
             current_offer_id,
             pending_hint_offer,
             backdrop,
@@ -12765,8 +13607,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut launcher_icons = LauncherIconCache::new();
     let mut launcher_popup: Option<LauncherSurface> = None;
     let mut clipboard_popup: Option<ClipboardSurface> = None;
+    let mut emoji_popup: Option<EmojiSurface> = None;
     let mut key_repeat = KeyRepeatState::default();
 
+    let emoji_frecency_path = default_emoji_frecency_path();
+    let mut emoji_frecency = EmojiFrecencyStore::load(&emoji_frecency_path);
     let clipboard_history_path = default_history_path();
     let mut clipboard_history = ClipboardHistory::new(
         config.clipboard.max_items,
@@ -12790,7 +13635,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             None
         };
     let mut active_own_source_id: Option<u32> = None;
-    let mut active_own_entry_id: Option<u64> = None;
+    let mut active_own_selection: Option<ActiveOwnSelection> = None;
     let mut current_offer_id: Option<u32> = None;
     let mut pending_hint_offer: Option<(u32, Vec<String>)> = None;
     let mut prev_session_locked = tema_ipc.state().session_locked;
@@ -13016,6 +13861,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .as_ref()
             .is_some_and(|l| !l.view.is_closing())
             || clipboard_popup.is_some()
+            || emoji_popup.is_some()
         {
             if let Some(deadline) = key_repeat.next_deadline() {
                 timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
@@ -13112,6 +13958,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &launcher_popup,
                 &audio_popup,
                 &clipboard_popup,
+                &emoji_popup,
                 &mut client,
                 gpu.as_mut(),
                 &config,
@@ -13141,6 +13988,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut pending_tray_menu_anchor,
                         &mut launcher_popup,
                         &mut clipboard_popup,
+                        &mut emoji_popup,
                         &mut key_repeat,
                         &mut screenshot_overlay,
                         &mut window_inspector,
@@ -13223,6 +14071,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &launcher_popup,
                     &audio_popup,
                     &clipboard_popup,
+                    &emoji_popup,
                     &mut client,
                 );
             }
@@ -13259,6 +14108,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &tray_menu_popup,
                     &launcher_popup,
                     &audio_popup,
+                    &emoji_popup,
+                    &mut client,
+                );
+            }
+            if is_overlay_suppressed_by_lock(session_locked) && emoji_popup.is_some() {
+                close_emoji_popup(
+                    &mut emoji_popup,
+                    &mut key_repeat,
+                    &mut backdrop,
+                    &polkit_modal,
+                    &pinentry_modal,
+                    &anr_modal,
+                    &luks_modal,
+                    &control_center,
+                    &tray_menu_popup,
+                    &launcher_popup,
+                    &audio_popup,
+                    &clipboard_popup,
                     &mut client,
                 );
             }
@@ -13279,7 +14146,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         client.destroy_data_control_source(src_id);
                     }
                 }
-                active_own_entry_id = None;
+                active_own_selection = None;
                 if let Some(offer_id) = current_offer_id.take() {
                     client.destroy_data_control_offer(offer_id);
                 }
@@ -13296,6 +14163,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &luks_modal,
                 &mut launcher_popup,
                 &mut clipboard_popup,
+                &mut emoji_popup,
                 &mut key_repeat,
                 &mut control_center,
                 &mut audio_popup,
@@ -13344,6 +14212,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut pending_tray_menu_anchor,
                 &mut launcher_popup,
                 &mut clipboard_popup,
+                &mut emoji_popup,
                 &mut key_repeat,
                 &mut screenshot_overlay,
                 &mut window_inspector,
@@ -13462,12 +14331,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     modifiers,
                     &mut launcher_popup,
                     &mut clipboard_popup,
+                    &mut emoji_popup,
                     &mut key_repeat,
                     &mut clipboard_history,
                     &clipboard_history_path,
                     &mut data_control_device_id,
                     &mut active_own_source_id,
-                    &mut active_own_entry_id,
+                    &mut active_own_selection,
                     &mut current_offer_id,
                     &mut pending_hint_offer,
                     &mut backdrop,
@@ -13526,7 +14396,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &clipboard_history_path,
                     data_control_device_id,
                     &mut active_own_source_id,
-                    &mut active_own_entry_id,
+                    &mut active_own_selection,
                     &mut key_repeat,
                     &mut backdrop,
                     &polkit_modal,
@@ -13537,6 +14407,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &tray_menu_popup,
                     &launcher_popup,
                     &audio_popup,
+                    &emoji_popup,
+                    &mut client,
+                    gpu.as_mut(),
+                    &config,
+                )?;
+            }
+        } else if emoji_popup.is_some() {
+            if let Some((keysym, utf8, modifiers)) = key_repeat.poll_due(now) {
+                handle_emoji_key_dispatch(
+                    keysym,
+                    &utf8,
+                    modifiers,
+                    &mut emoji_popup,
+                    &mut emoji_frecency,
+                    &emoji_frecency_path,
+                    &mut data_control_device_id,
+                    &mut active_own_source_id,
+                    &mut active_own_selection,
+                    &mut key_repeat,
+                    &mut backdrop,
+                    &polkit_modal,
+                    &pinentry_modal,
+                    &anr_modal,
+                    &luks_modal,
+                    &control_center,
+                    &tray_menu_popup,
+                    &launcher_popup,
+                    &audio_popup,
+                    &clipboard_popup,
                     &mut client,
                     gpu.as_mut(),
                     &config,
@@ -13758,6 +14657,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                             &dbus,
                         );
@@ -13777,6 +14677,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                     }
@@ -13811,6 +14712,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -13833,6 +14735,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                     }
@@ -13852,6 +14755,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
+                            &mut client,
+                        );
+                    }
+                    if emoji_popup
+                        .as_ref()
+                        .is_some_and(|e| e.output_id == Some(wl_output_id))
+                    {
+                        close_emoji_popup(
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
                             &mut client,
                         );
                     }
@@ -14027,6 +14951,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 &dbus,
                             );
@@ -14066,6 +14991,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -14102,6 +15028,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -14318,6 +15245,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -14345,6 +15273,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             popup,
                             &clipboard_history,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                        )?;
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
+                    {
+                        let w = if width == 0 { EMOJI_LOGICAL_W } else { width }.max(1);
+                        let h = if height == 0 { EMOJI_LOGICAL_H } else { height }.max(1);
+                        popup.host.configured = Some((w, h));
+                        present_emoji_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            popup,
                             &config,
                             Some(serial),
                             w,
@@ -14538,6 +15482,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                             continue;
@@ -14559,6 +15504,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                         continue;
@@ -14585,6 +15531,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                             continue;
@@ -14605,6 +15552,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                         continue;
@@ -14616,6 +15564,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut launcher_popup,
                             &mut audio_popup,
                             &mut clipboard_popup,
+                            &mut emoji_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -14662,6 +15611,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                             &dbus,
                         );
@@ -14682,6 +15632,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                         continue;
@@ -14701,6 +15652,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &launcher_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -14724,6 +15676,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                         continue;
@@ -14744,6 +15697,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
+                            &mut client,
+                        );
+                        continue;
+                    }
+                    if emoji_popup
+                        .as_ref()
+                        .is_some_and(|e| e.host.surface_id() == surface_id)
+                    {
+                        close_emoji_popup(
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
                             &mut client,
                         );
                         continue;
@@ -15139,6 +16114,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 gpu.as_mut(),
                                 popup,
                                 &clipboard_history,
+                                &config,
+                                None,
+                                w,
+                                h,
+                            )?;
+                        }
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
+                    {
+                        popup.host.set_scale_120(scale_120);
+                        if let Some((w, h)) = popup.host.configured {
+                            present_emoji_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                popup,
                                 &config,
                                 None,
                                 w,
@@ -15760,6 +16751,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &launcher_popup,
                                         &audio_popup,
                                         &clipboard_popup,
+                                        &emoji_popup,
                                         &mut client,
                                         &dbus,
                                     );
@@ -15805,6 +16797,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &clipboard_popup,
+                                        &emoji_popup,
                                         &mut client,
                                     );
                                 } else {
@@ -15847,6 +16840,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &launcher_popup,
                                         &audio_popup,
                                         &clipboard_popup,
+                                        &emoji_popup,
                                         &mut client,
                                         &dbus,
                                         &mut pending_tray_menu_anchor,
@@ -16024,6 +17018,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         }
@@ -16078,6 +17073,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         }
@@ -16131,6 +17127,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         }
@@ -16153,6 +17150,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &tray_menu_popup,
                                         &audio_popup,
                                         &clipboard_popup,
+                                        &emoji_popup,
                                         &mut client,
                                     );
                                 } else if active {
@@ -16390,6 +17388,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut pending_tray_menu_anchor,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &pinentry_modal,
@@ -16420,6 +17419,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut pending_tray_menu_anchor,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &pinentry_modal,
@@ -16800,6 +17800,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
+                    {
+                        popup.host.pointer_enter_serial = Some(serial);
+                        popup.host.pointer_pos = Some((x, y));
+                        let scale = popup.host.effective_scale();
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hit =
+                            popup
+                                .view
+                                .hit_test(phys_x, phys_y, client.keyboard_modifiers().shift);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        popup.host.last_cursor_shape = Some(shape);
+                        if popup.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = popup.host.configured {
+                                present_emoji_popup(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    popup,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -17164,6 +18197,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
+                    {
+                        popup.host.pointer_enter_serial = None;
+                        popup.host.last_cursor_shape = None;
+                        popup.host.pointer_pos = None;
+                        if popup.view.clear_hover() {
+                            if let Some((w, h)) = popup.host.configured {
+                                present_emoji_popup(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    popup,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
                     } else if let Some(ov) = screenshot_overlay
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -17296,6 +18349,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut pending_tray_menu_anchor,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &pinentry_modal,
@@ -17326,6 +18380,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut pending_tray_menu_anchor,
                             &launcher_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut backdrop,
                             &polkit_modal,
                             &pinentry_modal,
@@ -17776,6 +18831,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     gpu.as_mut(),
                                     popup,
                                     &clipboard_history,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                )?;
+                            }
+                        }
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
+                    {
+                        popup.host.pointer_pos = Some((x, y));
+                        let scale = popup.host.effective_scale();
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hit =
+                            popup
+                                .view
+                                .hit_test(phys_x, phys_y, client.keyboard_modifiers().shift);
+                        if let Some(serial) = popup.host.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if popup.host.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                popup.host.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if popup.view.set_hover(phys_x, phys_y) {
+                            if let Some((w, h)) = popup.host.configured {
+                                present_emoji_popup(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    popup,
                                     &config,
                                     None,
                                     w,
@@ -18288,7 +19379,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             || pending_tray_menu_anchor.is_some()
                             || launcher_popup.is_some()
                             || audio_popup.is_some()
-                            || clipboard_popup.is_some();
+                            || clipboard_popup.is_some()
+                            || emoji_popup.is_some();
                         match route_backdrop_click(has_open_modal, has_open_popup) {
                             BackdropClickAction::NudgeModal => {
                                 if let Some(modal) = polkit_modal.as_mut() {
@@ -18371,6 +19463,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &mut launcher_popup,
                                     &mut audio_popup,
                                     &mut clipboard_popup,
+                                    &mut emoji_popup,
                                     &mut key_repeat,
                                     &mut backdrop,
                                     &polkit_modal,
@@ -18438,6 +19531,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &launcher_popup,
                                                 &audio_popup,
                                                 &clipboard_popup,
+                                                &emoji_popup,
                                                 &mut client,
                                                 gpu.as_mut(),
                                                 &config,
@@ -18496,6 +19590,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -18515,6 +19610,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -18587,6 +19683,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -18621,6 +19718,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -18641,6 +19739,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -18688,6 +19787,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &launcher_popup,
                                                 &audio_popup,
                                                 &clipboard_popup,
+                                                &emoji_popup,
                                                 &mut client,
                                                 gpu.as_mut(),
                                                 &config,
@@ -18768,12 +19868,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 action_idx,
                                                 &mut launcher_popup,
                                                 &mut clipboard_popup,
+                                                &mut emoji_popup,
                                                 &mut key_repeat,
                                                 &mut clipboard_history,
                                                 &clipboard_history_path,
                                                 &mut data_control_device_id,
                                                 &mut active_own_source_id,
-                                                &mut active_own_entry_id,
+                                                &mut active_own_selection,
                                                 &mut current_offer_id,
                                                 &mut pending_hint_offer,
                                                 &mut backdrop,
@@ -18858,7 +19959,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &clipboard_history_path,
                                         data_control_device_id,
                                         &mut active_own_source_id,
-                                        &mut active_own_entry_id,
+                                        &mut active_own_selection,
                                         &mut key_repeat,
                                         &mut backdrop,
                                         &polkit_modal,
@@ -18869,6 +19970,47 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &audio_popup,
+                                        &emoji_popup,
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        &config,
+                                    )?;
+                                }
+                            }
+                        } else if let Some(popup) = emoji_popup
+                            .as_mut()
+                            .filter(|e| e.host.surface_id() == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                let shift_held = client.keyboard_modifiers().shift;
+                                let action = popup.host.pointer_pos.and_then(|(x, y)| {
+                                    let scale = popup.host.effective_scale();
+                                    popup.view.hit_test(
+                                        (x as f32) * scale,
+                                        (y as f32) * scale,
+                                        shift_held,
+                                    )
+                                });
+                                if let Some(action) = action {
+                                    handle_emoji_ui_action(
+                                        action,
+                                        &mut emoji_popup,
+                                        &mut emoji_frecency,
+                                        &emoji_frecency_path,
+                                        &mut data_control_device_id,
+                                        &mut active_own_source_id,
+                                        &mut active_own_selection,
+                                        &mut key_repeat,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &pinentry_modal,
+                                        &anr_modal,
+                                        &luks_modal,
+                                        &control_center,
+                                        &tray_menu_popup,
+                                        &launcher_popup,
+                                        &audio_popup,
+                                        &clipboard_popup,
                                         &mut client,
                                         gpu.as_mut(),
                                         &config,
@@ -19298,6 +20440,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     gpu.as_mut(),
                                                     &config,
@@ -19352,6 +20495,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -19382,6 +20526,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -19399,6 +20544,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -19416,6 +20562,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -19462,6 +20609,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         &mut pending_tray_menu_anchor,
                                                         &mut launcher_popup,
                                                         &mut clipboard_popup,
+                                                        &mut emoji_popup,
                                                         &mut key_repeat,
                                                         &mut screenshot_overlay,
                                                         &mut window_inspector,
@@ -19616,6 +20764,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                 );
                                                 spawn_settings(None);
@@ -19650,6 +20799,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &launcher_popup,
                                             &audio_popup,
                                             &clipboard_popup,
+                                            &emoji_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -19802,6 +20952,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                         &mut pending_tray_menu_anchor,
                                                                         &mut launcher_popup,
                                                                         &mut clipboard_popup,
+                                                                        &mut emoji_popup,
                                                                         &mut key_repeat,
                                                                         &mut screenshot_overlay,
                                                                         &mut window_inspector,
@@ -20015,6 +21166,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut pending_tray_menu_anchor,
                                                 &launcher_popup,
                                                 &clipboard_popup,
+                                                &emoji_popup,
                                                 &mut backdrop,
                                                 &polkit_modal,
                                                 &pinentry_modal,
@@ -20073,6 +21225,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -20087,6 +21240,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                 );
                                                 if monitor_popup.is_some() {
@@ -20115,6 +21269,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &audio_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut client,
                                                     &dbus,
                                                     &mut pending_tray_menu_anchor,
@@ -20162,6 +21317,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut pending_tray_menu_anchor,
                                                 &mut launcher_popup,
                                                 &mut clipboard_popup,
+                                                &mut emoji_popup,
                                                 &mut key_repeat,
                                                 &mut backdrop,
                                                 &polkit_modal,
@@ -20215,6 +21371,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut pending_tray_menu_anchor,
                                                     &launcher_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &pinentry_modal,
@@ -20254,6 +21411,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut pending_tray_menu_anchor,
                                                     &launcher_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &pinentry_modal,
@@ -20296,6 +21454,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut pending_tray_menu_anchor,
                                                     &launcher_popup,
                                                     &clipboard_popup,
+                                                    &emoji_popup,
                                                     &mut backdrop,
                                                     &polkit_modal,
                                                     &pinentry_modal,
@@ -20495,6 +21654,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     )?;
                                 }
                             }
+                        } else if let Some(popup) = emoji_popup
+                            .as_mut()
+                            .filter(|e| e.host.surface_id() == surface_id)
+                        {
+                            let scale = popup.host.effective_scale();
+                            if popup.view.scroll_by((value as f32) * 2.5 * scale) {
+                                if let Some((w, h)) = popup.host.configured {
+                                    present_emoji_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        popup,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
                         }
                     }
                 }
@@ -20518,6 +21695,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -20584,6 +21762,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &launcher_popup,
                                     &audio_popup,
                                     &clipboard_popup,
+                                    &emoji_popup,
                                     &mut client,
                                     gpu.as_mut(),
                                     &config,
@@ -20602,6 +21781,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &launcher_popup,
                                     &audio_popup,
                                     &clipboard_popup,
+                                    &emoji_popup,
                                     &mut client,
                                     gpu.as_mut(),
                                     &config,
@@ -20659,6 +21839,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -20682,6 +21863,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -20723,6 +21905,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .as_ref()
                             .is_some_and(|l| !l.view.is_closing())
                             || clipboard_popup.is_some()
+                            || emoji_popup.is_some()
                         {
                             continue;
                         }
@@ -20738,12 +21921,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             modifiers,
                             &mut launcher_popup,
                             &mut clipboard_popup,
+                            &mut emoji_popup,
                             &mut key_repeat,
                             &mut clipboard_history,
                             &clipboard_history_path,
                             &mut data_control_device_id,
                             &mut active_own_source_id,
-                            &mut active_own_entry_id,
+                            &mut active_own_selection,
                             &mut current_offer_id,
                             &mut pending_hint_offer,
                             &mut backdrop,
@@ -20803,7 +21987,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &clipboard_history_path,
                             data_control_device_id,
                             &mut active_own_source_id,
-                            &mut active_own_entry_id,
+                            &mut active_own_selection,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -20814,6 +21998,36 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                        )?;
+                        continue;
+                    } else if emoji_popup.is_some() {
+                        let key_now = Instant::now();
+                        key_repeat.on_press(keysym, &utf8, modifiers, key_now);
+                        handle_emoji_key_dispatch(
+                            keysym,
+                            &utf8,
+                            modifiers,
+                            &mut emoji_popup,
+                            &mut emoji_frecency,
+                            &emoji_frecency_path,
+                            &mut data_control_device_id,
+                            &mut active_own_source_id,
+                            &mut active_own_selection,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -20838,6 +22052,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut launcher_popup,
                             &mut audio_popup,
                             &mut clipboard_popup,
+                            &mut emoji_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -20992,6 +22207,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 &dbus,
                             );
@@ -21035,6 +22251,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -21075,6 +22292,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -21221,6 +22439,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -21279,6 +22498,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -21330,6 +22550,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else if let Some((w, h)) = modal.host.configured {
@@ -21369,6 +22590,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &launcher_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else {
@@ -21420,6 +22642,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         } else if active {
@@ -21440,6 +22663,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     } else if let Some(popup) = clipboard_popup
                         .as_mut()
                         .filter(|c| c.host.surface_id() == surface_id)
+                    {
+                        popup.host.frame_pending = false;
+                    } else if let Some(popup) = emoji_popup
+                        .as_mut()
+                        .filter(|e| e.host.surface_id() == surface_id)
                     {
                         popup.host.frame_pending = false;
                     } else if let Some(ov) = screenshot_overlay
@@ -22203,19 +23431,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 DataControlEvent::SourceSend { source_id, mime_type: _, fd } => {
                     if active_own_source_id == Some(source_id) {
-                        if let Some(entry) =
-                            active_own_entry_id.and_then(|id| clipboard_history.get(id))
-                        {
-                            match &entry.payload {
-                                ClipboardPayload::Text { text, .. } => {
-                                    spawn_serve_text(fd, Arc::clone(text));
-                                }
-                                ClipboardPayload::Image { bytes, .. } => {
-                                    spawn_serve_bytes(fd, Arc::clone(bytes));
+                        match active_own_selection.as_ref() {
+                            Some(ActiveOwnSelection::HistoryEntry(id)) => {
+                                if let Some(entry) = clipboard_history.get(*id) {
+                                    match &entry.payload {
+                                        ClipboardPayload::Text { text, .. } => {
+                                            spawn_serve_text(fd, Arc::clone(text));
+                                        }
+                                        ClipboardPayload::Image { bytes, .. } => {
+                                            spawn_serve_bytes(fd, Arc::clone(bytes));
+                                        }
+                                    }
+                                } else {
+                                    drop(fd);
                                 }
                             }
-                        } else {
-                            drop(fd);
+                            Some(ActiveOwnSelection::InlineText(text)) => {
+                                spawn_serve_text(fd, Arc::clone(text));
+                            }
+                            None => {
+                                drop(fd);
+                            }
                         }
                     } else {
                         drop(fd);
@@ -22225,7 +23461,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     client.destroy_data_control_source(source_id);
                     if active_own_source_id == Some(source_id) {
                         active_own_source_id = None;
-                        active_own_entry_id = None;
+                        active_own_selection = None;
                     }
                 }
                 DataControlEvent::DeviceFinished => {
@@ -22235,7 +23471,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     if let Some(src_id) = active_own_source_id.take() {
                         client.destroy_data_control_source(src_id);
                     }
-                    active_own_entry_id = None;
+                    active_own_selection = None;
                     if let Some(offer_id) = current_offer_id.take() {
                         client.destroy_data_control_offer(offer_id);
                     }
@@ -22706,6 +23942,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &launcher_popup,
                         &audio_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut client,
                         gpu.as_mut(),
                         &config,
@@ -22806,6 +24043,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut pending_tray_menu_anchor,
                 &mut launcher_popup,
                 &mut clipboard_popup,
+                &mut emoji_popup,
                 &mut key_repeat,
                 &mut backdrop,
                 &mut collector,
@@ -22842,6 +24080,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut preview_texture_cache,
                 &launcher_popup,
                 &clipboard_popup,
+                &emoji_popup,
                 &mut backdrop,
                 &mut collector,
                 &mut client,
@@ -23071,12 +24310,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut monitor_popup,
                 &mut launcher_popup,
                 &mut clipboard_popup,
+                &mut emoji_popup,
                 &mut key_repeat,
                 &mut clipboard_history,
                 &clipboard_history_path,
                 &mut data_control_device_id,
                 &mut active_own_source_id,
-                &mut active_own_entry_id,
+                &mut active_own_selection,
                 &mut current_offer_id,
                 &mut pending_hint_offer,
                 &mut launcher_icons,
@@ -23121,6 +24361,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &luks_modal,
                     &mut launcher_popup,
                     &mut clipboard_popup,
+                    &mut emoji_popup,
                     &mut key_repeat,
                     &mut control_center,
                     &mut audio_popup,
@@ -23192,12 +24433,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut monitor_popup,
                         &mut launcher_popup,
                         &mut clipboard_popup,
+                        &mut emoji_popup,
                         &mut key_repeat,
                         &mut clipboard_history,
                         &clipboard_history_path,
                         &mut data_control_device_id,
                         &mut active_own_source_id,
-                        &mut active_own_entry_id,
+                        &mut active_own_selection,
                         &mut current_offer_id,
                         &mut pending_hint_offer,
                         &mut launcher_icons,
@@ -23242,6 +24484,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &luks_modal,
                             &mut launcher_popup,
                             &mut clipboard_popup,
+                            &mut emoji_popup,
                             &mut key_repeat,
                             &mut control_center,
                             &mut audio_popup,
@@ -23285,6 +24528,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                     }
@@ -23301,6 +24545,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
+                            &mut client,
+                        );
+                    }
+                    if emoji_popup.is_some() {
+                        close_emoji_popup(
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
                             &mut client,
                         );
                     }
@@ -23326,6 +24588,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut pending_tray_menu_anchor,
                         &launcher_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut backdrop,
                         &polkit_modal,
                         &pinentry_modal,
@@ -23358,6 +24621,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
+                                &emoji_popup,
                                 &mut client,
                             );
                         }
@@ -23388,10 +24652,69 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                     } else {
                         open_clipboard_popup(
+                            &mut clipboard_popup,
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut media_popup,
+                            &mut media_hover,
+                            &mut control_center,
+                            &mut audio_popup,
+                            &mut preview_popup,
+                            &mut preview_texture_cache,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut launcher_popup,
+                            &mut screenshot_overlay,
+                            &mut window_inspector,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &mut collector,
+                            &mut client,
+                            &dbus,
+                            tema_ipc.state(),
+                            &bars,
+                        )?;
+                    }
+                }
+                CtlRequest::ToggleEmoji => {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                        || is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                    {
+                        log::debug!("ignoring ctl toggle-emoji while modal or lock is active");
+                        continue;
+                    }
+                    if emoji_popup.is_some() {
+                        close_emoji_popup(
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
+                            &mut client,
+                        );
+                    } else {
+                        open_emoji_popup(
+                            &mut emoji_popup,
                             &mut clipboard_popup,
                             &mut key_repeat,
                             &mut monitor_popup,
@@ -23417,6 +24740,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus,
                             tema_ipc.state(),
                             &bars,
+                            &emoji_frecency,
                         )?;
                     }
                 }
@@ -23452,6 +24776,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &tray_menu_popup,
                                 &audio_popup,
                                 &clipboard_popup,
+                                &emoji_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -23491,6 +24816,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             open_launcher(
                                 &mut launcher_popup,
                                 &mut clipboard_popup,
+                                &mut emoji_popup,
                                 &mut key_repeat,
                                 &mut monitor_popup,
                                 &mut monitor_hover,
@@ -23566,6 +24892,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut pending_tray_menu_anchor,
                         &mut launcher_popup,
                         &mut clipboard_popup,
+                        &mut emoji_popup,
                         &mut key_repeat,
                         &mut backdrop,
                         &polkit_modal,
@@ -23605,6 +24932,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &audio_popup,
                             &clipboard_popup,
+                            &emoji_popup,
                             &mut client,
                         );
                     }
@@ -23621,6 +24949,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
+                            &emoji_popup,
+                            &mut client,
+                        );
+                    }
+                    if emoji_popup.is_some() {
+                        close_emoji_popup(
+                            &mut emoji_popup,
+                            &mut key_repeat,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &luks_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &clipboard_popup,
                             &mut client,
                         );
                     }
@@ -23647,6 +24993,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut pending_tray_menu_anchor,
                         &launcher_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut backdrop,
                         &polkit_modal,
                         &pinentry_modal,
@@ -23685,6 +25032,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         || preview_popup.is_some()
                         || launcher_popup.is_some()
                         || clipboard_popup.is_some()
+                        || emoji_popup.is_some()
                         || screenshot_overlay.is_some()
                         || window_inspector.is_some()
                         || screenshot_countdown.is_some()
@@ -23697,6 +25045,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut launcher_popup,
                             &mut audio_popup,
                             &mut clipboard_popup,
+                            &mut emoji_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -23845,6 +25194,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &launcher_popup,
                         &audio_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut client,
                         &dbus,
                     );
@@ -23859,6 +25209,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &launcher_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut client,
                     );
                     if monitor_popup.is_some() {
@@ -23883,6 +25234,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &launcher_popup,
                         &audio_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut client,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -23900,6 +25252,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &audio_popup,
                         &clipboard_popup,
+                        &emoji_popup,
                         &mut client,
                     );
                     close_clipboard_popup(
@@ -23914,6 +25267,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_menu_popup,
                         &launcher_popup,
                         &audio_popup,
+                        &emoji_popup,
+                        &mut client,
+                    );
+                    close_emoji_popup(
+                        &mut emoji_popup,
+                        &mut key_repeat,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &luks_modal,
+                        &control_center,
+                        &tray_menu_popup,
+                        &launcher_popup,
+                        &audio_popup,
+                        &clipboard_popup,
                         &mut client,
                     );
                     if screenshot_overlay.is_some() {
@@ -23980,6 +25349,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut pending_tray_menu_anchor,
                 &mut launcher_popup,
                 &mut clipboard_popup,
+                &mut emoji_popup,
                 &mut key_repeat,
                 &mut screenshot_overlay,
                 &mut window_inspector,
@@ -24051,6 +25421,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     finish_pinentry_modal(
@@ -24065,6 +25436,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     close_anr_modal(
@@ -24078,6 +25450,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     close_luks_modal(
@@ -24091,6 +25464,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     close_launcher(
@@ -24105,6 +25479,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     close_clipboard_popup(
@@ -24119,6 +25494,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
+        &emoji_popup,
+        &mut client,
+    );
+    close_emoji_popup(
+        &mut emoji_popup,
+        &mut key_repeat,
+        &mut backdrop,
+        &polkit_modal,
+        &pinentry_modal,
+        &anr_modal,
+        &luks_modal,
+        &control_center,
+        &tray_menu_popup,
+        &launcher_popup,
+        &audio_popup,
+        &clipboard_popup,
         &mut client,
     );
     close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
@@ -24134,6 +25525,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
         &dbus,
     );
@@ -24148,6 +25540,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &tray_menu_popup,
         &launcher_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
     );
     close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
@@ -24163,6 +25556,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &launcher_popup,
         &audio_popup,
         &clipboard_popup,
+        &emoji_popup,
         &mut client,
         &dbus,
         &mut pending_tray_menu_anchor,
@@ -24206,6 +25600,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(media_art_tex);
     drop(launcher_popup);
     drop(clipboard_popup);
+    drop(emoji_popup);
     drop(screenshot_overlay);
     drop(window_inspector);
     drop(screenshot_countdown);
