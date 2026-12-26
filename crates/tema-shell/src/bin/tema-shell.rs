@@ -22,12 +22,15 @@ use tema_shell::{
     bluetooth::{BluetoothCommand, BluetoothDevice},
     clock,
     config::{
-        self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, SwitcherConfig,
-        SwitcherStyle, WallpaperMode,
+        self, BarModule, BarPosition, ConfigWatcher, DeviceRuleCategory, DeviceRuleEvent, Rgba,
+        ShellConfig, SwitcherConfig, SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::{DbusRuntime, DbusSnapshot, PeripheralBattery},
-    hotplug_udev::{spawn_gio_mount_and_open, UdevHotplugEvent, UdevHotplugMonitor},
+    device_rules::{DeviceEventContext, DeviceRuleEngine},
+    hotplug_udev::{
+        spawn_gio_mount_and_open, HotplugEventAction, UdevHotplugEvent, UdevHotplugMonitor,
+    },
     ipc::{TemaIpcClient, TemaState},
     launcher::{
         calc, desktop, frecency, state::layout_visible_cap, DesktopEntry, DesktopWatcher,
@@ -50,8 +53,8 @@ use tema_shell::{
     },
     screenshot::{self, CropRect, ScreenshotMode},
     storage::{
-        format_capacity_bytes, StorageCommand, StorageFeedbackKind, StorageState, VolumeKind,
-        ZeroizePassphrase,
+        format_capacity_bytes, RemovableDrive, RemovableVolume, StorageCommand,
+        StorageFeedbackKind, StorageState, VolumeKind, ZeroizePassphrase,
     },
     system::{PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
@@ -10058,6 +10061,7 @@ fn apply_reload_config(
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
+    device_rule_engine: &mut DeviceRuleEngine,
 ) -> Result<(), String> {
     if reload_config(
         config_path,
@@ -10091,6 +10095,7 @@ fn apply_reload_config(
         dbus_snap,
         tema,
     )? {
+        device_rule_engine.clear();
         let now = Instant::now();
         *next_clock_tick =
             now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(config)));
@@ -10216,6 +10221,7 @@ fn execute_launcher_activation(
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
+    device_rule_engine: &mut DeviceRuleEngine,
     screenshot_delay_secs: u8,
 ) -> Result<(), String> {
     if let LauncherItemKind::ShellRun { command } = &item.kind {
@@ -10451,6 +10457,7 @@ fn execute_launcher_activation(
                     next_clock_tick,
                     next_sample_at,
                     bars_dirty,
+                    device_rule_engine,
                 )?;
             }
         },
@@ -10505,6 +10512,7 @@ fn handle_launcher_key_dispatch(
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
+    device_rule_engine: &mut DeviceRuleEngine,
     screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
@@ -10604,6 +10612,7 @@ fn handle_launcher_key_dispatch(
             next_clock_tick,
             next_sample_at,
             bars_dirty,
+            device_rule_engine,
             screenshot_delay_secs,
         ),
     }
@@ -10851,10 +10860,34 @@ fn sync_monitor_hotplug_toasts(
     bars: &[BarSurface],
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
+    device_rule_engine: &mut DeviceRuleEngine,
     now: Instant,
 ) -> Result<(), String> {
     let current_physical = physical_output_names(outputs);
     let mut pushed_toast = false;
+    for o in outputs {
+        if !is_physical_output(o) || known_physical_outputs.contains(&o.name) {
+            continue;
+        }
+        let ctx = DeviceEventContext {
+            event: Some(DeviceRuleEvent::Plug),
+            category: Some(DeviceRuleCategory::Monitor),
+            name: o.name.clone(),
+            ..Default::default()
+        };
+        device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
+    }
+    for name in known_physical_outputs.iter() {
+        if !current_physical.contains(name) {
+            let ctx = DeviceEventContext {
+                event: Some(DeviceRuleEvent::Unplug),
+                category: Some(DeviceRuleCategory::Monitor),
+                name: name.clone(),
+                ..Default::default()
+            };
+            device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
+        }
+    }
     if notify_monitors && current_physical.len() >= 2 {
         for o in outputs {
             if !is_physical_output(o) || known_physical_outputs.contains(&o.name) {
@@ -10918,6 +10951,26 @@ fn sync_monitor_hotplug_toasts(
     Ok(())
 }
 
+fn build_storage_volume_context(
+    v: &RemovableVolume,
+    drives: &[RemovableDrive],
+) -> DeviceEventContext {
+    let drive_name = drives
+        .iter()
+        .find(|d| d.object_path == v.drive_path)
+        .map(|d| d.display_name());
+    DeviceEventContext {
+        event: None,
+        category: Some(DeviceRuleCategory::Storage),
+        name: v.display_label(drive_name.as_deref()),
+        vid: None,
+        pid: None,
+        label: (!v.label.is_empty()).then(|| v.label.clone()),
+        uuid: (!v.uuid.is_empty()).then(|| v.uuid.clone()),
+        mount_point: v.mount_points.first().cloned(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_storage_events(
     dbus: &DbusRuntime,
@@ -10925,10 +10978,12 @@ fn sync_storage_events(
     config: &ShellConfig,
     session_locked: bool,
     storage_baseline_initialized: &mut bool,
-    known_storage_volumes: &mut HashSet<String>,
+    known_storage_volumes: &mut HashMap<String, (String, DeviceEventContext)>,
     last_storage_feedback_seq: &mut u64,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
     luks_modal_target: Option<(&str, &str, bool)>,
+    device_rule_engine: &mut DeviceRuleEngine,
+    now: Instant,
 ) -> LuksFeedbackOutcome {
     if !dbus_snap.storage.initial_sync_done {
         return LuksFeedbackOutcome::None;
@@ -10939,7 +10994,15 @@ fn sync_storage_events(
             .storage
             .volumes
             .iter()
-            .map(|v| v.object_path.clone())
+            .map(|v| {
+                (
+                    v.object_path.clone(),
+                    (
+                        v.drive_path.clone(),
+                        build_storage_volume_context(v, &dbus_snap.storage.drives),
+                    ),
+                )
+            })
             .collect();
         *last_storage_feedback_seq = dbus_snap
             .storage
@@ -10951,25 +11014,23 @@ fn sync_storage_events(
     }
 
     let mut pushed_toast = false;
-    let mut current_volumes = HashSet::with_capacity(dbus_snap.storage.volumes.len());
+    let mut current_volumes = HashMap::with_capacity(dbus_snap.storage.volumes.len());
     for v in &dbus_snap.storage.volumes {
-        current_volumes.insert(v.object_path.clone());
-        if known_storage_volumes.contains(&v.object_path) {
+        let vol_ctx = build_storage_volume_context(v, &dbus_snap.storage.drives);
+        current_volumes.insert(v.object_path.clone(), (v.drive_path.clone(), vol_ctx.clone()));
+        if known_storage_volumes.contains_key(&v.object_path) {
             continue;
         }
         if v.crypto_backing_path
             .as_deref()
-            .is_some_and(|p| known_storage_volumes.contains(p))
+            .is_some_and(|p| known_storage_volumes.contains_key(p))
         {
             continue;
         }
-        let drive_name = dbus_snap
-            .storage
-            .drives
-            .iter()
-            .find(|d| d.object_path == v.drive_path)
-            .map(|d| d.display_name());
-        let label = v.display_label(drive_name.as_deref());
+        let mut plug_ctx = vol_ctx;
+        plug_ctx.event = Some(DeviceRuleEvent::Plug);
+        device_rule_engine.dispatch(&config.devices.rules, &plug_ctx, session_locked, now);
+        let label = &plug_ctx.name;
         let cap = format_capacity_bytes(v.size_bytes);
         match v.kind {
             VolumeKind::Filesystem => {
@@ -11052,7 +11113,14 @@ fn sync_storage_events(
             VolumeKind::Encrypted => {}
         }
     }
-    *known_storage_volumes = current_volumes;
+    for (object_path, (_, cached_ctx)) in known_storage_volumes.iter() {
+        if !current_volumes.contains_key(object_path) {
+            let mut unplug_ctx = cached_ctx.clone();
+            unplug_ctx.event = Some(DeviceRuleEvent::Unplug);
+            unplug_ctx.category = Some(DeviceRuleCategory::Storage);
+            device_rule_engine.dispatch(&config.devices.rules, &unplug_ctx, session_locked, now);
+        }
+    }
 
     let mut outcome = LuksFeedbackOutcome::None;
     if let Some((obj, _, _)) = luks_modal_target {
@@ -11078,6 +11146,27 @@ fn sync_storage_events(
                 mount_point,
                 open_after,
             } => {
+                let cached = current_volumes
+                    .get(object_path)
+                    .or_else(|| known_storage_volumes.get(object_path))
+                    .map(|(_, ctx)| ctx);
+                let mount_ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Mount),
+                    category: Some(DeviceRuleCategory::Storage),
+                    name: if !label.is_empty() {
+                        label.clone()
+                    } else {
+                        cached.map(|c| c.name.clone()).unwrap_or_default()
+                    },
+                    label: cached.map_or_else(
+                        || (!label.is_empty()).then(|| label.clone()),
+                        |c| c.label.clone(),
+                    ),
+                    uuid: cached.and_then(|c| c.uuid.clone()),
+                    mount_point: (!mount_point.is_empty()).then(|| mount_point.clone()),
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &mount_ctx, session_locked, now);
                 if luks_modal_target.is_some_and(|(obj, drv, _)| {
                     object_path == obj || (!drv.is_empty() && drive_path == drv)
                 }) {
@@ -11112,7 +11201,37 @@ fn sync_storage_events(
                     );
                 }
             }
-            StorageFeedbackKind::Unmounted { label, .. } => {
+            StorageFeedbackKind::Unmounted { object_path, label } => {
+                let cached = current_volumes
+                    .get(object_path)
+                    .or_else(|| known_storage_volumes.get(object_path))
+                    .map(|(_, ctx)| ctx);
+                let unmount_ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Unmount),
+                    category: Some(DeviceRuleCategory::Storage),
+                    name: if !label.is_empty() {
+                        label.clone()
+                    } else {
+                        cached.map(|c| c.name.clone()).unwrap_or_default()
+                    },
+                    label: cached.map_or_else(
+                        || (!label.is_empty()).then(|| label.clone()),
+                        |c| c.label.clone(),
+                    ),
+                    uuid: cached.and_then(|c| c.uuid.clone()),
+                    mount_point: cached.and_then(|c| c.mount_point.clone()).or_else(|| {
+                        known_storage_volumes
+                            .get(object_path)
+                            .and_then(|(_, c)| c.mount_point.clone())
+                    }),
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(
+                    &config.devices.rules,
+                    &unmount_ctx,
+                    session_locked,
+                    now,
+                );
                 if config.devices.notify_storage {
                     pushed_toast |= push_storage_toast(
                         dbus,
@@ -11124,7 +11243,29 @@ fn sync_storage_events(
                     );
                 }
             }
-            StorageFeedbackKind::Ejected { drive_name, .. } => {
+            StorageFeedbackKind::Ejected { drive_path, drive_name } => {
+                let cached = dbus_snap
+                    .storage
+                    .volumes
+                    .iter()
+                    .find(|v| v.drive_path == *drive_path)
+                    .map(|v| build_storage_volume_context(v, &dbus_snap.storage.drives))
+                    .or_else(|| {
+                        known_storage_volumes
+                            .values()
+                            .find(|(dp, _)| dp == drive_path)
+                            .map(|(_, ctx)| ctx.clone())
+                    });
+                let eject_ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Unmount),
+                    category: Some(DeviceRuleCategory::Storage),
+                    name: drive_name.clone(),
+                    label: cached.as_ref().and_then(|c| c.label.clone()),
+                    uuid: cached.as_ref().and_then(|c| c.uuid.clone()),
+                    mount_point: cached.as_ref().and_then(|c| c.mount_point.clone()),
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &eject_ctx, session_locked, now);
                 if config.devices.notify_storage {
                     pushed_toast |= push_storage_toast(
                         dbus,
@@ -11179,11 +11320,24 @@ fn sync_storage_events(
             }
         }
     }
+    *known_storage_volumes = current_volumes;
 
     if pushed_toast {
         *dbus_snap = dbus.snapshot();
     }
     outcome
+}
+
+fn build_usb_audio_context(s: &tema_shell::audio::AudioDevice) -> DeviceEventContext {
+    let label = if !s.description.is_empty() { s.description.as_str() } else { s.name.as_str() };
+    DeviceEventContext {
+        event: None,
+        category: Some(DeviceRuleCategory::Audio),
+        name: label.to_string(),
+        vid: s.vendor_id.clone(),
+        pid: s.product_id.clone(),
+        ..Default::default()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11193,7 +11347,7 @@ fn sync_usb_audio_hotplug_toasts(
     config: &ShellConfig,
     session_locked: bool,
     audio_baseline_initialized: &mut bool,
-    known_usb_audio_sinks: &mut HashSet<String>,
+    known_usb_audio_sinks: &mut HashMap<String, DeviceEventContext>,
     dbus: &DbusRuntime,
     dbus_snap: &mut DbusSnapshot,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
@@ -11201,6 +11355,8 @@ fn sync_usb_audio_hotplug_toasts(
     bars: &[BarSurface],
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
+    device_rule_engine: &mut DeviceRuleEngine,
+    now: Instant,
 ) -> Result<(), String> {
     if !state.initial_sync_done {
         return Ok(());
@@ -11210,24 +11366,27 @@ fn sync_usb_audio_hotplug_toasts(
             .sinks
             .iter()
             .filter(|s| s.is_usb())
-            .map(|s| s.name.clone())
+            .map(|s| (s.name.clone(), build_usb_audio_context(s)))
             .collect();
         *audio_baseline_initialized = true;
         return Ok(());
     }
 
-    let mut current_usb_sinks = HashSet::new();
+    let mut current_usb_sinks = HashMap::new();
     let mut pushed_toast = false;
     for s in &state.sinks {
         if !s.is_usb() {
             continue;
         }
-        current_usb_sinks.insert(s.name.clone());
-        if known_usb_audio_sinks.contains(&s.name) {
+        let sink_ctx = build_usb_audio_context(s);
+        current_usb_sinks.insert(s.name.clone(), sink_ctx.clone());
+        if known_usb_audio_sinks.contains_key(&s.name) {
             continue;
         }
-        let label =
-            if !s.description.is_empty() { s.description.as_str() } else { s.name.as_str() };
+        let mut plug_ctx = sink_ctx;
+        plug_ctx.event = Some(DeviceRuleEvent::Plug);
+        device_rule_engine.dispatch(&config.devices.rules, &plug_ctx, session_locked, now);
+        let label = plug_ctx.name.as_str();
         let already_default = state.default_sink_name.as_deref() == Some(s.name.as_str());
         if config.devices.auto_switch_usb_audio && !already_default && !session_locked {
             audio.send(AudioCommand::SetDefaultSink { name: s.name.clone() });
@@ -11269,6 +11428,14 @@ fn sync_usb_audio_hotplug_toasts(
         }
     }
 
+    for (sink_name, cached_ctx) in known_usb_audio_sinks.iter() {
+        if !current_usb_sinks.contains_key(sink_name) {
+            let mut unplug_ctx = cached_ctx.clone();
+            unplug_ctx.event = Some(DeviceRuleEvent::Unplug);
+            unplug_ctx.category = Some(DeviceRuleCategory::Audio);
+            device_rule_engine.dispatch(&config.devices.rules, &unplug_ctx, session_locked, now);
+        }
+    }
     *known_usb_audio_sinks = current_usb_sinks;
     if pushed_toast {
         *dbus_snap = dbus.snapshot();
@@ -11279,30 +11446,33 @@ fn sync_usb_audio_hotplug_toasts(
             bars,
             client,
             gpu,
-            Instant::now(),
+            now,
         )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_bluetooth_gamepad_toasts(
     dbus: &DbusRuntime,
     dbus_snap: &mut DbusSnapshot,
     config: &ShellConfig,
     session_locked: bool,
     bt_gamepad_baseline_initialized: &mut bool,
-    known_bt_connected_gamepads: &mut HashSet<String>,
+    known_bt_connected_gamepads: &mut HashMap<String, String>,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    device_rule_engine: &mut DeviceRuleEngine,
+    now: Instant,
 ) {
     if !dbus_snap.bluetooth.available {
         return;
     }
-    let current_connected: HashSet<String> = dbus_snap
+    let current_connected: HashMap<String, String> = dbus_snap
         .bluetooth
         .devices
         .iter()
         .filter(|dev| dev.connected && is_bluetooth_gamepad(dev))
-        .map(|dev| dev.address.clone())
+        .map(|dev| (dev.address.clone(), dev.name.clone()))
         .collect();
     if !*bt_gamepad_baseline_initialized {
         *known_bt_connected_gamepads = current_connected;
@@ -11310,14 +11480,21 @@ fn sync_bluetooth_gamepad_toasts(
         return;
     }
     let mut pushed_toast = false;
-    if config.devices.notify_gamepads {
-        for dev in &dbus_snap.bluetooth.devices {
-            if !dev.connected
-                || !is_bluetooth_gamepad(dev)
-                || known_bt_connected_gamepads.contains(&dev.address)
-            {
-                continue;
-            }
+    for dev in &dbus_snap.bluetooth.devices {
+        if !dev.connected
+            || !is_bluetooth_gamepad(dev)
+            || known_bt_connected_gamepads.contains_key(&dev.address)
+        {
+            continue;
+        }
+        let ctx = DeviceEventContext {
+            event: Some(DeviceRuleEvent::Plug),
+            category: Some(DeviceRuleCategory::Gamepad),
+            name: dev.name.clone(),
+            ..Default::default()
+        };
+        device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
+        if config.devices.notify_gamepads {
             let battery_pct = dev
                 .battery_pct
                 .or_else(|| lookup_gaming_battery(&dev.name, &dbus_snap.gaming_batteries));
@@ -11331,6 +11508,17 @@ fn sync_bluetooth_gamepad_toasts(
                 -1,
                 internal_toast_actions,
             );
+        }
+    }
+    for (address, name) in known_bt_connected_gamepads.iter() {
+        if !current_connected.contains_key(address) {
+            let ctx = DeviceEventContext {
+                event: Some(DeviceRuleEvent::Unplug),
+                category: Some(DeviceRuleCategory::Gamepad),
+                name: name.clone(),
+                ..Default::default()
+            };
+            device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
         }
     }
     *known_bt_connected_gamepads = current_connected;
@@ -11351,12 +11539,22 @@ fn sync_udev_hotplug_toasts(
     bars: &[BarSurface],
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
+    device_rule_engine: &mut DeviceRuleEngine,
     now: Instant,
 ) -> Result<(), String> {
     let mut pushed_toast = false;
     for event in udev_monitor.drain_events() {
         match event {
-            UdevHotplugEvent::MtpDevice { name, uri, .. } => {
+            UdevHotplugEvent::MtpDevice { name, uri, vid, pid, .. } => {
+                let ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Plug),
+                    category: Some(DeviceRuleCategory::Mtp),
+                    name: name.clone(),
+                    vid,
+                    pid,
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
                 if config.devices.notify_mtp {
                     pushed_toast |= push_internal_toast(
                         dbus,
@@ -11373,7 +11571,16 @@ fn sync_udev_hotplug_toasts(
                     );
                 }
             }
-            UdevHotplugEvent::CameraDevice { name, uri, .. } => {
+            UdevHotplugEvent::CameraDevice { name, uri, vid, pid, .. } => {
+                let ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Plug),
+                    category: Some(DeviceRuleCategory::Camera),
+                    name: name.clone(),
+                    vid,
+                    pid,
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
                 if config.devices.notify_mtp {
                     pushed_toast |= push_internal_toast(
                         dbus,
@@ -11397,7 +11604,16 @@ fn sync_udev_hotplug_toasts(
                     );
                 }
             }
-            UdevHotplugEvent::UsbGamepad { name, .. } => {
+            UdevHotplugEvent::UsbGamepad { name, vid, pid, .. } => {
+                let ctx = DeviceEventContext {
+                    event: Some(DeviceRuleEvent::Plug),
+                    category: Some(DeviceRuleCategory::Gamepad),
+                    name: name.clone(),
+                    vid,
+                    pid,
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
                 if config.devices.notify_gamepads {
                     let battery_pct = lookup_gaming_battery(&name, &dbus_snap.gaming_batteries);
                     let body = format_gamepad_toast_body(&name, battery_pct);
@@ -11412,7 +11628,21 @@ fn sync_udev_hotplug_toasts(
                     );
                 }
             }
-            UdevHotplugEvent::UsbDeviceChanged { .. } => {}
+            UdevHotplugEvent::UsbDeviceChanged { action, name, vid, pid, .. } => {
+                let rule_event = match action {
+                    HotplugEventAction::Add => DeviceRuleEvent::Plug,
+                    HotplugEventAction::Remove => DeviceRuleEvent::Unplug,
+                };
+                let ctx = DeviceEventContext {
+                    event: Some(rule_event),
+                    category: Some(DeviceRuleCategory::Usb),
+                    name,
+                    vid,
+                    pid,
+                    ..Default::default()
+                };
+                device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
+            }
         }
     }
     if pushed_toast {
@@ -11467,13 +11697,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut pending_expired: HashSet<u32> = HashSet::new();
     let mut internal_toast_actions: InternalActionRegistry<ShellNotificationAction> =
         InternalActionRegistry::new();
+    let mut device_rule_engine = DeviceRuleEngine::new();
     let mut storage_baseline_initialized = false;
-    let mut known_storage_volumes: HashSet<String> = HashSet::new();
+    let mut known_storage_volumes: HashMap<String, (String, DeviceEventContext)> = HashMap::new();
     let mut last_storage_feedback_seq: u64 = 0;
     let mut audio_baseline_initialized = false;
-    let mut known_usb_audio_sinks: HashSet<String> = HashSet::new();
+    let mut known_usb_audio_sinks: HashMap<String, DeviceEventContext> = HashMap::new();
     let mut bt_gamepad_baseline_initialized = false;
-    let mut known_bt_connected_gamepads: HashSet<String> = HashSet::new();
+    let mut known_bt_connected_gamepads: HashMap<String, String> = HashMap::new();
     let mut udev_monitor = match UdevHotplugMonitor::start() {
         Ok(m) => Some(m),
         Err(err) => {
@@ -11903,6 +12134,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &bars,
                     &mut client,
                     gpu.as_mut(),
+                    &mut device_rule_engine,
                     now,
                 )?;
             }
@@ -12135,6 +12367,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut next_clock_tick,
                     &mut next_sample_at,
                     &mut bars_dirty,
+                    &mut device_rule_engine,
                     screenshot_delay_secs,
                     now,
                 )?;
@@ -17118,6 +17351,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut next_clock_tick,
                                                 &mut next_sample_at,
                                                 &mut bars_dirty,
+                                                &mut device_rule_engine,
                                                 screenshot_delay_secs,
                                             )?;
                                         }
@@ -18984,6 +19218,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut next_clock_tick,
                             &mut next_sample_at,
                             &mut bars_dirty,
+                            &mut device_rule_engine,
                             screenshot_delay_secs,
                             key_now,
                         )?;
@@ -20547,6 +20782,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &bars,
                 &mut client,
                 gpu.as_mut(),
+                &mut device_rule_engine,
+                Instant::now(),
             )?;
         }
 
@@ -20589,6 +20826,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut last_storage_feedback_seq,
                     &mut internal_toast_actions,
                     luks_modal_target,
+                    &mut device_rule_engine,
+                    wakeup_now,
                 )
             };
             match luks_feedback {
@@ -20638,6 +20877,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut bt_gamepad_baseline_initialized,
                 &mut known_bt_connected_gamepads,
                 &mut internal_toast_actions,
+                &mut device_rule_engine,
+                wakeup_now,
             );
             sync_tray_icon_textures(
                 gpu.as_mut(),
@@ -20819,6 +21060,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &bars,
                     &mut client,
                     gpu.as_mut(),
+                    &mut device_rule_engine,
                     now,
                 )?;
             }
@@ -20927,6 +21169,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut next_clock_tick,
                 &mut next_sample_at,
                 &mut bars_dirty,
+                &mut device_rule_engine,
             )?;
             if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
                 sync_window_switcher(
@@ -21008,6 +21251,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut next_clock_tick,
                         &mut next_sample_at,
                         &mut bars_dirty,
+                        &mut device_rule_engine,
                     )?;
                     if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
                         sync_window_switcher(
