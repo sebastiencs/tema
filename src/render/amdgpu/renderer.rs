@@ -303,6 +303,7 @@ impl AmdGpuRenderer {
                 DrmFourcc::Xbgr2101010,
             ]),
             explicit_sync: true,
+            max_render_target_size: GFX11_MAX_DIM,
         };
 
         Ok(Self {

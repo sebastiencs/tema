@@ -36,6 +36,7 @@ pub(super) struct FormatSet {
 pub(super) fn query_formats(
     instance: &VulkanInstance,
     physical_device: vk::PhysicalDevice,
+    max_render_target_size: u32,
 ) -> Result<FormatSet, String> {
     let ycbcr = sampler_ycbcr_conversion(instance, physical_device);
     let mut by_fourcc = HashMap::new();
@@ -52,7 +53,7 @@ pub(super) fn query_formats(
         }
     }
     let shm_max = query_shm_formats(instance, physical_device)?;
-    let capabilities = capabilities_from(&by_fourcc);
+    let capabilities = capabilities_from(&by_fourcc, max_render_target_size);
     Ok(FormatSet { by_fourcc, shm_max, capabilities })
 }
 
@@ -277,6 +278,7 @@ fn image_extent(
 
 fn capabilities_from(
     formats: &HashMap<DrmFourcc, HashMap<u64, ModifierSupport>>,
+    max_render_target_size: u32,
 ) -> RendererCapabilities {
     let mut fourccs: Vec<DrmFourcc> = formats.keys().copied().collect();
     fourccs.sort_by_key(|fourcc| format!("{fourcc:?}"));
@@ -292,7 +294,12 @@ fn capabilities_from(
         .collect();
     let sample_formats = listed(formats, &sample_fourccs, |modifier| modifier.sample_max.is_some());
     let render_formats = listed(formats, &render_fourccs, |modifier| modifier.render_max.is_some());
-    RendererCapabilities { sample_formats, render_formats, explicit_sync: true }
+    RendererCapabilities {
+        sample_formats,
+        render_formats,
+        explicit_sync: true,
+        max_render_target_size,
+    }
 }
 
 fn listed(

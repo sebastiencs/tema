@@ -639,6 +639,9 @@ fn format_output(output: &proto::Output) -> String {
     if let Some(source) = &output.mirror_of {
         text.push_str(&format!("  Mirror of: {source}\n"));
     }
+    if let Some(ss) = &output.supersample {
+        text.push_str(&format!("  Supersample: {ss}\n"));
+    }
     text
 }
 
@@ -1369,7 +1372,22 @@ mod tests {
             powered: true,
             modes: Vec::new(),
             mirror_of: None,
+            supersample: None,
         }
+    }
+
+    #[test]
+    fn format_output_includes_supersample_line_when_present() {
+        let without = output(true);
+        assert!(!format_output(&without).contains("Supersample:"));
+
+        let mut with = output(true);
+        with.supersample = Some("hw-kms (5760x3240 -> 3840x2160)".to_string());
+        let formatted = format_output(&with);
+        assert!(
+            formatted.contains("  Supersample: hw-kms (5760x3240 -> 3840x2160)\n"),
+            "{formatted}"
+        );
     }
 
     #[test]

@@ -400,6 +400,10 @@ pub struct Output {
     /// Source output name when this output logically mirrors another output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_of: Option<String>,
+    /// Active Retina 2x supersampling summary (e.g. `"hw-kms (5760x3240 -> 3840x2160)"`),
+    /// absent when supersampling is inactive or from older compositors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersample: Option<String>,
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -651,6 +655,7 @@ mod tests {
             powered: true,
             modes: Vec::new(),
             mirror_of: None,
+            supersample: None,
         }
     }
 
@@ -684,6 +689,29 @@ mod tests {
         );
         let round_tripped: Output = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, with_modes);
+    }
+
+    #[test]
+    fn output_supersample_defaults_to_none_when_omitted_and_roundtrips_when_present() {
+        let legacy: Output = serde_json::from_str(
+            r#"{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.supersample, None);
+
+        let without_ss = output();
+        let json_without = serde_json::to_string(&without_ss).unwrap();
+        assert!(!json_without.contains("supersample"), "{json_without}");
+
+        let mut with_ss = output();
+        with_ss.supersample = Some("hw-kms (5760x3240 -> 3840x2160)".to_string());
+        let json_with = serde_json::to_string(&with_ss).unwrap();
+        assert!(
+            json_with.contains(r#""supersample":"hw-kms (5760x3240 -> 3840x2160)""#),
+            "{json_with}"
+        );
+        let round_tripped: Output = serde_json::from_str(&json_with).unwrap();
+        assert_eq!(round_tripped, with_ss);
     }
 
     #[test]

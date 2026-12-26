@@ -136,6 +136,7 @@ pub struct EglContext {
     pub(super) client_version: i32,
     supports_unpack_row_length: bool,
     supports_read_format_bgra: bool,
+    pub(super) max_render_target_size: u32,
     pub(super) programs: Rc<GlesPrograms>,
 }
 
@@ -248,6 +249,16 @@ impl EglContext {
             client_version >= 3 || opengl_extensions.contains("GL_EXT_unpack_subimage");
         let supports_read_format_bgra = opengl_extensions.contains("GL_EXT_read_format_bgra");
 
+        const GL_MAX_TEXTURE_SIZE: gl::GLenum = 0x0D33;
+        const GL_MAX_RENDERBUFFER_SIZE: gl::GLenum = 0x84E8;
+        let mut max_tex: gl::GLint = 0;
+        let mut max_rb: gl::GLint = 0;
+        unsafe {
+            gl::GetIntegerv(GL_MAX_TEXTURE_SIZE as _, &mut max_tex);
+            gl::GetIntegerv(GL_MAX_RENDERBUFFER_SIZE as _, &mut max_rb);
+        }
+        let max_render_target_size = max_tex.min(max_rb).max(0) as u32;
+
         let opengl_formats = {
             let supports_external_only = opengl_extensions.contains("GL_OES_EGL_image_external");
             formats
@@ -317,6 +328,7 @@ impl EglContext {
             client_version,
             supports_unpack_row_length,
             supports_read_format_bgra,
+            max_render_target_size,
             programs: Rc::new(GlesPrograms::new()),
         })
     }
