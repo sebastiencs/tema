@@ -452,7 +452,7 @@ pub(super) fn build_sidebar_nav_tree(
             ),
             nav_pill(
                 "\u{f0079}",
-                "Power & Brightness",
+                "Power",
                 SettingsPage::Power,
                 active_page,
                 hovered,

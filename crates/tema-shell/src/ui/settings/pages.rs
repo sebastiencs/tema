@@ -152,8 +152,6 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::Power => super::power::build_power_page(
             theme,
             &dbus.battery,
-            &dbus.brightness,
-            ddc,
             &dbus.power_profile,
             &compositor.settings,
             &config.power,
@@ -620,6 +618,7 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::Displays => super::displays::build_displays_page(
             theme,
             compositor,
+            &dbus.brightness,
             ddc,
             hovered,
             s,

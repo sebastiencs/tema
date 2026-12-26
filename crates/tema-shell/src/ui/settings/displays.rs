@@ -14,6 +14,7 @@ use crate::{
     settings::kdl_edit::{
         OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS, MAX_OUTPUT_COORD, MIN_NIGHT_BRIGHTNESS,
     },
+    system::BrightnessState,
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
 
@@ -43,6 +44,7 @@ pub fn output_logical_size(o: &Output) -> (f32, f32) {
 pub(super) fn build_displays_page(
     theme: &ThemeConfig,
     compositor: &CompositorUiData,
+    brightness: &BrightnessState,
     ddc: &DdcSnapshot,
     hovered: Option<&HoverTarget>,
     s: f32,
@@ -94,6 +96,7 @@ pub(super) fn build_displays_page(
             theme,
             compositor,
             selected,
+            brightness,
             ddc,
             hovered,
             s,
@@ -428,6 +431,7 @@ fn build_selected_output_card(
     theme: &ThemeConfig,
     compositor: &CompositorUiData,
     selected: &Output,
+    brightness: &BrightnessState,
     ddc: &DdcSnapshot,
     hovered: Option<&HoverTarget>,
     s: f32,
@@ -590,7 +594,26 @@ fn build_selected_output_card(
         segmented_pills(theme, &scale_entries, hovered, s, border_w, next_hit_id, hits);
     rows.push(card_row(vec![row_with_control(theme, "Scale", None, scale_pills, s)], s));
 
-    if let Some((idx, display)) = ddc
+    if is_internal_connector(&selected.name) {
+        if let Some(device) = brightness.device.as_deref() {
+            let pct = brightness.percent();
+            let ratio = ((pct.clamp(5, 100) as f32 - 5.0) / 95.0).clamp(0.0, 1.0);
+            rows.push(card_row(
+                vec![slider_block(
+                    theme,
+                    "Brightness",
+                    Some(&format!("Backlight: {device} (5%–100%)")),
+                    format!("{pct}%"),
+                    SettingsSlider::Brightness,
+                    ratio,
+                    hovered,
+                    s,
+                    border_w,
+                )],
+                s,
+            ));
+        }
+    } else if let Some((idx, display)) = ddc
         .displays
         .iter()
         .take(MAX_DDC_SLIDERS)
@@ -618,7 +641,7 @@ fn build_selected_output_card(
             )],
             s,
         ));
-    } else if ddc.permission_denied && !is_internal_connector(&selected.name) {
+    } else if ddc.permission_denied {
         let hint = ddc
             .permission_hint
             .as_deref()

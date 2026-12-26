@@ -2974,7 +2974,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut ddc_snap = ddc.snapshot();
     window.view.set_ddc(ddc_snap.clone());
     let mut last_ddc_hints: Option<Vec<ExternalOutputHint>> = None;
-    if matches!(opts.initial_page, Some(SettingsPage::Power | SettingsPage::Displays)) {
+    if opts.initial_page == Some(SettingsPage::Displays) {
         sync_ddc_outputs(&ddc, &compositor_ui.outputs, &mut last_ddc_hints, false);
     }
     let about_info = SystemAboutInfo::collect();
@@ -3108,7 +3108,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let ipc_changed = tema_ipc.try_connect(now) | tema_ipc.drain_events(now);
         if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
             sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
-            if matches!(window.view.active_page(), SettingsPage::Power | SettingsPage::Displays) {
+            if window.view.active_page() == SettingsPage::Displays {
                 sync_ddc_outputs(&ddc, &compositor_ui.outputs, &mut last_ddc_hints, false);
             }
             window.dirty = true;
@@ -3499,15 +3499,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_printer(PrinterCommand::Refresh);
                                         last_printer_jobs_poll = Instant::now();
                                     } else if page == SettingsPage::Power {
-                                        dbus.send_system(SystemCommand::RefreshBrightness);
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
-                                        sync_ddc_outputs(
-                                            &ddc,
-                                            &compositor_ui.outputs,
-                                            &mut last_ddc_hints,
-                                            true,
-                                        );
                                     } else if page == SettingsPage::Displays {
+                                        dbus.send_system(SystemCommand::RefreshBrightness);
                                         sync_ddc_outputs(
                                             &ddc,
                                             &compositor_ui.outputs,

@@ -185,7 +185,7 @@ impl SettingsPage {
             Self::Wifi => "Wi-Fi & Network",
             Self::Bluetooth => "Bluetooth",
             Self::Sound => "Sound",
-            Self::Power => "Power & Brightness",
+            Self::Power => "Power",
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
@@ -1900,7 +1900,7 @@ impl SettingsView {
         self.active_page
     }
 
-    /// Update the external DDC/CI display brightness snapshot displayed on Power and Displays pages.
+    /// Update the external DDC/CI display brightness snapshot displayed on the Displays page.
     pub fn set_ddc(&mut self, ddc: DdcSnapshot) {
         if self.ddc != ddc {
             self.ddc_connectors = ddc
@@ -4715,10 +4715,7 @@ mod tests {
         );
         assert!(labels.iter().any(|t| t == "Bluetooth"), "missing Bluetooth nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Sound"), "missing Sound nav pill: {labels:?}");
-        assert!(
-            labels.iter().any(|t| t == "Power & Brightness"),
-            "missing Power & Brightness nav pill: {labels:?}"
-        );
+        assert!(labels.iter().any(|t| t == "Power"), "missing Power nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Displays"), "missing Displays nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Tiling & Gaps"),
@@ -5884,7 +5881,28 @@ mod tests {
         view.set_active_page(SettingsPage::Power);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
-        let compositor = CompositorUiData::default();
+        let compositor = CompositorUiData {
+            outputs: vec![tema_ipc::Output {
+                name: "eDP-1".to_string(),
+                make: "BOE".to_string(),
+                model: "Built-in".to_string(),
+                description: String::new(),
+                enabled: true,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale: 1.0,
+                active_workspace: None,
+                powered: true,
+                modes: Vec::new(),
+                mirror_of: None,
+                supersample: None,
+            }],
+            selected_output: Some("eDP-1".to_string()),
+            ..Default::default()
+        };
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -5933,6 +5951,7 @@ mod tests {
             ..Default::default()
         };
 
+        // Power page no longer renders brightness sliders, only power profile / battery controls.
         view.layout(
             &mut text,
             &config,
@@ -5946,12 +5965,45 @@ mod tests {
             640,
             1.0,
         );
+        assert!(
+            view.slider_rects.is_empty(),
+            "unexpected sliders on Power page: {:?}",
+            view.slider_rects
+        );
+
+        for target in [
+            SettingsAction::SetPowerProfile("power-saver".to_string()),
+            SettingsAction::SetPowerProfile("balanced".to_string()),
+            SettingsAction::SetPowerProfile("performance".to_string()),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Displays page renders the internal backlight slider when an internal output is selected.
+        view.set_active_page(SettingsPage::Displays);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            900,
+            1.0,
+        );
 
         let brightness_rect = view
             .slider_rects
             .iter()
             .find_map(|(s, r)| (*s == SettingsSlider::Brightness).then_some(*r))
-            .expect("missing Brightness slider rect");
+            .expect("missing Brightness slider rect on Displays page");
         let brightness_cy = brightness_rect.y + brightness_rect.height * 0.5;
         assert_eq!(
             view.slider_at(brightness_rect.x, brightness_cy),
@@ -5968,18 +6020,6 @@ mod tests {
             ),
             Some(SettingsAction::SetBrightnessPct(53))
         );
-
-        for target in [
-            SettingsAction::SetPowerProfile("power-saver".to_string()),
-            SettingsAction::SetPowerProfile("balanced".to_string()),
-            SettingsAction::SetPowerProfile("performance".to_string()),
-        ] {
-            let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
-            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
-            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
-            assert_eq!(view.hit_test(cx, cy), Some(target));
-        }
     }
 
     #[test]
@@ -5992,7 +6032,14 @@ mod tests {
         let config = ShellConfig::default();
         let audio = AudioState::default();
         let status = SettingsStatus::default();
-        let dbus = DbusSnapshot::default();
+        let dbus = DbusSnapshot {
+            brightness: BrightnessState {
+                device: Some("intel_backlight".to_string()),
+                current: 500,
+                max: 1000,
+            },
+            ..Default::default()
+        };
 
         let ddc = DdcSnapshot {
             displays: vec![
@@ -6039,12 +6086,30 @@ mod tests {
                     supersample: None,
                 },
                 tema_ipc::Output {
+                    name: "HDMI-A-1".to_string(),
+                    make: "Dell".to_string(),
+                    model: "Dell U2723QE".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    x: 2560,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                    mirror_of: None,
+                    supersample: None,
+                },
+                tema_ipc::Output {
                     name: "eDP-1".to_string(),
                     make: "BOE".to_string(),
                     model: "Built-in".to_string(),
                     description: String::new(),
                     enabled: true,
-                    x: 2560,
+                    x: 6400,
                     y: 0,
                     width: 1920,
                     height: 1080,
@@ -6062,7 +6127,7 @@ mod tests {
                     model: "PD2705U".to_string(),
                     description: String::new(),
                     enabled: true,
-                    x: 4480,
+                    x: 8320,
                     y: 0,
                     width: 3840,
                     height: 2160,
@@ -6079,7 +6144,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Power page renders both DDC sliders and the permission hint row.
+        // Power page renders neither DDC sliders, internal backlight, nor permission hint.
         view.layout(
             &mut text,
             &config,
@@ -6093,51 +6158,10 @@ mod tests {
             800,
             1.0,
         );
-
-        let ddc0_rect = view
-            .slider_rects
-            .iter()
-            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(0)).then_some(*r))
-            .expect("missing DdcBrightness(0) slider rect on Power page");
-        let ddc1_rect = view
-            .slider_rects
-            .iter()
-            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(1)).then_some(*r))
-            .expect("missing DdcBrightness(1) slider rect on Power page");
-
-        assert_eq!(
-            view.slider_at(ddc0_rect.x, ddc0_rect.y + ddc0_rect.height * 0.5),
-            Some((
-                SettingsSlider::DdcBrightness(0),
-                SettingsAction::SetDdcBrightnessPct { connector: "DP-1".to_string(), percent: 0 },
-            ))
-        );
-        assert_eq!(
-            view.slider_at(
-                ddc1_rect.x + ddc1_rect.width - 0.1,
-                ddc1_rect.y + ddc1_rect.height * 0.5
-            ),
-            Some((
-                SettingsSlider::DdcBrightness(1),
-                SettingsAction::SetDdcBrightnessPct {
-                    connector: "HDMI-A-1".to_string(),
-                    percent: 100,
-                },
-            ))
-        );
-        assert_eq!(
-            view.slider_value_for_x(
-                SettingsSlider::DdcBrightness(0),
-                ddc0_rect.x + ddc0_rect.width * 0.5
-            ),
-            Some(SettingsAction::SetDdcBrightnessPct {
-                connector: "DP-1".to_string(),
-                percent: 50,
-            })
-        );
-        assert_eq!(
-            slider_value_from_ratio(SettingsSlider::DdcBrightness(5), 0.5, &["DP-1".into()]),
-            None
+        assert!(
+            view.slider_rects.is_empty(),
+            "unexpected sliders on Power page: {:?}",
+            view.slider_rects
         );
 
         let mut power_hits = HashMap::new();
@@ -6146,8 +6170,6 @@ mod tests {
         let power_nodes = power::build_power_page(
             &config.theme,
             &dbus.battery,
-            &dbus.brightness,
-            &ddc,
             &dbus.power_profile,
             &compositor.settings,
             &config.power,
@@ -6165,14 +6187,14 @@ mod tests {
         for node in &power_nodes {
             collect_texts(node, &mut power_texts);
         }
-        for expected in ["LG UltraGear", "Dell U2723QE", DDC_PERMISSION_HINT] {
+        for absent in ["LG UltraGear", "Dell U2723QE", DDC_PERMISSION_HINT] {
             assert!(
-                power_texts.iter().any(|t| t == expected),
-                "missing {expected:?} on Power page: {power_texts:?}"
+                !power_texts.iter().any(|t| t == absent),
+                "unexpected {absent:?} on Power page: {power_texts:?}"
             );
         }
 
-        // Displays page: matching external output DP-1 renders DdcBrightness(0) slider.
+        // Displays page: matching external output DP-1 renders DdcBrightness(0) slider, not Brightness.
         view.set_active_page(SettingsPage::Displays);
         view.layout(
             &mut text,
@@ -6187,11 +6209,35 @@ mod tests {
             900,
             1.0,
         );
+        assert!(
+            !view
+                .slider_rects
+                .iter()
+                .any(|(s, _)| *s == SettingsSlider::Brightness),
+            "unexpected internal Brightness slider for external DP-1"
+        );
         let disp_ddc0 = view
             .slider_rects
             .iter()
             .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(0)).then_some(*r))
             .expect("missing DdcBrightness(0) slider rect on Displays page for DP-1");
+        assert_eq!(
+            view.slider_at(disp_ddc0.x, disp_ddc0.y + disp_ddc0.height * 0.5),
+            Some((
+                SettingsSlider::DdcBrightness(0),
+                SettingsAction::SetDdcBrightnessPct { connector: "DP-1".to_string(), percent: 0 },
+            ))
+        );
+        assert_eq!(
+            view.slider_value_for_x(
+                SettingsSlider::DdcBrightness(0),
+                disp_ddc0.x + disp_ddc0.width * 0.5
+            ),
+            Some(SettingsAction::SetDdcBrightnessPct {
+                connector: "DP-1".to_string(),
+                percent: 50,
+            })
+        );
         assert_eq!(
             view.slider_value_for_x(
                 SettingsSlider::DdcBrightness(0),
@@ -6201,6 +6247,45 @@ mod tests {
                 connector: "DP-1".to_string(),
                 percent: 75,
             })
+        );
+
+        // Displays page: matching external output HDMI-A-1 renders DdcBrightness(1) slider.
+        let mut hdmi_comp = compositor.clone();
+        hdmi_comp.selected_output = Some("HDMI-A-1".to_string());
+        view.layout(
+            &mut text,
+            &config,
+            &hdmi_comp,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        let disp_ddc1 = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(1)).then_some(*r))
+            .expect("missing DdcBrightness(1) slider rect on Displays page for HDMI-A-1");
+        assert_eq!(
+            view.slider_at(
+                disp_ddc1.x + disp_ddc1.width - 0.1,
+                disp_ddc1.y + disp_ddc1.height * 0.5
+            ),
+            Some((
+                SettingsSlider::DdcBrightness(1),
+                SettingsAction::SetDdcBrightnessPct {
+                    connector: "HDMI-A-1".to_string(),
+                    percent: 100,
+                },
+            ))
+        );
+        assert_eq!(
+            slider_value_from_ratio(SettingsSlider::DdcBrightness(5), 0.5, &["DP-1".into()]),
+            None
         );
 
         // Displays page: external output DP-2 without DDC match shows EACCES permission hint.
@@ -6217,6 +6302,7 @@ mod tests {
         let ext_nodes = displays::build_displays_page(
             &config.theme,
             &ext_comp,
+            &dbus.brightness,
             &denied_only,
             None,
             1.0,
@@ -6235,7 +6321,8 @@ mod tests {
             "expected EACCES permission hint for external DP-2: {ext_texts:?}"
         );
 
-        // Displays page: internal output eDP-1 never shows the DDC permission hint.
+        // Displays page: internal output eDP-1 never shows the DDC permission hint,
+        // and shows internal Backlight slider when brightness.device is present.
         let mut edp_comp = compositor;
         edp_comp.selected_output = Some("eDP-1".to_string());
         let mut edp_hits = HashMap::new();
@@ -6244,6 +6331,7 @@ mod tests {
         let edp_nodes = displays::build_displays_page(
             &config.theme,
             &edp_comp,
+            &dbus.brightness,
             &denied_only,
             None,
             1.0,
@@ -6260,6 +6348,12 @@ mod tests {
         assert!(
             !edp_texts.iter().any(|t| t == DDC_PERMISSION_HINT),
             "unexpected DDC permission hint for internal eDP-1: {edp_texts:?}"
+        );
+        assert!(
+            edp_texts
+                .iter()
+                .any(|t| t == "Backlight: intel_backlight (5%–100%)"),
+            "missing internal backlight subtitle for eDP-1: {edp_texts:?}"
         );
     }
 
@@ -7226,7 +7320,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t == "No battery, backlight, or power profile controls detected."),
+                .any(|t| t == "No battery or power profile controls detected."),
             "missing hardware-detection notice in {texts:?}"
         );
         assert!(
