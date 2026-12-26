@@ -719,6 +719,11 @@ fn apply_shell_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::MullvadConnect
+        | SettingsAction::MullvadDisconnect
+        | SettingsAction::MullvadSetCountry(_)
+        | SettingsAction::MullvadSetLockdown(_)
+        | SettingsAction::MullvadSetQuantum(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1183,6 +1188,11 @@ fn apply_compositor_action(
         | SettingsAction::TailscaleSetRunning(_)
         | SettingsAction::TailscaleLogin
         | SettingsAction::OpenTailscaleAuthUrl(_)
+        | SettingsAction::MullvadConnect
+        | SettingsAction::MullvadDisconnect
+        | SettingsAction::MullvadSetCountry(_)
+        | SettingsAction::MullvadSetLockdown(_)
+        | SettingsAction::MullvadSetQuantum(_)
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1676,6 +1686,21 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                     };
                 }
             }
+        }
+        SettingsAction::MullvadConnect => {
+            dbus.send_vpn(VpnCommand::MullvadConnect);
+        }
+        SettingsAction::MullvadDisconnect => {
+            dbus.send_vpn(VpnCommand::MullvadDisconnect);
+        }
+        SettingsAction::MullvadSetCountry(code) => {
+            dbus.send_vpn(VpnCommand::MullvadSetCountry(code));
+        }
+        SettingsAction::MullvadSetLockdown(enabled) => {
+            dbus.send_vpn(VpnCommand::MullvadSetLockdown(enabled));
+        }
+        SettingsAction::MullvadSetQuantum(mode) => {
+            dbus.send_vpn(VpnCommand::MullvadSetQuantum(mode));
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -2623,6 +2648,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::TailscaleSetRunning(_)
                                 | SettingsAction::TailscaleLogin
                                 | SettingsAction::OpenTailscaleAuthUrl(_)
+                                | SettingsAction::MullvadConnect
+                                | SettingsAction::MullvadDisconnect
+                                | SettingsAction::MullvadSetCountry(_)
+                                | SettingsAction::MullvadSetLockdown(_)
+                                | SettingsAction::MullvadSetQuantum(_)
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {

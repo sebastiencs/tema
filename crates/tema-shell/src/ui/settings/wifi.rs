@@ -1,22 +1,26 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    LengthPercentage, Size, Style,
 };
 
 use crate::{
     config::ThemeConfig,
     network::WifiState,
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
-    vpn::{TailscaleBackendState, VpnServicesState},
+    vpn::{
+        MullvadConnectionState, MullvadCountry, MullvadQuantumMode, TailscaleBackendState,
+        VpnServicesState,
+    },
 };
 
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, hairline_divider, icon_badge,
-        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, section_group,
-        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        icon_leading, kv_row, mono_text_node, pill_button, rounded_style, row_with_control,
+        section_group, section_header_row, segmented_pills, setting_header, status_pill, text_node,
+        toggle_switch, uniform_padding,
     },
     HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
@@ -698,7 +702,206 @@ pub(super) fn build_wifi_page(
         ));
     }
 
+    if vpn.mullvad.installed {
+        let mv = &vpn.mullvad;
+        let is_active = matches!(
+            mv.state,
+            MullvadConnectionState::Connected | MullvadConnectionState::Connecting
+        );
+        let subtitle = mv
+            .relay_location
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| mv.state.label());
+        let (pill_fg, pill_fill, pill_border) = match mv.state {
+            MullvadConnectionState::Connected => {
+                (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
+            }
+            MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
+            MullvadConnectionState::Blocked => {
+                (theme.danger, fade_rgba(theme.danger, 0.14), fade_rgba(theme.danger, 0.35))
+            }
+            MullvadConnectionState::Disconnected => {
+                (theme.secondary_text, fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.12))
+            }
+        };
+
+        let left_col = icon_leading(
+            icon_badge("\u{f132}", theme, is_active, s, border_w),
+            growing_column(
+                vec![
+                    text_node("Mullvad VPN", theme, 13.0 * s, is_active, theme.text),
+                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
+                ],
+                3.0 * s,
+            ),
+            s,
+        );
+        let status_badge =
+            status_pill(theme, mv.state.label(), pill_fg, pill_fill, pill_border, s, border_w);
+        let toggle_action = if is_active {
+            SettingsAction::MullvadDisconnect
+        } else {
+            SettingsAction::MullvadConnect
+        };
+        let toggle =
+            toggle_switch(theme, is_active, toggle_action, hovered, s, border_w, next_hit_id, hits);
+        let mut mv_rows =
+            vec![card_row(vec![left_col, controls_row(vec![status_badge, toggle], s)], s)];
+
+        if !mv.countries.is_empty() {
+            let visible_countries =
+                visible_mullvad_countries(&mv.countries, mv.selected_country.as_deref());
+            let pills: Vec<UiNode> = visible_countries
+                .into_iter()
+                .map(|country| {
+                    let active = mv
+                        .selected_country
+                        .as_deref()
+                        .is_some_and(|code| code.eq_ignore_ascii_case(&country.code));
+                    pill_button(
+                        theme,
+                        &country.name,
+                        active,
+                        Some(SettingsAction::MullvadSetCountry(country.code.clone())),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    )
+                })
+                .collect();
+            let wrap_row = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * s),
+                        height: LengthPercentage::length(8.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(pills),
+            };
+            mv_rows.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(16.0 * s),
+                        right: LengthPercentage::length(16.0 * s),
+                        top: LengthPercentage::length(11.0 * s),
+                        bottom: LengthPercentage::length(11.0 * s),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(8.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    setting_header(theme, "Relay Location", None, s),
+                    wrap_row,
+                ]),
+            });
+        }
+
+        let lockdown_toggle = toggle_switch(
+            theme,
+            mv.lockdown_mode,
+            SettingsAction::MullvadSetLockdown(!mv.lockdown_mode),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
+        mv_rows.push(card_row(
+            vec![row_with_control(
+                theme,
+                "Lockdown Mode",
+                Some("Block internet access when VPN is disconnected"),
+                lockdown_toggle,
+                s,
+            )],
+            s,
+        ));
+
+        let quantum_options = [
+            (
+                "Auto",
+                mv.quantum_resistant == MullvadQuantumMode::Auto,
+                SettingsAction::MullvadSetQuantum(MullvadQuantumMode::Auto),
+            ),
+            (
+                "On",
+                mv.quantum_resistant == MullvadQuantumMode::On,
+                SettingsAction::MullvadSetQuantum(MullvadQuantumMode::On),
+            ),
+            (
+                "Off",
+                mv.quantum_resistant == MullvadQuantumMode::Off,
+                SettingsAction::MullvadSetQuantum(MullvadQuantumMode::Off),
+            ),
+        ];
+        let quantum_pills =
+            segmented_pills(theme, &quantum_options, hovered, s, border_w, next_hit_id, hits);
+        mv_rows.push(card_row(
+            vec![row_with_control(theme, "Quantum-Resistant Tunnel", None, quantum_pills, s)],
+            s,
+        ));
+
+        if let Some(err) = mv.last_error.as_deref().filter(|v| !v.is_empty()) {
+            mv_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+        }
+
+        cards.push(section_group(
+            section_header_row(theme, "Mullvad VPN", None, s),
+            grouped_card(theme, mv_rows, s, border_w),
+            s,
+        ));
+    }
+
     cards
+}
+
+fn visible_mullvad_countries<'a>(
+    countries: &'a [MullvadCountry],
+    selected_country: Option<&str>,
+) -> Vec<&'a MullvadCountry> {
+    const MAX_COUNTRIES: usize = 24;
+    if countries.len() <= MAX_COUNTRIES {
+        return countries.iter().collect();
+    }
+    let mut visible: Vec<&'a MullvadCountry> = countries.iter().take(MAX_COUNTRIES).collect();
+    if let Some(selected) = selected_country.filter(|c| !c.is_empty()) {
+        if !visible
+            .iter()
+            .any(|c| c.code.eq_ignore_ascii_case(selected))
+        {
+            if let Some(found) = countries
+                .iter()
+                .find(|c| c.code.eq_ignore_ascii_case(selected))
+            {
+                visible.pop();
+                visible.push(found);
+            }
+        }
+    }
+    visible
 }
 
 pub(super) fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
