@@ -6,8 +6,9 @@ use crate::{
     ui::PopupBackdrop,
     wayland::{
         client::{LayerSurfaceIds, WaylandClient},
-        proto::DRM_FORMAT_ARGB8888,
+        proto::{Anchor, DRM_FORMAT_ARGB8888},
         shm::ShmBuffer,
+        wire::WireError,
     },
 };
 
@@ -24,6 +25,22 @@ pub enum BackdropClickAction {
     NudgeModal,
     DismissPopups,
     Ignore,
+}
+
+/// Configuration used to create or remap an [`OverlaySurfaceHost`].
+#[derive(Clone, Debug)]
+pub struct OverlaySurfaceConfig<'a> {
+    pub output_id: Option<u32>,
+    pub layer: u32,
+    pub namespace: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub anchor: Anchor,
+    pub margins: Option<(i32, i32, i32, i32)>,
+    pub exclusive_zone: i32,
+    pub kb_interactivity: u32,
+    pub empty_input_region: bool,
+    pub initial_scale_120: u32,
 }
 
 /// Shared Wayland layer-surface, GPU/SHM presentation, and pointer/frame state for overlays.
@@ -141,6 +158,26 @@ pub fn is_overlay_suppressed_by_lock(session_locked: bool) -> bool {
 }
 
 impl OverlaySurfaceHost {
+    /// Create and configure a new layer surface wrapped in an [`OverlaySurfaceHost`].
+    pub fn create(
+        client: &mut WaylandClient,
+        cfg: &OverlaySurfaceConfig<'_>,
+    ) -> Result<Self, WireError> {
+        let ids = client.create_layer_surface_configured(
+            cfg.output_id,
+            cfg.layer,
+            cfg.namespace,
+            cfg.width,
+            cfg.height,
+            cfg.anchor,
+            cfg.margins,
+            cfg.exclusive_zone,
+            cfg.kb_interactivity,
+            cfg.empty_input_region,
+        )?;
+        Ok(Self::new(ids, cfg.initial_scale_120))
+    }
+
     /// Construct a new host wrapping freshly created layer surface `ids` and initial `scale_120`.
     pub fn new(ids: LayerSurfaceIds, scale_120: u32) -> Self {
         Self {
@@ -285,6 +322,27 @@ impl OverlaySurfaceHost {
 
             Ok(PresentOutcome::Presented { armed_frame })
         }
+    }
+
+    /// Unmaps the pooled layer surface, clearing `configured = None` and `frame_pending = false`.
+    pub fn unmap(&mut self, client: &mut WaylandClient) {
+        client.unmap_surface(self.ids.surface_id);
+        self.configured = None;
+        self.frame_pending = false;
+    }
+
+    /// Re-sends layer state and an empty commit to request a fresh `LayerConfigured` before attaching a buffer.
+    pub fn request_remap(&mut self, client: &mut WaylandClient, cfg: &OverlaySurfaceConfig<'_>) {
+        client.remap_layer_surface(
+            &self.ids,
+            cfg.width,
+            cfg.height,
+            cfg.anchor,
+            cfg.margins,
+            cfg.exclusive_zone,
+            cfg.kb_interactivity,
+            cfg.empty_input_region,
+        );
     }
 
     /// Release EGL render targets and swapchain DMABUF buffers in drop-safe order.

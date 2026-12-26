@@ -12,6 +12,7 @@ pub mod luks_modal;
 pub mod media;
 pub mod monitor;
 pub mod notifications;
+pub mod osd;
 pub mod password;
 pub mod pinentry_modal;
 pub mod polkit_modal;
@@ -59,6 +60,7 @@ pub use {
     },
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
+    osd::{OsdController, OsdPayload, OsdTickOutcome, OSD_LOGICAL_H, OSD_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
     pinentry_modal::{
         PinentryKeyOutcome, PinentryModalAction, PinentryModalState, PinentryModalView,

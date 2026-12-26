@@ -538,7 +538,48 @@ impl WaylandClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn create_layer_surface(
+    fn apply_layer_surface_state(
+        &mut self,
+        surface_id: u32,
+        layer_surface_id: u32,
+        width: u32,
+        height: u32,
+        anchor: Anchor,
+        margins: Option<(i32, i32, i32, i32)>,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+        empty_input_region: bool,
+    ) {
+        self.socket
+            .send(zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
+        self.socket
+            .send(zwlr_layer_surface_v1::set_anchor(layer_surface_id, anchor));
+        if let Some((top, right, bottom, left)) = margins {
+            self.set_layer_margins(layer_surface_id, top, right, bottom, left);
+        }
+        self.socket
+            .send(zwlr_layer_surface_v1::set_exclusive_zone(layer_surface_id, exclusive_zone));
+
+        let effective_kb = if kb_interactivity == zwlr_layer_surface_v1::KB_ON_DEMAND
+            && self.layer_shell_version < 4
+        {
+            zwlr_layer_surface_v1::KB_NONE
+        } else {
+            kb_interactivity
+        };
+        self.socket
+            .send(zwlr_layer_surface_v1::set_keyboard_interactivity(
+                layer_surface_id,
+                effective_kb,
+            ));
+
+        if empty_input_region {
+            self.set_input_region(surface_id, &[]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_layer_surface_configured(
         &mut self,
         output_id: Option<u32>,
         layer: u32,
@@ -546,8 +587,10 @@ impl WaylandClient {
         width: u32,
         height: u32,
         anchor: Anchor,
+        margins: Option<(i32, i32, i32, i32)>,
         exclusive_zone: i32,
         kb_interactivity: u32,
+        empty_input_region: bool,
     ) -> Result<LayerSurfaceIds, WireError> {
         let compositor_id = self
             .compositor_id
@@ -573,25 +616,17 @@ impl WaylandClient {
             namespace,
         ));
 
-        self.socket
-            .send(zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
-        self.socket
-            .send(zwlr_layer_surface_v1::set_anchor(layer_surface_id, anchor));
-        self.socket
-            .send(zwlr_layer_surface_v1::set_exclusive_zone(layer_surface_id, exclusive_zone));
-
-        let effective_kb = if kb_interactivity == zwlr_layer_surface_v1::KB_ON_DEMAND
-            && self.layer_shell_version < 4
-        {
-            zwlr_layer_surface_v1::KB_NONE
-        } else {
-            kb_interactivity
-        };
-        self.socket
-            .send(zwlr_layer_surface_v1::set_keyboard_interactivity(
-                layer_surface_id,
-                effective_kb,
-            ));
+        self.apply_layer_surface_state(
+            surface_id,
+            layer_surface_id,
+            width,
+            height,
+            anchor,
+            margins,
+            exclusive_zone,
+            kb_interactivity,
+            empty_input_region,
+        );
 
         let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
 
@@ -603,6 +638,65 @@ impl WaylandClient {
             fractional_scale_id,
             viewport_id,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_layer_surface(
+        &mut self,
+        output_id: Option<u32>,
+        layer: u32,
+        namespace: &str,
+        width: u32,
+        height: u32,
+        anchor: Anchor,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+    ) -> Result<LayerSurfaceIds, WireError> {
+        self.create_layer_surface_configured(
+            output_id,
+            layer,
+            namespace,
+            width,
+            height,
+            anchor,
+            None,
+            exclusive_zone,
+            kb_interactivity,
+            false,
+        )
+    }
+
+    /// Detaches any buffer (`wl_surface::attach(surface_id, None, 0, 0)`) and commits so a pooled layer surface hides without destroying it.
+    pub fn unmap_surface(&mut self, surface_id: u32) {
+        self.socket.send(wl_surface::attach(surface_id, None, 0, 0));
+        self.socket.send(wl_surface::commit(surface_id));
+    }
+
+    /// Re-applies layer-surface state and sends an empty `wl_surface::commit` (no buffer) to trigger a fresh `LayerConfigured` after unmap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remap_layer_surface(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        width: u32,
+        height: u32,
+        anchor: Anchor,
+        margins: Option<(i32, i32, i32, i32)>,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+        empty_input_region: bool,
+    ) {
+        self.apply_layer_surface_state(
+            ids.surface_id,
+            ids.layer_surface_id,
+            width,
+            height,
+            anchor,
+            margins,
+            exclusive_zone,
+            kb_interactivity,
+            empty_input_region,
+        );
+        self.socket.send(wl_surface::commit(ids.surface_id));
     }
 
     pub fn create_xdg_toplevel(
