@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
@@ -8,8 +8,8 @@ use taffy::{
 use crate::{
     config::{Rgba, ThemeConfig},
     printers::{
-        DiscoveredDevice, JobState, MarkerSupply, PrintJob, PrinterInfo, PrinterState,
-        PrintersServiceStatus, PrintersState,
+        DiscoveredDevice, JobState, MarkerSupply, PrintJob, PrinterInfo, PrinterOptions,
+        PrinterState, PrintersServiceStatus, PrintersState,
     },
     ui::{
         layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
@@ -499,6 +499,30 @@ fn build_printer_card(
         hits,
     ));
 
+    actions.push(pill_button(
+        theme,
+        "Options",
+        false,
+        Some(SettingsAction::OpenPrinterOptions(printer.name.clone())),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    ));
+
+    actions.push(pill_button(
+        theme,
+        "Details",
+        false,
+        Some(SettingsAction::OpenPrinterDetails(printer.name.clone())),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    ));
+
     if is_confirming_remove {
         actions.push(danger_pill_button(
             theme,
@@ -804,6 +828,388 @@ pub fn sanitize_queue_name(raw: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_modal_shell(
+    theme: &ThemeConfig,
+    header_row: UiNode,
+    footer_row: UiNode,
+    error: Option<&str>,
+    max_width_logical: f32,
+    max_height_logical: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let body_slot = UiNode {
+        style: Style {
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::length(0.0),
+            },
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_MODAL_BODY_SLOT),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let mut card_children = vec![header_row, body_slot];
+    if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
+        card_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                padding: uniform_padding(10.0 * s),
+                border: uniform_padding(border_w),
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(theme.danger, 0.14),
+                8.0 * s,
+                border_w,
+                fade_rgba(theme.danger, 0.65),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                err,
+                theme,
+                11.5 * s,
+                false,
+                theme.danger,
+            )]),
+        });
+    }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length((max_width_logical * s).min((w - 32.0 * s).max(1.0))),
+                height: Dimension::length((max_height_logical * s).min((h - 32.0 * s).max(1.0))),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
+}
+
+fn build_modal_footer(buttons: Vec<UiNode>, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            flex_shrink: 0.0,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(buttons),
+    }
+}
+
+fn build_modal_body(sections: Vec<UiNode>, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::ZERO,
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(10.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(sections),
+    }
+}
+
+/// Format an IPP option value into a concise human-readable label for the Printing Options modal.
+pub fn format_option_value_label(key: &str, value: &str) -> String {
+    match key {
+        "media" => match value {
+            "iso_a4_210x297mm" => "A4".to_string(),
+            "iso_a5_148x210mm" => "A5".to_string(),
+            "iso_a3_297x420mm" => "A3".to_string(),
+            "na_letter_8.5x11in" => "Letter".to_string(),
+            "na_legal_8.5x14in" => "Legal".to_string(),
+            "na_executive_7.25x10.5in" => "Executive".to_string(),
+            "na_index-4x6_4x6in" => "4×6 in".to_string(),
+            _ => value.to_string(),
+        },
+        "sides" => match value {
+            "one-sided" => "Off".to_string(),
+            "two-sided-long-edge" => "Long Edge".to_string(),
+            "two-sided-short-edge" => "Short Edge".to_string(),
+            _ => value.to_string(),
+        },
+        "print-color-mode" => match value {
+            "color" => "Color".to_string(),
+            "monochrome" => "Monochrome".to_string(),
+            "auto" => "Auto".to_string(),
+            _ => value.to_string(),
+        },
+        "orientation-requested" => match value {
+            "3" => "Portrait".to_string(),
+            "4" => "Landscape".to_string(),
+            "5" => "Reverse Landscape".to_string(),
+            "6" => "Reverse Portrait".to_string(),
+            _ => value.to_string(),
+        },
+        "print-quality" => match value {
+            "3" => "Draft".to_string(),
+            "4" => "Normal".to_string(),
+            "5" => "High".to_string(),
+            _ => value.to_string(),
+        },
+        _ => value.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_printer_options_modal(
+    theme: &ThemeConfig,
+    printer_name: &str,
+    pending: &BTreeMap<String, String>,
+    error: Option<&str>,
+    state: &PrintersState,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    spinner_frame: u8,
+    modal_hits: &mut HashMap<HitId, SettingsAction>,
+    body_hits: &mut HashMap<HitId, SettingsAction>,
+) -> (UiNode, UiNode) {
+    modal_hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_shell_hit = FIRST_MODAL_HIT_ID;
+    let mut next_body_hit = FIRST_MODAL_BODY_HIT_ID;
+
+    let header_row = setting_header(theme, "Printing Options", Some(printer_name), s);
+
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        modal_hits,
+    );
+    let save_btn = pill_button(
+        theme,
+        "Save Options",
+        true,
+        Some(SettingsAction::SubmitPrinterOptions),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        modal_hits,
+    );
+    let footer_row = build_modal_footer(vec![cancel_btn, save_btn], s);
+    let modal_shell =
+        build_modal_shell(theme, header_row, footer_row, error, 500.0, 520.0, w, h, s, border_w);
+
+    let mut body_sections = Vec::new();
+    let loading = state.options_loading_for.as_deref() == Some(printer_name)
+        && !state.loaded_options.contains_key(printer_name);
+
+    if loading {
+        let glyph = SPINNER_FRAMES[(spinner_frame as usize) % SPINNER_FRAMES.len()];
+        body_sections.push(grouped_card(
+            theme,
+            vec![card_row(
+                vec![text_node(
+                    format!("{glyph} Loading printing options..."),
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
+            )],
+            s,
+            border_w,
+        ));
+    } else {
+        let opts: Option<&PrinterOptions> = state.loaded_options.get(printer_name);
+        let groups: [(&str, &str, &[String], Option<&str>); 6] = match opts {
+            Some(o) => [
+                ("Paper Size", "media", &o.media_supported, o.media_default.as_deref()),
+                ("Two-Sided", "sides", &o.sides_supported, o.sides_default.as_deref()),
+                (
+                    "Color Mode",
+                    "print-color-mode",
+                    &o.color_mode_supported,
+                    o.color_mode_default.as_deref(),
+                ),
+                (
+                    "Orientation",
+                    "orientation-requested",
+                    &o.orientation_supported,
+                    o.orientation_default.as_deref(),
+                ),
+                (
+                    "Print Quality",
+                    "print-quality",
+                    &o.quality_supported,
+                    o.quality_default.as_deref(),
+                ),
+                (
+                    "Resolution",
+                    "printer-resolution",
+                    &o.resolution_supported,
+                    o.resolution_default.as_deref(),
+                ),
+            ],
+            None => [
+                ("Paper Size", "media", &[], None),
+                ("Two-Sided", "sides", &[], None),
+                ("Color Mode", "print-color-mode", &[], None),
+                ("Orientation", "orientation-requested", &[], None),
+                ("Print Quality", "print-quality", &[], None),
+                ("Resolution", "printer-resolution", &[], None),
+            ],
+        };
+
+        let mut any_group = false;
+        for (title, key, supported, default) in groups {
+            if supported.is_empty() {
+                continue;
+            }
+            any_group = true;
+            let active_val = pending.get(key).map(String::as_str).or(default);
+            let pills: Vec<UiNode> = supported
+                .iter()
+                .map(|val| {
+                    let is_active = active_val == Some(val.as_str());
+                    let label = format_option_value_label(key, val);
+                    pill_button(
+                        theme,
+                        &label,
+                        is_active,
+                        Some(SettingsAction::SelectPrinterOption {
+                            key: key.to_string(),
+                            value: val.clone(),
+                        }),
+                        hovered,
+                        s,
+                        border_w,
+                        &mut next_body_hit,
+                        body_hits,
+                    )
+                })
+                .collect();
+
+            let pills_wrap = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: AlignItems::CENTER,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * s),
+                        height: LengthPercentage::length(8.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(pills),
+            };
+
+            body_sections.push(section_group(
+                section_header_row(theme, title, None, s),
+                grouped_card(theme, vec![card_row(vec![pills_wrap], s)], s, border_w),
+                s,
+            ));
+        }
+
+        if !any_group {
+            body_sections.push(grouped_card(
+                theme,
+                vec![card_row(
+                    vec![text_node(
+                        "This printer does not report configurable IPP options.",
+                        theme,
+                        12.0 * s,
+                        false,
+                        theme.muted,
+                    )],
+                    s,
+                )],
+                s,
+                border_w,
+            ));
+        }
+    }
+
+    (modal_shell, build_modal_body(body_sections, s))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_add_printer_modal(
     theme: &ThemeConfig,
     state: &PrintersState,
@@ -872,22 +1278,6 @@ pub(super) fn build_add_printer_modal(
         ]),
     };
 
-    let body_slot = UiNode {
-        style: Style {
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            min_size: Size {
-                width: LengthPercentageAuto::length(0.0),
-                height: LengthPercentageAuto::length(0.0),
-            },
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: Some(HIT_MODAL_BODY_SLOT),
-        content: UiContent::Container(Vec::new()),
-    };
-
     let cancel_btn = pill_button(
         theme,
         "Cancel",
@@ -910,102 +1300,9 @@ pub(super) fn build_add_printer_modal(
         &mut next_shell_hit,
         shell_hits,
     );
-    let footer_row = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::FLEX_END,
-            flex_shrink: 0.0,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::ZERO,
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![cancel_btn, add_btn]),
-    };
-
-    let mut card_children = vec![header_row, body_slot];
-    if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
-        card_children.push(UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                flex_shrink: 0.0,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                padding: uniform_padding(10.0 * s),
-                border: uniform_padding(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                fade_rgba(theme.danger, 0.14),
-                8.0 * s,
-                border_w,
-                fade_rgba(theme.danger, 0.65),
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![text_node(
-                err,
-                theme,
-                11.5 * s,
-                false,
-                theme.danger,
-            )]),
-        });
-    }
-    card_children.push(footer_row);
-
-    let card = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::length((500.0 * s).min((w - 32.0 * s).max(1.0))),
-                height: Dimension::length((520.0 * s).min((h - 32.0 * s).max(1.0))),
-            },
-            padding: uniform_padding(20.0 * s),
-            border: uniform_padding(border_w),
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(12.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.surface,
-            14.0 * s,
-            border_w,
-            theme.accent,
-        )),
-        hit_id: Some(HIT_MODAL_CARD),
-        content: UiContent::Container(card_children),
-    };
-
-    let modal_shell = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
-            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
-            0.0,
-            0.0,
-            zero_rgba(),
-        )),
-        hit_id: Some(HIT_MODAL_BACKDROP),
-        content: UiContent::Container(vec![card]),
-    };
+    let footer_row = build_modal_footer(vec![cancel_btn, add_btn], s);
+    let modal_shell =
+        build_modal_shell(theme, header_row, footer_row, error, 500.0, 520.0, w, h, s, border_w);
 
     let mut body_sections = Vec::new();
     body_sections.push(section_header_row(theme, "Discovered Printers", None, s));
@@ -1123,30 +1420,7 @@ pub(super) fn build_add_printer_modal(
         body_hits,
     ));
 
-    let modal_body = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: taffy::Rect {
-                left: LengthPercentage::ZERO,
-                right: LengthPercentage::length(10.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(10.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(body_sections),
-    };
-
-    (modal_shell, modal_body)
+    (modal_shell, build_modal_body(body_sections, s))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1475,6 +1749,14 @@ mod tests {
         assert!(nodes
             .iter()
             .any(|n| has_rounded_rect_color(n, Rgba::rgb(0x00, 0xFF, 0xFF))));
+        assert!(texts.iter().any(|t| t == "Options"));
+        assert!(texts.iter().any(|t| t == "Details"));
+        assert!(hits
+            .values()
+            .any(|a| *a == SettingsAction::OpenPrinterOptions("Office_Laser".into())));
+        assert!(hits
+            .values()
+            .any(|a| *a == SettingsAction::OpenPrinterDetails("Office_Laser".into())));
         assert!(hits
             .values()
             .any(|a| *a == SettingsAction::RequestRemovePrinter("Office_Laser".into())));
@@ -1735,5 +2017,150 @@ mod tests {
         assert!(body_hits
             .values()
             .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::Location)));
+    }
+
+    #[test]
+    fn format_option_value_label_formats_known_ipp_values() {
+        assert_eq!(format_option_value_label("media", "iso_a4_210x297mm"), "A4");
+        assert_eq!(format_option_value_label("media", "iso_a5_148x210mm"), "A5");
+        assert_eq!(format_option_value_label("media", "iso_a3_297x420mm"), "A3");
+        assert_eq!(format_option_value_label("media", "na_letter_8.5x11in"), "Letter");
+        assert_eq!(format_option_value_label("media", "na_legal_8.5x14in"), "Legal");
+        assert_eq!(format_option_value_label("media", "na_executive_7.25x10.5in"), "Executive");
+        assert_eq!(format_option_value_label("media", "na_index-4x6_4x6in"), "4×6 in");
+        assert_eq!(format_option_value_label("media", "custom_size"), "custom_size");
+
+        assert_eq!(format_option_value_label("sides", "one-sided"), "Off");
+        assert_eq!(format_option_value_label("sides", "two-sided-long-edge"), "Long Edge");
+        assert_eq!(format_option_value_label("sides", "two-sided-short-edge"), "Short Edge");
+
+        assert_eq!(format_option_value_label("print-color-mode", "color"), "Color");
+        assert_eq!(format_option_value_label("print-color-mode", "monochrome"), "Monochrome");
+        assert_eq!(format_option_value_label("print-color-mode", "auto"), "Auto");
+
+        assert_eq!(format_option_value_label("orientation-requested", "3"), "Portrait");
+        assert_eq!(format_option_value_label("orientation-requested", "4"), "Landscape");
+        assert_eq!(format_option_value_label("orientation-requested", "5"), "Reverse Landscape");
+        assert_eq!(format_option_value_label("orientation-requested", "6"), "Reverse Portrait");
+
+        assert_eq!(format_option_value_label("print-quality", "3"), "Draft");
+        assert_eq!(format_option_value_label("print-quality", "4"), "Normal");
+        assert_eq!(format_option_value_label("print-quality", "5"), "High");
+
+        assert_eq!(format_option_value_label("printer-resolution", "600dpi"), "600dpi");
+    }
+
+    #[test]
+    fn printer_options_modal_renders_loading_empty_and_option_groups() {
+        let theme = ThemeConfig::default();
+
+        // 1. Loading state shows spinner message.
+        let loading_state = PrintersState {
+            options_loading_for: Some("Office_Laser".into()),
+            ..Default::default()
+        };
+        let mut modal_hits = HashMap::new();
+        let mut body_hits = HashMap::new();
+        let (_shell, loading_body) = build_printer_options_modal(
+            &theme,
+            "Office_Laser",
+            &BTreeMap::new(),
+            None,
+            &loading_state,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut modal_hits,
+            &mut body_hits,
+        );
+        let loading_texts = collect_all_texts(&[loading_body]);
+        assert!(loading_texts
+            .iter()
+            .any(|t| t.contains("Loading printing options...")));
+
+        // 2. Empty supported options shows fallback message.
+        let mut empty_state = PrintersState::default();
+        empty_state
+            .loaded_options
+            .insert("Office_Laser".into(), PrinterOptions::default());
+        modal_hits.clear();
+        body_hits.clear();
+        let (_shell, empty_body) = build_printer_options_modal(
+            &theme,
+            "Office_Laser",
+            &BTreeMap::new(),
+            None,
+            &empty_state,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut modal_hits,
+            &mut body_hits,
+        );
+        let empty_texts = collect_all_texts(&[empty_body]);
+        assert!(empty_texts
+            .iter()
+            .any(|t| t == "This printer does not report configurable IPP options."));
+
+        // 3. Populated options render group headers, formatted labels, error banner, and hit actions.
+        let mut populated = PrintersState::default();
+        populated.loaded_options.insert(
+            "Office_Laser".into(),
+            PrinterOptions {
+                printer_name: "Office_Laser".into(),
+                media_supported: vec!["iso_a4_210x297mm".into(), "na_letter_8.5x11in".into()],
+                media_default: Some("iso_a4_210x297mm".into()),
+                sides_supported: vec!["one-sided".into(), "two-sided-long-edge".into()],
+                sides_default: Some("one-sided".into()),
+                ..Default::default()
+            },
+        );
+        let mut pending = BTreeMap::new();
+        pending.insert("sides".into(), "two-sided-long-edge".into());
+        modal_hits.clear();
+        body_hits.clear();
+        let (shell, body) = build_printer_options_modal(
+            &theme,
+            "Office_Laser",
+            &pending,
+            Some("Save failed"),
+            &populated,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut modal_hits,
+            &mut body_hits,
+        );
+        let shell_texts = collect_all_texts(&[shell]);
+        let body_texts = collect_all_texts(&[body]);
+        assert!(shell_texts.iter().any(|t| t == "Printing Options"));
+        assert!(shell_texts.iter().any(|t| t == "Save failed"));
+        assert!(shell_texts.iter().any(|t| t == "Save Options"));
+        assert!(body_texts.iter().any(|t| t == "Paper Size"));
+        assert!(body_texts.iter().any(|t| t == "Two-Sided"));
+        assert!(!body_texts.iter().any(|t| t == "Color Mode"));
+        assert!(body_texts.iter().any(|t| t == "A4"));
+        assert!(body_texts.iter().any(|t| t == "Long Edge"));
+        assert!(modal_hits
+            .values()
+            .any(|a| *a == SettingsAction::SubmitPrinterOptions));
+        assert!(modal_hits
+            .values()
+            .any(|a| *a == SettingsAction::CancelModal));
+        assert!(body_hits.values().any(|a| {
+            *a == SettingsAction::SelectPrinterOption {
+                key: "media".into(),
+                value: "na_letter_8.5x11in".into(),
+            }
+        }));
     }
 }

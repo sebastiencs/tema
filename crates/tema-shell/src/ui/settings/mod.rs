@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
@@ -166,6 +166,11 @@ pub enum SettingsModal {
         selected_info: String,
         name_auto_filled: bool,
         focused: AddPrinterField,
+        error: Option<String>,
+    },
+    PrinterOptions {
+        printer_name: String,
+        pending: BTreeMap<String, String>,
         error: Option<String>,
     },
 }
@@ -357,6 +362,16 @@ pub enum SettingsAction {
     ResumePrintJob(i32),
     RestartPrintJob(i32),
     DismissPrinterFeedback,
+    OpenPrinterOptions(String),
+    SelectPrinterOption { key: String, value: String },
+    SubmitPrinterOptions,
+    OpenPrinterDetails(String),
+    FocusPrinterDetailsField(PrinterDetailsField),
+    TogglePrinterDetailsShared,
+    SelectPrinterDetailsPpd(Option<String>),
+    SubmitPrinterDetails,
+    SelectAddPrinterPpd(Option<String>),
+    LoadPrinterPpds,
 }
 
 /// Focusable text input fields in the Add Printer modal.
@@ -366,6 +381,16 @@ pub enum AddPrinterField {
     Uri,
     Name,
     Location,
+}
+
+/// Focusable text input fields in the Printer Details modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PrinterDetailsField {
+    #[default]
+    Info,
+    Location,
+    DeviceUri,
+    PpdSearch,
 }
 
 /// Status pill displayed in the Sidebar Studio header bar.
@@ -612,6 +637,68 @@ impl SettingsView {
         Ok((name_val, uri_val, info_val, location_val))
     }
 
+    /// Open the Printing Options modal for `printer_name`.
+    pub fn open_printer_options_modal(&mut self, printer_name: String) {
+        self.modal = Some(SettingsModal::PrinterOptions {
+            printer_name,
+            pending: BTreeMap::new(),
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Record a pending IPP option selection in the Printing Options modal.
+    pub fn select_printer_option(&mut self, key: String, value: String) {
+        if let Some(SettingsModal::PrinterOptions { pending, error, .. }) = &mut self.modal {
+            pending.insert(key, value);
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Consume the Printing Options modal, returning `(printer_name, changed_options)` if any
+    /// pending selections differ from `loaded_options`.
+    pub fn take_printer_options_submission(
+        &mut self,
+        loaded_options: &BTreeMap<String, crate::printers::PrinterOptions>,
+    ) -> Option<(String, BTreeMap<String, Option<String>>)> {
+        if !matches!(self.modal, Some(SettingsModal::PrinterOptions { .. })) {
+            return None;
+        }
+        let Some(SettingsModal::PrinterOptions { printer_name, pending, .. }) = self.modal.take()
+        else {
+            return None;
+        };
+
+        let current = loaded_options.get(&printer_name);
+        let mut changes = BTreeMap::new();
+        for (key, new_val) in pending {
+            let current_default = current.and_then(|opts| match key.as_str() {
+                "media" => opts.media_default.as_deref(),
+                "sides" => opts.sides_default.as_deref(),
+                "print-color-mode" => opts.color_mode_default.as_deref(),
+                "orientation-requested" => opts.orientation_default.as_deref(),
+                "print-quality" => opts.quality_default.as_deref(),
+                "printer-resolution" => opts.resolution_default.as_deref(),
+                _ => None,
+            });
+            if current_default != Some(new_val.as_str()) {
+                changes.insert(key, Some(new_val));
+            }
+        }
+
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        if changes.is_empty() {
+            None
+        } else {
+            Some((printer_name, changes))
+        }
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -633,7 +720,8 @@ impl SettingsView {
         match &mut self.modal {
             Some(SettingsModal::WifiPassword { error: slot, .. })
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
-            | Some(SettingsModal::AddPrinter { error: slot, .. }) => {
+            | Some(SettingsModal::AddPrinter { error: slot, .. })
+            | Some(SettingsModal::PrinterOptions { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -853,6 +941,18 @@ impl SettingsView {
                     if *focused == AddPrinterField::Name {
                         *name_auto_filled = false;
                     }
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::PrinterOptions { .. } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterOptions);
                 }
                 SettingsKeyOutcome::Redraw
             }
@@ -1553,6 +1653,24 @@ impl SettingsView {
                         location,
                         *focused,
                         error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
+                }
+                SettingsModal::PrinterOptions { printer_name, pending, error } => {
+                    let (shell, body) = printers::build_printer_options_modal(
+                        &config.theme,
+                        printer_name,
+                        pending,
+                        error.as_deref(),
+                        &dbus.printers,
                         self.hovered.as_ref(),
                         w,
                         h,
@@ -5221,5 +5339,122 @@ mod tests {
             view.hit_test(uri_cx, uri_cy),
             Some(SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
         );
+    }
+
+    #[test]
+    fn printer_options_modal_selects_and_diffs_changed_options() {
+        use {std::collections::BTreeMap, xkbcommon::xkb::keysyms};
+
+        let mut loaded = BTreeMap::new();
+        loaded.insert(
+            "Office_Laser".to_string(),
+            crate::printers::PrinterOptions {
+                printer_name: "Office_Laser".into(),
+                media_supported: vec!["iso_a4_210x297mm".into(), "na_letter_8.5x11in".into()],
+                media_default: Some("iso_a4_210x297mm".into()),
+                sides_supported: vec!["one-sided".into(), "two-sided-long-edge".into()],
+                sides_default: Some("one-sided".into()),
+                color_mode_supported: vec!["color".into(), "monochrome".into()],
+                color_mode_default: Some("color".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut view = SettingsView::new();
+        view.open_printer_options_modal("Office_Laser".into());
+        view.set_modal_error(Some("Previous save failed".into()));
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterOptions { error: Some(_), .. })));
+
+        // Selecting an option clears error and records pending value.
+        view.select_printer_option("media".into(), "iso_a4_210x297mm".into()); // unchanged
+        view.select_printer_option("sides".into(), "two-sided-long-edge".into()); // changed
+        view.select_printer_option("print-color-mode".into(), "monochrome".into()); // changed
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterOptions { error: None, .. })));
+
+        // Enter emits SubmitPrinterOptions without closing modal.
+        let no_mods = KeyModifiers::default();
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterOptions)
+        );
+        assert!(view.modal().is_some());
+
+        let (name, changes) = view
+            .take_printer_options_submission(&loaded)
+            .expect("changed options should be submitted");
+        assert_eq!(name, "Office_Laser");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.get("sides"), Some(&Some("two-sided-long-edge".to_string())));
+        assert_eq!(changes.get("print-color-mode"), Some(&Some("monochrome".to_string())));
+        assert!(!changes.contains_key("media"));
+        assert!(view.modal().is_none());
+
+        // Submitting only unchanged options returns None and closes the modal.
+        view.open_printer_options_modal("Office_Laser".into());
+        view.select_printer_option("media".into(), "iso_a4_210x297mm".into());
+        assert_eq!(view.take_printer_options_submission(&loaded), None);
+        assert!(view.modal().is_none());
+
+        // Escape closes Printing Options modal.
+        view.open_printer_options_modal("Office_Laser".into());
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn printer_options_modal_scrolls_at_min_height() {
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.printers.loaded_options.insert(
+            "Office_Laser".to_string(),
+            crate::printers::PrinterOptions {
+                printer_name: "Office_Laser".into(),
+                media_supported: (0..25)
+                    .map(|i| format!("custom_size_{i:02}_100x200mm"))
+                    .collect(),
+                media_default: Some("custom_size_00_100x200mm".into()),
+                sides_supported: vec![
+                    "one-sided".into(),
+                    "two-sided-long-edge".into(),
+                    "two-sided-short-edge".into(),
+                ],
+                sides_default: Some("one-sided".into()),
+                color_mode_supported: vec!["color".into(), "monochrome".into(), "auto".into()],
+                color_mode_default: Some("color".into()),
+                orientation_supported: vec!["3".into(), "4".into(), "5".into(), "6".into()],
+                orientation_default: Some("3".into()),
+                quality_supported: vec!["3".into(), "4".into(), "5".into()],
+                quality_default: Some("4".into()),
+                resolution_supported: vec!["300dpi".into(), "600dpi".into(), "1200dpi".into()],
+                resolution_default: Some("600dpi".into()),
+            },
+        );
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Printers);
+        view.open_printer_options_modal("Office_Laser".into());
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            720,
+            480,
+            1.0,
+        );
+
+        assert!(view.modal_body_rect.is_some());
+        assert!(
+            view.modal_max_scroll > 0.0,
+            "25 media sizes + 6 option groups at 720x480 must overflow modal body, got {}",
+            view.modal_max_scroll
+        );
+        assert!(view.scroll_by(32.0));
+        assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
     }
 }

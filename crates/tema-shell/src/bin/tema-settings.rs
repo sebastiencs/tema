@@ -510,7 +510,17 @@ fn apply_shell_action(
         | SettingsAction::HoldPrintJob(_)
         | SettingsAction::ResumePrintJob(_)
         | SettingsAction::RestartPrintJob(_)
-        | SettingsAction::DismissPrinterFeedback => return false,
+        | SettingsAction::DismissPrinterFeedback
+        | SettingsAction::OpenPrinterOptions(_)
+        | SettingsAction::SelectPrinterOption { .. }
+        | SettingsAction::SubmitPrinterOptions
+        | SettingsAction::OpenPrinterDetails(_)
+        | SettingsAction::FocusPrinterDetailsField(_)
+        | SettingsAction::TogglePrinterDetailsShared
+        | SettingsAction::SelectPrinterDetailsPpd(_)
+        | SettingsAction::SubmitPrinterDetails
+        | SettingsAction::SelectAddPrinterPpd(_)
+        | SettingsAction::LoadPrinterPpds => return false,
     };
 
     let edit_res = if unified {
@@ -947,7 +957,17 @@ fn apply_compositor_action(
         | SettingsAction::HoldPrintJob(_)
         | SettingsAction::ResumePrintJob(_)
         | SettingsAction::RestartPrintJob(_)
-        | SettingsAction::DismissPrinterFeedback => return false,
+        | SettingsAction::DismissPrinterFeedback
+        | SettingsAction::OpenPrinterOptions(_)
+        | SettingsAction::SelectPrinterOption { .. }
+        | SettingsAction::SubmitPrinterOptions
+        | SettingsAction::OpenPrinterDetails(_)
+        | SettingsAction::FocusPrinterDetailsField(_)
+        | SettingsAction::TogglePrinterDetailsShared
+        | SettingsAction::SelectPrinterDetailsPpd(_)
+        | SettingsAction::SubmitPrinterDetails
+        | SettingsAction::SelectAddPrinterPpd(_)
+        | SettingsAction::LoadPrinterPpds => return false,
     }
 
     if patch.night_light_enabled.is_some()
