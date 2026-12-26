@@ -19,6 +19,7 @@ pub mod notifications;
 pub mod pam;
 pub mod pinentry;
 pub mod polkit;
+pub mod portal;
 pub mod printers;
 pub mod render;
 pub mod screenshot;
