@@ -1,4 +1,5 @@
 pub mod anim;
+pub mod anr_badge;
 pub mod anr_modal;
 pub mod backdrop;
 pub mod bar;
@@ -24,6 +25,10 @@ pub mod window_switcher;
 
 pub use {
     anim::{lerp_rgba, AnimFloat, CubicBezier, MotionFloat, SpringFloat},
+    anr_badge::{
+        badge_placement_for_anr, AnrBadgeView, ANR_BADGE_INSET_X, ANR_BADGE_INSET_Y,
+        ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
+    },
     anr_modal::{AnrModalAction, AnrModalView, ANR_LOGICAL_H, ANR_LOGICAL_W},
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
