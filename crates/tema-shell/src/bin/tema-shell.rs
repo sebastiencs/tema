@@ -24,10 +24,12 @@ use tema_shell::{
     config::{
         self, BarModule, BarPosition, ConfigWatcher, DeviceRuleCategory, DeviceRuleEvent,
         LockScreenNotificationMode, NotificationMonitor, NotificationPosition,
-        NotificationSoundPreset, NotificationsConfig, Rgba, ShellConfig, SwitcherConfig,
-        SwitcherStyle, WallpaperMode,
+        NotificationSoundPreset, NotificationsConfig, OsdConfig, OsdPosition, Rgba, ShellConfig,
+        SwitcherConfig, SwitcherStyle, WallpaperMode,
     },
-    ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode, LockNotificationItem},
+    ctl::{
+        self, CtlReply, CtlRequest, CtlServer, LauncherMode, LockNotificationItem, OsdTriggerKind,
+    },
     dbus::{DbusRuntime, DbusSnapshot, PeripheralBattery},
     device_rules::{DeviceEventContext, DeviceRuleEngine},
     hotplug_udev::{
@@ -50,7 +52,7 @@ use tema_shell::{
     overlay_host::{
         acquire_gpu_slot, close_backdrop_if_idle, compute_surface_size, effective_scale,
         is_overlay_suppressed_by_lock, route_backdrop_click, BackdropClickAction,
-        OverlaySurfaceHost, PresentOutcome,
+        OverlaySurfaceConfig, OverlaySurfaceHost, PresentOutcome,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
@@ -63,7 +65,7 @@ use tema_shell::{
         format_capacity_bytes, RemovableDrive, RemovableVolume, StorageCommand,
         StorageFeedbackKind, StorageState, VolumeKind, ZeroizePassphrase,
     },
-    system::{PowerAction, SystemCommand},
+    system::{read_system_backlight, PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
@@ -73,17 +75,18 @@ use tema_shell::{
         BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
         ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
         LuksModalAction, LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView,
-        MonitorAction, NotificationStackView, PasswordEvent, PasswordInput, PinentryKeyOutcome,
-        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
-        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
-        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        MonitorAction, NotificationStackView, OsdController, OsdPayload, OsdTickOutcome,
+        PasswordEvent, PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
+        PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
+        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
+        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
+        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
         CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
-        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
-        POLKIT_LOGICAL_W,
+        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W,
+        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -751,6 +754,193 @@ struct LauncherSurface {
     logical_size: (u32, u32),
     state: LauncherState,
     view: LauncherView,
+}
+
+struct OsdSurface {
+    host: OverlaySurfaceHost,
+    mapped: bool,
+    remap_pending: bool,
+}
+
+fn osd_anchor_and_margins(osd: &OsdConfig) -> (Anchor, (i32, i32, i32, i32)) {
+    match osd.position {
+        OsdPosition::BottomCenter => (Anchor::BOTTOM, (0, 0, osd.margin, 0)),
+        OsdPosition::TopCenter => (Anchor::TOP, (osd.margin, 0, 0, 0)),
+        OsdPosition::Center => (Anchor::empty(), (0, 0, 0, 0)),
+    }
+}
+
+fn osd_payload_from_trigger(kind: OsdTriggerKind) -> OsdPayload {
+    match kind {
+        OsdTriggerKind::Volume { percent, muted } => OsdPayload::Volume { percent, muted },
+        OsdTriggerKind::MicMute { muted } => OsdPayload::MicMute { muted },
+        OsdTriggerKind::Brightness { percent } => OsdPayload::Brightness { percent },
+        OsdTriggerKind::Custom { label, progress } => OsdPayload::Custom { label, progress },
+    }
+}
+
+fn osd_surface_config(
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    client: &WaylandClient,
+) -> OverlaySurfaceConfig<'static> {
+    let focused_output_id = tema
+        .focused_window
+        .as_ref()
+        .and_then(|w| w.output.as_deref())
+        .and_then(|name| {
+            client
+                .outputs()
+                .iter()
+                .find(|o| o.name.as_deref() == Some(name))
+                .map(|o| o.wl_output_id)
+        });
+    let initial_scale_120 = resolved_output_scale_120(
+        focused_output_id.or_else(|| bars.first().map(|b| b.output_id)),
+        None,
+        bars,
+        tema,
+        client,
+    );
+    let (anchor, margins) = osd_anchor_and_margins(&config.osd);
+    OverlaySurfaceConfig {
+        output_id: None,
+        layer: zwlr_layer_shell_v1::LAYER_OVERLAY,
+        namespace: "tema-osd",
+        width: OSD_LOGICAL_W,
+        height: OSD_LOGICAL_H,
+        anchor,
+        margins: Some(margins),
+        exclusive_zone: 0,
+        kb_interactivity: zwlr_layer_surface_v1::KB_NONE,
+        empty_input_region: true,
+        initial_scale_120,
+    }
+}
+
+fn hide_osd_surface(
+    osd: &mut OsdController,
+    surface: Option<&mut OsdSurface>,
+    client: &mut WaylandClient,
+) {
+    osd.hide_immediately();
+    if let Some(surface) = surface {
+        if surface.mapped {
+            surface.host.unmap(client);
+            surface.mapped = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_osd(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    surface: &mut OsdSurface,
+    osd: &OsdController,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let _ = surface.host.present(
+        client,
+        gpu.map(GpuState::overlay_parts),
+        serial,
+        logical_w,
+        logical_h,
+        request_frame,
+        config.theme.background,
+        |renderer, text, scale, phys_w, phys_h| {
+            osd.paint(renderer, text, &config.theme, scale, phys_w, phys_h);
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_osd_after_trigger(
+    osd: &mut OsdController,
+    osd_surface: &mut Option<OsdSurface>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    now: Instant,
+) -> Result<(), String> {
+    if !config.osd.enabled || is_overlay_suppressed_by_lock(tema.session_locked) {
+        hide_osd_surface(osd, osd_surface.as_mut(), client);
+        return Ok(());
+    }
+    if !osd.is_visible() {
+        return Ok(());
+    }
+
+    let cfg = osd_surface_config(config, bars, tema, client);
+    if let Some(surface) = osd_surface.as_mut() {
+        if surface.mapped {
+            if let Some((w, h)) = surface.host.configured {
+                match osd.tick(now) {
+                    OsdTickOutcome::Hidden => {}
+                    OsdTickOutcome::JustHidden => {
+                        hide_osd_surface(osd, Some(surface), client);
+                    }
+                    OsdTickOutcome::Visible { animating } => {
+                        present_osd(client, gpu, surface, osd, config, None, w, h, animating)?;
+                    }
+                }
+            }
+        } else if !surface.remap_pending {
+            surface.host.request_remap(client, &cfg);
+            surface.remap_pending = true;
+        }
+    } else {
+        let host = OverlaySurfaceHost::create(client, &cfg)
+            .map_err(|e| format!("create_layer_surface osd: {e}"))?;
+        *osd_surface = Some(OsdSurface { host, mapped: false, remap_pending: true });
+    }
+    Ok(())
+}
+
+fn sync_osd_on_config_reload(
+    osd: &mut OsdController,
+    osd_surface: &mut Option<OsdSurface>,
+    config: &ShellConfig,
+    tema: &TemaState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+) -> Result<(), String> {
+    if !config.osd.enabled || is_overlay_suppressed_by_lock(tema.session_locked) {
+        hide_osd_surface(osd, osd_surface.as_mut(), client);
+        return Ok(());
+    }
+    if let Some(surface) = osd_surface.as_mut() {
+        if surface.mapped && osd.is_visible() {
+            let (_, margins) = osd_anchor_and_margins(&config.osd);
+            client.set_layer_margins(
+                surface.host.ids.layer_surface_id,
+                margins.0,
+                margins.1,
+                margins.2,
+                margins.3,
+            );
+            if let Some((w, h)) = surface.host.configured {
+                match osd.tick(Instant::now()) {
+                    OsdTickOutcome::Hidden => {}
+                    OsdTickOutcome::JustHidden => {
+                        hide_osd_surface(osd, Some(surface), client);
+                    }
+                    OsdTickOutcome::Visible { animating } => {
+                        present_osd(client, gpu, surface, osd, config, None, w, h, animating)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11007,14 +11197,17 @@ fn sync_udev_hotplug_toasts(
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
     notif_surface: &mut Option<NotificationSurface>,
     notif_hover_pause: &mut NotifHoverPause,
+    osd: &mut OsdController,
+    osd_surface: &mut Option<OsdSurface>,
     bars: &[BarSurface],
     client: &mut WaylandClient,
-    gpu: Option<&mut GpuState>,
+    mut gpu: Option<&mut GpuState>,
     device_rule_engine: &mut DeviceRuleEngine,
     now: Instant,
 ) -> Result<(), String> {
     let session_locked = tema_state.session_locked;
     let mut pushed_toast = false;
+    let mut backlight_changed = false;
     for event in udev_monitor.drain_events() {
         match event {
             UdevHotplugEvent::MtpDevice { name, uri, vid, pid, .. } => {
@@ -11115,7 +11308,25 @@ fn sync_udev_hotplug_toasts(
                 };
                 device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
             }
-            UdevHotplugEvent::BacklightChanged => {}
+            UdevHotplugEvent::BacklightChanged => {
+                backlight_changed = true;
+            }
+        }
+    }
+    if backlight_changed {
+        dbus.send_system(SystemCommand::RefreshBrightness);
+        let brightness = read_system_backlight();
+        if osd.sync_brightness(&brightness, now, config.osd.timeout_ms) {
+            sync_osd_after_trigger(
+                osd,
+                osd_surface,
+                config,
+                bars,
+                tema_state,
+                client,
+                gpu.as_deref_mut(),
+                now,
+            )?;
         }
     }
     if pushed_toast {
@@ -11362,6 +11573,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut window_inspector: Option<WindowInspectorSurface> = None;
     let mut config_error_banner: Option<ConfigErrorBannerSurface> = None;
     let mut dismissed_config_errors: Option<Vec<String>> = None;
+    let mut osd = OsdController::new();
+    osd.sync_brightness(&read_system_backlight(), boot_now, config.osd.timeout_ms);
+    osd.sync_keyboard(tema_ipc.state().keyboard_state.as_ref(), boot_now, config.osd.timeout_ms);
+    let mut osd_surface: Option<OsdSurface> = None;
 
     let desktop_dirs = desktop::xdg_application_dirs();
     let mut desktop_entries: Vec<DesktopEntry> = Vec::new();
@@ -11594,6 +11809,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
             }
         }
+        if let Some(deadline) = osd.next_deadline() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         if !pending_startup_events.is_empty() {
             timeout_ms = 0;
         }
@@ -11789,6 +12007,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &audio_popup,
                     &mut client,
                 );
+            }
+            if is_overlay_suppressed_by_lock(tema_ipc.state().session_locked) {
+                hide_osd_surface(&mut osd, osd_surface.as_mut(), &mut client);
+            }
+            if osd.sync_keyboard(
+                tema_ipc.state().keyboard_state.as_ref(),
+                now,
+                config.osd.timeout_ms,
+            ) {
+                sync_osd_after_trigger(
+                    &mut osd,
+                    &mut osd_surface,
+                    &config,
+                    &bars,
+                    tema_ipc.state(),
+                    &mut client,
+                    gpu.as_mut(),
+                    now,
+                )?;
             }
             sync_window_switcher(
                 &mut switcher_popup,
@@ -12906,6 +13143,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             w,
                             h,
                         )?;
+                    } else if let Some(surface) = osd_surface
+                        .as_mut()
+                        .filter(|s| s.host.surface_id() == surface_id)
+                    {
+                        surface.remap_pending = false;
+                        let cfg_now = Instant::now();
+                        let tick_outcome = osd.tick(cfg_now);
+                        if osd.is_visible()
+                            && config.osd.enabled
+                            && !is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                        {
+                            let w = if width == 0 { OSD_LOGICAL_W } else { width };
+                            let h = if height == 0 { OSD_LOGICAL_H } else { height };
+                            surface.host.configured = Some((w, h));
+                            surface.mapped = true;
+                            let animating =
+                                matches!(tick_outcome, OsdTickOutcome::Visible { animating: true });
+                            present_osd(
+                                &mut client,
+                                gpu.as_mut(),
+                                surface,
+                                &osd,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                animating,
+                            )?;
+                        } else {
+                            osd.hide_immediately();
+                            surface.host.unmap(&mut client);
+                            surface.mapped = false;
+                        }
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -13178,6 +13448,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|b| b.ids.surface_id == surface_id)
                     {
                         cleanup_config_error_banner(&mut config_error_banner, &mut client);
+                        continue;
+                    }
+                    if osd_surface
+                        .as_ref()
+                        .is_some_and(|s| s.host.surface_id() == surface_id)
+                    {
+                        osd.hide_immediately();
+                        if let Some(mut surface) = osd_surface.take() {
+                            surface.host.destroy(&mut client);
+                        }
                         continue;
                     }
                     let mut idx = 0;
@@ -13613,6 +13893,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(surface) = osd_surface
+                        .as_mut()
+                        .filter(|s| s.host.surface_id() == surface_id)
+                    {
+                        surface.host.set_scale_120(scale_120);
+                        if surface.mapped && osd.is_visible() {
+                            if let Some((w, h)) = surface.host.configured {
+                                let scale_now = Instant::now();
+                                match osd.tick(scale_now) {
+                                    OsdTickOutcome::Hidden => {}
+                                    OsdTickOutcome::JustHidden => {
+                                        hide_osd_surface(&mut osd, Some(surface), &mut client);
+                                    }
+                                    OsdTickOutcome::Visible { animating } => {
+                                        present_osd(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            surface,
+                                            &osd,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            animating,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -13636,6 +13945,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_anr_badge = false;
                     let mut released_screenshot_feedback = false;
                     let mut released_config_error_banner = false;
+                    let mut released_osd = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -13927,6 +14237,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 ov.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
                                 released_window_inspector = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(surface) = osd_surface.as_mut() {
+                            if surface.host.handle_buffer_released(
+                                buffer_id,
+                                gpu.is_some(),
+                                &mut client,
+                            ) {
+                                released_osd = true;
                             }
                         }
                     }
@@ -14562,6 +14883,36 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         w,
                                         h,
                                     )?;
+                                }
+                            }
+                        }
+                    }
+                    if released_osd {
+                        if let Some(surface) = osd_surface.as_mut() {
+                            if surface.mapped && !surface.host.frame_pending {
+                                let release_now = Instant::now();
+                                match osd.tick(release_now) {
+                                    OsdTickOutcome::Hidden => {}
+                                    OsdTickOutcome::JustHidden => {
+                                        hide_osd_surface(&mut osd, Some(surface), &mut client);
+                                    }
+                                    OsdTickOutcome::Visible { animating } => {
+                                        if animating {
+                                            if let Some((w, h)) = surface.host.configured {
+                                                present_osd(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    surface,
+                                                    &osd,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    true,
+                                                )?;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -19582,6 +19933,40 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(surface) = osd_surface
+                        .as_mut()
+                        .filter(|s| s.host.surface_id() == surface_id)
+                    {
+                        surface.host.frame_pending = false;
+                        if surface.mapped {
+                            if !config.osd.enabled
+                                || is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                            {
+                                hide_osd_surface(&mut osd, Some(surface), &mut client);
+                            } else {
+                                match osd.tick(Instant::now()) {
+                                    OsdTickOutcome::Hidden => {}
+                                    OsdTickOutcome::JustHidden => {
+                                        hide_osd_surface(&mut osd, Some(surface), &mut client);
+                                    }
+                                    OsdTickOutcome::Visible { animating } => {
+                                        if let Some((w, h)) = surface.host.configured {
+                                            present_osd(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                surface,
+                                                &osd,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                animating,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 ShellEvent::ToplevelClosed { identifier, .. } => {
@@ -20340,8 +20725,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
+        if !config.osd.enabled || is_overlay_suppressed_by_lock(tema_ipc.state().session_locked) {
+            if osd.is_visible() || osd_surface.as_ref().is_some_and(|s| s.mapped) {
+                hide_osd_surface(&mut osd, osd_surface.as_mut(), &mut client);
+            }
+        } else if osd
+            .next_deadline()
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            match osd.tick(grace_now) {
+                OsdTickOutcome::Hidden | OsdTickOutcome::Visible { animating: false } => {}
+                OsdTickOutcome::JustHidden => {
+                    hide_osd_surface(&mut osd, osd_surface.as_mut(), &mut client);
+                }
+                OsdTickOutcome::Visible { animating: true } => {
+                    if let Some(surface) = osd_surface.as_mut() {
+                        if surface.mapped && !surface.host.frame_pending {
+                            if let Some((w, h)) = surface.host.configured {
+                                present_osd(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    surface,
+                                    &osd,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    true,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if audio.drain_wakeup() {
             let state = audio.state();
+            let audio_now = Instant::now();
+            if osd.sync_audio(&state, audio_now, config.osd.timeout_ms) {
+                sync_osd_after_trigger(
+                    &mut osd,
+                    &mut osd_surface,
+                    &config,
+                    &bars,
+                    tema_ipc.state(),
+                    &mut client,
+                    gpu.as_mut(),
+                    audio_now,
+                )?;
+            }
             for bar in &mut bars {
                 bar.view.set_audio_state(state.clone());
                 if let Some((w, h)) = bar.configured {
@@ -20709,6 +21142,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut internal_toast_actions,
                     &mut notif_surface,
                     &mut notif_hover_pause,
+                    &mut osd,
+                    &mut osd_surface,
                     &bars,
                     &mut client,
                     gpu.as_mut(),
@@ -20871,6 +21306,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut bars_dirty,
                 &mut device_rule_engine,
             )?;
+            sync_osd_on_config_reload(
+                &mut osd,
+                &mut osd_surface,
+                &config,
+                tema_ipc.state(),
+                &mut client,
+                gpu.as_mut(),
+            )?;
             if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
                 sync_window_switcher(
                     &mut switcher_popup,
@@ -20973,6 +21416,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut next_sample_at,
                         &mut bars_dirty,
                         &mut device_rule_engine,
+                    )?;
+                    sync_osd_on_config_reload(
+                        &mut osd,
+                        &mut osd_surface,
+                        &config,
+                        tema_ipc.state(),
+                        &mut client,
+                        gpu.as_mut(),
                     )?;
                     if switcher_popup.is_some() || tema_ipc.state().window_switcher.active {
                         sync_window_switcher(
@@ -21425,7 +21876,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         ctl_now,
                     )?;
                 }
-                CtlRequest::Osd { .. } => {}
+                CtlRequest::Osd { kind } => {
+                    let osd_now = Instant::now();
+                    if config.osd.enabled
+                        && !is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                    {
+                        osd.show(osd_payload_from_trigger(kind), osd_now, config.osd.timeout_ms);
+                        sync_osd_after_trigger(
+                            &mut osd,
+                            &mut osd_surface,
+                            &config,
+                            &bars,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                            osd_now,
+                        )?;
+                    }
+                }
                 CtlRequest::Inspect => {
                     if polkit_modal.is_some()
                         || pinentry_modal.is_some()
@@ -21742,6 +22210,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     cleanup_anr_badge(&mut anr_badge, &mut client);
     cleanup_screenshot_feedback(&mut screenshot_feedback, &mut client);
     cleanup_config_error_banner(&mut config_error_banner, &mut client);
+    if let Some(mut surface) = osd_surface.take() {
+        surface.host.destroy(&mut client);
+    }
     launcher_icons.clear();
     tray_icon_textures.clear();
     preview_texture_cache.clear();
@@ -21765,6 +22236,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(anr_badge);
     drop(screenshot_feedback);
     drop(config_error_banner);
+    drop(osd_surface);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(pinentry_modal);
@@ -23216,6 +23688,39 @@ mod tests {
         assert_eq!(
             format_gamepad_toast_body("Xbox Wireless Controller", None),
             "Xbox Wireless Controller"
+        );
+    }
+
+    #[test]
+    fn osd_anchor_margins_and_trigger_mapping_match_config() {
+        let mut cfg = OsdConfig::default();
+        assert_eq!(osd_anchor_and_margins(&cfg), (Anchor::BOTTOM, (0, 0, cfg.margin, 0)));
+
+        cfg.position = OsdPosition::TopCenter;
+        cfg.margin = 24;
+        assert_eq!(osd_anchor_and_margins(&cfg), (Anchor::TOP, (24, 0, 0, 0)));
+
+        cfg.position = OsdPosition::Center;
+        assert_eq!(osd_anchor_and_margins(&cfg), (Anchor::empty(), (0, 0, 0, 0)));
+
+        assert_eq!(
+            osd_payload_from_trigger(OsdTriggerKind::Volume { percent: 80, muted: true }),
+            OsdPayload::Volume { percent: 80, muted: true }
+        );
+        assert_eq!(
+            osd_payload_from_trigger(OsdTriggerKind::MicMute { muted: true }),
+            OsdPayload::MicMute { muted: true }
+        );
+        assert_eq!(
+            osd_payload_from_trigger(OsdTriggerKind::Brightness { percent: 55 }),
+            OsdPayload::Brightness { percent: 55 }
+        );
+        assert_eq!(
+            osd_payload_from_trigger(OsdTriggerKind::Custom {
+                label: "Caps Lock".to_string(),
+                progress: Some(100),
+            }),
+            OsdPayload::Custom { label: "Caps Lock".to_string(), progress: Some(100) }
         );
     }
 }
