@@ -8,7 +8,7 @@ use taffy::{
 use crate::{
     config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
     polkit::PolkitRequest,
-    render::{GlesRenderer, RoundedRectStyle, TextEngine},
+    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     ui::{
         fade_rgba,
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
@@ -22,6 +22,7 @@ pub const POLKIT_LOGICAL_H: u32 = 310;
 const HIT_CANCEL: HitId = HitId(1);
 const HIT_SUBMIT: HitId = HitId(2);
 const HIT_TOGGLE_REVEAL: HitId = HitId(3);
+const HIT_INPUT_BOX: HitId = HitId(u64::MAX - 10);
 
 const SHIELD_ICON: &str = "\u{f132}";
 const EYE_ICON_SHOW: &str = "\u{f06e}";
@@ -42,6 +43,9 @@ pub struct PolkitModalView {
     reveal_password: bool,
     prompt_placeholder: Option<String>,
     motion: ModalMotion,
+    caret_visible: bool,
+    input_rect: Option<RectF>,
+    eye_hovered: bool,
 }
 
 impl Default for PolkitModalView {
@@ -58,6 +62,9 @@ impl PolkitModalView {
             reveal_password: false,
             prompt_placeholder: None,
             motion: ModalMotion::new(),
+            caret_visible: true,
+            input_rect: None,
+            eye_hovered: false,
         }
     }
 
@@ -121,6 +128,49 @@ impl PolkitModalView {
         self.reveal_password
     }
 
+    /// Set whether the blinking input caret bar is visible, returning `true` if changed.
+    pub fn set_caret_visible(&mut self, visible: bool) -> bool {
+        if self.caret_visible == visible {
+            return false;
+        }
+        self.caret_visible = visible;
+        true
+    }
+
+    /// Return whether the input caret bar is currently visible.
+    pub fn caret_visible(&self) -> bool {
+        self.caret_visible
+    }
+
+    /// Return `true` when `(phys_x, phys_y)` is over the password input box (excluding the eye toggle).
+    pub fn is_over_input(&self, phys_x: f32, phys_y: f32) -> bool {
+        if self.motion.is_closing() {
+            return false;
+        }
+        self.input_rect
+            .is_some_and(|r| rect_contains(r, phys_x, phys_y))
+            && self.hit_test(phys_x, phys_y) != Some(PolkitModalAction::ToggleReveal)
+    }
+
+    /// Update hover state at `(phys_x, phys_y)`, returning `true` if visual hover state changed.
+    pub fn set_hover(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        let next_eye = self.hit_test(phys_x, phys_y) == Some(PolkitModalAction::ToggleReveal);
+        if self.eye_hovered == next_eye {
+            return false;
+        }
+        self.eye_hovered = next_eye;
+        true
+    }
+
+    /// Clear hover state, returning `true` if any hover highlight was active.
+    pub fn clear_hover(&mut self) -> bool {
+        if !self.eye_hovered {
+            return false;
+        }
+        self.eye_hovered = false;
+        true
+    }
+
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`.
     #[allow(clippy::too_many_arguments)]
     pub fn layout(
@@ -151,6 +201,8 @@ impl PolkitModalView {
             password,
             self.reveal_password,
             self.prompt_placeholder.as_deref(),
+            self.caret_visible,
+            self.eye_hovered,
             inner_w,
             s,
         );
@@ -215,6 +267,12 @@ impl PolkitModalView {
 
         self.last_layout = compute_layout(&root, w, h, text);
         self.motion.apply_to_layout(&mut self.last_layout, w, h, s);
+        self.input_rect = self
+            .last_layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_INPUT_BOX)
+            .map(|idx| self.last_layout.hit_rects.remove(idx).rect);
     }
 
     /// Recompute layout and paint the Polkit authentication modal via `renderer`.
@@ -251,6 +309,10 @@ impl PolkitModalView {
     pub fn last_layout(&self) -> &LayoutOutput {
         &self.last_layout
     }
+}
+
+fn rect_contains(rect: RectF, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
 fn uniform_rect(v: f32) -> taffy::Rect<LengthPercentage> {
@@ -481,34 +543,42 @@ fn build_error_banner(
     }
 }
 
+fn build_caret_bar(theme: &ThemeConfig, caret_visible: bool, s: f32) -> UiNode {
+    let caret_color = if caret_visible { theme.highlight } else { Rgba::new(0, 0, 0, 0) };
+    UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(1.5 * s),
+                height: Dimension::length(15.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            caret_color,
+            0.75 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_password_field(
     theme: &ThemeConfig,
     password: &PasswordInput,
     reveal_password: bool,
     prompt_placeholder: Option<&str>,
+    caret_visible: bool,
+    eye_hovered: bool,
     inner_w: f32,
     s: f32,
 ) -> UiNode {
     let field_h = (40.0 * s).max(24.0);
     let field_border_w = (1.5 * s).max(1.0);
     let shake_px = password.shake_offset_px(s);
-
-    let (field_text, field_color) = if password.is_submitting() {
-        ("Authenticating...".to_string(), theme.secondary_text)
-    } else if !password.is_empty() {
-        let txt = if reveal_password || password.is_echo_visible() {
-            visible_tail(password.as_str(), MAX_REVEALED_TAIL_CHARS)
-        } else {
-            password.masked_dots()
-        };
-        (txt, theme.text)
-    } else {
-        let placeholder = prompt_placeholder
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .unwrap_or("Enter password");
-        (placeholder.to_string(), theme.muted)
-    };
 
     let field_border_color =
         if password.error_message().is_some() { theme.danger } else { theme.highlight };
@@ -517,10 +587,53 @@ fn build_password_field(
     let show_eye = !password.is_echo_visible();
     let text_max_w =
         if show_eye { (inner_w - 52.0 * s).max(20.0) } else { (inner_w - 26.0 * s).max(20.0) };
-    let mut field_children =
-        vec![text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w))];
+
+    let text_row_children = if password.is_submitting() {
+        vec![text_node(
+            "Authenticating...",
+            theme,
+            13.5 * s,
+            false,
+            theme.secondary_text,
+            Some(text_max_w),
+        )]
+    } else if !password.is_empty() {
+        let txt = if reveal_password || password.is_echo_visible() {
+            visible_tail(password.as_str(), MAX_REVEALED_TAIL_CHARS)
+        } else {
+            password.masked_dots()
+        };
+        let mut caret = build_caret_bar(theme, caret_visible, s);
+        caret.style.margin.left = LengthPercentageAuto::length(1.0 * s);
+        vec![text_node(txt, theme, 13.5 * s, false, theme.text, Some(text_max_w)), caret]
+    } else {
+        let placeholder = prompt_placeholder
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("Enter password");
+        let mut caret = build_caret_bar(theme, caret_visible, s);
+        caret.style.margin.right = LengthPercentageAuto::length(2.0 * s);
+        vec![caret, text_node(placeholder, theme, 13.5 * s, false, theme.muted, Some(text_max_w))]
+    };
+
+    let text_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(text_row_children),
+    };
+
+    let mut field_children = vec![text_row];
     if show_eye {
         let eye_glyph = if reveal_password { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
+        let eye_color = if eye_hovered { theme.text } else { theme.muted };
         field_children.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -536,7 +649,7 @@ fn build_password_field(
             },
             background: UiBackground::None,
             hit_id: Some(HIT_TOGGLE_REVEAL),
-            content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, theme.muted)]),
+            content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, eye_color)]),
         });
     }
 
@@ -577,7 +690,7 @@ fn build_password_field(
             field_border_w,
             field_border_color,
         )),
-        hit_id: None,
+        hit_id: Some(HIT_INPUT_BOX),
         content: UiContent::Container(field_children),
     }
 }
@@ -845,6 +958,8 @@ mod tests {
             &pw,
             false,
             view.prompt_placeholder.as_deref(),
+            true,
+            false,
             300.0,
             1.0,
         );
@@ -852,11 +967,15 @@ mod tests {
             panic!("expected password field container");
         };
         assert_eq!(children.len(), 2);
-        let UiContent::Text(spec) = &children[0].content else {
+        let UiContent::Container(row_children) = &children[0].content else {
+            panic!("expected text row container");
+        };
+        assert_eq!(row_children.len(), 2);
+        let UiContent::Text(spec) = &row_children[1].content else {
             panic!("expected field text");
         };
         assert_eq!(spec.text, "Verification code:");
-        assert_eq!(children[0].style.max_size.width, LengthPercentageAuto::length(248.0));
+        assert_eq!(row_children[1].style.max_size.width, LengthPercentageAuto::length(248.0));
 
         view.set_prompt_placeholder(Some("   ".to_string()));
         let fallback_field = build_password_field(
@@ -864,13 +983,18 @@ mod tests {
             &pw,
             false,
             view.prompt_placeholder.as_deref(),
+            true,
+            false,
             300.0,
             1.0,
         );
         let UiContent::Container(fallback_children) = &fallback_field.content else {
             panic!("expected password field container");
         };
-        let UiContent::Text(fallback_spec) = &fallback_children[0].content else {
+        let UiContent::Container(fallback_row) = &fallback_children[0].content else {
+            panic!("expected text row container");
+        };
+        let UiContent::Text(fallback_spec) = &fallback_row[1].content else {
             panic!("expected field text");
         };
         assert_eq!(fallback_spec.text, "Enter password");
@@ -880,16 +1004,21 @@ mod tests {
         for _ in 0..35 {
             assert_ne!(pw.handle_key(0x0037, "7", true), crate::ui::PasswordEvent::None);
         }
-        let echo_field = build_password_field(&config.theme, &pw, false, None, 300.0, 1.0);
+        let echo_field =
+            build_password_field(&config.theme, &pw, false, None, true, false, 300.0, 1.0);
         let UiContent::Container(echo_children) = &echo_field.content else {
             panic!("expected echo field container");
         };
         assert_eq!(echo_children.len(), 1);
-        let UiContent::Text(echo_spec) = &echo_children[0].content else {
+        let UiContent::Container(echo_row) = &echo_children[0].content else {
+            panic!("expected echo text row container");
+        };
+        assert_eq!(echo_row.len(), 2);
+        let UiContent::Text(echo_spec) = &echo_row[0].content else {
             panic!("expected echo field text");
         };
         assert_eq!(echo_spec.text, format!("…{}", "7".repeat(32)));
-        assert_eq!(echo_children[0].style.max_size.width, LengthPercentageAuto::length(274.0));
+        assert_eq!(echo_row[0].style.max_size.width, LengthPercentageAuto::length(274.0));
 
         pw.clear();
         pw.set_info_message(Some("Touch your security key".to_string()));
@@ -991,5 +1120,133 @@ mod tests {
             matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == config.theme.highlight)
         });
         assert!(!has_active_submit_while_submitting);
+    }
+
+    #[test]
+    fn polkit_modal_caret_blink_hover_and_is_over_input() {
+        let config = ShellConfig::default();
+        let req = sample_request();
+        let pw = PasswordInput::new();
+        let mut text = TextEngine::new();
+        let mut view = PolkitModalView::new();
+
+        assert!(view.caret_visible());
+        assert!(!view.set_caret_visible(true));
+        assert!(view.set_caret_visible(false));
+        assert!(!view.caret_visible());
+        assert!(view.set_caret_visible(true));
+        assert!(view.caret_visible());
+
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+
+        let input_rect = view.input_rect.expect("input rect extracted");
+        let eye_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_TOGGLE_REVEAL)
+            .map(|hr| hr.rect)
+            .expect("eye rect");
+        let cancel_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_CANCEL)
+            .map(|hr| hr.rect)
+            .expect("cancel rect");
+        let submit_rect = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_SUBMIT)
+            .map(|hr| hr.rect)
+            .expect("submit rect");
+
+        assert!(view.is_over_input(input_rect.x + 16.0, input_rect.y + input_rect.height * 0.5));
+        assert!(!view
+            .is_over_input(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,));
+        assert!(!view.is_over_input(
+            cancel_rect.x + cancel_rect.width * 0.5,
+            cancel_rect.y + cancel_rect.height * 0.5,
+        ));
+        assert!(!view.is_over_input(
+            submit_rect.x + submit_rect.width * 0.5,
+            submit_rect.y + submit_rect.height * 0.5,
+        ));
+
+        // Caret bar renders transparent when caret_visible is false.
+        let has_caret_fill = |v: &PolkitModalView, color: Rgba| {
+            v.last_layout().draw_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DrawOp::RoundedRect { rect, style }
+                        if rect.width > 0.0
+                            && rect.width <= 3.0
+                            && (rect.height - 15.0).abs() < 0.5
+                            && (style.radius - 0.75).abs() < 0.01
+                            && style.border_width == 0.0
+                            && style.fill == color
+                )
+            })
+        };
+        assert!(has_caret_fill(&view, config.theme.highlight));
+        assert!(view.set_caret_visible(false));
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert!(has_caret_fill(&view, Rgba::new(0, 0, 0, 0)));
+        assert!(!has_caret_fill(&view, config.theme.highlight));
+
+        // Eye hover transitions and colors the eye icon with theme.text.
+        let count_text_color = |v: &PolkitModalView, color: Rgba| {
+            v.last_layout()
+                .draw_ops
+                .iter()
+                .filter(|op| matches!(op, DrawOp::Text { color: c, .. } if *c == color))
+                .count()
+        };
+        let text_before_hover = count_text_color(&view, config.theme.text);
+        let muted_before_hover = count_text_color(&view, config.theme.muted);
+        assert!(!view.clear_hover());
+        assert!(
+            view.set_hover(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,)
+        );
+        assert!(
+            !view.set_hover(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,)
+        );
+        view.layout(
+            &config,
+            &req,
+            &pw,
+            POLKIT_LOGICAL_W as f32,
+            POLKIT_LOGICAL_H as f32,
+            1.0,
+            &mut text,
+        );
+        assert_eq!(count_text_color(&view, config.theme.text), text_before_hover + 1);
+        assert_eq!(count_text_color(&view, config.theme.muted), muted_before_hover - 1);
+        assert!(view.clear_hover());
+        assert!(!view.clear_hover());
+
+        // Closing suppresses input hit-testing.
+        let now = Instant::now();
+        view.start_open(AnimationStyle::Smooth, now);
+        view.start_close(AnimationStyle::Smooth, now);
+        assert!(view.is_closing());
+        assert!(!view.is_over_input(input_rect.x + 16.0, input_rect.y + input_rect.height * 0.5));
     }
 }

@@ -195,6 +195,8 @@ impl PinentryModalState {
 pub struct PinentryModalView {
     last_layout: LayoutOutput,
     motion: ModalMotion,
+    caret_visible: bool,
+    eye_hovered: bool,
 }
 
 impl Default for PinentryModalView {
@@ -209,6 +211,8 @@ impl PinentryModalView {
         Self {
             last_layout: LayoutOutput::default(),
             motion: ModalMotion::new(),
+            caret_visible: true,
+            eye_hovered: false,
         }
     }
 
@@ -255,6 +259,50 @@ impl PinentryModalView {
     /// Normalized `[0.0, 1.0]` open progress for syncing the dimmed backdrop.
     pub fn open_progress(&self) -> f32 {
         self.motion.open_progress()
+    }
+
+    /// Set whether the blinking input caret bar is visible, returning `true` if changed.
+    pub fn set_caret_visible(&mut self, visible: bool) -> bool {
+        if self.caret_visible == visible {
+            return false;
+        }
+        self.caret_visible = visible;
+        true
+    }
+
+    /// Return whether the input caret bar is currently visible.
+    pub fn caret_visible(&self) -> bool {
+        self.caret_visible
+    }
+
+    /// Return `true` when `(phys_x, phys_y)` is over a passphrase input box (excluding the eye toggle).
+    pub fn is_over_input(&self, phys_x: f32, phys_y: f32) -> bool {
+        if self.motion.is_closing() {
+            return false;
+        }
+        matches!(
+            self.hit_test(phys_x, phys_y),
+            Some(PinentryModalAction::FocusPrimary | PinentryModalAction::FocusRepeat)
+        )
+    }
+
+    /// Update hover state at `(phys_x, phys_y)`, returning `true` if visual hover state changed.
+    pub fn set_hover(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        let next_eye = self.hit_test(phys_x, phys_y) == Some(PinentryModalAction::ToggleReveal);
+        if self.eye_hovered == next_eye {
+            return false;
+        }
+        self.eye_hovered = next_eye;
+        true
+    }
+
+    /// Clear hover state, returning `true` if any hover highlight was active.
+    pub fn clear_hover(&mut self) -> bool {
+        if !self.eye_hovered {
+            return false;
+        }
+        self.eye_hovered = false;
+        true
     }
 
     /// Estimate the modal's logical height clamped to `PINENTRY_MIN_LOGICAL_H..=PINENTRY_MAX_LOGICAL_H`.
@@ -319,6 +367,8 @@ impl PinentryModalView {
                 primary_error,
                 state.reveal_pin,
                 true,
+                self.caret_visible,
+                self.eye_hovered,
                 HIT_FOCUS_PRIMARY,
                 inner_w,
                 s,
@@ -335,6 +385,8 @@ impl PinentryModalView {
                     repeat_error,
                     state.reveal_pin,
                     false,
+                    self.caret_visible,
+                    self.eye_hovered,
                     HIT_FOCUS_REPEAT,
                     inner_w,
                     s,
@@ -677,6 +729,28 @@ fn build_error_banner(
     }
 }
 
+fn build_caret_bar(theme: &ThemeConfig, caret_visible: bool, s: f32) -> UiNode {
+    let caret_color = if caret_visible { theme.highlight } else { Rgba::new(0, 0, 0, 0) };
+    UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(1.5 * s),
+                height: Dimension::length(15.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            caret_color,
+            0.75 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input_field(
     theme: &ThemeConfig,
@@ -686,6 +760,8 @@ fn build_input_field(
     has_error: bool,
     reveal_pin: bool,
     with_eye_toggle: bool,
+    caret_visible: bool,
+    eye_hovered: bool,
     pill_hit_id: HitId,
     inner_w: f32,
     s: f32,
@@ -715,12 +791,45 @@ fn build_input_field(
     let reserved_eye_w = if with_eye_toggle { 32.0 * s } else { 0.0 };
     let text_max_w = (inner_w - pad_l - pad_r - reserved_eye_w).max(20.0);
 
-    let mut children =
-        vec![text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w))];
+    let text_row_children = if focused {
+        let mut caret = build_caret_bar(theme, caret_visible, s);
+        if input.is_empty() {
+            caret.style.margin.right = LengthPercentageAuto::length(2.0 * s);
+            vec![
+                caret,
+                text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w)),
+            ]
+        } else {
+            caret.style.margin.left = LengthPercentageAuto::length(1.0 * s);
+            vec![
+                text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w)),
+                caret,
+            ]
+        }
+    } else {
+        vec![text_node(field_text, theme, 13.5 * s, false, field_color, Some(text_max_w))]
+    };
+
+    let text_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(text_row_children),
+    };
+
+    let mut children = vec![text_row];
 
     if with_eye_toggle {
         let eye_glyph = if reveal_pin { EYE_ICON_HIDE } else { EYE_ICON_SHOW };
         let eye_btn_size = 26.0 * s;
+        let eye_color = if eye_hovered { theme.text } else { theme.muted };
         children.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -736,7 +845,7 @@ fn build_input_field(
             },
             background: UiBackground::None,
             hit_id: Some(HIT_TOGGLE_REVEAL),
-            content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, theme.muted)]),
+            content: UiContent::Container(vec![icon_node(eye_glyph, theme, 14.0 * s, eye_color)]),
         });
     }
 
@@ -1307,6 +1416,111 @@ mod tests {
         assert_eq!(
             msg_state.try_submit(&message_req),
             PinentrySubmitOutcome::Reply(PinentryReply::Confirmed)
+        );
+    }
+
+    #[test]
+    fn pinentry_modal_caret_blink_hover_and_is_over_input() {
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+        let mut view = PinentryModalView::new();
+
+        assert!(view.caret_visible());
+        assert!(!view.set_caret_visible(true));
+        assert!(view.set_caret_visible(false));
+        assert!(!view.caret_visible());
+        assert!(view.set_caret_visible(true));
+        assert!(view.caret_visible());
+
+        let req = sample_getpin_request(true);
+        let mut state = PinentryModalState::from_request(&req);
+        let h = view.preferred_height(&req, &state);
+        view.layout(&config, &req, &state, PINENTRY_LOGICAL_W as f32, h as f32, 1.0, &mut text);
+
+        let out = view.last_layout();
+        let primary_rect = hit_rect(out, HIT_FOCUS_PRIMARY);
+        let repeat_rect = hit_rect(out, HIT_FOCUS_REPEAT);
+        let eye_rect = hit_rect(out, HIT_TOGGLE_REVEAL);
+        let cancel_rect = hit_rect(out, HIT_CANCEL);
+        let submit_rect = hit_rect(out, HIT_SUBMIT);
+
+        assert!(
+            view.is_over_input(primary_rect.x + 16.0, primary_rect.y + primary_rect.height * 0.5)
+        );
+        assert!(view.is_over_input(repeat_rect.x + 16.0, repeat_rect.y + repeat_rect.height * 0.5));
+        assert!(!view
+            .is_over_input(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,));
+        assert!(!view.is_over_input(
+            cancel_rect.x + cancel_rect.width * 0.5,
+            cancel_rect.y + cancel_rect.height * 0.5,
+        ));
+        assert!(!view.is_over_input(
+            submit_rect.x + submit_rect.width * 0.5,
+            submit_rect.y + submit_rect.height * 0.5,
+        ));
+
+        // Only the focused field renders a caret bar.
+        let count_caret_bars = |v: &PinentryModalView, color: Rgba| -> usize {
+            v.last_layout()
+                .draw_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::RoundedRect { rect, style }
+                            if rect.width > 0.0
+                                && rect.width <= 3.0
+                                && (rect.height - 15.0).abs() < 0.5
+                                && (style.radius - 0.75).abs() < 0.01
+                                && style.border_width == 0.0
+                                && style.fill == color
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_caret_bars(&view, config.theme.highlight), 1);
+
+        // Moving focus to repeat still renders exactly one caret bar (inside repeat).
+        state.focus_repeat = true;
+        view.layout(&config, &req, &state, PINENTRY_LOGICAL_W as f32, h as f32, 1.0, &mut text);
+        assert_eq!(count_caret_bars(&view, config.theme.highlight), 1);
+
+        // Caret becomes transparent when caret_visible is false.
+        assert!(view.set_caret_visible(false));
+        view.layout(&config, &req, &state, PINENTRY_LOGICAL_W as f32, h as f32, 1.0, &mut text);
+        assert_eq!(count_caret_bars(&view, config.theme.highlight), 0);
+        assert_eq!(count_caret_bars(&view, Rgba::new(0, 0, 0, 0)), 1);
+
+        // Eye hover transitions and colors the eye icon with theme.text.
+        let count_text_color = |v: &PinentryModalView, color: Rgba| {
+            v.last_layout()
+                .draw_ops
+                .iter()
+                .filter(|op| matches!(op, DrawOp::Text { color: c, .. } if *c == color))
+                .count()
+        };
+        let text_before_hover = count_text_color(&view, config.theme.text);
+        let muted_before_hover = count_text_color(&view, config.theme.muted);
+        assert!(!view.clear_hover());
+        assert!(
+            view.set_hover(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,)
+        );
+        assert!(
+            !view.set_hover(eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5,)
+        );
+        view.layout(&config, &req, &state, PINENTRY_LOGICAL_W as f32, h as f32, 1.0, &mut text);
+        assert_eq!(count_text_color(&view, config.theme.text), text_before_hover + 1);
+        assert_eq!(count_text_color(&view, config.theme.muted), muted_before_hover - 1);
+        assert!(view.clear_hover());
+        assert!(!view.clear_hover());
+
+        // Closing suppresses input hit-testing.
+        let now = Instant::now();
+        view.start_open(AnimationStyle::Smooth, now);
+        view.start_close(AnimationStyle::Smooth, now);
+        assert!(view.is_closing());
+        assert!(
+            !view.is_over_input(primary_rect.x + 16.0, primary_rect.y + primary_rect.height * 0.5)
         );
     }
 }
