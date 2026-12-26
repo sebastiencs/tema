@@ -16513,6 +16513,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     if !handled {
+                        if let Some(popup) = emoji_popup.as_mut() {
+                            if popup.host.handle_buffer_released(
+                                buffer_id,
+                                gpu.is_some(),
+                                &mut client,
+                            ) {
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
                         for wp in &mut wallpapers {
                             if let Some(pos) = wp
                                 .shm_buffers
