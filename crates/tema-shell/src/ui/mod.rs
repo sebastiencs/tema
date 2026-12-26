@@ -4,6 +4,7 @@ pub mod anr_modal;
 pub mod audio_popup;
 pub mod backdrop;
 pub mod bar;
+pub mod color_picker_overlay;
 pub mod config_error_banner;
 pub mod control_center;
 pub mod launcher;
@@ -37,6 +38,7 @@ pub use {
     },
     backdrop::PopupBackdrop,
     bar::{BarAction, BarView},
+    color_picker_overlay::ColorPickerOverlayView,
     config_error_banner::{ConfigErrorBannerView, CONFIG_ERROR_BANNER_MAX_LINES},
     control_center::{
         ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
