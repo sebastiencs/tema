@@ -7,8 +7,8 @@ pub use {
     egl::{EglContext, EglError, EglRenderTarget},
     gbm::{DmabufSwapchain, GbmAllocator, GbmBo, GbmError, SwapchainError},
     scene::{
-        cover_uv_rect, GlesRenderer, GlesTexture, GradientKind, RectF, RenderError,
-        RoundedRectStyle,
+        cover_uv_rect, GlesOffscreenTarget, GlesRenderer, GlesTexture, GradientKind, RectF,
+        RedactMode, RenderError, RoundedRectStyle,
     },
     text::{AtlasDirtyRect, GlyphAtlas, GlyphQuad, ShapedText, TextEngine},
 };

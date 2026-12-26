@@ -314,6 +314,50 @@ void main() {
 }
 "#;
 
+const REDACT_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform int u_mode;
+uniform float u_strength;
+out vec4 frag_color;
+
+void main() {
+    vec2 tex_size = max(vec2(textureSize(u_tex, 0)), vec2(1.0));
+    float strength = max(u_strength, 1.0);
+    if (u_mode == 1) {
+        vec2 texel = v_uv * tex_size;
+        vec2 quantized = (floor(texel / strength) + 0.5) * strength;
+        vec2 q_uv = clamp(quantized / tex_size, vec2(0.0), vec2(1.0));
+        frag_color = texture(u_tex, q_uv);
+        return;
+    }
+
+    const float weights[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+    vec2 step_uv = vec2(strength) / tex_size;
+    vec4 acc = vec4(0.0);
+    for (int y = -2; y <= 2; y++) {
+        float wy = weights[y + 2];
+        for (int x = -2; x <= 2; x++) {
+            float wx = weights[x + 2];
+            vec2 sample_uv = clamp(
+                v_uv + vec2(float(x), float(y)) * step_uv,
+                vec2(0.0),
+                vec2(1.0)
+            );
+            acc += texture(u_tex, sample_uv) * (wx * wy);
+        }
+    }
+    frag_color = acc;
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactMode {
+    Blur,
+    Pixelate,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error("EGL error: {0}")]
@@ -359,6 +403,45 @@ pub enum GradientKind {
         inner: Rgba,
         outer: Rgba,
     },
+}
+
+/// Texture-backed offscreen FBO for single-pass GPU export readback (`gl::ReadPixels`).
+#[derive(Debug)]
+pub struct GlesOffscreenTarget {
+    context: Rc<EglContextHandle>,
+    fbo: gl::GLuint,
+    texture: gl::GLuint,
+    width: u32,
+    height: u32,
+}
+
+impl GlesOffscreenTarget {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+impl Drop for GlesOffscreenTarget {
+    fn drop(&mut self) {
+        if self.fbo != 0 || self.texture != 0 {
+            let fbo = self.fbo;
+            let texture = self.texture;
+            self.context.with_current(|| unsafe {
+                if fbo != 0 {
+                    gl::DeleteFramebuffers(1, &fbo);
+                }
+                if texture != 0 {
+                    gl::DeleteTextures(1, &texture);
+                }
+            });
+            self.fbo = 0;
+            self.texture = 0;
+        }
+    }
 }
 
 /// GPU-resident premultiplied RGBA8 texture tied to the lifetime of its `EglContextHandle`.
@@ -448,6 +531,17 @@ struct TextProgram {
     u_fg_luma: gl::GLint,
 }
 
+#[derive(Debug)]
+struct RedactProgram {
+    program: gl::GLuint,
+    u_viewport: gl::GLint,
+    u_quad_rect: gl::GLint,
+    u_uv_rect: gl::GLint,
+    u_tex: gl::GLint,
+    u_mode: gl::GLint,
+    u_strength: gl::GLint,
+}
+
 /// Compute `[u0, v0, uw, vh]` (origin + extent, matching `TEXTURED_VERT_SHADER`'s
 /// `v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw`) UV coordinates to cover-fill `target`
 /// with a `tex_w × tex_h` texture without distortion or letterboxing.
@@ -498,6 +592,24 @@ fn premultiply_rgba_bytes(rgba: &[u8]) -> Vec<u8> {
         out.push(px[3]);
     }
     out
+}
+
+/// Convert premultiplied RGBA8 bytes back to straight-alpha RGBA8 in place for PNG export.
+pub fn unpremultiply_rgba_bytes(premul: &mut [u8]) {
+    for px in premul.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a != 255 {
+            let a16 = u16::from(a);
+            let half = a16 / 2;
+            px[0] = ((u16::from(px[0]) * 255 + half) / a16).min(255) as u8;
+            px[1] = ((u16::from(px[1]) * 255 + half) / a16).min(255) as u8;
+            px[2] = ((u16::from(px[2]) * 255 + half) / a16).min(255) as u8;
+        }
+    }
 }
 
 /// Pack a dirty sub-rectangle from a row-major RGBA8 atlas into a tight contiguous scratch buffer.
@@ -744,6 +856,19 @@ fn build_text_program() -> Result<TextProgram, RenderError> {
     })
 }
 
+fn build_redact_program() -> Result<RedactProgram, RenderError> {
+    let program = link_program("redact", TEXTURED_VERT_SHADER, REDACT_FRAG_SHADER)?;
+    Ok(RedactProgram {
+        program,
+        u_viewport: uniform_loc(program, c"u_viewport"),
+        u_quad_rect: uniform_loc(program, c"u_quad_rect"),
+        u_uv_rect: uniform_loc(program, c"u_uv_rect"),
+        u_tex: uniform_loc(program, c"u_tex"),
+        u_mode: uniform_loc(program, c"u_mode"),
+        u_strength: uniform_loc(program, c"u_strength"),
+    })
+}
+
 /// GLES 3.0 2D GPU renderer for SDF rounded rects, gradients, textures, and `GlyphAtlas` text.
 #[derive(Debug)]
 pub struct GlesRenderer {
@@ -752,6 +877,7 @@ pub struct GlesRenderer {
     gradient_prog: GradientProgram,
     textured_prog: TexturedProgram,
     text_prog: TextProgram,
+    redact_prog: RedactProgram,
     sparkline_prog: u32,
     sparkline_vao: u32,
     sparkline_vbo: u32,
@@ -770,7 +896,7 @@ pub struct GlesRenderer {
 }
 
 impl GlesRenderer {
-    /// Compile all 5 GLSL ES 3.00 shader programs, allocate the unit-quad and sparkline VAOs/VBOs,
+    /// Compile all 6 GLSL ES 3.00 shader programs, allocate the unit-quad and sparkline VAOs/VBOs,
     /// and create the glyph atlas texture on the provided `EglContext`.
     pub fn new(egl: EglContext) -> Result<Self, RenderError> {
         egl.make_current()?;
@@ -804,11 +930,24 @@ impl GlesRenderer {
                 return Err(err);
             }
         };
+        let redact_prog = match build_redact_program() {
+            Ok(prog) => prog,
+            Err(err) => {
+                unsafe {
+                    gl::DeleteProgram(text_prog.program);
+                    gl::DeleteProgram(textured_prog.program);
+                    gl::DeleteProgram(gradient_prog.program);
+                    gl::DeleteProgram(rounded_rect_prog.program);
+                }
+                return Err(err);
+            }
+        };
         let sparkline_prog =
             match link_program("sparkline", SPARKLINE_VERT_SHADER, SPARKLINE_FRAG_SHADER) {
                 Ok(prog) => prog,
                 Err(err) => {
                     unsafe {
+                        gl::DeleteProgram(redact_prog.program);
                         gl::DeleteProgram(text_prog.program);
                         gl::DeleteProgram(textured_prog.program);
                         gl::DeleteProgram(gradient_prog.program);
@@ -889,6 +1028,7 @@ impl GlesRenderer {
             gradient_prog,
             textured_prog,
             text_prog,
+            redact_prog,
             sparkline_prog,
             sparkline_vao,
             sparkline_vbo,
@@ -938,6 +1078,156 @@ impl GlesRenderer {
             gl::BlendEquation(gl::FUNC_ADD as _);
             gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
         }
+    }
+
+    /// Create a texture-backed RGBA8 offscreen framebuffer target for GPU readback.
+    pub fn create_offscreen_target(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<GlesOffscreenTarget, RenderError> {
+        if width == 0 || height == 0 {
+            return Err(EglError::InvalidDimensions { width, height }.into());
+        }
+        let width_i32 =
+            i32::try_from(width).map_err(|_| EglError::InvalidDimensions { width, height })?;
+        let height_i32 =
+            i32::try_from(height).map_err(|_| EglError::InvalidDimensions { width, height })?;
+
+        self.egl.make_current()?;
+
+        let mut texture: gl::GLuint = 0;
+        let mut fbo: gl::GLuint = 0;
+        let status = unsafe {
+            gl::GenTextures(1, &mut texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, texture);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_S as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            gl::TexImage2D(
+                gl::TEXTURE_2D as _,
+                0,
+                gl::RGBA8 as _,
+                width_i32,
+                height_i32,
+                0,
+                gl::RGBA as _,
+                gl::UNSIGNED_BYTE as _,
+                std::ptr::null(),
+            );
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+
+            gl::GenFramebuffers(1, &mut fbo);
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, fbo);
+            gl::FramebufferTexture2D(
+                gl::FRAMEBUFFER as _,
+                gl::COLOR_ATTACHMENT0 as _,
+                gl::TEXTURE_2D as _,
+                texture,
+                0,
+            );
+            let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER as _);
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, 0);
+            status
+        };
+
+        if status != gl::FRAMEBUFFER_COMPLETE as gl::GLenum {
+            unsafe {
+                if fbo != 0 {
+                    gl::DeleteFramebuffers(1, &fbo);
+                }
+                if texture != 0 {
+                    gl::DeleteTextures(1, &texture);
+                }
+            }
+            return Err(EglError::FramebufferIncomplete(status).into());
+        }
+
+        Ok(GlesOffscreenTarget { context: self.egl.handle(), fbo, texture, width, height })
+    }
+
+    /// Bind `target` as the active render target, reset clip/blend state, and clear with `clear_color`.
+    pub fn begin_offscreen_frame(&mut self, target: &GlesOffscreenTarget, clear_color: Rgba) {
+        if self.egl.make_current().is_err() {
+            return;
+        }
+        self.viewport_w = target.width.max(1);
+        self.viewport_h = target.height.max(1);
+        self.clip_rect = None;
+
+        let clear = rgba_to_premul_f32(clear_color);
+        unsafe {
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, target.fbo);
+            gl::Viewport(0, 0, self.viewport_w as gl::GLsizei, self.viewport_h as gl::GLsizei);
+            gl::Disable(gl::SCISSOR_TEST as _);
+            gl::ClearColor(clear[0], clear[1], clear[2], clear[3]);
+            gl::Clear(gl::COLOR_BUFFER_BIT as _);
+            gl::Enable(gl::BLEND as _);
+            gl::BlendEquation(gl::FUNC_ADD as _);
+            gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
+        }
+    }
+
+    /// Read back `target` pixels via `gl::ReadPixels` and unpremultiply to straight RGBA8 bytes.
+    ///
+    /// `QUAD_VERT_SHADER` and `SPARKLINE_VERT_SHADER` map screen `y = 0` to NDC `-1.0` (bottom of
+    /// the GL FBO) and `y = h` to NDC `+1.0` (top of the GL FBO). Consequently, `gl::ReadPixels`
+    /// row 0 is already the top-most screen row `y = 0` in top-down PNG order, so no vertical flip
+    /// is needed.
+    pub fn read_offscreen_rgba(
+        &self,
+        target: &GlesOffscreenTarget,
+    ) -> Result<Vec<u8>, RenderError> {
+        if target.fbo == 0 || target.width == 0 || target.height == 0 {
+            return Err(
+                EglError::InvalidDimensions { width: target.width, height: target.height }.into()
+            );
+        }
+        let width_i32 = i32::try_from(target.width).map_err(|_| EglError::InvalidDimensions {
+            width: target.width,
+            height: target.height,
+        })?;
+        let height_i32 = i32::try_from(target.height).map_err(|_| EglError::InvalidDimensions {
+            width: target.width,
+            height: target.height,
+        })?;
+        let byte_len = (target.width as usize)
+            .checked_mul(target.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(EglError::InvalidDimensions { width: target.width, height: target.height })?;
+
+        self.egl.make_current()?;
+
+        let mut pixels = vec![0_u8; byte_len];
+        let gl_err = unsafe {
+            for _ in 0..16 {
+                if gl::GetError() == gl::NO_ERROR as gl::GLenum {
+                    break;
+                }
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, target.fbo);
+            gl::PixelStorei(gl::PACK_ALIGNMENT as _, 1);
+            gl::ReadPixels(
+                0,
+                0,
+                width_i32,
+                height_i32,
+                gl::RGBA as _,
+                gl::UNSIGNED_BYTE as _,
+                pixels.as_mut_ptr().cast(),
+            );
+            let err = gl::GetError();
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, 0);
+            err
+        };
+
+        if gl_err != gl::NO_ERROR as gl::GLenum {
+            return Err(EglError::GlCall { op: "glReadPixels", code: gl_err }.into());
+        }
+
+        unpremultiply_rgba_bytes(&mut pixels);
+        Ok(pixels)
     }
 
     pub fn set_clip(&mut self, rect: Option<RectF>) {
@@ -1155,6 +1445,54 @@ impl GlesRenderer {
             gl::Uniform4f(prog.u_color, color[0], color[1], color[2], color[3]);
             gl::Uniform4f(prog.u_clip_rect, rect.x, rect.y, rect.width, rect.height);
             gl::Uniform1f(prog.u_clip_radius, radius.max(0.0));
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
+    /// Draw `tex` inside `dst_rect` with a single-pass GPU blur or pixelate redaction shader.
+    pub fn draw_redacted_texture_region(
+        &mut self,
+        dst_rect: RectF,
+        tex: &GlesTexture,
+        uv_rect: [f32; 4],
+        mode: RedactMode,
+        strength: f32,
+    ) {
+        if dst_rect.width <= 0.0
+            || dst_rect.height <= 0.0
+            || tex.texture == 0
+            || self.viewport_w == 0
+            || self.viewport_h == 0
+        {
+            return;
+        }
+
+        let mode_i = match mode {
+            RedactMode::Blur => 0,
+            RedactMode::Pixelate => 1,
+        };
+        let clamped_strength = if strength.is_finite() { strength.max(1.0) } else { 1.0 };
+        let prog = &self.redact_prog;
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::UseProgram(prog.program);
+            gl::ActiveTexture(gl::TEXTURE0 as _);
+            gl::BindTexture(gl::TEXTURE_2D as _, tex.texture);
+            gl::Uniform1i(prog.u_tex, 0);
+            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
+            gl::Uniform4f(
+                prog.u_quad_rect,
+                dst_rect.x,
+                dst_rect.y,
+                dst_rect.width,
+                dst_rect.height,
+            );
+            gl::Uniform4f(prog.u_uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
+            gl::Uniform1i(prog.u_mode, mode_i);
+            gl::Uniform1f(prog.u_strength, clamped_strength);
             gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
             gl::UseProgram(0);
@@ -1414,6 +1752,38 @@ impl GlesRenderer {
         self.upload_and_draw_sparkline(fill_count, line_start, line_count);
     }
 
+    /// Draw arbitrary screen-space premultiplied-RGBA triangles (`[x, y, r, g, b, a]`).
+    pub fn draw_triangles(&mut self, vertices: &[[f32; 6]]) {
+        if vertices.is_empty() || self.viewport_w == 0 || self.viewport_h == 0 {
+            return;
+        }
+        let Ok(vertex_count) = gl::GLsizei::try_from(vertices.len()) else {
+            return;
+        };
+        let byte_len = std::mem::size_of_val(vertices) as gl::GLsizeiptr;
+
+        unsafe {
+            gl::BindVertexArray(self.sparkline_vao);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, self.sparkline_vbo);
+            gl::BufferData(
+                gl::ARRAY_BUFFER as _,
+                byte_len,
+                vertices.as_ptr().cast(),
+                gl::STREAM_DRAW as _,
+            );
+            gl::UseProgram(self.sparkline_prog);
+            gl::Uniform2f(
+                self.u_sparkline_viewport,
+                self.viewport_w as f32,
+                self.viewport_h as f32,
+            );
+            gl::DrawArrays(gl::TRIANGLES as _, 0, vertex_count);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
     pub fn end_frame(&mut self) {
         self.clip_rect = None;
         if self.egl.make_current().is_ok() {
@@ -1435,6 +1805,7 @@ impl Drop for GlesRenderer {
         let gradient_prog = self.gradient_prog.program;
         let textured_prog = self.textured_prog.program;
         let text_prog = self.text_prog.program;
+        let redact_prog = self.redact_prog.program;
         let sparkline_prog = self.sparkline_prog;
         let sparkline_vbo = self.sparkline_vbo;
         let sparkline_vao = self.sparkline_vao;
@@ -1454,6 +1825,9 @@ impl Drop for GlesRenderer {
             }
             if text_prog != 0 {
                 gl::DeleteProgram(text_prog);
+            }
+            if redact_prog != 0 {
+                gl::DeleteProgram(redact_prog);
             }
             if sparkline_prog != 0 {
                 gl::DeleteProgram(sparkline_prog);
@@ -1479,6 +1853,7 @@ impl Drop for GlesRenderer {
         self.gradient_prog.program = 0;
         self.textured_prog.program = 0;
         self.text_prog.program = 0;
+        self.redact_prog.program = 0;
         self.sparkline_prog = 0;
         self.sparkline_vbo = 0;
         self.sparkline_vao = 0;
@@ -1506,6 +1881,39 @@ mod tests {
 
         let premul = premultiply_rgba_bytes(&[200, 100, 50, 128, 255, 0, 42, 255]);
         assert_eq!(premul, vec![100, 50, 25, 128, 255, 0, 42, 255]);
+    }
+
+    #[test]
+    fn unpremultiply_rgba_roundtrips_straight_alpha() {
+        let mut empty = [];
+        unpremultiply_rgba_bytes(&mut empty);
+
+        let straight = vec![
+            200, 100, 50, 0, // a == 0 -> RGB cleared to 0
+            200, 100, 50, 255, // a == 255 -> exact identity
+            255, 0, 128, 128, // exact roundtrip case
+            200, 100, 50, 128, // 8-bit premul roundtrip within +/- 1
+            120, 60, 30, 64, // lower alpha roundtrip within +/- 2
+        ];
+        let mut buf = premultiply_rgba_bytes(&straight);
+        unpremultiply_rgba_bytes(&mut buf);
+
+        assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&buf[4..8], &[200, 100, 50, 255]);
+        assert_eq!(&buf[8..12], &[255, 0, 128, 128]);
+        assert_eq!(buf[15], 128);
+        assert!(buf[12].abs_diff(200) <= 1);
+        assert!(buf[13].abs_diff(100) <= 1);
+        assert!(buf[14].abs_diff(50) <= 1);
+        assert_eq!(buf[19], 64);
+        assert!(buf[16].abs_diff(120) <= 2);
+        assert!(buf[17].abs_diff(60) <= 2);
+        assert!(buf[18].abs_diff(30) <= 2);
+
+        // Super-luminous premultiplied channels clamp cleanly to 255.
+        let mut clamped = vec![255, 200, 10, 100];
+        unpremultiply_rgba_bytes(&mut clamped);
+        assert_eq!(clamped, vec![255, 255, 26, 100]);
     }
 
     #[test]
@@ -1548,6 +1956,7 @@ mod tests {
             TEXTURED_VERT_SHADER,
             TEXTURED_FRAG_SHADER,
             TEXT_FRAG_SHADER,
+            REDACT_FRAG_SHADER,
         ] {
             assert!(shader.starts_with("#version 300 es\n"));
             assert!(!shader.contains("attribute "));
@@ -1555,9 +1964,13 @@ mod tests {
             assert!(!shader.contains("gl_FragColor"));
         }
 
-        for frag in
-            [ROUNDED_RECT_FRAG_SHADER, GRADIENT_FRAG_SHADER, TEXTURED_FRAG_SHADER, TEXT_FRAG_SHADER]
-        {
+        for frag in [
+            ROUNDED_RECT_FRAG_SHADER,
+            GRADIENT_FRAG_SHADER,
+            TEXTURED_FRAG_SHADER,
+            TEXT_FRAG_SHADER,
+            REDACT_FRAG_SHADER,
+        ] {
             assert!(frag.contains("precision highp float;"));
             assert!(frag.contains("out vec4 frag_color;"));
         }

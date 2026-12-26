@@ -29,6 +29,12 @@ pub enum FeedbackPhase {
     Finished,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotFeedbackAction {
+    OpenFile,
+    Edit,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScreenshotFeedbackView {
     /// Captured region in output-local physical pixels at `source_scale`, or `None` for full output.
@@ -37,6 +43,8 @@ pub struct ScreenshotFeedbackView {
     started_at: Instant,
     dismissed_at: Option<Instant>,
     hovered: bool,
+    edit_hovered: bool,
+    edit_button_rect: Option<RectF>,
 }
 
 impl ScreenshotFeedbackView {
@@ -47,6 +55,8 @@ impl ScreenshotFeedbackView {
             started_at: now,
             dismissed_at: None,
             hovered: false,
+            edit_hovered: false,
+            edit_button_rect: None,
         }
     }
 
@@ -101,9 +111,33 @@ impl ScreenshotFeedbackView {
     }
 
     pub fn set_hovered(&mut self, hovered: bool) -> bool {
-        let changed = self.hovered != hovered;
+        let mut changed = self.hovered != hovered;
         self.hovered = hovered;
+        if !hovered && self.edit_hovered {
+            self.edit_hovered = false;
+            changed = true;
+        }
         changed
+    }
+
+    pub fn set_pointer_pos(&mut self, phys_x: f32, phys_y: f32) -> bool {
+        let next = self
+            .edit_button_rect
+            .is_some_and(|r| rect_contains(r, phys_x, phys_y));
+        let changed = self.edit_hovered != next;
+        self.edit_hovered = next;
+        changed
+    }
+
+    pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> ScreenshotFeedbackAction {
+        if self
+            .edit_button_rect
+            .is_some_and(|r| rect_contains(r, phys_x, phys_y))
+        {
+            ScreenshotFeedbackAction::Edit
+        } else {
+            ScreenshotFeedbackAction::OpenFile
+        }
     }
 
     pub fn card_logical_rect(
@@ -128,7 +162,7 @@ impl ScreenshotFeedbackView {
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(
-        &self,
+        &mut self,
         config: &ShellConfig,
         phys_w: f32,
         phys_h: f32,
@@ -141,6 +175,9 @@ impl ScreenshotFeedbackView {
         text: &mut TextEngine,
     ) {
         let phase = self.phase(now);
+        if phase != FeedbackPhase::CardHold || phys_w <= 0.0 || phys_h <= 0.0 {
+            self.edit_button_rect = None;
+        }
         if phase == FeedbackPhase::Finished || phys_w <= 0.0 || phys_h <= 0.0 {
             return;
         }
@@ -333,10 +370,33 @@ impl ScreenshotFeedbackView {
                 let footer_cy = footer_top + (card.y + card.height - footer_top) * 0.5;
                 let dot_d = 6.0 * s;
                 let dot_x = slot.x + 2.0 * s;
+                let btn_rect =
+                    edit_button_rect_for(phys_w, phys_h, scale, bar_position, bar_height);
+                if phase == FeedbackPhase::CardHold {
+                    self.edit_button_rect = Some(btn_rect);
+                }
+                let edit_rect = RectF { x: btn_rect.x + translate_x, ..btn_rect };
 
                 let saved_shaped =
                     text.shape_line("Saved · Copied", &theme.font, 11.5 * s, true, None);
-                let png_shaped = text.shape_line("PNG", &theme.font, 10.0 * s, false, None);
+                let edit_shaped = text.shape_line("Edit", &theme.font, 10.5 * s, true, None);
+
+                let edit_active = self.edit_hovered && phase == FeedbackPhase::CardHold;
+                let edit_fill = if edit_active {
+                    fade_rgba(theme.highlight, 0.28 * alpha)
+                } else {
+                    fade_rgba(theme.surface, 0.92 * alpha)
+                };
+                let edit_border = if edit_active {
+                    fade_rgba(theme.highlight, alpha)
+                } else {
+                    fade_rgba(theme.accent, 0.75 * alpha)
+                };
+                let edit_text_color = if edit_active {
+                    fade_rgba(theme.text, alpha)
+                } else {
+                    fade_rgba(theme.text, 0.92 * alpha)
+                };
 
                 renderer.sync_text_atlas(text);
                 renderer.draw_rounded_rect(
@@ -362,11 +422,23 @@ impl ScreenshotFeedbackView {
                     &saved_shaped,
                     fade_rgba(theme.text, alpha),
                 );
+                renderer.draw_rounded_rect(
+                    edit_rect,
+                    RoundedRectStyle {
+                        fill: edit_fill,
+                        radius: edit_rect.height * 0.5,
+                        border_width: (1.0 * s).max(1.0),
+                        border_color: edit_border,
+                        shadow_radius: 0.0,
+                        shadow_offset_y: 0.0,
+                        shadow_color: Rgba::new(0, 0, 0, 0),
+                    },
+                );
                 renderer.draw_text(
-                    slot.x + slot.width - png_shaped.width - 2.0 * s,
-                    footer_cy - png_shaped.height * 0.5,
-                    &png_shaped,
-                    fade_rgba(theme.muted, alpha),
+                    edit_rect.x + (edit_rect.width - edit_shaped.width) * 0.5,
+                    edit_rect.y + (edit_rect.height - edit_shaped.height) * 0.5,
+                    &edit_shaped,
+                    edit_text_color,
                 );
             }
             FeedbackPhase::Finished => {}
@@ -475,6 +547,41 @@ impl ScreenshotCountdownView {
         );
         renderer.draw_text(start_x + dot_d + gap, text_y, &shaped, theme.text);
     }
+}
+
+pub fn edit_button_rect_for(
+    phys_w: f32,
+    phys_h: f32,
+    scale: f32,
+    bar_position: BarPosition,
+    bar_height: u32,
+) -> RectF {
+    let s = scale.max(0.5);
+    let logical_w = (phys_w / s).round().max(1.0) as u32;
+    let logical_h = (phys_h / s).round().max(1.0) as u32;
+    let (cx, cy, cw, ch) =
+        ScreenshotFeedbackView::card_logical_rect(logical_w, logical_h, bar_position, bar_height);
+    let card_x = cx as f32 * s;
+    let card_y = cy as f32 * s;
+    let card_w = cw as f32 * s;
+    let card_h = ch as f32 * s;
+    let pad = 8.0 * s;
+    let footer_h = 28.0 * s;
+    let preview_h = (card_h - pad * 2.0 - footer_h).max(1.0);
+    let footer_top = card_y + pad + preview_h;
+    let footer_cy = footer_top + (card_y + card_h - footer_top) * 0.5;
+    let btn_w = 46.0 * s;
+    let btn_h = 20.0 * s;
+    RectF {
+        x: card_x + card_w - pad - btn_w,
+        y: footer_cy - btn_h * 0.5,
+        width: btn_w,
+        height: btn_h,
+    }
+}
+
+fn rect_contains(r: RectF, x: f32, y: f32) -> bool {
+    x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -636,5 +743,43 @@ mod tests {
         assert!(view.should_hide(capture_at));
         assert_eq!(view.display_secs(capture_at), 0);
         assert_eq!(view.next_wakeup(capture_at), hide_at);
+    }
+
+    #[test]
+    fn feedback_hit_test_distinguishes_edit_button_and_open_file() {
+        let t0 = Instant::now();
+        let mut view = ScreenshotFeedbackView::new(None, 1.0, t0);
+        let btn = edit_button_rect_for(1920.0, 1080.0, 1.0, BarPosition::Bottom, 38);
+
+        // Before CardHold render caches the button rect, clicks default to OpenFile.
+        assert_eq!(
+            view.hit_test(btn.x + btn.width * 0.5, btn.y + btn.height * 0.5),
+            ScreenshotFeedbackAction::OpenFile
+        );
+        assert!(!view.set_pointer_pos(btn.x + btn.width * 0.5, btn.y + btn.height * 0.5));
+
+        // Simulate cached CardHold button rect.
+        view.edit_button_rect = Some(btn);
+        assert!(view.set_hovered(true));
+
+        let inside_x = btn.x + btn.width * 0.5;
+        let inside_y = btn.y + btn.height * 0.5;
+        assert!(view.set_pointer_pos(inside_x, inside_y));
+        assert!(!view.set_pointer_pos(inside_x, inside_y));
+        assert!(view.edit_hovered);
+        assert_eq!(view.hit_test(inside_x, inside_y), ScreenshotFeedbackAction::Edit);
+
+        // Outside button (e.g. preview area of the card) -> OpenFile and unhover Edit button.
+        let outside_x = btn.x - 24.0;
+        let outside_y = btn.y - 40.0;
+        assert!(view.set_pointer_pos(outside_x, outside_y));
+        assert!(!view.edit_hovered);
+        assert_eq!(view.hit_test(outside_x, outside_y), ScreenshotFeedbackAction::OpenFile);
+
+        // Leaving the card clears both card hover and Edit button hover.
+        assert!(view.set_pointer_pos(inside_x, inside_y));
+        assert!(view.edit_hovered);
+        assert!(view.set_hovered(false));
+        assert!(!view.edit_hovered);
     }
 }

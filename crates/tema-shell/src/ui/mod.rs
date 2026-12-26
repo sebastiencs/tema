@@ -96,8 +96,8 @@ pub use {
         SCREENCAST_PICKER_MAX_VISIBLE_CARDS,
     },
     screenshot_feedback::{
-        FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackView, COUNTDOWN_HIDE_LEAD,
-        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
+        FeedbackPhase, ScreenshotCountdownView, ScreenshotFeedbackAction, ScreenshotFeedbackView,
+        COUNTDOWN_HIDE_LEAD, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
     },
     screenshot_overlay::{
         RecordingOverlayOptions, RecordingOverlayPressOutcome, RecordingPickMode,
