@@ -24,6 +24,7 @@ use crate::{
     network::{NetworkCommand, WifiState},
     notifications::{InternalNotificationSpec, NotificationCommand, NotificationState},
     polkit::{PolkitCommand, PolkitState},
+    storage::{StorageCommand, StorageOpFeedback, StorageState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
 };
@@ -33,6 +34,7 @@ mod mpris;
 mod network;
 mod notifications;
 mod polkit;
+mod storage;
 mod system;
 mod tray;
 
@@ -53,6 +55,7 @@ pub struct DbusSnapshot {
     pub datetime: DateTimeState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
+    pub storage: StorageState,
 }
 
 enum RuntimeCommand {
@@ -63,6 +66,7 @@ enum RuntimeCommand {
     System(SystemCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
+    Storage(StorageCommand),
     Shutdown,
 }
 
@@ -78,6 +82,7 @@ enum LoopEvent {
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
+    Storage(Option<storage::StorageLoopEvent>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -296,6 +301,11 @@ impl DbusRuntime {
             return;
         }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
+    }
+
+    /// Queue a UDisks2 removable storage command for execution on a background worker thread.
+    pub fn send_storage(&self, cmd: StorageCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Storage(cmd));
     }
 }
 
@@ -520,6 +530,40 @@ async fn run_dbus_loop(
     };
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
 
+    let (storage_tx, mut storage_rx) = if daemon {
+        if let Some(sys) = system_conn.as_ref() {
+            let (tx, rx) = async_channel::unbounded::<storage::StorageLoopEvent>();
+            match storage::refresh_storage(sys).await {
+                Ok((drives, volumes)) => {
+                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                        snap.storage.drives = drives;
+                        snap.storage.volumes = volumes;
+                        snap.storage.initial_sync_done = true;
+                        true
+                    });
+                }
+                Err(err) => {
+                    log::debug!("udisks2 initial refresh failed: {err}");
+                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                        if !snap.storage.initial_sync_done {
+                            snap.storage.initial_sync_done = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }
+            storage::spawn_storage_watcher(sys.clone(), tx.clone());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let mut storage_feedback_seq: u64 = 0;
+
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -607,6 +651,15 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
+                RuntimeCommand::Storage(storage_cmd) => {
+                    dispatch_storage_command(
+                        daemon,
+                        system_conn.as_ref(),
+                        storage_tx.as_ref(),
+                        &snapshot,
+                        storage_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -667,11 +720,18 @@ async fn run_dbus_loop(
                                                         next_opt(&mut bt_removed_stream).await,
                                                     )
                                                 },
-                                                async {
-                                                    LoopEvent::PowerProfiles(
-                                                        next_opt(&mut ppd_stream).await,
-                                                    )
-                                                },
+                                                future::or(
+                                                    async {
+                                                        LoopEvent::PowerProfiles(
+                                                            next_opt(&mut ppd_stream).await,
+                                                        )
+                                                    },
+                                                    async {
+                                                        LoopEvent::Storage(
+                                                            recv_opt(&storage_rx).await,
+                                                        )
+                                                    },
+                                                ),
                                             ),
                                         ),
                                     ),
@@ -784,6 +844,15 @@ async fn run_dbus_loop(
                     bt_cmd,
                 )
                 .await;
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
+                dispatch_storage_command(
+                    daemon,
+                    system_conn.as_ref(),
+                    storage_tx.as_ref(),
+                    &snapshot,
+                    storage_cmd,
+                );
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
                 polkit::handle_polkit_helper_result(
@@ -994,6 +1063,52 @@ async fn run_dbus_loop(
                 )
                 .await;
             }
+            LoopEvent::Storage(None) => {
+                storage_rx = None;
+            }
+            LoopEvent::Storage(Some(storage::StorageLoopEvent::ObjectsChanged)) => {
+                if let Some(sys) = system_conn.as_ref() {
+                    match storage::refresh_storage(sys).await {
+                        Ok((drives, volumes)) => {
+                            update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                                if snap.storage.drives != drives || snap.storage.volumes != volumes
+                                {
+                                    snap.storage.drives = drives;
+                                    snap.storage.volumes = volumes;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            log::debug!("udisks2 refresh failed: {err}");
+                        }
+                    }
+                }
+            }
+            LoopEvent::Storage(Some(storage::StorageLoopEvent::OpFinished(kind))) => {
+                let refreshed = match system_conn.as_ref() {
+                    Some(sys) => match storage::refresh_storage(sys).await {
+                        Ok(res) => Some(res),
+                        Err(err) => {
+                            log::debug!("udisks2 post-op refresh failed: {err}");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                storage_feedback_seq += 1;
+                let seq = storage_feedback_seq;
+                update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+                    if let Some((drives, volumes)) = refreshed {
+                        snap.storage.drives = drives;
+                        snap.storage.volumes = volumes;
+                    }
+                    snap.storage.push_feedback(StorageOpFeedback { seq, kind });
+                    true
+                });
+            }
         }
     }
 
@@ -1012,6 +1127,30 @@ async fn run_dbus_loop(
     if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
         polkit::unregister_polkit_agent(conn, session_id).await;
     }
+}
+
+fn dispatch_storage_command(
+    daemon: bool,
+    system_conn: Option<&Connection>,
+    storage_tx: Option<&async_channel::Sender<storage::StorageLoopEvent>>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    cmd: StorageCommand,
+) {
+    if !daemon {
+        log::debug!("ignoring storage command in settings-client mode");
+        return;
+    }
+    let (Some(sys), Some(tx)) = (system_conn, storage_tx) else {
+        return;
+    };
+    let (drives, volumes) = snapshot
+        .lock()
+        .map(|s| (s.storage.drives.clone(), s.storage.volumes.clone()))
+        .unwrap_or_else(|poisoned| {
+            let guard = poisoned.into_inner();
+            (guard.storage.drives.clone(), guard.storage.volumes.clone())
+        });
+    storage::spawn_storage_command(sys.clone(), cmd, drives, volumes, tx.clone());
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -1108,6 +1247,11 @@ mod tests {
         assert!(snap.bluetooth.devices.is_empty());
         assert_eq!(snap.bluetooth.last_error, None);
         assert_eq!(snap.bluetooth.pending_pairing, None);
+        assert_eq!(snap.storage, StorageState::default());
+        assert!(!snap.storage.initial_sync_done);
+        assert!(snap.storage.drives.is_empty());
+        assert!(snap.storage.volumes.is_empty());
+        assert!(snap.storage.recent_feedback.is_empty());
     }
 
     #[test]
