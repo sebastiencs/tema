@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DefaultAppCategory {
     WebBrowser,
     FileManager,
@@ -37,6 +37,21 @@ impl DefaultAppCategory {
     pub fn primary_mime(self) -> &'static str {
         self.mime_types()[0]
     }
+
+    /// Returns `true` if a `.desktop` entry's `Categories=` list marks it as a primary
+    /// handler for this category (excluding incidental MIME handlers such as profilers,
+    /// disk analyzers, browsers opening images, or video editors).
+    pub fn matches_categories(self, categories: &[String]) -> bool {
+        let has = |cat: &str| categories.iter().any(|c| c.eq_ignore_ascii_case(cat));
+        match self {
+            Self::WebBrowser => has("WebBrowser"),
+            Self::FileManager => has("FileManager"),
+            Self::TextEditor => has("TextEditor"),
+            Self::ImageViewer => {
+                has("Viewer") && (has("Graphics") || has("2DGraphics") || has("Photography"))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +81,15 @@ pub fn default_mimeapps_path() -> PathBuf {
 struct ParsedDesktopMimeEntry {
     name: String,
     mime_types: Vec<String>,
+    categories: Vec<String>,
+}
+
+fn parse_semicolon_list(val: &str) -> Vec<String> {
+    val.split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn parse_desktop_mime_entry(content: &str) -> Option<ParsedDesktopMimeEntry> {
@@ -75,6 +99,7 @@ fn parse_desktop_mime_entry(content: &str) -> Option<ParsedDesktopMimeEntry> {
     let mut hidden = false;
     let mut name: Option<String> = None;
     let mut mime_types: Vec<String> = Vec::new();
+    let mut categories: Vec<String> = Vec::new();
 
     for raw_line in content.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
@@ -110,14 +135,8 @@ fn parse_desktop_mime_entry(content: &str) -> Option<ParsedDesktopMimeEntry> {
                     name = Some(val.to_string());
                 }
             }
-            "MimeType" => {
-                mime_types = val
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            }
+            "MimeType" => mime_types = parse_semicolon_list(val),
+            "Categories" => categories = parse_semicolon_list(val),
             _ => {}
         }
     }
@@ -127,12 +146,38 @@ fn parse_desktop_mime_entry(content: &str) -> Option<ParsedDesktopMimeEntry> {
     }
 
     let name = name?;
-    Some(ParsedDesktopMimeEntry { name, mime_types })
+    Some(ParsedDesktopMimeEntry { name, mime_types, categories })
 }
 
-pub fn scan_candidates_in_dirs(dirs: &[PathBuf]) -> HashMap<String, Vec<DefaultAppCandidate>> {
+#[derive(Clone)]
+struct ScannedDesktopCandidate {
+    desktop_id: String,
+    name: String,
+    categories: Vec<String>,
+}
+
+impl ScannedDesktopCandidate {
+    fn into_candidate(self) -> DefaultAppCandidate {
+        DefaultAppCandidate { desktop_id: self.desktop_id, name: self.name }
+    }
+
+    fn to_candidate(&self) -> DefaultAppCandidate {
+        DefaultAppCandidate { desktop_id: self.desktop_id.clone(), name: self.name.clone() }
+    }
+}
+
+fn sort_candidates(candidates: &mut [DefaultAppCandidate]) {
+    candidates.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.desktop_id.cmp(&b.desktop_id))
+    });
+}
+
+fn scan_entries_in_dirs(dirs: &[PathBuf]) -> HashMap<String, Vec<ScannedDesktopCandidate>> {
     let mut seen_ids = HashSet::new();
-    let mut by_mime: HashMap<String, Vec<DefaultAppCandidate>> = HashMap::new();
+    let mut by_mime: HashMap<String, Vec<ScannedDesktopCandidate>> = HashMap::new();
 
     for dir in dirs {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
@@ -169,10 +214,14 @@ pub fn scan_candidates_in_dirs(dirs: &[PathBuf]) -> HashMap<String, Vec<DefaultA
             let mut seen_mimes = HashSet::new();
             for mime in parsed.mime_types {
                 if seen_mimes.insert(mime.clone()) {
-                    by_mime.entry(mime).or_default().push(DefaultAppCandidate {
-                        desktop_id: desktop_id.to_string(),
-                        name: parsed.name.clone(),
-                    });
+                    by_mime
+                        .entry(mime)
+                        .or_default()
+                        .push(ScannedDesktopCandidate {
+                            desktop_id: desktop_id.to_string(),
+                            name: parsed.name.clone(),
+                            categories: parsed.categories.clone(),
+                        });
                 }
             }
         }
@@ -188,6 +237,21 @@ pub fn scan_candidates_in_dirs(dirs: &[PathBuf]) -> HashMap<String, Vec<DefaultA
     }
 
     by_mime
+}
+
+pub fn scan_candidates_in_dirs(dirs: &[PathBuf]) -> HashMap<String, Vec<DefaultAppCandidate>> {
+    scan_entries_in_dirs(dirs)
+        .into_iter()
+        .map(|(mime, entries)| {
+            (
+                mime,
+                entries
+                    .into_iter()
+                    .map(ScannedDesktopCandidate::into_candidate)
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 fn parse_default_applications(contents: &str) -> HashMap<String, String> {
@@ -237,7 +301,7 @@ pub fn read_default_apps_from(mimeapps_path: &Path, app_dirs: &[PathBuf]) -> Def
         }
     };
 
-    let candidates_by_mime = scan_candidates_in_dirs(app_dirs);
+    let entries_by_mime = scan_entries_in_dirs(app_dirs);
     let mut categories = Vec::with_capacity(DefaultAppCategory::ALL.len());
 
     for category in DefaultAppCategory::ALL {
@@ -247,23 +311,37 @@ pub fn read_default_apps_from(mimeapps_path: &Path, app_dirs: &[PathBuf]) -> Def
             .find_map(|mime| defaults_map.get(*mime).cloned());
 
         let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
+        let mut all_matching = Vec::new();
         for mime in category.mime_types() {
-            if let Some(list) = candidates_by_mime.get(*mime) {
-                for candidate in list {
-                    if seen.insert(candidate.desktop_id.clone()) {
-                        candidates.push(candidate.clone());
+            if let Some(list) = entries_by_mime.get(*mime) {
+                for entry in list {
+                    if seen.insert(entry.desktop_id.clone()) {
+                        all_matching.push(entry.clone());
                     }
                 }
             }
         }
-        candidates.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.desktop_id.cmp(&b.desktop_id))
-        });
 
+        let mut candidates: Vec<DefaultAppCandidate> = all_matching
+            .iter()
+            .filter(|entry| category.matches_categories(&entry.categories))
+            .map(ScannedDesktopCandidate::to_candidate)
+            .collect();
+
+        if candidates.is_empty() {
+            candidates = all_matching
+                .into_iter()
+                .map(ScannedDesktopCandidate::into_candidate)
+                .collect();
+        } else if let Some(ref cur) = current {
+            if !candidates.iter().any(|c| c.desktop_id == *cur) {
+                if let Some(entry) = all_matching.iter().find(|e| e.desktop_id == *cur) {
+                    candidates.push(entry.to_candidate());
+                }
+            }
+        }
+
+        sort_candidates(&mut candidates);
         categories.push((category, current, candidates));
     }
 
@@ -539,6 +617,160 @@ text/plain=neovim.desktop;org.gnome.TextEditor.desktop;
             .find(|(cat, _, _)| *cat == DefaultAppCategory::TextEditor)
             .expect("text editor category");
         assert!(text.2.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_desktop_entry(dir: &Path, filename: &str, name: &str, mimes: &str, categories: &str) {
+        let mut body =
+            format!("[Desktop Entry]\nType=Application\nName={name}\nMimeType={mimes}\n");
+        if !categories.is_empty() {
+            body.push_str(&format!("Categories={categories}\n"));
+        }
+        std::fs::write(dir.join(filename), body).expect("write desktop entry");
+    }
+
+    fn candidate_ids(state: &DefaultAppsState, category: DefaultAppCategory) -> Vec<&str> {
+        state
+            .categories
+            .iter()
+            .find(|(cat, _, _)| *cat == category)
+            .expect("category present")
+            .2
+            .iter()
+            .map(|c| c.desktop_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn read_default_apps_filters_incidental_mime_handlers_by_category() {
+        let dir = unique_temp_dir("category-filter");
+        let apps_dir = dir.join("apps");
+        std::fs::create_dir_all(&apps_dir).expect("create apps dir");
+
+        write_desktop_entry(
+            &apps_dir,
+            "firefox.desktop",
+            "Firefox",
+            "x-scheme-handler/https;image/png;",
+            "Network;WebBrowser;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "chatgpt.desktop",
+            "ChatGPT",
+            "x-scheme-handler/https;",
+            "Network;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "thunar.desktop",
+            "Thunar",
+            "inode/directory;",
+            "System;FileManager;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "org.gnome.baobab.desktop",
+            "Disk Usage Analyzer",
+            "inode/directory;",
+            "GTK;GNOME;System;Filesystem;Utility;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "gedit.desktop",
+            "Text Editor",
+            "text/plain;",
+            "Utility;TextEditor;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "vtune.desktop",
+            "Intel VTune Profiler",
+            "text/plain;",
+            "Development;Profiling;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "libreoffice-writer.desktop",
+            "LibreOffice Writer",
+            "text/plain;",
+            "Office;WordProcessor;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "eog.desktop",
+            "Image Viewer",
+            "image/png;",
+            "Graphics;2DGraphics;Viewer;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "gimp.desktop",
+            "GIMP",
+            "image/png;",
+            "Graphics;2DGraphics;RasterGraphics;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "kdenlive.desktop",
+            "Kdenlive",
+            "image/png;",
+            "AudioVideo;Video;",
+        );
+
+        let state = read_default_apps_from(&dir.join("missing-mimeapps.list"), &[apps_dir]);
+        assert_eq!(candidate_ids(&state, DefaultAppCategory::WebBrowser), vec!["firefox.desktop"]);
+        assert_eq!(candidate_ids(&state, DefaultAppCategory::FileManager), vec!["thunar.desktop"]);
+        assert_eq!(candidate_ids(&state, DefaultAppCategory::TextEditor), vec!["gedit.desktop"]);
+        assert_eq!(candidate_ids(&state, DefaultAppCategory::ImageViewer), vec!["eog.desktop"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_default_apps_keeps_configured_default_and_falls_back_when_no_category_matches() {
+        let dir = unique_temp_dir("category-fallback");
+        let apps_dir = dir.join("apps");
+        std::fs::create_dir_all(&apps_dir).expect("create apps dir");
+        let mimeapps_path = dir.join("mimeapps.list");
+
+        write_desktop_entry(
+            &apps_dir,
+            "gedit.desktop",
+            "Text Editor",
+            "text/plain;",
+            "Utility;TextEditor;",
+        );
+        write_desktop_entry(
+            &apps_dir,
+            "vtune.desktop",
+            "Intel VTune Profiler",
+            "text/plain;",
+            "Development;Profiling;",
+        );
+        // Only MIME-matching browsers without Categories= -> triggers fallback to all MIME matches.
+        write_desktop_entry(&apps_dir, "firefox.desktop", "Firefox", "x-scheme-handler/https;", "");
+        write_desktop_entry(
+            &apps_dir,
+            "chromium.desktop",
+            "Chromium",
+            "x-scheme-handler/http;",
+            "",
+        );
+
+        std::fs::write(&mimeapps_path, "[Default Applications]\ntext/plain=vtune.desktop\n")
+            .expect("write mimeapps.list");
+
+        let state = read_default_apps_from(&mimeapps_path, &[apps_dir]);
+        assert_eq!(
+            candidate_ids(&state, DefaultAppCategory::TextEditor),
+            vec!["vtune.desktop", "gedit.desktop"]
+        );
+        assert_eq!(
+            candidate_ids(&state, DefaultAppCategory::WebBrowser),
+            vec!["chromium.desktop", "firefox.desktop"]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

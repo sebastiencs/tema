@@ -31,7 +31,9 @@ pub fn parse_devices_map(raw: &HashMap<String, String>) -> Vec<DiscoveredDevice>
 
     let mut devices: Vec<DiscoveredDevice> = by_index
         .into_values()
-        .filter(|dev| !dev.uri.is_empty() && dev.uri != "file" && dev.class != "file")
+        .filter(|dev| {
+            dev.uri.contains("://") && dev.class != "file" && !dev.uri.starts_with("file://")
+        })
         .collect();
 
     devices.sort_by(|a, b| {
@@ -309,6 +311,15 @@ mod tests {
         // Index 5: missing device-uri (empty URI) should be filtered out
         raw.insert("device-class:5".into(), "direct".into());
         raw.insert("device-info:5".into(), "No URI".into());
+
+        // Index 6..7: bare CUPS backend scheme placeholders (no "://") should be filtered out
+        raw.insert("device-uri:6".into(), "socket".into());
+        raw.insert("device-class:6".into(), "network".into());
+        raw.insert("device-info:6".into(), "AppSocket/HP JetDirect".into());
+
+        raw.insert("device-uri:7".into(), "ipp".into());
+        raw.insert("device-class:7".into(), "network".into());
+        raw.insert("device-info:7".into(), "Internet Printing Protocol (ipp)".into());
 
         // Malformed keys should be ignored without panicking
         raw.insert("no-colon".into(), "ignored".into());

@@ -17,8 +17,9 @@ use crate::{
 };
 
 use super::{
-    HoverTarget, SettingsAction, SettingsSlider, FIRST_MODAL_HIT_ID, HIT_MODAL_BACKDROP,
-    HIT_MODAL_CARD,
+    DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, SettingsSlider,
+    FIRST_DROPDOWN_HIT_ID, FIRST_MODAL_HIT_ID, HIT_DROPDOWN_BACKDROP, HIT_DROPDOWN_CARD,
+    HIT_DROPDOWN_LIST_SLOT, HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
 };
 
 pub(super) fn alloc_hit(
@@ -933,6 +934,317 @@ pub(super) fn pill_button(
         background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border_color)),
         hit_id,
         content: UiContent::Container(vec![text_node(label, theme, 11.5 * s, active, text_color)]),
+    }
+}
+
+/// Single-line settings row with a rounded dropdown select button (`current_value ▾`) on the right.
+/// Registers `options` under `id` in `dropdowns` so `SettingsView::layout` can render the floating
+/// popover when `open_dropdown == Some(id)`.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Used by page builders in Phases 3 & 4.
+pub(super) fn select_row(
+    title: &str,
+    subtitle: Option<&str>,
+    current_value: &str,
+    dropdown_id: DropdownId,
+    options: Vec<DropdownOption>,
+    open_dropdown: Option<DropdownId>,
+    hovered: Option<&HoverTarget>,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+    dropdowns: &mut DropdownRegistry,
+) -> UiNode {
+    dropdowns.insert(dropdown_id, options);
+    let action = SettingsAction::ToggleDropdown(dropdown_id);
+    let is_open = open_dropdown == Some(dropdown_id);
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let border_color =
+        if is_open || is_hovered { theme.highlight } else { fade_rgba(theme.text, 0.12) };
+    let chevron = if is_open { "\u{f0143}" } else { "\u{f0140}" };
+    let chevron_color = if is_open || is_hovered { theme.highlight } else { theme.secondary_text };
+
+    let mut label_node = text_node(current_value, theme, 12.0 * s, false, theme.text);
+    label_node.style.flex_shrink = 1.0;
+    label_node.style.min_size = Size {
+        width: LengthPercentageAuto::length(0.0),
+        height: LengthPercentageAuto::auto(),
+    };
+    label_node.style.max_size = Size {
+        width: LengthPercentageAuto::length((210.0 * s - 2.0 * border_w).max(60.0 * s)),
+        height: LengthPercentageAuto::auto(),
+    };
+
+    let mut chevron_node = icon_node(chevron, theme, 14.0 * s, chevron_color);
+    chevron_node.style.flex_shrink = 0.0;
+
+    let trigger = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(32.0 * s),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::length(140.0 * s),
+                height: LengthPercentageAuto::auto(),
+            },
+            max_size: Size {
+                width: LengthPercentageAuto::length(260.0 * s),
+                height: LengthPercentageAuto::auto(),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![label_node, chevron_node]),
+    };
+
+    card_row(vec![row_with_control(theme, title, subtitle, trigger, s)], s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_dropdown_popover_shell(
+    theme: &ThemeConfig,
+    menu_x: f32,
+    menu_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    hits.insert(HIT_DROPDOWN_BACKDROP, SettingsAction::CloseDropdown);
+    let list_slot = UiNode {
+        style: Style {
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::length(0.0),
+            },
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_DROPDOWN_LIST_SLOT),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                left: LengthPercentageAuto::length(menu_x),
+                top: LengthPercentageAuto::length(menu_y),
+                right: LengthPercentageAuto::auto(),
+                bottom: LengthPercentageAuto::auto(),
+            },
+            size: Size {
+                width: Dimension::length(menu_w),
+                height: Dimension::length(menu_h),
+            },
+            padding: uniform_padding(6.0 * s),
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: theme.surface,
+            radius: 10.0 * s,
+            border_width: border_w,
+            border_color: fade_rgba(theme.text, 0.14),
+            shadow_radius: 14.0 * s,
+            shadow_offset_y: 4.0 * s,
+            shadow_color: Rgba::new(0, 0, 0, 110),
+        }),
+        hit_id: Some(HIT_DROPDOWN_CARD),
+        content: UiContent::Container(vec![list_slot]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_DROPDOWN_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
+}
+
+pub(super) fn build_dropdown_option_rows(
+    theme: &ThemeConfig,
+    options: &[DropdownOption],
+    list_width: f32,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    _border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let mut next_hit_id = FIRST_DROPDOWN_HIT_ID;
+    let row_pad_x = 10.0 * s;
+    let gap_x = 8.0 * s;
+    let check_slot_w = 16.0 * s;
+    let text_max_w = (list_width - 2.0 * row_pad_x - gap_x - check_slot_w).max(40.0 * s);
+
+    let rows: Vec<UiNode> = options
+        .iter()
+        .map(|opt| {
+            let is_hovered = is_action_hovered(hovered, &opt.action);
+            let hit_id = alloc_hit(&mut next_hit_id, hits, opt.action.clone());
+            let bg_fill = if opt.selected {
+                fade_rgba(theme.highlight, 0.20)
+            } else if is_hovered {
+                fade_rgba(theme.text, 0.08)
+            } else {
+                zero_rgba()
+            };
+            let label_color =
+                if opt.selected || is_hovered { theme.text } else { theme.secondary_text };
+
+            let mut label_node = text_node(&opt.label, theme, 12.0 * s, opt.selected, label_color);
+            label_node.style.max_size = Size {
+                width: LengthPercentageAuto::length(text_max_w),
+                height: LengthPercentageAuto::auto(),
+            };
+
+            let text_col_children = if let Some(sub) = opt.subtitle.as_deref() {
+                let mut sub_node = text_node(sub, theme, 10.5 * s, false, theme.muted);
+                sub_node.style.max_size = Size {
+                    width: LengthPercentageAuto::length(text_max_w),
+                    height: LengthPercentageAuto::auto(),
+                };
+                vec![label_node, sub_node]
+            } else {
+                vec![label_node]
+            };
+
+            let text_col = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    min_size: Size {
+                        width: LengthPercentageAuto::length(0.0),
+                        height: LengthPercentageAuto::auto(),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(2.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(text_col_children),
+            };
+
+            let check_slot = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(check_slot_w),
+                        height: Dimension::length(16.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(if opt.selected {
+                    vec![icon_node("\u{f012c}", theme, 13.0 * s, theme.highlight)]
+                } else {
+                    Vec::new()
+                }),
+            };
+
+            let row_h = if opt.subtitle.is_some() { 44.0 * s } else { 34.0 * s };
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::SPACE_BETWEEN,
+                    box_sizing: BoxSizing::BorderBox,
+                    flex_shrink: 0.0,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    min_size: Size {
+                        width: LengthPercentageAuto::auto(),
+                        height: LengthPercentageAuto::length(row_h),
+                    },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(row_pad_x),
+                        right: LengthPercentage::length(row_pad_x),
+                        top: LengthPercentage::length(5.0 * s),
+                        bottom: LengthPercentage::length(5.0 * s),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::length(gap_x),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    bg_fill,
+                    6.0 * s,
+                    0.0,
+                    zero_rgba(),
+                )),
+                hit_id: Some(hit_id),
+                content: UiContent::Container(vec![text_col, check_slot]),
+            }
+        })
+        .collect();
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::length(list_width),
+                height: Dimension::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(rows),
     }
 }
 
