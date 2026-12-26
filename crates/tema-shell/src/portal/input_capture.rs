@@ -1210,6 +1210,7 @@ mod tests {
             powered: true,
             modes: Vec::new(),
             mirror_of: mirror_of.map(str::to_string),
+            supersample: None,
         }
     }
 
