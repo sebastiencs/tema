@@ -683,6 +683,17 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Privacy => super::privacy::build_privacy_page(
+            config,
+            &dbus.permissions,
+            audio,
+            desktop,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::DefaultApps => super::desktop::build_default_apps_page(
             &config.theme,
             desktop,
