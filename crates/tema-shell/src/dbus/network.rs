@@ -541,6 +541,33 @@ pub(super) async fn setup_network_stream(conn: &Connection) -> Option<Properties
     proxy.receive_properties_changed().await.ok()
 }
 
+pub async fn query_nm_online(conn: &Connection) -> bool {
+    let Ok(nm_props) = PropertiesProxy::builder(conn)
+        .destination(NM_DEST)
+        .path(NM_PATH)
+        .build()
+        .await
+    else {
+        return false;
+    };
+    let state = nm_props
+        .get(NM_IFACE_NAME, "State")
+        .await
+        .ok()
+        .and_then(|v| u32::try_from(unwrap_variant(&v)).ok())
+        .unwrap_or(0);
+    if state < 60 {
+        return false;
+    }
+    let connectivity = nm_props
+        .get(NM_IFACE_NAME, "Connectivity")
+        .await
+        .ok()
+        .and_then(|v| u32::try_from(unwrap_variant(&v)).ok())
+        .unwrap_or(0);
+    connectivity != 1
+}
+
 pub(super) async fn setup_wifi_device_stream(
     conn: &Connection,
     device_path: &str,

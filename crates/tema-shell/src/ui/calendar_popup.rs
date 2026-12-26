@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,9 +11,10 @@ use taffy::{
 
 use crate::{
     calendar::{
-        build_month_grid, month_name, next_month, prev_month, weekday_headers, CalendarDate,
+        build_month_grid, month_name, next_month, prev_month, weekday_headers, weekday_mon0,
+        CalendarDate,
     },
-    config::{AnimationStyle, BarPosition, CalendarConfig, Rgba, ThemeConfig},
+    config::{AnimationStyle, BarPosition, CalendarConfig, Rgba, ThemeConfig, WeatherConfig},
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
@@ -21,11 +23,16 @@ use crate::{
             UiNode,
         },
     },
+    weather::{format_temp, wmo_icon_and_label, DailyForecast, WeatherSnapshot},
 };
 
 pub const CALENDAR_POPUP_LOGICAL_W: u32 = 316;
 pub const CALENDAR_POPUP_WITH_WEEKS_LOGICAL_W: u32 = 348;
 pub const CALENDAR_POPUP_LOGICAL_H: u32 = 312;
+pub const CALENDAR_POPUP_WITH_WEATHER_LOGICAL_H: u32 = 448;
+
+const WEATHER_CARD_LOGICAL_H: f32 = 128.0;
+const REFRESH_ICON_GLYPH: &str = "\u{f0450}";
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
@@ -38,12 +45,21 @@ pub fn calendar_popup_logical_width(show_week_numbers: bool) -> u32 {
     }
 }
 
+pub fn calendar_popup_logical_height(weather_enabled: bool) -> u32 {
+    if weather_enabled {
+        CALENDAR_POPUP_WITH_WEATHER_LOGICAL_H
+    } else {
+        CALENDAR_POPUP_LOGICAL_H
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CalendarPopupAction {
     PrevMonth,
     NextMonth,
     JumpToday,
     SelectDate(CalendarDate),
+    RefreshWeather,
 }
 
 /// Themed, animated month calendar popover laid out with `taffy` and painted via [`GlesRenderer`].
@@ -53,6 +69,8 @@ pub struct CalendarPopupView {
     displayed_month: u8,
     selected_date: CalendarDate,
     config: CalendarConfig,
+    weather_config: WeatherConfig,
+    weather: Arc<WeatherSnapshot>,
     opened: bool,
     open_anim: MotionFloat,
     hovered: Option<CalendarPopupAction>,
@@ -69,6 +87,8 @@ impl CalendarPopupView {
             displayed_month: today.month.clamp(1, 12),
             selected_date: today,
             config,
+            weather_config: WeatherConfig::default(),
+            weather: Arc::new(WeatherSnapshot::default()),
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             hovered: None,
@@ -115,6 +135,16 @@ impl CalendarPopupView {
     /// Update calendar display configuration (`week_start`, `show_week_numbers`).
     pub fn set_config(&mut self, config: CalendarConfig) {
         self.config = config;
+    }
+
+    /// Update weather display configuration (`enabled`, units, location).
+    pub fn set_weather_config(&mut self, cfg: WeatherConfig) {
+        self.weather_config = cfg;
+    }
+
+    /// Update the live [`WeatherSnapshot`] rendered in the Weather Card.
+    pub fn set_weather(&mut self, snap: Arc<WeatherSnapshot>) {
+        self.weather = snap;
     }
 
     /// Update the current local date on midnight rollover, returning `true` if `today` changed.
@@ -179,6 +209,7 @@ impl CalendarPopupView {
                 self.displayed_month = month;
                 changed
             }
+            CalendarPopupAction::RefreshWeather => false,
         }
     }
 
@@ -233,6 +264,11 @@ impl CalendarPopupView {
         let weekday_row = build_weekday_row(theme, self.config, s);
         let day_grid = self.build_day_grid(theme, &mut next_hit_id, s, border_w);
 
+        let mut children = vec![header, weekday_row, day_grid];
+        if self.weather_config.enabled {
+            children.push(self.build_weather_card(theme, &mut next_hit_id, s, border_w));
+        }
+
         let root = UiNode {
             style: Style {
                 display: Display::Flex,
@@ -254,7 +290,7 @@ impl CalendarPopupView {
                 theme.accent,
             )),
             hit_id: None,
-            content: UiContent::Container(vec![header, weekday_row, day_grid]),
+            content: UiContent::Container(children),
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
@@ -469,6 +505,346 @@ impl CalendarPopupView {
             hit_id: None,
             content: UiContent::Container(rows),
         }
+    }
+
+    fn build_weather_card(
+        &mut self,
+        theme: &ThemeConfig,
+        next_hit_id: &mut u64,
+        s: f32,
+        border_w: f32,
+    ) -> UiNode {
+        let refresh_hit = self.alloc_hit(next_hit_id, CalendarPopupAction::RefreshWeather);
+        let refresh_hovered = self.hovered == Some(CalendarPopupAction::RefreshWeather);
+
+        let title = self
+            .weather
+            .data
+            .as_ref()
+            .map(|d| d.location_name.trim())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.weather_config
+                    .location_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+            })
+            .unwrap_or("Weather");
+
+        let header_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(truncate_with_ellipsis(title, 26), theme, 11.5 * s, true, theme.text),
+                build_icon_button(
+                    theme,
+                    REFRESH_ICON_GLYPH,
+                    refresh_hit,
+                    refresh_hovered,
+                    22.0 * s,
+                    s,
+                    border_w,
+                ),
+            ]),
+        };
+
+        let unit = self.weather_config.temperature_unit;
+        let body = if let Some(data) = self.weather.data.as_ref() {
+            let (glyph, cond_label) = wmo_icon_and_label(data.weather_code, data.is_day);
+            let temp_str = format_temp(data.temp_c, unit);
+            let details_str = format!(
+                "Feels like {} · H:{} L:{}",
+                format_temp(data.feels_like_c, unit),
+                format_temp(data.temp_max_c, unit),
+                format_temp(data.temp_min_c, unit),
+            );
+
+            let top_line = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    gap: Size {
+                        width: LengthPercentage::length(6.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    text_node(temp_str, theme, 14.5 * s, true, theme.text),
+                    text_node(cond_label, theme, 10.5 * s, false, theme.secondary_text),
+                ]),
+            };
+
+            let summary_col = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(1.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    top_line,
+                    text_node(details_str, theme, 9.5 * s, false, theme.secondary_text),
+                ]),
+            };
+
+            let current_row = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    text_node(glyph, theme, 20.0 * s, false, theme.highlight),
+                    summary_col,
+                ]),
+            };
+
+            let forecast_slice: &[DailyForecast] =
+                if data.daily.len() > 3 { &data.daily[1..4] } else { &data.daily[..] };
+            let forecast_cells: Vec<UiNode> = forecast_slice
+                .iter()
+                .map(|day| build_forecast_cell(theme, day, unit, s))
+                .collect();
+
+            let forecast_row = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::STRETCH,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    gap: Size {
+                        width: LengthPercentage::length(6.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(forecast_cells),
+            };
+
+            vec![header_row, current_row, forecast_row]
+        } else {
+            let (msg, color) = if self.weather.loading {
+                ("Loading weather...".to_string(), theme.secondary_text)
+            } else if let Some(err) = self.weather.last_error.as_deref() {
+                (truncate_with_ellipsis(err, 38), theme.muted)
+            } else {
+                ("Set a location in Settings → Date & Time".to_string(), theme.muted)
+            };
+            let status_box = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(msg, theme, 10.0 * s, false, color)]),
+            };
+            vec![header_row, status_box]
+        };
+
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(WEATHER_CARD_LOGICAL_H * s),
+                },
+                padding: uniform_padding(8.0 * s),
+                border: uniform_padding(border_w),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(5.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.surface,
+                10.0 * s,
+                border_w,
+                fade_rgba(theme.accent, 0.75),
+            )),
+            hit_id: None,
+            content: UiContent::Container(body),
+        }
+    }
+}
+
+fn build_icon_button(
+    theme: &ThemeConfig,
+    label: &str,
+    hit_id: HitId,
+    hovered: bool,
+    size_px: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, text_color) = if hovered {
+        (fade_rgba(theme.accent, 0.85), theme.highlight, theme.text)
+    } else {
+        (fade_rgba(theme.background, 0.55), theme.accent, theme.secondary_text)
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(size_px),
+                height: Dimension::length(size_px),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(label, theme, 11.0 * s, false, text_color)]),
+    }
+}
+
+fn build_forecast_cell(
+    theme: &ThemeConfig,
+    day: &DailyForecast,
+    unit: crate::config::TemperatureUnit,
+    s: f32,
+) -> UiNode {
+    let (glyph, _) = wmo_icon_and_label(day.weather_code, true);
+    let weekday = short_weekday_from_iso(&day.date);
+    let temps =
+        format!("{}/{}", format_temp(day.temp_max_c, unit), format_temp(day.temp_min_c, unit),);
+
+    let top_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(4.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(weekday, theme, 9.0 * s, true, theme.secondary_text),
+            text_node(glyph, theme, 10.0 * s, false, theme.highlight),
+        ]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            padding: uniform_padding(3.0 * s),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.background, 0.55),
+            6.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![
+            top_row,
+            text_node(temps, theme, 8.5 * s, false, theme.text),
+        ]),
+    }
+}
+
+fn short_weekday_from_iso(date_str: &str) -> String {
+    let mut parts = date_str.split('-');
+    if let (Some(y_s), Some(m_s), Some(d_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        if let (Ok(year), Ok(month), Ok(day)) =
+            (y_s.parse::<i32>(), m_s.parse::<u8>(), d_s.parse::<u8>())
+        {
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                let idx = usize::from(weekday_mon0(CalendarDate { year, month, day }));
+                if let Some(name) = NAMES.get(idx) {
+                    return (*name).to_string();
+                }
+            }
+        }
+    }
+    truncate_with_ellipsis(date_str, 5)
+}
+
+fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = input.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars.saturating_sub(1) {
+        let Some(c) = chars.next() else {
+            return input.to_string();
+        };
+        out.push(c);
+    }
+    if chars.next().is_some() && chars.next().is_some() {
+        out.push('…');
+        out
+    } else {
+        input.to_string()
     }
 }
 
@@ -1019,5 +1395,137 @@ mod tests {
         }
         assert!(!view.is_animating());
         assert!(view.is_close_finished());
+    }
+
+    #[test]
+    fn calendar_popup_renders_weather_card_and_refresh_action() {
+        use crate::{
+            config::{TemperatureUnit, WeatherConfig},
+            weather::{DailyForecast, WeatherData, WeatherSnapshot},
+        };
+
+        assert_eq!(calendar_popup_logical_height(false), CALENDAR_POPUP_LOGICAL_H);
+        assert_eq!(calendar_popup_logical_height(true), 448);
+
+        let theme = ThemeConfig::default();
+        let mut text = TextEngine::new();
+        let today = d(2026, 4, 20);
+        let mut view = CalendarPopupView::new(today, CalendarConfig::default());
+
+        // Disabled weather omits the Weather Card and RefreshWeather hit target.
+        let w = calendar_popup_logical_width(false) as f32;
+        let h_off = calendar_popup_logical_height(false) as f32;
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h_off, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h_off);
+        }
+        assert!(view
+            .hit_actions
+            .values()
+            .all(|a| *a != CalendarPopupAction::RefreshWeather));
+
+        // Enabled weather with no location/data shows guidance and exposes RefreshWeather.
+        view.set_weather_config(WeatherConfig {
+            enabled: true,
+            temperature_unit: TemperatureUnit::Celsius,
+            ..Default::default()
+        });
+        let h_on = calendar_popup_logical_height(true) as f32;
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h_on, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h_on);
+        }
+        let (rx, ry) = hit_center_for(&view, CalendarPopupAction::RefreshWeather);
+        assert_eq!(view.hit_test(rx, ry), Some(CalendarPopupAction::RefreshWeather));
+        assert!(view.set_hover(rx, ry));
+        assert!(!view.apply_action(CalendarPopupAction::RefreshWeather));
+
+        // Loading state fits within bounds.
+        view.set_weather(Arc::new(WeatherSnapshot { data: None, loading: true, last_error: None }));
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h_on, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h_on);
+        }
+
+        // Long error summary is truncated safely inside bounds.
+        view.set_weather(Arc::new(WeatherSnapshot {
+            data: None,
+            loading: false,
+            last_error: Some(
+                "HTTP request failed: dns error: failed to lookup address information: Temporary failure in name resolution"
+                    .to_string(),
+            ),
+        }));
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h_on, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h_on);
+        }
+
+        // Populated forecast renders current conditions + 3-day mini forecast inside bounds at 1x and 2x.
+        let sample = WeatherData {
+            location_name: "Reykjavik".to_string(),
+            latitude: 64.1466,
+            longitude: -21.9426,
+            temp_c: 8.4,
+            feels_like_c: 5.2,
+            temp_max_c: 10.1,
+            temp_min_c: 3.7,
+            wind_kmh: 22.0,
+            humidity_pct: 76,
+            weather_code: 2,
+            is_day: true,
+            daily: vec![
+                DailyForecast {
+                    date: "2026-04-20".to_string(),
+                    weather_code: 2,
+                    temp_max_c: 10.1,
+                    temp_min_c: 3.7,
+                },
+                DailyForecast {
+                    date: "2026-04-21".to_string(),
+                    weather_code: 61,
+                    temp_max_c: 9.0,
+                    temp_min_c: 4.0,
+                },
+                DailyForecast {
+                    date: "2026-04-22".to_string(),
+                    weather_code: 0,
+                    temp_max_c: 11.4,
+                    temp_min_c: 5.1,
+                },
+                DailyForecast {
+                    date: "2026-04-23".to_string(),
+                    weather_code: 3,
+                    temp_max_c: 8.2,
+                    temp_min_c: 2.5,
+                },
+            ],
+            fetched_at_unix: 1_776_643_200,
+        };
+        view.set_weather(Arc::new(WeatherSnapshot {
+            data: Some(sample),
+            loading: false,
+            last_error: None,
+        }));
+        {
+            let layout = view.layout(&theme, BarPosition::Bottom, w, h_on, 1.0, &mut text);
+            assert_all_ops_in_bounds(layout, w, h_on);
+        }
+
+        // Fahrenheit + week numbers at 2.0x scale.
+        view.set_config(CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true });
+        view.set_weather_config(WeatherConfig {
+            enabled: true,
+            temperature_unit: TemperatureUnit::Fahrenheit,
+            ..Default::default()
+        });
+        let w2 = calendar_popup_logical_width(true) as f32 * 2.0;
+        let h2 = calendar_popup_logical_height(true) as f32 * 2.0;
+        {
+            let layout = view.layout(&theme, BarPosition::Top, w2, h2, 2.0, &mut text);
+            assert_all_ops_in_bounds(layout, w2, h2);
+        }
+        let (rx2, ry2) = hit_center_for(&view, CalendarPopupAction::RefreshWeather);
+        assert_eq!(view.hit_test(rx2, ry2), Some(CalendarPopupAction::RefreshWeather));
     }
 }

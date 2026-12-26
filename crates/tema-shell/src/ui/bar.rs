@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,6 +26,7 @@ use crate::{
             UiNode,
         },
     },
+    weather::{format_temp, wmo_icon_and_label, WeatherSnapshot},
 };
 
 const HOVER_DURATION: Duration = Duration::from_millis(120);
@@ -67,6 +69,7 @@ pub struct BarView {
     media_art_rect: Option<RectF>,
     tray_hit_items: HashMap<HitId, usize>,
     tray_icon_rects: Vec<(RectF, String)>,
+    weather: Option<Arc<WeatherSnapshot>>,
 }
 
 impl Default for BarView {
@@ -94,6 +97,7 @@ impl BarView {
             media_art_rect: None,
             tray_hit_items: HashMap::new(),
             tray_icon_rects: Vec::new(),
+            weather: None,
         }
     }
 
@@ -110,6 +114,11 @@ impl BarView {
     /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
     pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
         self.stats = snapshot;
+    }
+
+    /// Update the live [`WeatherSnapshot`] rendered alongside [`BarModule::Clock`].
+    pub fn set_weather(&mut self, weather: Option<Arc<WeatherSnapshot>>) {
+        self.weather = weather;
     }
 
     /// Return the currently hovered pill [`HitId`], if any.
@@ -1101,6 +1110,7 @@ impl BarView {
                     &self.stats,
                     &self.audio,
                     &self.dbus,
+                    self.weather.as_deref(),
                 )?;
                 Some(UiNode {
                     style: Style::default(),
@@ -1306,6 +1316,7 @@ fn format_stats_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn module_text_spec(
     module: &BarModule,
     config: &ShellConfig,
@@ -1314,6 +1325,7 @@ fn module_text_spec(
     stats: &TelemetrySnapshot,
     audio: &AudioState,
     dbus: &DbusSnapshot,
+    weather: Option<&WeatherSnapshot>,
 ) -> Option<(String, Rgba, bool)> {
     match module {
         BarModule::Title => {
@@ -1366,11 +1378,21 @@ fn module_text_spec(
             };
             Some((label, color, false))
         }
-        BarModule::Clock { format } => Some((
-            format!("\u{f0954} {}", crate::clock::format_local_time(format)),
-            config.theme.text,
-            true,
-        )),
+        BarModule::Clock { format } => {
+            let clock_text = crate::clock::format_local_time(format);
+            let label = if config.weather.enabled && config.weather.show_in_bar {
+                if let Some(data) = weather.and_then(|w| w.data.as_ref()) {
+                    let (glyph, _) = wmo_icon_and_label(data.weather_code, data.is_day);
+                    let temp = format_temp(data.temp_c, config.weather.temperature_unit);
+                    format!("{glyph} {temp}  \u{f0954} {clock_text}")
+                } else {
+                    format!("\u{f0954} {clock_text}")
+                }
+            } else {
+                format!("\u{f0954} {clock_text}")
+            };
+            Some((label, config.theme.text, true))
+        }
         BarModule::ControlCenter => Some(("\u{f035c}".to_string(), config.theme.text, false)),
         BarModule::Drives => {
             let count = if !dbus.storage.drives.is_empty() {
@@ -1551,6 +1573,7 @@ mod tests {
                 &stats,
                 &AudioState::default(),
                 &dbus,
+                None,
             ),
             Some(("\u{f0581}  --%".to_string(), config.theme.muted, false))
         );
@@ -1604,6 +1627,7 @@ mod tests {
                 &stats,
                 &unmuted_state,
                 &dbus,
+                None,
             ),
             Some(("\u{f028}  68%".to_string(), config.theme.text, false))
         );
@@ -1631,6 +1655,7 @@ mod tests {
                 &stats,
                 &muted_state,
                 &dbus,
+                None,
             ),
             Some(("\u{f0581}  Muted".to_string(), config.theme.muted, false))
         );
@@ -2058,6 +2083,7 @@ mod tests {
             &TelemetrySnapshot::default(),
             &AudioState::default(),
             &DbusSnapshot::default(),
+            None,
         )
         .expect("Clock label");
         assert!(clock_label.starts_with("\u{f0954} "));
@@ -2070,6 +2096,7 @@ mod tests {
                 &TelemetrySnapshot::default(),
                 &AudioState::default(),
                 &DbusSnapshot::default(),
+                None,
             ),
             Some(("\u{f035c}".to_string(), config.theme.text, false))
         );
@@ -2555,5 +2582,105 @@ mod tests {
         bar_cfg.right = vec![BarModule::Title];
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.clock_pill_center_x(), None);
+    }
+
+    #[test]
+    fn bar_clock_pill_includes_weather_badge_when_enabled() {
+        use crate::{
+            config::TemperatureUnit,
+            weather::{WeatherData, WeatherSnapshot},
+        };
+
+        let mut config = ShellConfig::default();
+        config.weather.enabled = true;
+        config.weather.show_in_bar = true;
+        config.weather.temperature_unit = TemperatureUnit::Celsius;
+
+        let tema = TemaState::default();
+        let stats = TelemetrySnapshot::default();
+        let audio = AudioState::default();
+        let dbus = DbusSnapshot::default();
+
+        let snap = WeatherSnapshot {
+            data: Some(WeatherData {
+                location_name: "Berlin".to_string(),
+                latitude: 52.52,
+                longitude: 13.405,
+                temp_c: 21.4,
+                feels_like_c: 20.8,
+                temp_max_c: 24.0,
+                temp_min_c: 14.0,
+                wind_kmh: 12.0,
+                humidity_pct: 50,
+                weather_code: 0,
+                is_day: true,
+                daily: Vec::new(),
+                fetched_at_unix: 1_776_643_200,
+            }),
+            loading: false,
+            last_error: None,
+        };
+
+        let (label, color, bold) = module_text_spec(
+            &BarModule::Clock { format: "%H:%M".to_string() },
+            &config,
+            &tema,
+            None,
+            &stats,
+            &audio,
+            &dbus,
+            Some(&snap),
+        )
+        .expect("Clock label with weather");
+        assert!(label.starts_with("\u{f0599} 21°C  \u{f0954} "), "got: {label:?}");
+        assert_eq!(color, config.theme.text);
+        assert!(bold);
+
+        // Disabled `show_in_bar` omits the badge.
+        config.weather.show_in_bar = false;
+        let (no_badge_label, _, _) = module_text_spec(
+            &BarModule::Clock { format: "%H:%M".to_string() },
+            &config,
+            &tema,
+            None,
+            &stats,
+            &audio,
+            &dbus,
+            Some(&snap),
+        )
+        .expect("Clock label without badge");
+        assert!(no_badge_label.starts_with("\u{f0954} "), "got: {no_badge_label:?}");
+
+        // BarView::set_weather renders badge inside the single ToggleCalendar pill & keeps anchor intact.
+        config.weather.show_in_bar = true;
+        config.weather.temperature_unit = TemperatureUnit::Fahrenheit;
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.set_weather(Some(Arc::new(snap)));
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 1);
+        let hit_id = out.hit_rects[0].id;
+        let rect = out.hit_rects[0].rect;
+        assert_eq!(bar.action_for_hit(hit_id), Some(BarAction::ToggleCalendar));
+        assert_eq!(bar.clock_pill_center_x(), Some(rect.x + rect.width * 0.5));
+        match &out.draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected_str = format!(
+                    "\u{f0599} 71°F  \u{f0954} {}",
+                    crate::clock::format_local_time("%H:%M")
+                );
+                let expected = text.shape_line(&expected_str, &config.theme.font, 12.0, true, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
     }
 }
