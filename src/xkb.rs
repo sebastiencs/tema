@@ -131,6 +131,27 @@ impl KeyboardState {
         self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE)
     }
 
+    pub fn active_layout_index(&self) -> u32 {
+        self.modifiers.group
+    }
+
+    pub fn active_layout_name(&self) -> String {
+        self.state
+            .get_keymap()
+            .layout_get_name(self.modifiers.group)
+            .to_string()
+    }
+
+    pub fn caps_lock(&self) -> bool {
+        self.state
+            .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED)
+    }
+
+    pub fn num_lock(&self) -> bool {
+        self.state
+            .mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_LOCKED)
+    }
+
     pub fn key_get_one_sym(&self, key: u32) -> xkb::Keysym {
         self.state.key_get_one_sym((key + 8).into())
     }

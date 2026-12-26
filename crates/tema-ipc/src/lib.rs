@@ -148,6 +148,7 @@ pub enum Topic {
     Anr,
     SessionLock,
     GlobalShortcuts,
+    KeyboardState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +195,16 @@ pub enum Event {
     SessionLock { locked: bool },
     GlobalShortcutActivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
     GlobalShortcutDeactivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
+    KeyboardState(KeyboardStateInfo),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardStateInfo {
+    pub seat: String,
+    pub layout_index: u32,
+    pub layout_name: String,
+    pub caps_lock: bool,
+    pub num_lock: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1308,6 +1319,26 @@ mod tests {
                 timestamp_ms: 123_789,
             },
             r#"{"event":"global_shortcut_deactivated","session_id":"/org/freedesktop/portal/desktop/session/app/1","shortcut_id":"mute","timestamp_ms":123789}"#,
+        );
+    }
+
+    #[test]
+    fn keyboard_state_topic_and_event_round_trip() {
+        assert_json(&Topic::KeyboardState, r#""keyboard_state""#);
+        assert_json(
+            &Event::KeyboardState(KeyboardStateInfo::default()),
+            r#"{"event":"keyboard_state","seat":"","layout_index":0,"layout_name":"","caps_lock":false,"num_lock":false}"#,
+        );
+        let info = KeyboardStateInfo {
+            seat: "seat0".to_string(),
+            layout_index: 1,
+            layout_name: "French".to_string(),
+            caps_lock: true,
+            num_lock: false,
+        };
+        assert_json(
+            &Event::KeyboardState(info),
+            r#"{"event":"keyboard_state","seat":"seat0","layout_index":1,"layout_name":"French","caps_lock":true,"num_lock":false}"#,
         );
     }
 }

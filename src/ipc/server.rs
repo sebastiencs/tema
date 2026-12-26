@@ -397,6 +397,7 @@ fn is_opt_in_topic(topic: proto::Topic) -> bool {
             | proto::Topic::Anr
             | proto::Topic::SessionLock
             | proto::Topic::GlobalShortcuts
+            | proto::Topic::KeyboardState
     )
 }
 
@@ -429,6 +430,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.session_locked != next.session_locked {
         topics.push(proto::Topic::SessionLock);
+    }
+    if previous.keyboard_state != next.keyboard_state {
+        topics.push(proto::Topic::KeyboardState);
     }
     topics
 }
