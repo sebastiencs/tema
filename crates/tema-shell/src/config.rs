@@ -272,6 +272,27 @@ impl Default for SwitcherConfig {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevicesConfig {
+    pub auto_mount: bool,
+    pub auto_open: bool,
+    pub file_manager: Option<String>,
+    pub terminal: Option<String>,
+    pub notify_storage: bool,
+}
+
+impl Default for DevicesConfig {
+    fn default() -> Self {
+        Self {
+            auto_mount: false,
+            auto_open: false,
+            file_manager: None,
+            terminal: None,
+            notify_storage: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -281,6 +302,7 @@ pub struct ShellConfig {
     pub animations: AnimationsConfig,
     pub launcher: LauncherConfig,
     pub switcher: SwitcherConfig,
+    pub devices: DevicesConfig,
 }
 
 impl ShellConfig {
@@ -404,6 +426,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "animations" => parse_animations_node(node, &mut config.animations)?,
             "launcher" => parse_launcher_node(node, &mut config.launcher)?,
             "switcher" => parse_switcher_node(node, &mut config.switcher)?,
+            "devices" => parse_devices_node(node, &mut config.devices)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1636,6 +1659,98 @@ fn parse_switcher_node(node: &KdlNode, switcher: &mut SwitcherConfig) -> Result<
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DevicesField {
+    AutoMount,
+    AutoOpen,
+    FileManager,
+    Terminal,
+    NotifyStorage,
+}
+
+fn parse_devices_field(key: &str) -> Option<DevicesField> {
+    match key {
+        "auto_mount" => Some(DevicesField::AutoMount),
+        "auto_open" => Some(DevicesField::AutoOpen),
+        "file_manager" => Some(DevicesField::FileManager),
+        "terminal" => Some(DevicesField::Terminal),
+        "notify_storage" => Some(DevicesField::NotifyStorage),
+        _ => None,
+    }
+}
+
+fn parse_non_empty_command(field: &str, value: &KdlValue) -> Result<String, ConfigError> {
+    let s = expect_string(field, value)?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(invalid(field, "command must not be empty"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn apply_devices_setting(
+    setting: DevicesField,
+    field: &str,
+    value: &KdlValue,
+    devices: &mut DevicesConfig,
+) -> Result<(), ConfigError> {
+    match setting {
+        DevicesField::AutoMount => {
+            devices.auto_mount = expect_bool(field, value)?;
+        }
+        DevicesField::AutoOpen => {
+            devices.auto_open = expect_bool(field, value)?;
+        }
+        DevicesField::FileManager => {
+            devices.file_manager = Some(parse_non_empty_command(field, value)?);
+        }
+        DevicesField::Terminal => {
+            devices.terminal = Some(parse_non_empty_command(field, value)?);
+        }
+        DevicesField::NotifyStorage => {
+            devices.notify_storage = expect_bool(field, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("devices", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("devices.{key}");
+        let Some(setting) = parse_devices_field(&key) else {
+            return Err(invalid(field, format!("unknown property `{}`", prop.value())));
+        };
+        apply_devices_setting(setting, &field, entry.value(), devices)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("devices.{key}");
+            let Some(setting) = parse_devices_field(&key) else {
+                return Err(invalid(field, format!("unknown child node `{raw_key}`")));
+            };
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_devices_setting(setting, &field, first.value(), devices)?;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -2335,5 +2450,117 @@ mod tests {
         assert_eq!(cfg_standalone.bar.height, 36);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_devices_config_unified_and_legacy_with_defaults() {
+        let default_cfg = ShellConfig::default();
+        assert_eq!(
+            default_cfg.devices,
+            DevicesConfig {
+                auto_mount: false,
+                auto_open: false,
+                file_manager: None,
+                terminal: None,
+                notify_storage: true,
+            }
+        );
+
+        let empty_cfg = parse_kdl("").expect("empty KDL");
+        assert_eq!(empty_cfg.devices, DevicesConfig::default());
+
+        let unified = r#"
+            shell {
+                devices {
+                    auto-mount #true
+                    auto-open #true
+                    file-manager "thunar"
+                    terminal "alacritty"
+                    notify-storage #false
+                }
+            }
+        "#;
+        let (unified_cfg, saw_shell) = parse_unified_kdl(unified).expect("valid unified devices");
+        assert!(saw_shell);
+        assert_eq!(
+            unified_cfg.devices,
+            DevicesConfig {
+                auto_mount: true,
+                auto_open: true,
+                file_manager: Some("thunar".to_string()),
+                terminal: Some("alacritty".to_string()),
+                notify_storage: false,
+            }
+        );
+
+        let legacy_children = r#"
+            devices {
+                auto_mount #true
+                file_manager "  nautilus  "
+                notify_storage #false
+            }
+        "#;
+        let legacy_cfg = parse_kdl(legacy_children).expect("valid legacy devices children");
+        assert_eq!(
+            legacy_cfg.devices,
+            DevicesConfig {
+                auto_mount: true,
+                auto_open: false,
+                file_manager: Some("nautilus".to_string()),
+                terminal: None,
+                notify_storage: false,
+            }
+        );
+
+        let legacy_props = r#"
+            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false
+        "#;
+        let props_cfg = parse_kdl(legacy_props).expect("valid devices properties");
+        assert_eq!(
+            props_cfg.devices,
+            DevicesConfig {
+                auto_mount: true,
+                auto_open: true,
+                file_manager: Some("dolphin".to_string()),
+                terminal: Some("kitty".to_string()),
+                notify_storage: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_devices_config_rejects_unknown_key_and_empty_command() {
+        assert!(matches!(
+            parse_kdl(r#"devices unknown-prop=#true"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.unknown_prop"
+        ));
+        assert!(matches!(
+            parse_kdl("devices {\n unknown-child #true\n}"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.unknown_child"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"devices { file-manager "   " }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.file_manager"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"devices terminal="""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.terminal"
+        ));
+        assert!(matches!(
+            parse_kdl("devices {\n auto-mount #true {\n nested #false\n }\n}"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.auto_mount"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"devices "positional""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"devices { auto-mount "yes" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.auto_mount"
+        ));
+        assert!(matches!(
+            parse_kdl("devices {\n auto-mount\n}"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.auto_mount"
+        ));
     }
 }
