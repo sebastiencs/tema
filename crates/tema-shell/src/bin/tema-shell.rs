@@ -4237,13 +4237,17 @@ fn spawn_lock_screen() {
     }
 }
 
-fn spawn_settings() {
+fn spawn_settings(page: Option<&str>) {
     let settings_bin = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("tema-settings")))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-settings"));
-    match Command::new(&settings_bin)
+    let mut cmd = Command::new(&settings_bin);
+    if let Some(page) = page {
+        cmd.args(["--page", page]);
+    }
+    match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -9866,12 +9870,52 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
 }
 
 /// Shell-local action executed when an internal notification toast button is clicked.
-/// Subsequent milestones (M3–M5) extend this enum with unlock, monitor, audio, and MTP actions.
+/// Subsequent milestones (M4b–M5) extend this enum with audio and MTP actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShellNotificationAction {
     StorageMount { object_path: String, open_after: bool },
     StorageOpen { mount_point: String },
     StorageEject { drive_path: String },
+    MonitorExtend { output: String },
+    MonitorMirror { output: String, source: String },
+    MonitorExternalOnly { disable_output: String, keep_output: String },
+    OpenSettingsPage { page: String },
+}
+
+fn is_physical_output(o: &tema_ipc::Output) -> bool {
+    !(o.make == "tema" && o.model == "virtual")
+}
+
+fn is_internal_connector(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("edp-") || lower.starts_with("lvds-") || lower.starts_with("dsi-")
+}
+
+fn physical_output_names(outputs: &[tema_ipc::Output]) -> HashSet<String> {
+    outputs
+        .iter()
+        .filter(|o| is_physical_output(o))
+        .map(|o| o.name.clone())
+        .collect()
+}
+
+fn pick_primary_or_internal_output(
+    outputs: &[tema_ipc::Output],
+    exclude_name: &str,
+) -> Option<String> {
+    let mut fallback: Option<&str> = None;
+    for o in outputs {
+        if !o.enabled || o.name == exclude_name || !is_physical_output(o) {
+            continue;
+        }
+        if is_internal_connector(&o.name) {
+            return Some(o.name.clone());
+        }
+        if fallback.is_none() {
+            fallback = Some(&o.name);
+        }
+    }
+    fallback.map(str::to_string)
 }
 
 fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
@@ -9907,12 +9951,13 @@ fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
     }
 }
 
-fn push_storage_toast(
+fn push_internal_toast(
     dbus: &DbusRuntime,
     session_locked: bool,
     summary: impl Into<String>,
     body: impl Into<String>,
     actions: Vec<(&str, &str, ShellNotificationAction)>,
+    expire_timeout_ms: i32,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
 ) -> bool {
     let notif_actions = actions
@@ -9930,7 +9975,7 @@ fn push_storage_toast(
         urgency: Urgency::Normal,
         resident: false,
         actions: notif_actions,
-        expire_timeout_ms: -1,
+        expire_timeout_ms,
         suppress_when_locked: true,
     };
     if let Some(id) = dbus.push_internal_notification(spec, session_locked) {
@@ -9944,6 +9989,98 @@ fn push_storage_toast(
         return true;
     }
     false
+}
+
+fn push_storage_toast(
+    dbus: &DbusRuntime,
+    session_locked: bool,
+    summary: impl Into<String>,
+    body: impl Into<String>,
+    actions: Vec<(&str, &str, ShellNotificationAction)>,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+) -> bool {
+    push_internal_toast(dbus, session_locked, summary, body, actions, -1, internal_toast_actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_monitor_hotplug_toasts(
+    outputs: &[tema_ipc::Output],
+    session_locked: bool,
+    notify_monitors: bool,
+    known_physical_outputs: &mut HashSet<String>,
+    dbus: &DbusRuntime,
+    dbus_snap: &mut DbusSnapshot,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    notif_surface: &mut Option<NotificationSurface>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    now: Instant,
+) -> Result<(), String> {
+    let current_physical = physical_output_names(outputs);
+    let mut pushed_toast = false;
+    if notify_monitors && current_physical.len() >= 2 {
+        for o in outputs {
+            if !is_physical_output(o) || known_physical_outputs.contains(&o.name) {
+                continue;
+            }
+            let other = pick_primary_or_internal_output(outputs, &o.name);
+            let label =
+                if !o.description.is_empty() { o.description.as_str() } else { o.name.as_str() };
+            let mut actions = vec![(
+                "extend",
+                "Extend",
+                ShellNotificationAction::MonitorExtend { output: o.name.clone() },
+            )];
+            if let Some(src) = other {
+                actions.push((
+                    "mirror",
+                    "Mirror",
+                    ShellNotificationAction::MonitorMirror {
+                        output: o.name.clone(),
+                        source: src.clone(),
+                    },
+                ));
+                actions.push((
+                    "external_only",
+                    "External Only",
+                    ShellNotificationAction::MonitorExternalOnly {
+                        disable_output: src,
+                        keep_output: o.name.clone(),
+                    },
+                ));
+            }
+            actions.push((
+                "settings",
+                "Display Settings",
+                ShellNotificationAction::OpenSettingsPage { page: "displays".to_string() },
+            ));
+            pushed_toast |= push_internal_toast(
+                dbus,
+                session_locked,
+                "Display Connected",
+                label,
+                actions,
+                8000,
+                internal_toast_actions,
+            );
+        }
+    }
+    *known_physical_outputs = current_physical;
+    if pushed_toast {
+        *dbus_snap = dbus.snapshot();
+        sync_notification_surface(
+            notif_surface,
+            &dbus_snap.notifications,
+            config,
+            bars,
+            client,
+            gpu,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10219,6 +10356,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
     let mut tema_ipc = TemaIpcClient::connect_default();
+    let mut known_physical_outputs = physical_output_names(&tema_ipc.state().outputs);
     let boot_now = Instant::now();
     let mut next_clock_tick =
         boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
@@ -10601,10 +10739,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             if tema_ipc.try_connect(now) {
                 bars_dirty = true;
                 ipc_changed = true;
+                known_physical_outputs = physical_output_names(&tema_ipc.state().outputs);
             }
         } else if ipc_ready && tema_ipc.drain_events(now) {
             bars_dirty = true;
             ipc_changed = true;
+            if tema_ipc.is_connected() {
+                sync_monitor_hotplug_toasts(
+                    &tema_ipc.state().outputs,
+                    tema_ipc.state().session_locked,
+                    config.devices.notify_monitors,
+                    &mut known_physical_outputs,
+                    &dbus,
+                    &mut dbus_snap,
+                    &mut internal_toast_actions,
+                    &mut notif_surface,
+                    &config,
+                    &bars,
+                    &mut client,
+                    gpu.as_mut(),
+                    now,
+                )?;
+            }
         }
         if ipc_changed {
             sync_window_switcher(
@@ -16036,7 +16192,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut client,
                                                     &dbus,
                                                 );
-                                                spawn_settings();
+                                                spawn_settings(None);
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(
@@ -16206,7 +16362,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &launcher_popup,
                                                     &mut client,
                                                 );
-                                                spawn_settings();
+                                                spawn_settings(None);
                                             }
                                         }
                                     }
@@ -16355,6 +16511,86 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                         drive_path,
                                                                     },
                                                                 );
+                                                            }
+                                                            ShellNotificationAction::MonitorExtend {
+                                                                output,
+                                                            } => {
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_mirror(&output, None)
+                                                                {
+                                                                    log::warn!("set_output_mirror({output}, None) failed: {err}");
+                                                                }
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_enabled(&output, true)
+                                                                {
+                                                                    log::warn!("set_output_enabled({output}, true) failed: {err}");
+                                                                }
+                                                                let disabled_internals: Vec<String> = tema_ipc
+                                                                    .state()
+                                                                    .outputs
+                                                                    .iter()
+                                                                    .filter(|o| {
+                                                                        o.name != output
+                                                                            && is_physical_output(o)
+                                                                            && is_internal_connector(&o.name)
+                                                                            && !o.enabled
+                                                                    })
+                                                                    .map(|o| o.name.clone())
+                                                                    .collect();
+                                                                for internal in disabled_internals {
+                                                                    if let Err(err) = tema_ipc
+                                                                        .set_output_enabled(&internal, true)
+                                                                    {
+                                                                        log::warn!("set_output_enabled({internal}, true) failed: {err}");
+                                                                    }
+                                                                }
+                                                            }
+                                                            ShellNotificationAction::MonitorMirror {
+                                                                output,
+                                                                source,
+                                                            } => {
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_mirror(
+                                                                        &output,
+                                                                        Some(&source),
+                                                                    )
+                                                                {
+                                                                    log::warn!("set_output_mirror({output}, Some({source})) failed: {err}");
+                                                                }
+                                                            }
+                                                            ShellNotificationAction::MonitorExternalOnly {
+                                                                disable_output,
+                                                                keep_output,
+                                                            } => {
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_mirror(
+                                                                        &keep_output,
+                                                                        None,
+                                                                    )
+                                                                {
+                                                                    log::warn!("set_output_mirror({keep_output}, None) failed: {err}");
+                                                                }
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_enabled(
+                                                                        &keep_output,
+                                                                        true,
+                                                                    )
+                                                                {
+                                                                    log::warn!("set_output_enabled({keep_output}, true) failed: {err}");
+                                                                }
+                                                                if let Err(err) = tema_ipc
+                                                                    .set_output_enabled(
+                                                                        &disable_output,
+                                                                        false,
+                                                                    )
+                                                                {
+                                                                    log::warn!("set_output_enabled({disable_output}, false) failed: {err}");
+                                                                }
+                                                            }
+                                                            ShellNotificationAction::OpenSettingsPage {
+                                                                page,
+                                                            } => {
+                                                                spawn_settings(Some(&page));
                                                             }
                                                         }
                                                     }
@@ -20681,5 +20917,70 @@ mod tests {
         assert!(should_show_config_error_banner(&err_b, Some(&err_a)));
 
         assert!(!should_show_config_error_banner(&[], Some(&err_a)));
+    }
+
+    #[test]
+    fn monitor_hotplug_helpers_filter_virtual_and_prefer_internal_connector() {
+        let make_output = |name: &str, make: &str, model: &str, enabled: bool| tema_ipc::Output {
+            name: name.to_string(),
+            make: make.to_string(),
+            model: model.to_string(),
+            description: format!("{make} {model}"),
+            enabled,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            active_workspace: None,
+            powered: true,
+            modes: Vec::new(),
+            mirror_of: None,
+        };
+
+        let physical_edp = make_output("eDP-1", "BOE", "Panel", true);
+        let physical_dp = make_output("DP-1", "Dell", "U2723QE", true);
+        let physical_hdmi = make_output("HDMI-A-1", "LG", "27GN950", true);
+        let virtual_out = make_output("VIRTUAL-1", "tema", "virtual", true);
+        let tema_non_virtual = make_output("DP-2", "tema", "custom", true);
+
+        assert!(is_physical_output(&physical_edp));
+        assert!(is_physical_output(&tema_non_virtual));
+        assert!(!is_physical_output(&virtual_out));
+
+        assert!(is_internal_connector("eDP-1"));
+        assert!(is_internal_connector("edp-2"));
+        assert!(is_internal_connector("LVDS-1"));
+        assert!(is_internal_connector("lvds-0"));
+        assert!(is_internal_connector("DSI-1"));
+        assert!(is_internal_connector("dsi-2"));
+        assert!(!is_internal_connector("DP-1"));
+        assert!(!is_internal_connector("HDMI-A-1"));
+        assert!(!is_internal_connector("VIRTUAL-1"));
+        assert!(!is_internal_connector("eDP"));
+
+        let outputs = vec![
+            virtual_out.clone(),
+            physical_dp.clone(),
+            physical_edp.clone(),
+            physical_hdmi.clone(),
+        ];
+        assert_eq!(
+            pick_primary_or_internal_output(&outputs, "HDMI-A-1"),
+            Some("eDP-1".to_string())
+        );
+        assert_eq!(pick_primary_or_internal_output(&outputs, "eDP-1"), Some("DP-1".to_string()));
+
+        let disabled_edp = make_output("eDP-1", "BOE", "Panel", false);
+        let outputs_disabled_edp =
+            vec![virtual_out.clone(), disabled_edp, physical_dp, physical_hdmi.clone()];
+        assert_eq!(
+            pick_primary_or_internal_output(&outputs_disabled_edp, "HDMI-A-1"),
+            Some("DP-1".to_string())
+        );
+
+        let only_virtual_and_excluded = vec![virtual_out, physical_hdmi];
+        assert_eq!(pick_primary_or_internal_output(&only_virtual_and_excluded, "HDMI-A-1"), None);
     }
 }
