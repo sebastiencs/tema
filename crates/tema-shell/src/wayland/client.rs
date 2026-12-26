@@ -761,6 +761,7 @@ impl WaylandClient {
     pub fn create_output_capture_session(
         &mut self,
         output_id: u32,
+        paint_cursors: bool,
     ) -> Result<(u32, u32), WireError> {
         let source_mgr_id = self.output_capture_source_manager_id.ok_or_else(|| {
             WireError::InvalidMessage("missing ext_output_image_capture_source_manager_v1".into())
@@ -782,12 +783,14 @@ impl WaylandClient {
         let session_id = self.socket.alloc_id();
         self.objects
             .insert(session_id, ObjectKind::ImageCopyCaptureSession);
+        let options =
+            if paint_cursors { ext_image_copy_capture_manager_v1::OPTION_PAINT_CURSORS } else { 0 };
         self.socket
             .send(ext_image_copy_capture_manager_v1::create_session(
                 capture_mgr_id,
                 session_id,
                 source_id,
-                0,
+                options,
             ));
 
         Ok((source_id, session_id))
@@ -802,6 +805,7 @@ impl WaylandClient {
     pub fn create_toplevel_capture_session(
         &mut self,
         toplevel_handle_id: u32,
+        paint_cursors: bool,
     ) -> Result<(u32, u32), WireError> {
         let source_mgr_id = self.foreign_toplevel_source_manager_id.ok_or_else(|| {
             WireError::InvalidMessage(
@@ -825,12 +829,14 @@ impl WaylandClient {
         let session_id = self.socket.alloc_id();
         self.objects
             .insert(session_id, ObjectKind::ImageCopyCaptureSession);
+        let options =
+            if paint_cursors { ext_image_copy_capture_manager_v1::OPTION_PAINT_CURSORS } else { 0 };
         self.socket
             .send(ext_image_copy_capture_manager_v1::create_session(
                 capture_mgr_id,
                 session_id,
                 source_id,
-                0,
+                options,
             ));
 
         Ok((source_id, session_id))
@@ -3221,7 +3227,7 @@ mod tests {
 
         // Create capture session for the initial toplevel.
         let (source_id, session_id) = client
-            .create_toplevel_capture_session(server_handle_id)
+            .create_toplevel_capture_session(server_handle_id, false)
             .unwrap();
         client.flush().unwrap();
 
@@ -3432,7 +3438,7 @@ mod tests {
             WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
         let mut server = server_thread.join().unwrap();
 
-        let (_source_id, session_id) = client.create_output_capture_session(1).unwrap();
+        let (_source_id, session_id) = client.create_output_capture_session(1, true).unwrap();
         client.flush().unwrap();
         let _ = server.read_messages().unwrap();
 

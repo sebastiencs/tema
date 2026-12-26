@@ -2936,7 +2936,9 @@ fn update_idle_pointer_cursor(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
 ) {
-    if state.seats[seat].pointer_focus.is_some() {
+    if state.seats[seat].pointer_focus.is_some()
+        || state.seats[seat].pointer_interactive_grab.is_some()
+    {
         return;
     }
 
@@ -2944,7 +2946,7 @@ fn update_idle_pointer_cursor(
     let changed = if let Some(icon_names) = decoration_hover_cursor_icon_names(state, seat) {
         state.seats[seat].set_compositor_named_cursor(icon_names)
     } else {
-        state.seats[seat].set_default_cursor()
+        state.seats[seat].reset_default_cursor()
     };
     if !changed {
         return;

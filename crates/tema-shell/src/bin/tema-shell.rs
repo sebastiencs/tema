@@ -2513,7 +2513,7 @@ fn capture_window_output_fallback(
 ) {
     if client.can_capture_outputs() {
         if let Some(out_id) = output_id {
-            match client.create_output_capture_session(out_id) {
+            match client.create_output_capture_session(out_id, true) {
                 Ok((source_id, session_id)) => {
                     *active_screenshot_capture = Some(ActiveScreenshotCapture {
                         mode: ScreenshotMode::Window,
@@ -2568,7 +2568,7 @@ fn start_screenshot_capture(
                 log::warn!("cannot capture output screenshot: no Wayland output available");
                 return None;
             };
-            match client.create_output_capture_session(out_id) {
+            match client.create_output_capture_session(out_id, true) {
                 Ok((source_id, session_id)) => {
                     *active_screenshot_capture = Some(ActiveScreenshotCapture {
                         mode: ScreenshotMode::Full,
@@ -2604,7 +2604,7 @@ fn start_screenshot_capture(
                         return None;
                     }
                 }
-                match client.create_output_capture_session(out_id) {
+                match client.create_output_capture_session(out_id, true) {
                     Ok((source_id, session_id)) => {
                         *active_screenshot_capture = Some(ActiveScreenshotCapture {
                             mode: ScreenshotMode::Zone,
@@ -2635,7 +2635,7 @@ fn start_screenshot_capture(
             if let Some(target_id) = pending.target_toplevel_id.as_deref() {
                 if let Some(handle) = client.toplevel_handle_by_identifier(target_id) {
                     if client.can_capture_toplevels() {
-                        match client.create_toplevel_capture_session(handle) {
+                        match client.create_toplevel_capture_session(handle, true) {
                             Ok((source_id, session_id)) => {
                                 *active_screenshot_capture = Some(ActiveScreenshotCapture {
                                     mode: ScreenshotMode::Window,
@@ -2742,7 +2742,7 @@ fn start_screenshot_capture(
                 .and_then(|id| client.toplevel_handle_by_identifier(id));
             if let Some(handle) = toplevel_handle {
                 if client.can_capture_toplevels() {
-                    match client.create_toplevel_capture_session(handle) {
+                    match client.create_toplevel_capture_session(handle, true) {
                         Ok((source_id, session_id)) => {
                             *active_screenshot_capture = Some(ActiveScreenshotCapture {
                                 mode: ScreenshotMode::Window,
@@ -7171,7 +7171,7 @@ fn start_preview_captures(
         let Some(handle_id) = client.toplevel_handle_by_identifier(toplevel_id) else {
             continue;
         };
-        match client.create_toplevel_capture_session(handle_id) {
+        match client.create_toplevel_capture_session(handle_id, false) {
             Ok((source_id, session_id)) => {
                 preview.capture_jobs.push(CaptureJob {
                     toplevel_id: toplevel_id.to_string(),
@@ -7288,7 +7288,7 @@ fn start_window_switcher_captures(
         let Some(handle_id) = client.toplevel_handle_by_identifier(toplevel_id) else {
             continue;
         };
-        match client.create_toplevel_capture_session(handle_id) {
+        match client.create_toplevel_capture_session(handle_id, false) {
             Ok((source_id, session_id)) => {
                 switcher.capture_jobs.push(CaptureJob {
                     toplevel_id: toplevel_id.to_string(),
