@@ -361,6 +361,7 @@ pub struct CaptureEngine {
     session_id: u32,
     ring: CaptureRing,
     in_flight_frames: HashMap<u32, usize>,
+    last_constraints: Option<CaptureConstraints>,
     configured: bool,
     stopped: bool,
     session_destroyed: bool,
@@ -393,6 +394,7 @@ impl CaptureEngine {
             session_id,
             ring: CaptureRing::new(),
             in_flight_frames: HashMap::new(),
+            last_constraints: None,
             configured: false,
             stopped: false,
             session_destroyed: false,
@@ -411,6 +413,39 @@ impl CaptureEngine {
         &self.ring
     }
 
+    pub fn set_mode_and_modifiers(
+        &mut self,
+        mode: CaptureMode,
+        allowed_modifiers: Option<Vec<u64>>,
+    ) {
+        self.mode = mode;
+        self.allowed_modifiers = allowed_modifiers;
+    }
+
+    /// Cancels any in-flight DMABUF frame, switches to `CaptureMode::ShmOnly`, and
+    /// reconfigures the capture ring to SHM using the most recent `CaptureConstraints`.
+    pub fn fallback_to_shm(&mut self, client: &mut WaylandClient) -> Result<(), String> {
+        for (frame_id, _) in self.in_flight_frames.drain() {
+            client.destroy_capture_frame(frame_id);
+        }
+        self.mode = CaptureMode::ShmOnly;
+        self.allowed_modifiers = None;
+        let Some(constraints) = self.last_constraints.as_ref() else {
+            self.configured = false;
+            return Err("missing capture constraints for SHM fallback".to_string());
+        };
+        if let Err(err) =
+            self.ring
+                .reconfigure(client, constraints, CaptureMode::ShmOnly, self.slot_count, None)
+        {
+            self.configured = false;
+            return Err(err);
+        }
+        self.configured = true;
+        let _ = self.request_next_frame(client);
+        Ok(())
+    }
+
     pub fn handle_event(
         &mut self,
         client: &mut WaylandClient,
@@ -421,6 +456,7 @@ impl CaptureEngine {
                 if *session_id != self.session_id {
                     return None;
                 }
+                self.last_constraints = Some(constraints.clone());
                 // Drain and destroy stale in-flight frames before reconfiguring slots so
                 // late events from pre-resize frames can never index the new ring.
                 for (frame_id, _) in self.in_flight_frames.drain() {

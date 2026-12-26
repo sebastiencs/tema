@@ -17,9 +17,9 @@ pub use {
     },
     mux::{MkvVideoCodec, MkvWriter},
     pipeline::{
-        build_ffmpeg_args, crop_bgra_frame, probe_nvenc_available, resolve_even_crop,
-        FfmpegFallbackEncoder, RecorderSession, RecordingConfig, RecordingContainer,
-        RecordingState,
+        build_ffmpeg_args, build_ffmpeg_copy_args, crop_bgra_frame, probe_nvenc_available,
+        resolve_even_crop, FfmpegFallbackEncoder, RecorderSession, RecordingConfig,
+        RecordingContainer, RecordingState, VaapiPipelineEncoder,
     },
     vaapi_h264::{VaapiH264Config, VaapiH264Encoder},
     vaapi_vpp::{

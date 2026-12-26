@@ -1,7 +1,7 @@
 use std::{
     io::{self, BufWriter, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -16,10 +16,14 @@ use crate::{
     recorder::{
         audio::{AudioCaptureMode, PipeWireAudioCapture, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE},
         capture::{
-            CaptureEngine, CaptureEngineEvent, CaptureMode, CaptureSourceTarget, DEFAULT_RING_SLOTS,
+            CaptureEngine, CaptureEngineEvent, CaptureMode, CaptureSlotBuffer, CaptureSourceTarget,
+            DEFAULT_RING_SLOTS,
         },
         mux::{MkvVideoCodec, MkvWriter},
+        vaapi_h264::{VaapiH264Config, VaapiH264Encoder},
+        vaapi_vpp::{VaapiContext, VaapiSurface, VaapiVpp},
     },
+    render::gbm::GbmBo,
     screenshot::CropRect,
     wayland::client::{ShellEvent, WaylandClient},
 };
@@ -238,6 +242,57 @@ pub fn build_ffmpeg_args(
     args
 }
 
+/// Builds `ffmpeg` arguments for muxing already-encoded H.264 packets (`-c:v copy -vsync passthrough`)
+/// from a streaming Matroska pipe (`pipe:0`) into MP4 or MKV, with optional PipeWire PCM audio.
+pub fn build_ffmpeg_copy_args(config: &RecordingConfig, audio_fd: Option<i32>) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "matroska".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+    ];
+
+    if let Some(fd) = audio_fd {
+        args.extend([
+            "-f".to_string(),
+            "f32le".to_string(),
+            "-ar".to_string(),
+            AUDIO_SAMPLE_RATE.to_string(),
+            "-ac".to_string(),
+            AUDIO_CHANNELS.to_string(),
+            "-i".to_string(),
+            format!("/dev/fd/{fd}"),
+        ]);
+    }
+
+    args.extend([
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-vsync".to_string(),
+        "passthrough".to_string(),
+    ]);
+
+    if config.container == RecordingContainer::Mp4 {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+
+    if audio_fd.is_some() {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+        ]);
+    }
+
+    args.push(config.output_path.to_string_lossy().into_owned());
+    args
+}
+
 fn create_audio_pipe_for_child() -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -283,6 +338,124 @@ impl Write for SharedMkvSink {
     }
 }
 
+struct FfmpegSinkProcess {
+    child: Child,
+    mkv_writer: MkvWriter<Box<dyn Write + Send>>,
+    audio_capture: Option<PipeWireAudioCapture>,
+}
+
+fn spawn_ffmpeg_mkv_sink(
+    config: &RecordingConfig,
+    out_w: u32,
+    out_h: u32,
+    codec: MkvVideoCodec,
+    codec_private: Option<&[u8]>,
+    build_args: impl FnOnce(&RecordingConfig, Option<i32>) -> Vec<String>,
+) -> Result<FfmpegSinkProcess, String> {
+    let (audio_read_fd, audio_write_fd) = if config.audio != AudioCaptureMode::None {
+        let (r, w) = create_audio_pipe_for_child()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+
+    let args = build_args(config, audio_read_fd.as_ref().map(|fd| fd.as_raw_fd()));
+
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
+
+    // Close parent's read end immediately after spawn so PipeWireAudioCapture
+    // receives EPIPE if ffmpeg exits early.
+    drop(audio_read_fd);
+
+    let audio_capture = if let Some(write_fd) = audio_write_fd {
+        match PipeWireAudioCapture::start(config.audio, write_fd) {
+            Ok(cap) => Some(cap),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(stdin) = child.stdin.take() else {
+        drop(audio_capture);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("ffmpeg child missing stdin pipe".to_string());
+    };
+
+    let writer: Box<dyn Write + Send> = Box::new(BufWriter::new(stdin));
+    let mkv_writer = match MkvWriter::new_video(writer, out_w, out_h, codec, codec_private) {
+        Ok(w) => w,
+        Err(err) => {
+            drop(audio_capture);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to initialize MKV stream to ffmpeg: {err}"));
+        }
+    };
+
+    Ok(FfmpegSinkProcess { child, mkv_writer, audio_capture })
+}
+
+fn finish_ffmpeg_process(
+    mkv_writer: &mut Option<MkvWriter<Box<dyn Write + Send>>>,
+    audio_capture: &mut Option<PipeWireAudioCapture>,
+    child: &mut Option<Child>,
+    output_path: &Path,
+) -> Result<PathBuf, String> {
+    let flush_res = mkv_writer.as_mut().map(MkvWriter::flush);
+    drop(mkv_writer.take());
+
+    if let Some(audio) = audio_capture.take() {
+        audio.stop();
+    }
+
+    if let Some(child) = child.take() {
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("failed to wait on ffmpeg: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("ffmpeg exited with {}", output.status)
+            } else {
+                format!("ffmpeg failed ({}): {stderr}", output.status)
+            });
+        }
+    }
+
+    if let Some(Err(err)) = flush_res {
+        return Err(format!("failed to flush video stream to ffmpeg: {err}"));
+    }
+
+    Ok(output_path.to_path_buf())
+}
+
+fn drop_ffmpeg_process(
+    mkv_writer: &mut Option<MkvWriter<Box<dyn Write + Send>>>,
+    audio_capture: &mut Option<PipeWireAudioCapture>,
+    child: &mut Option<Child>,
+) {
+    drop(mkv_writer.take());
+    if let Some(audio) = audio_capture.take() {
+        audio.stop();
+    }
+    if let Some(mut child) = child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 pub struct FfmpegFallbackEncoder {
     child: Option<Child>,
     mkv_writer: Option<MkvWriter<Box<dyn Write + Send>>>,
@@ -301,67 +474,22 @@ impl FfmpegFallbackEncoder {
         let out_w = crop.width;
         let out_h = crop.height;
 
-        let (audio_read_fd, audio_write_fd) = if config.audio != AudioCaptureMode::None {
-            let (r, w) = create_audio_pipe_for_child()?;
-            (Some(r), Some(w))
-        } else {
-            (None, None)
-        };
-
         let use_nvenc =
             matches!(config.container, RecordingContainer::Mp4 | RecordingContainer::Mkv)
                 && probe_nvenc_available();
-        let args =
-            build_ffmpeg_args(config, use_nvenc, audio_read_fd.as_ref().map(|fd| fd.as_raw_fd()));
-
-        let mut child = Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
-
-        // Close parent's read end immediately after spawn so PipeWireAudioCapture
-        // receives EPIPE if ffmpeg exits early.
-        drop(audio_read_fd);
-
-        let audio_capture = if let Some(write_fd) = audio_write_fd {
-            match PipeWireAudioCapture::start(config.audio, write_fd) {
-                Ok(cap) => Some(cap),
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-
-        let Some(stdin) = child.stdin.take() else {
-            drop(audio_capture);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("ffmpeg child missing stdin pipe".to_string());
-        };
-
-        let writer: Box<dyn Write + Send> = Box::new(BufWriter::new(stdin));
-        let mkv_writer =
-            match MkvWriter::new_video(writer, out_w, out_h, MkvVideoCodec::RawBgra32, None) {
-                Ok(w) => w,
-                Err(err) => {
-                    drop(audio_capture);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("failed to initialize MKV stream to ffmpeg: {err}"));
-                }
-            };
+        let proc = spawn_ffmpeg_mkv_sink(
+            config,
+            out_w,
+            out_h,
+            MkvVideoCodec::RawBgra32,
+            None,
+            |cfg, audio_fd| build_ffmpeg_args(cfg, use_nvenc, audio_fd),
+        )?;
 
         Ok(Self {
-            child: Some(child),
-            mkv_writer: Some(mkv_writer),
-            audio_capture,
+            child: Some(proc.child),
+            mkv_writer: Some(proc.mkv_writer),
+            audio_capture: proc.audio_capture,
             crop_scratch: Vec::new(),
             out_w,
             out_h,
@@ -454,52 +582,167 @@ impl FfmpegFallbackEncoder {
     /// Closes video/audio pipes so ffmpeg flushes and writes the container trailer (`moov`/Cues),
     /// then waits and verifies exit status.
     pub fn finish(mut self) -> Result<PathBuf, String> {
-        let flush_res = self.mkv_writer.as_mut().map(MkvWriter::flush);
-        drop(self.mkv_writer.take());
-
-        if let Some(audio) = self.audio_capture.take() {
-            audio.stop();
-        }
-
-        if let Some(child) = self.child.take() {
-            let output = child
-                .wait_with_output()
-                .map_err(|err| format!("failed to wait on ffmpeg: {err}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if stderr.is_empty() {
-                    format!("ffmpeg exited with {}", output.status)
-                } else {
-                    format!("ffmpeg failed ({}): {stderr}", output.status)
-                });
-            }
-        }
-
-        if let Some(Err(err)) = flush_res {
-            return Err(format!("failed to flush video stream to ffmpeg: {err}"));
-        }
-
-        Ok(self.output_path.clone())
+        finish_ffmpeg_process(
+            &mut self.mkv_writer,
+            &mut self.audio_capture,
+            &mut self.child,
+            &self.output_path,
+        )
     }
 }
 
 impl Drop for FfmpegFallbackEncoder {
     fn drop(&mut self) {
-        drop(self.mkv_writer.take());
-        if let Some(audio) = self.audio_capture.take() {
-            audio.stop();
+        drop_ffmpeg_process(&mut self.mkv_writer, &mut self.audio_capture, &mut self.child);
+    }
+}
+
+/// Zero-copy GPU recording pipeline: imports DMABUF capture slots directly into VA-API surfaces,
+/// converts/crops to NV12 via `VaapiVpp`, encodes H.264 via `VaapiH264Encoder`, and muxes AVCC
+/// packets with real PTS into `ffmpeg -c:v copy`.
+pub struct VaapiPipelineEncoder {
+    // CRITICAL drop order: `imported_slots` MUST drop before `ctx` (and before `CaptureEngine`'s `GbmBo`s).
+    imported_slots: Vec<Option<VaapiSurface>>,
+    nv12_surface: VaapiSurface,
+    vpp: VaapiVpp,
+    h264: VaapiH264Encoder,
+    ctx: VaapiContext,
+    crop: Option<CropRect>,
+    child: Option<Child>,
+    mkv_writer: Option<MkvWriter<Box<dyn Write + Send>>>,
+    audio_capture: Option<PipeWireAudioCapture>,
+    output_path: PathBuf,
+}
+
+impl VaapiPipelineEncoder {
+    pub fn start(
+        ctx: VaapiContext,
+        config: &RecordingConfig,
+        src_w: u32,
+        src_h: u32,
+        slot_count: usize,
+    ) -> Result<Self, String> {
+        let resolved = resolve_even_crop(src_w, src_h, config.crop)?;
+        let out_w = resolved.width;
+        let out_h = resolved.height;
+        let nominal_fps = if config.fps_cap == 0 { 60 } else { config.fps_cap.clamp(1, 240) };
+
+        let vpp = VaapiVpp::new(&ctx, out_w, out_h)?;
+        let nv12_surface = ctx.create_nv12_surface(out_w, out_h)?;
+        let h264 = VaapiH264Encoder::new(
+            &ctx,
+            VaapiH264Config {
+                width: out_w,
+                height: out_h,
+                fps: nominal_fps,
+                keyframe_interval: nominal_fps,
+                qp: 22,
+            },
+        )?;
+
+        let proc = spawn_ffmpeg_mkv_sink(
+            config,
+            out_w,
+            out_h,
+            MkvVideoCodec::H264,
+            Some(h264.codec_private()),
+            build_ffmpeg_copy_args,
+        )?;
+
+        let mut imported_slots = Vec::with_capacity(slot_count);
+        imported_slots.resize_with(slot_count, || None);
+
+        Ok(Self {
+            imported_slots,
+            nv12_surface,
+            vpp,
+            h264,
+            ctx,
+            crop: config.crop,
+            child: Some(proc.child),
+            mkv_writer: Some(proc.mkv_writer),
+            audio_capture: proc.audio_capture,
+            output_path: config.output_path.clone(),
+        })
+    }
+
+    pub fn clear_imported_slots(&mut self) {
+        for slot in &mut self.imported_slots {
+            *slot = None;
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    }
+
+    pub fn push_dmabuf_slot(
+        &mut self,
+        pts_ms: u64,
+        slot_index: usize,
+        bo: &GbmBo,
+    ) -> Result<(), String> {
+        if slot_index >= self.imported_slots.len() {
+            self.imported_slots.resize_with(slot_index + 1, || None);
+        }
+        if self.imported_slots[slot_index].is_none() {
+            let imported = self.ctx.import_gbm_bo(bo)?;
+            self.imported_slots[slot_index] = Some(imported);
+        }
+        let src_surface = self.imported_slots[slot_index]
+            .as_ref()
+            .expect("imported slot surface initialized");
+
+        self.vpp
+            .convert_to_nv12(src_surface, &self.nv12_surface, self.crop, false)?;
+        let (keyframe, avcc) = self.h264.encode_surface(&self.nv12_surface)?;
+
+        let writer = self
+            .mkv_writer
+            .as_mut()
+            .ok_or_else(|| "encoder already finished".to_string())?;
+        writer
+            .write_frame(pts_ms, keyframe, avcc)
+            .map_err(|err| format!("failed to write video frame to ffmpeg: {err}"))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<PathBuf, String> {
+        let res = finish_ffmpeg_process(
+            &mut self.mkv_writer,
+            &mut self.audio_capture,
+            &mut self.child,
+            &self.output_path,
+        );
+        self.clear_imported_slots();
+        res
+    }
+}
+
+impl Drop for VaapiPipelineEncoder {
+    fn drop(&mut self) {
+        drop_ffmpeg_process(&mut self.mkv_writer, &mut self.audio_capture, &mut self.child);
+        self.clear_imported_slots();
+    }
+}
+
+enum ActiveEncoder {
+    Ffmpeg(FfmpegFallbackEncoder),
+    Vaapi(VaapiPipelineEncoder),
+}
+
+impl ActiveEncoder {
+    fn finish(self) -> Result<PathBuf, String> {
+        match self {
+            Self::Ffmpeg(enc) => enc.finish(),
+            Self::Vaapi(enc) => enc.finish(),
         }
     }
 }
 
 pub struct RecorderSession {
     config: RecordingConfig,
+    // CRITICAL drop order: `encoder` MUST be declared BEFORE `capture` so even an implicit
+    // `Drop` without `stop()` destroys `imported_slots` (`VaapiSurface`s) before `CaptureEngine`'s `GbmBo`s!
+    encoder: Option<ActiveEncoder>,
+    pending_vaapi: Option<VaapiContext>,
     capture: CaptureEngine,
-    encoder: Option<FfmpegFallbackEncoder>,
     state: RecordingState,
     pts_origin_ns: Option<u64>,
     last_frame_at: Option<Instant>,
@@ -529,8 +772,9 @@ impl RecorderSession {
 
         Ok(Self {
             config,
-            capture,
             encoder: None,
+            pending_vaapi: None,
+            capture,
             state,
             pts_origin_ns: None,
             last_frame_at: None,
@@ -550,18 +794,91 @@ impl RecorderSession {
         event: &ShellEvent,
         now: Instant,
     ) -> bool {
+        if let ShellEvent::CaptureConstraints { session_id, constraints } = event {
+            if *session_id == self.capture.session_id() {
+                if let Some(ActiveEncoder::Vaapi(vaapi)) = self.encoder.as_mut() {
+                    vaapi.clear_imported_slots();
+                }
+                if self.encoder.is_none()
+                    && matches!(
+                        self.config.container,
+                        RecordingContainer::Mp4 | RecordingContainer::Mkv
+                    )
+                {
+                    if let Some(dev) = constraints.dmabuf_device {
+                        match VaapiContext::open_for_drm_dev(dev) {
+                            Ok(ctx)
+                                if ctx.capabilities().has_vpp
+                                    && ctx.capabilities().has_h264_encode =>
+                            {
+                                let allowed_mods = ctx.capture_allowed_modifiers();
+                                self.pending_vaapi = Some(ctx);
+                                self.capture.set_mode_and_modifiers(
+                                    CaptureMode::PreferDmabuf,
+                                    allowed_mods,
+                                );
+                            }
+                            Ok(_) => {
+                                log::debug!(
+                                    "VA-API device lacks VPP or H.264 encode; keeping SHM capture"
+                                );
+                            }
+                            Err(err) => {
+                                log::debug!("VA-API open failed ({err}); keeping SHM capture");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let Some(cap_event) = self.capture.handle_event(client, event) else {
             return false;
         };
 
         match cap_event {
-            CaptureEngineEvent::Configured { width, height, .. } => {
+            CaptureEngineEvent::Configured { width, height, dmabuf } => {
                 if self.encoder.is_none() && matches!(self.state, RecordingState::Recording { .. })
                 {
-                    let res = self.start_encoder(width, height);
-                    match res {
-                        Ok(enc) => self.encoder = Some(enc),
-                        Err(msg) => self.state = RecordingState::Failed(msg),
+                    if dmabuf {
+                        let vaapi_res = match self.pending_vaapi.take() {
+                            Some(ctx) => VaapiPipelineEncoder::start(
+                                ctx,
+                                &self.config,
+                                width,
+                                height,
+                                self.capture.ring().slot_count(),
+                            ),
+                            None => Err("missing VA-API context for DMABUF capture".to_string()),
+                        };
+                        match vaapi_res {
+                            Ok(vaapi) => self.encoder = Some(ActiveEncoder::Vaapi(vaapi)),
+                            Err(err) => {
+                                log::warn!(
+                                    "VA-API pipeline startup failed ({err}); falling back to SHM"
+                                );
+                                match self.capture.fallback_to_shm(client) {
+                                    Ok(()) => {
+                                        match self.start_encoder(
+                                            self.capture.ring().width(),
+                                            self.capture.ring().height(),
+                                        ) {
+                                            Ok(enc) => {
+                                                self.encoder = Some(ActiveEncoder::Ffmpeg(enc));
+                                            }
+                                            Err(msg) => self.state = RecordingState::Failed(msg),
+                                        }
+                                    }
+                                    Err(fb_err) => self.state = RecordingState::Failed(fb_err),
+                                }
+                            }
+                        }
+                    } else {
+                        self.pending_vaapi = None;
+                        match self.start_encoder(width, height) {
+                            Ok(enc) => self.encoder = Some(ActiveEncoder::Ffmpeg(enc)),
+                            Err(msg) => self.state = RecordingState::Failed(msg),
+                        }
                     }
                 }
             }
@@ -595,15 +912,30 @@ impl RecorderSession {
                     None => now.saturating_duration_since(*started_at).as_millis() as u64,
                 };
 
-                let push_result = match self.capture.shm_slot_bytes(frame.slot_index) {
-                    Some((bytes, stride)) => encoder.push_bgra_frame(
-                        pts_ms,
-                        bytes,
-                        stride as usize,
-                        frame.width,
-                        frame.height,
-                    ),
-                    None => Err("capture slot has no readable SHM buffer".to_string()),
+                let push_result = match encoder {
+                    ActiveEncoder::Vaapi(vaapi) => {
+                        match self.capture.ring().slot_buffer(frame.slot_index) {
+                            Some(CaptureSlotBuffer::Dmabuf { bo, .. }) => {
+                                vaapi.push_dmabuf_slot(pts_ms, frame.slot_index, bo)
+                            }
+                            Some(CaptureSlotBuffer::Shm(_)) => {
+                                Err("VA-API encoder received SHM capture slot".to_string())
+                            }
+                            None => Err(format!("missing capture slot {}", frame.slot_index)),
+                        }
+                    }
+                    ActiveEncoder::Ffmpeg(ffmpeg) => {
+                        match self.capture.shm_slot_bytes(frame.slot_index) {
+                            Some((bytes, stride)) => ffmpeg.push_bgra_frame(
+                                pts_ms,
+                                bytes,
+                                stride as usize,
+                                frame.width,
+                                frame.height,
+                            ),
+                            None => Err("capture slot has no readable SHM buffer".to_string()),
+                        }
+                    }
                 };
 
                 self.capture.release_slot(frame.slot_index);
@@ -620,11 +952,13 @@ impl RecorderSession {
                 }
             }
             CaptureEngineEvent::Stopped => {
+                self.pending_vaapi = None;
                 if matches!(self.state, RecordingState::Recording { .. }) {
                     self.state = RecordingState::Failed("capture session stopped".to_string());
                 }
             }
             CaptureEngineEvent::Error(msg) => {
+                self.pending_vaapi = None;
                 if matches!(self.state, RecordingState::Recording { .. }) {
                     self.state = RecordingState::Failed(msg);
                 }
@@ -661,17 +995,21 @@ impl RecorderSession {
     }
 
     pub fn stop(mut self, client: &mut WaylandClient) -> Result<PathBuf, String> {
-        self.capture.stop(client);
+        self.pending_vaapi = None;
+        let encoder = self.encoder.take();
         if let RecordingState::Failed(msg) = &self.state {
             let msg = msg.clone();
-            drop(self.encoder.take());
+            drop(encoder);
+            self.capture.stop(client);
             return Err(msg);
         }
         self.state = RecordingState::Finalizing;
-        match self.encoder.take() {
+        let finish_res = match encoder {
             Some(encoder) => encoder.finish(),
             None => Err("no frames captured".to_string()),
-        }
+        };
+        self.capture.stop(client);
+        finish_res
     }
 }
 
@@ -755,6 +1093,42 @@ mod tests {
         assert_eq!(RecordingContainer::Mp4.extension(), "mp4");
         assert_eq!(RecordingContainer::Mkv.extension(), "mkv");
         assert_eq!(RecordingContainer::Webm.extension(), "webm");
+    }
+
+    #[test]
+    fn build_ffmpeg_copy_args_uses_matroska_copy_and_faststart() {
+        let mp4_cfg = test_config(RecordingContainer::Mp4, "/tmp/vaapi.mp4");
+        let mp4_no_audio = build_ffmpeg_copy_args(&mp4_cfg, None);
+        assert!(mp4_no_audio
+            .windows(4)
+            .any(|w| w == ["-f", "matroska", "-i", "pipe:0"]));
+        assert!(mp4_no_audio.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(mp4_no_audio
+            .windows(2)
+            .any(|w| w == ["-vsync", "passthrough"]));
+        assert!(mp4_no_audio
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"]));
+        assert!(!mp4_no_audio.iter().any(|a| a == "-c:a"));
+        assert_eq!(mp4_no_audio.last().map(String::as_str), Some("/tmp/vaapi.mp4"));
+
+        let mp4_audio = build_ffmpeg_copy_args(&mp4_cfg, Some(5));
+        assert!(mp4_audio
+            .windows(8)
+            .any(|w| w == ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "/dev/fd/5"]));
+        assert!(mp4_audio
+            .windows(4)
+            .any(|w| w == ["-c:a", "aac", "-b:a", "192k"]));
+
+        let mkv_cfg = test_config(RecordingContainer::Mkv, "/tmp/vaapi.mkv");
+        let mkv_audio = build_ffmpeg_copy_args(&mkv_cfg, Some(8));
+        assert!(mkv_audio.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(mkv_audio.windows(2).any(|w| w == ["-vsync", "passthrough"]));
+        assert!(!mkv_audio.iter().any(|a| a == "-movflags"));
+        assert!(mkv_audio
+            .windows(4)
+            .any(|w| w == ["-c:a", "aac", "-b:a", "192k"]));
+        assert_eq!(mkv_audio.last().map(String::as_str), Some("/tmp/vaapi.mkv"));
     }
 
     #[test]
@@ -1077,5 +1451,74 @@ mod tests {
 
         let pts = extract_mkv_simple_block_pts(&sink.bytes());
         assert_eq!(pts, vec![0, 33, 100]);
+    }
+
+    #[test]
+    fn capture_engine_fallback_to_shm_requires_constraints_then_reconfigures_shm() {
+        let (mut client, mut server, output_id) = connect_mock_capture_client();
+        let mut engine = CaptureEngine::start(
+            &mut client,
+            CaptureSourceTarget::Output { output_id },
+            CaptureMode::PreferDmabuf,
+            true,
+            DEFAULT_RING_SLOTS,
+            Some(vec![0x0100_0000_0000_0001u64]),
+        )
+        .unwrap();
+
+        // Missing last_constraints returns Err.
+        assert!(engine.fallback_to_shm(&mut client).is_err());
+
+        client.flush().unwrap();
+        let mut session_id = None;
+        while session_id.is_none() {
+            for m in server.read_messages().unwrap() {
+                if m.opcode == ext_image_copy_capture_manager_v1::req::CREATE_SESSION {
+                    session_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                }
+            }
+        }
+        let session_id = session_id.unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(8).u32(6);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE),
+        );
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_XRGB8888);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::SHM_FORMAT),
+        );
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::DONE),
+        );
+
+        let mut configured = false;
+        for ev in client.dispatch_pending().unwrap() {
+            if let Some(CaptureEngineEvent::Configured { width, height, dmabuf }) =
+                engine.handle_event(&mut client, &ev)
+            {
+                assert_eq!((width, height, dmabuf), (8, 6, false));
+                configured = true;
+            }
+        }
+        assert!(configured);
+        client.flush().unwrap();
+        let first_frame_id = read_next_capture_frame_id(&mut server, session_id);
+
+        // Fallback destroys the in-flight frame, forces SHM, reconfigures, and requests a new frame.
+        engine.fallback_to_shm(&mut client).unwrap();
+        assert!(!engine.ring().is_dmabuf());
+        assert_eq!(engine.ring().width(), 8);
+        assert_eq!(engine.ring().height(), 6);
+        client.flush().unwrap();
+        let second_frame_id = read_next_capture_frame_id(&mut server, session_id);
+        assert_ne!(first_frame_id, second_frame_id);
+
+        engine.stop(&mut client);
     }
 }
