@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::{
     battery::{BatteryState, BatteryStatus},
     config::ThemeConfig,
+    ddc::{DdcSnapshot, DDC_PERMISSION_HINT},
     settings::kdl_edit::CompositorSettings,
     system::{format_duration_hm, BrightnessState, PowerProfileState},
     ui::layout::{fade_rgba, HitId, UiNode},
@@ -12,9 +13,9 @@ use super::{
     widgets::{
         card_row, grouped_card, growing_column, icon_badge, icon_leading, row_with_control,
         section_group, section_header_row, segmented_pills, setting_header, slider_block,
-        status_pill,
+        status_pill, text_node,
     },
-    HoverTarget, SettingsAction, SettingsSlider,
+    HoverTarget, SettingsAction, SettingsSlider, MAX_DDC_SLIDERS,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -22,6 +23,7 @@ pub(super) fn build_power_page(
     theme: &ThemeConfig,
     battery: &BatteryState,
     brightness: &BrightnessState,
+    ddc: &DdcSnapshot,
     power_profile: &PowerProfileState,
     compositor_settings: &CompositorSettings,
     hovered: Option<&HoverTarget>,
@@ -93,6 +95,40 @@ pub(super) fn build_power_page(
             )],
             s,
         ));
+    }
+
+    for (idx, display) in ddc.displays.iter().take(MAX_DDC_SLIDERS).enumerate() {
+        let pct = display.percent.min(100);
+        let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
+        hw_rows.push(card_row(
+            vec![icon_leading(
+                icon_badge("\u{f00e0}", theme, true, s, border_w),
+                growing_column(
+                    vec![slider_block(
+                        theme,
+                        &display.label,
+                        Some(&format!("DDC/CI · {} (0%–100%)", display.connector)),
+                        format!("{pct}%"),
+                        SettingsSlider::DdcBrightness(idx),
+                        ratio,
+                        hovered,
+                        s,
+                        border_w,
+                    )],
+                    0.0,
+                ),
+                s,
+            )],
+            s,
+        ));
+    }
+
+    if ddc.permission_denied {
+        let hint = ddc
+            .permission_hint
+            .as_deref()
+            .unwrap_or(DDC_PERMISSION_HINT);
+        hw_rows.push(card_row(vec![text_node(hint, theme, 11.5 * s, false, theme.muted)], s));
     }
 
     if power_profile.available {
