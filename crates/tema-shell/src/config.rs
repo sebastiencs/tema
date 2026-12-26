@@ -7,6 +7,7 @@ use std::{
 };
 
 use {
+    crate::recorder::{AudioCaptureMode, RecordingContainer},
     inotify::{Inotify, WatchDescriptor, WatchMask},
     kdl::{KdlDocument, KdlNode, KdlValue},
 };
@@ -561,6 +562,27 @@ impl Default for AutostartConfig {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordingUserConfig {
+    pub output_dir: Option<PathBuf>,
+    pub container: RecordingContainer,
+    pub fps: u32,
+    pub audio: AudioCaptureMode,
+    pub paint_cursors: bool,
+}
+
+impl Default for RecordingUserConfig {
+    fn default() -> Self {
+        Self {
+            output_dir: None,
+            container: RecordingContainer::Mp4,
+            fps: 60,
+            audio: AudioCaptureMode::None,
+            paint_cursors: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -575,6 +597,7 @@ pub struct ShellConfig {
     pub osd: OsdConfig,
     pub clipboard: ClipboardConfig,
     pub autostart: AutostartConfig,
+    pub recording: RecordingUserConfig,
 }
 
 impl ShellConfig {
@@ -703,6 +726,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "osd" => parse_osd_node(node, &mut config.osd)?,
             "clipboard" => parse_clipboard_node(node, &mut config.clipboard)?,
             "autostart" => parse_autostart_node(node, &mut config.autostart)?,
+            "recording" => parse_recording_node(node, &mut config.recording)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -2674,6 +2698,95 @@ fn parse_autostart_node(
     Ok(())
 }
 
+fn parse_recording_container(
+    field: &str,
+    value: &KdlValue,
+) -> Result<RecordingContainer, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mp4" => Ok(RecordingContainer::Mp4),
+        "mkv" => Ok(RecordingContainer::Mkv),
+        "webm" => Ok(RecordingContainer::Webm),
+        _ => Err(invalid(field, format!("expected \"mp4\", \"mkv\", or \"webm\", got `{s}`"))),
+    }
+}
+
+fn parse_recording_audio(field: &str, value: &KdlValue) -> Result<AudioCaptureMode, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(AudioCaptureMode::None),
+        "system" => Ok(AudioCaptureMode::SystemMonitor),
+        "mic" => Ok(AudioCaptureMode::Microphone),
+        "both" => Ok(AudioCaptureMode::Both),
+        _ => Err(invalid(
+            field,
+            format!("expected \"none\", \"system\", \"mic\", or \"both\", got `{s}`"),
+        )),
+    }
+}
+
+fn apply_recording_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    recording: &mut RecordingUserConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "output_dir" => {
+            let s = expect_string(field, value)?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(invalid(field, "recording output-dir must not be empty"));
+            }
+            recording.output_dir = Some(PathBuf::from(trimmed));
+        }
+        "container" => recording.container = parse_recording_container(field, value)?,
+        "fps" => recording.fps = parse_bounded_u32(field, value, 0, 240)?,
+        "audio" => recording.audio = parse_recording_audio(field, value)?,
+        "paint_cursors" => recording.paint_cursors = expect_bool(field, value)?,
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_recording_node(
+    node: &KdlNode,
+    recording: &mut RecordingUserConfig,
+) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("recording", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("recording.{key}");
+        apply_recording_setting(&key, &field, entry.value(), recording, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("recording.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_recording_setting(&key, &field, first.value(), recording, false)?;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -4238,6 +4351,92 @@ mod tests {
         assert!(matches!(
             parse_kdl("autostart { enabled \"yes\" }"),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "autostart.enabled"
+        ));
+    }
+
+    #[test]
+    fn recording_kdl_defaults_and_parsing() {
+        let default_cfg = ShellConfig::default();
+        assert_eq!(
+            default_cfg.recording,
+            RecordingUserConfig {
+                output_dir: None,
+                container: RecordingContainer::Mp4,
+                fps: 60,
+                audio: AudioCaptureMode::None,
+                paint_cursors: true,
+            }
+        );
+
+        let block_kdl = r#"
+            shell {
+                recording {
+                    output-dir "~/Screencasts"
+                    container "mkv"
+                    fps 120
+                    audio "both"
+                    paint-cursors #false
+                }
+            }
+        "#;
+        let (block_cfg, saw_shell) = parse_unified_kdl(block_kdl).expect("valid recording block");
+        assert!(saw_shell);
+        assert_eq!(
+            block_cfg.recording,
+            RecordingUserConfig {
+                output_dir: Some(PathBuf::from("~/Screencasts")),
+                container: RecordingContainer::Mkv,
+                fps: 120,
+                audio: AudioCaptureMode::Both,
+                paint_cursors: false,
+            }
+        );
+
+        let inline_kdl = r#"
+            recording output-dir="/tmp/caps" container="webm" fps=0 audio="system" paint-cursors=#true
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline recording");
+        assert_eq!(
+            inline_cfg.recording,
+            RecordingUserConfig {
+                output_dir: Some(PathBuf::from("/tmp/caps")),
+                container: RecordingContainer::Webm,
+                fps: 0,
+                audio: AudioCaptureMode::SystemMonitor,
+                paint_cursors: true,
+            }
+        );
+
+        let mic_cfg = parse_kdl(r#"recording audio="mic""#).expect("valid mic audio");
+        assert_eq!(mic_cfg.recording.audio, AudioCaptureMode::Microphone);
+
+        let none_cfg = parse_kdl(r#"recording audio="none" container="mp4""#).expect("valid none");
+        assert_eq!(none_cfg.recording.audio, AudioCaptureMode::None);
+        assert_eq!(none_cfg.recording.container, RecordingContainer::Mp4);
+
+        assert!(matches!(
+            parse_kdl(r#"recording { output-dir "   " }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording.output_dir"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"recording { container "avi" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording.container"
+        ));
+        assert!(matches!(
+            parse_kdl("recording { fps 241 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording.fps"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"recording { audio "invalid" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording.audio"
+        ));
+        assert!(matches!(
+            parse_kdl("recording unknown-prop=#true"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording.unknown_prop"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"recording "bad""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "recording"
         ));
     }
 }

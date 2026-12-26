@@ -46,6 +46,15 @@ pub enum OsdTriggerKind {
     Custom { label: String, progress: Option<u8> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordCtlAction {
+    Start,
+    Stop,
+    Toggle,
+    Status,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum CtlRequest {
@@ -72,6 +81,9 @@ pub enum CtlRequest {
         #[serde(default)]
         delay_secs: u8,
     },
+    Record {
+        action: RecordCtlAction,
+    },
     Osd {
         kind: OsdTriggerKind,
     },
@@ -83,10 +95,27 @@ pub enum CtlRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CtlReply {
     Ok,
-    Dnd { enabled: bool },
-    NotificationApps { apps: Vec<String> },
-    LockNotifications { mode: String, total_count: usize, items: Vec<LockNotificationItem> },
-    Error { message: String },
+    Dnd {
+        enabled: bool,
+    },
+    NotificationApps {
+        apps: Vec<String>,
+    },
+    LockNotifications {
+        mode: String,
+        total_count: usize,
+        items: Vec<LockNotificationItem>,
+    },
+    RecordingStatus {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// A parsed control request paired with its open client socket for sending a custom [`CtlReply`].
@@ -128,10 +157,11 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
         "clipboard" | "toggle-clipboard" => Ok(CtlRequest::ToggleClipboard),
         "toggle-launcher" => Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All }),
+        "record" => Ok(CtlRequest::Record { action: RecordCtlAction::Toggle }),
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, record, osd, inspect, quit)"
         )),
     }
 }
@@ -139,7 +169,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, record, osd, inspect, quit)".to_string(),
         );
     };
 
@@ -163,6 +193,10 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
 
     if cmd == "osd" {
         return parse_osd_ctl_args(&args[1..]);
+    }
+
+    if cmd == "record" {
+        return parse_record_ctl_args(&args[1..]);
     }
 
     if cmd != "screenshot" {
@@ -339,6 +373,24 @@ fn parse_osd_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
     };
 
     Ok(CtlRequest::Osd { kind })
+}
+
+fn parse_record_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
+    if let Some(extra) = args.get(1) {
+        return Err(format!("unexpected argument after record subcommand: {extra}"));
+    }
+    let action = match args.first().map(String::as_str) {
+        None | Some("toggle") => RecordCtlAction::Toggle,
+        Some("start") => RecordCtlAction::Start,
+        Some("stop") => RecordCtlAction::Stop,
+        Some("status") => RecordCtlAction::Status,
+        Some(other) => {
+            return Err(format!(
+                "unknown record subcommand '{other}' (expected one of: start, stop, toggle, status)"
+            ));
+        }
+    };
+    Ok(CtlRequest::Record { action })
 }
 
 #[derive(Debug)]
@@ -1030,5 +1082,80 @@ mod tests {
         let decoded: CtlRequest =
             serde_json::from_str(&json).expect("deserialize toggle-clipboard");
         assert_eq!(decoded, CtlRequest::ToggleClipboard);
+    }
+
+    #[test]
+    fn record_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_arg("record"),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Toggle })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["record"])),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Toggle })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["record", "start"])),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Start })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["record", "stop"])),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Stop })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["record", "toggle"])),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Toggle })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["record", "status"])),
+            Ok(CtlRequest::Record { action: RecordCtlAction::Status })
+        );
+
+        assert!(parse_ctl_cli_args(&to_args(&["record", "bogus"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["record", "start", "extra"])).is_err());
+
+        for action in [
+            RecordCtlAction::Start,
+            RecordCtlAction::Stop,
+            RecordCtlAction::Toggle,
+            RecordCtlAction::Status,
+        ] {
+            let req = CtlRequest::Record { action };
+            let json = serde_json::to_string(&req).expect("serialize record request");
+            let decoded: CtlRequest =
+                serde_json::from_str(&json).expect("deserialize record request");
+            assert_eq!(decoded, req);
+        }
+
+        for reply in [
+            CtlReply::RecordingStatus { active: false, elapsed_secs: None, output_path: None },
+            CtlReply::RecordingStatus {
+                active: true,
+                elapsed_secs: Some(42),
+                output_path: Some("/tmp/tema-recording.mp4".to_string()),
+            },
+        ] {
+            let json = serde_json::to_string(&reply).expect("serialize recording status reply");
+            let decoded: CtlReply =
+                serde_json::from_str(&json).expect("deserialize recording status reply");
+            assert_eq!(decoded, reply);
+        }
+
+        let idle_json = serde_json::to_string(&CtlReply::RecordingStatus {
+            active: false,
+            elapsed_secs: None,
+            output_path: None,
+        })
+        .expect("serialize idle status");
+        assert_eq!(idle_json, r#"{"status":"recording_status","active":false}"#);
+        let decoded_idle: CtlReply =
+            serde_json::from_str(&idle_json).expect("deserialize idle status");
+        assert_eq!(
+            decoded_idle,
+            CtlReply::RecordingStatus { active: false, elapsed_secs: None, output_path: None }
+        );
     }
 }
