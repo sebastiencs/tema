@@ -20,6 +20,7 @@ pub(crate) struct IpcSnapshot {
     pub window_switcher: proto::WindowSwitcherState,
     pub config_errors: Vec<String>,
     pub anr: Vec<proto::AnrWindow>,
+    pub(crate) session_locked: bool,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -35,6 +36,7 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
             .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state()),
         config_errors: config_errors(state),
         anr: anr(state),
+        session_locked: state.session_lock.input_gated(),
     }
 }
 
@@ -83,6 +85,9 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
             Some(proto::Event::WindowSwitcher(snapshot.window_switcher.clone()))
         }
         proto::Topic::Anr => Some(proto::Event::Anr { windows: snapshot.anr.clone() }),
+        proto::Topic::SessionLock => {
+            Some(proto::Event::SessionLock { locked: snapshot.session_locked })
+        }
     }
 }
 
@@ -458,6 +463,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::Anr),
             Some(proto::Event::Anr { windows: Vec::new() })
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::SessionLock),
+            Some(proto::Event::SessionLock { locked: false })
         );
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());
     }
