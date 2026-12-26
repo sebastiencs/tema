@@ -3508,6 +3508,9 @@ mod tests {
                     active_path: Some(
                         "/org/freedesktop/NetworkManager/ActiveConnection/99".to_string(),
                     ),
+                    vpn_type: "OpenVPN".to_string(),
+                    autoconnect: true,
+                    ipv4: Some("10.8.0.2/24".to_string()),
                 },
                 crate::network::VpnConnection {
                     name: "Home WireGuard".to_string(),
@@ -3515,6 +3518,9 @@ mod tests {
                     active: false,
                     connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
                     active_path: None,
+                    vpn_type: "WireGuard".to_string(),
+                    autoconnect: false,
+                    ipv4: None,
                 },
             ],
             ..Default::default()

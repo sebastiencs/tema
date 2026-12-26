@@ -1,4 +1,10 @@
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::Ipv4Addr,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 /// NetworkManager well-known D-Bus service name.
 pub const NM_DEST: &str = "org.freedesktop.NetworkManager";
@@ -61,6 +67,122 @@ pub struct WiredState {
     pub mac: Option<String>,
 }
 
+/// Supported VPN configuration file formats for `nmcli connection import`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VpnImportKind {
+    #[default]
+    WireGuard,
+    OpenVpn,
+}
+
+impl VpnImportKind {
+    pub fn nmcli_type(self) -> &'static str {
+        match self {
+            Self::WireGuard => "wireguard",
+            Self::OpenVpn => "openvpn",
+        }
+    }
+
+    pub fn from_path(path: &str) -> Option<Self> {
+        let lower = path.trim().to_ascii_lowercase();
+        if lower.ends_with(".conf") {
+            Some(Self::WireGuard)
+        } else if lower.ends_with(".ovpn") {
+            Some(Self::OpenVpn)
+        } else {
+            None
+        }
+    }
+}
+
+/// Human-readable label for a NetworkManager VPN connection type + optional `vpn.service-type`.
+pub fn format_vpn_type(conn_type: Option<&str>, service_type: Option<&str>) -> String {
+    if conn_type == Some("wireguard") {
+        return "WireGuard".to_string();
+    }
+    if let Some(svc) = service_type {
+        let lower = svc.to_ascii_lowercase();
+        if lower.contains("openvpn") {
+            return "OpenVPN".to_string();
+        }
+        if lower.contains("openconnect") {
+            return "OpenConnect".to_string();
+        }
+        if lower.contains("l2tp") {
+            return "L2TP".to_string();
+        }
+        if lower.contains("strongswan") || lower.contains("libreswan") || lower.contains("ipsec") {
+            return "IPsec".to_string();
+        }
+        if lower.contains("wireguard") {
+            return "WireGuard".to_string();
+        }
+    }
+    "VPN".to_string()
+}
+
+/// Run a subprocess with bounded wall-clock timeout, draining stdout/stderr without deadlock
+/// and killing + reaping on timeout.
+pub fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to run {program}: {err}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("{program} timed out after {}ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(15).min(remaining));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("failed waiting for {program}: {err}"));
+            }
+        }
+    };
+
+    let out = stdout_handle.join().unwrap_or_default();
+    let err = stderr_handle.join().unwrap_or_default();
+    Ok((status.success(), out, err))
+}
+
 /// Saved or active NetworkManager VPN / WireGuard profile.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VpnConnection {
@@ -69,6 +191,9 @@ pub struct VpnConnection {
     pub active: bool,
     pub connection_path: String,
     pub active_path: Option<String>,
+    pub vpn_type: String,
+    pub autoconnect: bool,
+    pub ipv4: Option<String>,
 }
 
 /// Summary of a visible Wi-Fi access point reported by NetworkManager.
@@ -84,6 +209,7 @@ pub struct WifiAccessPoint {
 /// Snapshot of NetworkManager Wi-Fi adapter and access point state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WifiState {
+    pub nm_available: bool,
     pub available: bool,
     pub enabled: bool,
     pub device_path: Option<String>,
@@ -109,6 +235,9 @@ pub enum NetworkCommand {
     Disconnect,
     ConnectVpn(String),
     DisconnectVpn(String),
+    ImportVpn { path: String, kind: VpnImportKind },
+    SetVpnAutoconnect { uuid: String, autoconnect: bool },
+    DeleteVpn(String),
 }
 
 /// Format a NetworkManager IPv4 `Nameservers` `u32` (network byte order stored in host-endian
@@ -325,6 +454,7 @@ mod tests {
         assert_eq!(format_ipv4_nm_u32(0x0808_0808), "8.8.8.8");
 
         let state = WifiState::default();
+        assert!(!state.nm_available);
         assert_eq!(state.active_details, None);
         assert_eq!(
             state.wired,
@@ -349,7 +479,59 @@ mod tests {
                 active: false,
                 connection_path: String::new(),
                 active_path: None,
+                vpn_type: String::new(),
+                autoconnect: false,
+                ipv4: None,
             }
         );
+    }
+
+    #[test]
+    fn vpn_type_formatting_and_import_kind_detection() {
+        assert_eq!(format_vpn_type(Some("wireguard"), None), "WireGuard");
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.openvpn")),
+            "OpenVPN"
+        );
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.openconnect")),
+            "OpenConnect"
+        );
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.strongswan")),
+            "IPsec"
+        );
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.libreswan")),
+            "IPsec"
+        );
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.ipsec")),
+            "IPsec"
+        );
+        assert_eq!(
+            format_vpn_type(Some("vpn"), Some("org.freedesktop.NetworkManager.l2tp")),
+            "L2TP"
+        );
+        assert_eq!(format_vpn_type(Some("vpn"), Some("com.example.custom")), "VPN");
+        assert_eq!(format_vpn_type(None, None), "VPN");
+
+        assert_eq!(VpnImportKind::from_path(" /tmp/wg0.CONF "), Some(VpnImportKind::WireGuard));
+        assert_eq!(VpnImportKind::from_path("client.ovpn"), Some(VpnImportKind::OpenVpn));
+        assert_eq!(VpnImportKind::from_path("profile.txt"), None);
+        assert_eq!(VpnImportKind::WireGuard.nmcli_type(), "wireguard");
+        assert_eq!(VpnImportKind::OpenVpn.nmcli_type(), "openvpn");
+    }
+
+    #[test]
+    fn run_command_with_timeout_handles_success_and_timeout() {
+        let (ok, out, _err) =
+            run_command_with_timeout("sh", &["-c", "printf hello"], Duration::from_secs(2))
+                .expect("sh should succeed");
+        assert!(ok);
+        assert_eq!(out, "hello");
+
+        let timed_out = run_command_with_timeout("sleep", &["10"], Duration::from_millis(50));
+        assert!(timed_out.is_err(), "expected timeout error, got {timed_out:?}");
     }
 }
