@@ -3286,6 +3286,7 @@ pub fn reload_from_disk(
                 for seat_id in state.seats.ids() {
                     state.seats[seat_id].keyboard = state.xkb.create_keyboard_state();
                 }
+                crate::ipc::mark_dirty(state, dispatcher);
             }
             Err(err) => {
                 log::warn!(

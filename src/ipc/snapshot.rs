@@ -21,6 +21,7 @@ pub(crate) struct IpcSnapshot {
     pub config_errors: Vec<String>,
     pub anr: Vec<proto::AnrWindow>,
     pub(crate) session_locked: bool,
+    pub keyboard_state: proto::KeyboardStateInfo,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -37,6 +38,18 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
         config_errors: config_errors(state),
         anr: anr(state),
         session_locked: state.session_lock.input_gated(),
+        keyboard_state: keyboard_state(state),
+    }
+}
+
+fn keyboard_state(state: &State) -> proto::KeyboardStateInfo {
+    let seat = &state.seats[crate::seats::SeatId::SEAT0];
+    proto::KeyboardStateInfo {
+        seat: crate::seats::SEAT0_NAME.to_string(),
+        layout_index: seat.keyboard.active_layout_index(),
+        layout_name: seat.keyboard.active_layout_name(),
+        caps_lock: seat.keyboard.caps_lock(),
+        num_lock: seat.keyboard.num_lock(),
     }
 }
 
@@ -87,6 +100,9 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::Anr => Some(proto::Event::Anr { windows: snapshot.anr.clone() }),
         proto::Topic::SessionLock => {
             Some(proto::Event::SessionLock { locked: snapshot.session_locked })
+        }
+        proto::Topic::KeyboardState => {
+            Some(proto::Event::KeyboardState(snapshot.keyboard_state.clone()))
         }
     }
 }
@@ -430,7 +446,19 @@ mod tests {
     fn an_empty_state_has_no_focus_and_no_lists() {
         let state = state_for_tests();
         let snapshot = build(&state);
-        assert_eq!(snapshot, IpcSnapshot::default());
+        let expected_keyboard = keyboard_state(&state);
+        assert_eq!(expected_keyboard.seat, crate::seats::SEAT0_NAME);
+        assert_eq!(expected_keyboard.layout_index, 0);
+        assert!(!expected_keyboard.layout_name.is_empty());
+        assert!(!expected_keyboard.caps_lock);
+        assert!(!expected_keyboard.num_lock);
+        assert_eq!(
+            snapshot,
+            IpcSnapshot {
+                keyboard_state: expected_keyboard.clone(),
+                ..IpcSnapshot::default()
+            }
+        );
         assert_eq!(
             topic(&snapshot, proto::Topic::FocusedWindow),
             Some(proto::Event::FocusedWindow { window: None })
@@ -467,6 +495,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::SessionLock),
             Some(proto::Event::SessionLock { locked: false })
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::KeyboardState),
+            Some(proto::Event::KeyboardState(expected_keyboard))
         );
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());
     }

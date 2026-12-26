@@ -2519,6 +2519,9 @@ pub fn handle_keyboard_key_at(
     }
     let time = input_time.msec();
     let changed_modifiers = state.seats[seat].keyboard.update_key(key, key_state == 1);
+    if changed_modifiers.is_some() {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
     log::debug!(
         "seat keyboard key key={} state={} time={} focus_before={:?}",
         key,
