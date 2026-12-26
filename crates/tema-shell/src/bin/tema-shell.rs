@@ -22,8 +22,8 @@ use tema_shell::{
     bluetooth::BluetoothCommand,
     clock,
     config::{
-        self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, SwitcherConfig,
-        SwitcherStyle, WallpaperMode,
+        self, BarModule, BarPosition, ConfigWatcher, NotificationMonitor, NotificationPosition,
+        NotificationsConfig, Rgba, ShellConfig, SwitcherConfig, SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
     dbus::DbusRuntime,
@@ -37,8 +37,8 @@ use tema_shell::{
     mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
     notifications::{
-        Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
-        CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
+        Notification, NotificationCommand, NotificationPolicy, NotificationState,
+        CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
@@ -66,7 +66,7 @@ use tema_shell::{
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
         CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
-        MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -588,10 +588,86 @@ struct WindowSwitcherSurface {
     frame_pending: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct NotifHoverPause {
+    paused_at: Option<Instant>,
+    accumulated: HashMap<(u32, Instant), Duration>,
+}
+
+impl NotifHoverPause {
+    fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        }
+    }
+
+    /// Resume from hover pause, accruing `now - max(paused_at, toast.created_at)` for each active expiring toast.
+    fn resume(&mut self, active: &[Notification], now: Instant) -> bool {
+        let Some(paused_at) = self.paused_at.take() else {
+            return false;
+        };
+        for n in active {
+            if n.expires_at.is_some() {
+                let start = paused_at.max(n.created_at);
+                let delta = now.saturating_duration_since(start);
+                *self
+                    .accumulated
+                    .entry((n.id, n.created_at))
+                    .or_insert(Duration::ZERO) += delta;
+            }
+        }
+        true
+    }
+
+    fn clear_pause(&mut self) {
+        self.paused_at = None;
+    }
+
+    fn retain_active(&mut self, active: &[Notification]) {
+        self.accumulated
+            .retain(|key, _| active.iter().any(|n| (n.id, n.created_at) == *key));
+    }
+
+    fn effective_expiry(&self, n: &Notification) -> Option<Instant> {
+        let exp = n.expires_at?;
+        let acc = self
+            .accumulated
+            .get(&(n.id, n.created_at))
+            .copied()
+            .unwrap_or(Duration::ZERO);
+        Some(exp + acc)
+    }
+
+    fn next_expiry(&self, active: &[Notification], exclude: &HashSet<u32>) -> Option<Instant> {
+        if self.paused_at.is_some() {
+            return None;
+        }
+        active
+            .iter()
+            .filter(|n| !exclude.contains(&n.id))
+            .filter_map(|n| self.effective_expiry(n))
+            .min()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ToastPlacement {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    initial_scale_120: u32,
+    anchor: Anchor,
+    margins: (i32, i32, i32, i32), // (top, right, bottom, left)
+}
+
 struct NotificationSurface {
     output_id: Option<u32>,
     output_name: Option<String>,
-    bar_position: BarPosition,
+    anchor: Anchor,
+    margins: (i32, i32, i32, i32),
     ids: LayerSurfaceIds,
     configured: Option<(u32, u32)>,
     logical_size: (u32, u32),
@@ -2943,8 +3019,10 @@ fn cleanup_notifications(notif: &mut NotificationSurface, client: &mut WaylandCl
 
 fn close_notification_surface(
     notif_surface: &mut Option<NotificationSurface>,
+    hover_pause: &mut NotifHoverPause,
     client: &mut WaylandClient,
 ) {
+    hover_pause.clear_pause();
     if let Some(mut notif) = notif_surface.take() {
         cleanup_notifications(&mut notif, client);
     }
@@ -4852,12 +4930,96 @@ fn present_preview(
     Ok(())
 }
 
-fn has_expiring_visible_toast(notifs: &NotificationState) -> bool {
+fn has_expiring_visible_toast(
+    notifs: &NotificationState,
+    cfg: &NotificationsConfig,
+    hover_pause: &NotifHoverPause,
+) -> bool {
+    if hover_pause.is_paused() || !cfg.show_countdown {
+        return false;
+    }
+    let max_visible = (cfg.max_visible as usize).clamp(1, 8);
     notifs
         .active
         .iter()
-        .take(MAX_VISIBLE_TOASTS)
+        .take(max_visible)
         .any(|n| n.expires_at.is_some())
+}
+
+fn toast_anchor_and_margins(
+    config: &ShellConfig,
+    output_name: Option<&str>,
+) -> (Anchor, (i32, i32, i32, i32)) {
+    let bar_pos = config.bar_for_output(output_name).position;
+    let resolved = match config.notifications.position {
+        NotificationPosition::Auto => match bar_pos {
+            BarPosition::Top => NotificationPosition::TopRight,
+            BarPosition::Bottom => NotificationPosition::BottomRight,
+        },
+        explicit => explicit,
+    };
+    let top_gap = if bar_pos == BarPosition::Top { POPUP_BAR_GAP } else { NOTIF_MARGIN_GAP };
+    let bottom_gap = if bar_pos == BarPosition::Bottom { POPUP_BAR_GAP } else { NOTIF_MARGIN_GAP };
+    match resolved {
+        NotificationPosition::TopRight => {
+            (Anchor::TOP | Anchor::RIGHT, (top_gap, NOTIF_MARGIN_GAP, 0, 0))
+        }
+        NotificationPosition::TopLeft => {
+            (Anchor::TOP | Anchor::LEFT, (top_gap, 0, 0, NOTIF_MARGIN_GAP))
+        }
+        NotificationPosition::TopCenter => (Anchor::TOP, (top_gap, 0, 0, 0)),
+        NotificationPosition::BottomRight => {
+            (Anchor::BOTTOM | Anchor::RIGHT, (0, NOTIF_MARGIN_GAP, bottom_gap, 0))
+        }
+        NotificationPosition::BottomLeft => {
+            (Anchor::BOTTOM | Anchor::LEFT, (0, 0, bottom_gap, NOTIF_MARGIN_GAP))
+        }
+        NotificationPosition::BottomCenter => (Anchor::BOTTOM, (0, 0, bottom_gap, 0)),
+        NotificationPosition::Auto => unreachable!("Auto resolved above"),
+    }
+}
+
+fn resolve_toast_placement(
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    client: &WaylandClient,
+    tema_state: &TemaState,
+) -> ToastPlacement {
+    let focused_target = if config.notifications.monitor == NotificationMonitor::Focused {
+        tema_state
+            .focused_window
+            .as_ref()
+            .and_then(|w| w.output.as_deref())
+            .and_then(|name| {
+                bars.iter()
+                    .find(|b| b.output_name.as_deref() == Some(name))
+                    .map(|b| (Some(b.output_id), b.output_name.clone(), b.scale_120))
+                    .or_else(|| {
+                        client
+                            .outputs()
+                            .iter()
+                            .find(|o| o.name.as_deref() == Some(name))
+                            .map(|o| (Some(o.wl_output_id), o.name.clone(), 120))
+                    })
+            })
+    } else {
+        None
+    };
+
+    let (output_id, output_name, initial_scale_120) = focused_target.unwrap_or_else(|| {
+        bars.first()
+            .map(|b| (Some(b.output_id), b.output_name.clone(), b.scale_120))
+            .or_else(|| {
+                client
+                    .outputs()
+                    .first()
+                    .map(|o| (Some(o.wl_output_id), o.name.clone(), 120))
+            })
+            .unwrap_or((None, None, 120))
+    });
+
+    let (anchor, margins) = toast_anchor_and_margins(config, output_name.as_deref());
+    ToastPlacement { output_id, output_name, initial_scale_120, anchor, margins }
 }
 
 fn notification_anchor_and_margins(
@@ -5078,6 +5240,7 @@ fn present_notifications(
     notif: &mut NotificationSurface,
     config: &ShellConfig,
     toasts: &[Notification],
+    hover_pause: &NotifHoverPause,
     now: Instant,
     serial: Option<u32>,
     logical_w: u32,
@@ -5086,7 +5249,8 @@ fn present_notifications(
 ) -> Result<(), String> {
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
-    let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+    let max_visible = (config.notifications.max_visible as usize).clamp(1, 8);
+    let visible = &toasts[..toasts.len().min(max_visible)];
 
     if let Some(gpu) = gpu {
         let (scale, phys_w, phys_h) =
@@ -5134,10 +5298,12 @@ fn present_notifications(
             .expect("render target initialized");
 
         gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
-        notif.view.build_and_render(
+        notif.view.build_and_render_with_pause(
             config,
             toasts,
             now,
+            hover_pause.paused_at,
+            &hover_pause.accumulated,
             phys_w as f32,
             phys_h as f32,
             scale,
@@ -5925,23 +6091,25 @@ fn sync_notification_surface(
     notifs: &NotificationState,
     config: &ShellConfig,
     bars: &[BarSurface],
+    tema_state: &TemaState,
+    hover_pause: &mut NotifHoverPause,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     now: Instant,
 ) -> Result<(), String> {
-    if notifs.dnd || notifs.active.is_empty() {
+    if notifs.active.is_empty() {
         if let Some(notif) = notif_surface.as_mut() {
             let Some((w, h)) = notif.configured else {
-                close_notification_surface(notif_surface, client);
+                close_notification_surface(notif_surface, hover_pause, client);
                 return Ok(());
             };
             if notif.last_toasts.is_empty() {
-                close_notification_surface(notif_surface, client);
+                close_notification_surface(notif_surface, hover_pause, client);
                 return Ok(());
             }
             notif.view.set_open(false, config.animations.style, now);
             if notif.view.is_fully_closed() {
-                close_notification_surface(notif_surface, client);
+                close_notification_surface(notif_surface, hover_pause, client);
                 return Ok(());
             }
             let toasts = notif.last_toasts.clone();
@@ -5951,6 +6119,7 @@ fn sync_notification_surface(
                 notif,
                 config,
                 &toasts,
+                hover_pause,
                 now,
                 None,
                 w,
@@ -5961,11 +6130,32 @@ fn sync_notification_surface(
         return Ok(());
     }
 
-    let logical_w = TOAST_LOGICAL_W;
-    let logical_h = NotificationStackView::preferred_height(&notifs.active).max(1);
-    let expiring = has_expiring_visible_toast(notifs);
+    let logical_w = config.notifications.width;
+    let logical_h =
+        NotificationStackView::preferred_height_for_config(&notifs.active, &config.notifications)
+            .max(1);
+    let placement = resolve_toast_placement(config, bars, client, tema_state);
+
+    let recreate = notif_surface.as_ref().is_some_and(|notif| {
+        placement.anchor != notif.anchor
+            || placement.output_id != notif.output_id
+            || placement.output_name != notif.output_name
+    });
+    if recreate {
+        close_notification_surface(notif_surface, hover_pause, client);
+    }
 
     if let Some(notif) = notif_surface.as_mut() {
+        if placement.margins != notif.margins {
+            client.set_layer_margins(
+                notif.ids.layer_surface_id,
+                placement.margins.0,
+                placement.margins.1,
+                placement.margins.2,
+                placement.margins.3,
+            );
+            notif.margins = placement.margins;
+        }
         notif.last_toasts = notifs.active.clone();
         notif.view.set_open(true, config.animations.style, now);
         if notif.logical_size != (logical_w, logical_h) {
@@ -5975,6 +6165,7 @@ fn sync_notification_surface(
                 notif.configured = Some((logical_w, logical_h));
             }
         }
+        let expiring = has_expiring_visible_toast(notifs, &config.notifications, hover_pause);
         if let Some((w, h)) = notif.configured {
             present_notifications(
                 client,
@@ -5982,6 +6173,7 @@ fn sync_notification_surface(
                 notif,
                 config,
                 &notifs.active,
+                hover_pause,
                 now,
                 None,
                 w,
@@ -5992,47 +6184,40 @@ fn sync_notification_surface(
         return Ok(());
     }
 
-    let (output_id, output_name, initial_scale_120) = bars
-        .first()
-        .map(|b| (Some(b.output_id), b.output_name.clone(), b.scale_120))
-        .or_else(|| {
-            client
-                .outputs()
-                .first()
-                .map(|o| (Some(o.wl_output_id), o.name.clone(), 120))
-        })
-        .unwrap_or((None, None, 120));
-
-    let (bar_position, anchor, top_margin, bottom_margin) =
-        notification_anchor_and_margins(config, output_name.as_deref());
-
     let ids = client
         .create_layer_surface(
-            output_id,
+            placement.output_id,
             zwlr_layer_shell_v1::LAYER_OVERLAY,
             "tema-shell-notifications",
             logical_w,
             logical_h,
-            anchor,
+            placement.anchor,
             0,
             zwlr_layer_surface_v1::KB_NONE,
         )
         .map_err(|e| format!("create_layer_surface notifications: {e}"))?;
 
-    client.set_layer_margins(ids.layer_surface_id, top_margin, NOTIF_MARGIN_GAP, bottom_margin, 0);
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        placement.margins.0,
+        placement.margins.1,
+        placement.margins.2,
+        placement.margins.3,
+    );
 
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
     let mut view = NotificationStackView::new();
     view.set_open(true, config.animations.style, now);
     *notif_surface = Some(NotificationSurface {
-        output_id,
-        output_name,
-        bar_position,
+        output_id: placement.output_id,
+        output_name: placement.output_name,
+        anchor: placement.anchor,
+        margins: placement.margins,
         ids,
         configured: None,
         logical_size: (logical_w, logical_h),
-        scale_120: initial_scale_120,
+        scale_120: placement.initial_scale_120,
         icon_textures: HashMap::new(),
         targets: Vec::new(),
         swapchain,
@@ -8739,6 +8924,7 @@ fn reload_config(
     tray_icon_textures: &HashMap<String, GlesTexture>,
     media_art_tex: &MediaArtTextureCache,
     notif_surface: &mut Option<NotificationSurface>,
+    notif_hover_pause: &mut NotifHoverPause,
     audio: &AudioBackend,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
     tema: &TemaState,
@@ -8747,6 +8933,12 @@ fn reload_config(
         Ok(new_config) => {
             log::info!("reloaded config from {}", config_path.display());
             *config = new_config;
+            dbus.send_notification(NotificationCommand::SetPolicy(NotificationPolicy::from(
+                &config.notifications,
+            )));
+            if !config.notifications.pause_on_hover && notif_hover_pause.is_paused() {
+                notif_hover_pause.resume(&dbus_snap.notifications.active, Instant::now());
+            }
             if let Some(gpu) = gpu.as_deref_mut() {
                 gpu.wallpaper =
                     WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
@@ -8861,53 +9053,17 @@ fn reload_config(
                     }
                 }
             }
-            if let Some(notif) = notif_surface.as_mut() {
-                let (bar_position, _, top_margin, bottom_margin) =
-                    notification_anchor_and_margins(config, notif.output_name.as_deref());
-                if bar_position != notif.bar_position {
-                    close_notification_surface(notif_surface, client);
-                    sync_notification_surface(
-                        notif_surface,
-                        &dbus_snap.notifications,
-                        config,
-                        bars,
-                        client,
-                        gpu.as_deref_mut(),
-                        Instant::now(),
-                    )?;
-                } else {
-                    client.set_layer_margins(
-                        notif.ids.layer_surface_id,
-                        top_margin,
-                        NOTIF_MARGIN_GAP,
-                        bottom_margin,
-                        0,
-                    );
-                    if let Some((w, h)) = notif.configured {
-                        let closing = dbus_snap.notifications.dnd
-                            || dbus_snap.notifications.active.is_empty();
-                        let toasts = if !closing {
-                            dbus_snap.notifications.active.clone()
-                        } else {
-                            notif.last_toasts.clone()
-                        };
-                        let expiring =
-                            !closing && has_expiring_visible_toast(&dbus_snap.notifications);
-                        present_notifications(
-                            client,
-                            gpu.as_deref_mut(),
-                            notif,
-                            config,
-                            &toasts,
-                            Instant::now(),
-                            None,
-                            w,
-                            h,
-                            expiring || notif.view.has_active_animations(),
-                        )?;
-                    }
-                }
-            }
+            sync_notification_surface(
+                notif_surface,
+                &dbus_snap.notifications,
+                config,
+                bars,
+                tema,
+                notif_hover_pause,
+                client,
+                gpu.as_deref_mut(),
+                Instant::now(),
+            )?;
             if let Some(cc) = control_center.as_mut() {
                 let (bar_position, _, top_margin, bottom_margin) =
                     notification_anchor_and_margins(config, cc.output_name.as_deref());
@@ -9312,6 +9468,7 @@ fn apply_reload_config(
     tray_icon_textures: &HashMap<String, GlesTexture>,
     media_art_tex: &MediaArtTextureCache,
     notif_surface: &mut Option<NotificationSurface>,
+    notif_hover_pause: &mut NotifHoverPause,
     audio: &AudioBackend,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
     tema: &TemaState,
@@ -9347,6 +9504,7 @@ fn apply_reload_config(
         tray_icon_textures,
         media_art_tex,
         notif_surface,
+        notif_hover_pause,
         audio,
         dbus_snap,
         tema,
@@ -9438,6 +9596,7 @@ fn execute_launcher_activation(
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     notif_surface: &mut Option<NotificationSurface>,
+    notif_hover_pause: &mut NotifHoverPause,
     pending_screenshot: &mut Option<PendingScreenshot>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
@@ -9685,6 +9844,7 @@ fn execute_launcher_activation(
                     tray_icon_textures,
                     media_art_tex,
                     notif_surface,
+                    notif_hover_pause,
                     audio,
                     dbus_snap,
                     tema_ipc.state(),
@@ -9722,6 +9882,7 @@ fn handle_launcher_key_dispatch(
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     notif_surface: &mut Option<NotificationSurface>,
+    notif_hover_pause: &mut NotifHoverPause,
     pending_screenshot: &mut Option<PendingScreenshot>,
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
@@ -9819,6 +9980,7 @@ fn handle_launcher_key_dispatch(
             preview_popup,
             preview_texture_cache,
             notif_surface,
+            notif_hover_pause,
             pending_screenshot,
             screenshot_overlay,
             screenshot_countdown,
@@ -9894,10 +10056,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     };
     let mut pinentry_modal: Option<PinentryModalSurface> = None;
     let audio = AudioBackend::start();
-    let dbus = DbusRuntime::start();
+    let dbus = DbusRuntime::start_with_notification_policy(NotificationPolicy::from(
+        &config.notifications,
+    ));
     let mut media_art = MediaArtLoader::start();
     let mut dbus_snap = dbus.snapshot();
     let mut pending_expired: HashSet<u32> = HashSet::new();
+    let mut notif_hover_pause = NotifHoverPause::default();
+    let mut last_fullscreen_active = false;
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -10116,7 +10282,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             next_media_refresh_at = None;
             next_media_progress_at = None;
         }
-        if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
+        if let Some(expiry) =
+            notif_hover_pause.next_expiry(&dbus_snap.notifications.active, &pending_expired)
+        {
             timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
         }
         if let Some(pending) = pending_screenshot.as_ref() {
@@ -10290,6 +10458,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             ipc_changed = true;
         }
         if ipc_changed {
+            let fs = tema_ipc
+                .state()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen);
+            if fs != last_fullscreen_active {
+                last_fullscreen_active = fs;
+                dbus.send_notification(NotificationCommand::SetFullscreen(fs));
+            }
+            if config.notifications.monitor == NotificationMonitor::Focused
+                && notif_surface.is_some()
+            {
+                sync_notification_surface(
+                    &mut notif_surface,
+                    &dbus_snap.notifications,
+                    &config,
+                    &bars,
+                    tema_ipc.state(),
+                    &mut notif_hover_pause,
+                    &mut client,
+                    gpu.as_mut(),
+                    now,
+                )?;
+            }
             sync_window_switcher(
                 &mut switcher_popup,
                 tema_ipc.state(),
@@ -10477,6 +10669,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut preview_popup,
                     &mut preview_texture_cache,
                     &mut notif_surface,
+                    &mut notif_hover_pause,
                     &mut pending_screenshot,
                     &mut screenshot_overlay,
                     &mut screenshot_countdown,
@@ -10607,6 +10800,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus_snap.notifications,
                             &config,
                             &bars,
+                            tema_ipc.state(),
+                            &mut notif_hover_pause,
                             &mut client,
                             gpu.as_mut(),
                             Instant::now(),
@@ -10789,7 +10984,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|n| n.output_id == Some(wl_output_id));
                     if removed_notif_output {
-                        close_notification_surface(&mut notif_surface, &mut client);
+                        close_notification_surface(
+                            &mut notif_surface,
+                            &mut notif_hover_pause,
+                            &mut client,
+                        );
                     }
                     let removed_banner_output = config_error_banner
                         .as_ref()
@@ -10821,6 +11020,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus_snap.notifications,
                             &config,
                             &bars,
+                            tema_ipc.state(),
+                            &mut notif_hover_pause,
                             &mut client,
                             gpu.as_mut(),
                             Instant::now(),
@@ -11105,10 +11306,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         notif.configured = Some((w, h));
                         let cfg_now = Instant::now();
                         notif.view.step_animations(cfg_now);
-                        let closing = dbus_snap.notifications.dnd
-                            || dbus_snap.notifications.active.is_empty();
+                        let closing = dbus_snap.notifications.active.is_empty();
                         if closing && notif.view.is_fully_closed() {
-                            close_notification_surface(&mut notif_surface, &mut client);
+                            close_notification_surface(
+                                &mut notif_surface,
+                                &mut notif_hover_pause,
+                                &mut client,
+                            );
                         } else {
                             let toasts = if !closing {
                                 notif.last_toasts = dbus_snap.notifications.active.clone();
@@ -11116,14 +11320,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             } else {
                                 notif.last_toasts.clone()
                             };
-                            let expiring =
-                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            let expiring = !closing
+                                && has_expiring_visible_toast(
+                                    &dbus_snap.notifications,
+                                    &config.notifications,
+                                    &notif_hover_pause,
+                                );
                             present_notifications(
                                 &mut client,
                                 gpu.as_mut(),
                                 notif,
                                 &config,
                                 &toasts,
+                                &notif_hover_pause,
                                 cfg_now,
                                 Some(serial),
                                 w,
@@ -11553,7 +11762,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|n| n.ids.surface_id == surface_id)
                     {
-                        close_notification_surface(&mut notif_surface, &mut client);
+                        close_notification_surface(
+                            &mut notif_surface,
+                            &mut notif_hover_pause,
+                            &mut client,
+                        );
                         continue;
                     }
                     if screenshot_overlay
@@ -11784,21 +11997,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         notif.scale_120 = scale_120;
                         if let Some((w, h)) = notif.configured {
-                            let closing = dbus_snap.notifications.dnd
-                                || dbus_snap.notifications.active.is_empty();
+                            let closing = dbus_snap.notifications.active.is_empty();
                             let toasts = if !closing {
                                 dbus_snap.notifications.active.clone()
                             } else {
                                 notif.last_toasts.clone()
                             };
-                            let expiring =
-                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            let expiring = !closing
+                                && has_expiring_visible_toast(
+                                    &dbus_snap.notifications,
+                                    &config.notifications,
+                                    &notif_hover_pause,
+                                );
                             present_notifications(
                                 &mut client,
                                 gpu.as_mut(),
                                 notif,
                                 &config,
                                 &toasts,
+                                &notif_hover_pause,
                                 Instant::now(),
                                 None,
                                 w,
@@ -12696,13 +12913,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 let release_now = Instant::now();
                                 let anim_changed = notif.view.step_animations(release_now);
                                 if notif.view.is_fully_closed() {
-                                    close_notification_surface(&mut notif_surface, &mut client);
+                                    close_notification_surface(
+                                        &mut notif_surface,
+                                        &mut notif_hover_pause,
+                                        &mut client,
+                                    );
                                 } else {
                                     let anim_active = notif.view.has_active_animations();
-                                    let closing = dbus_snap.notifications.dnd
-                                        || dbus_snap.notifications.active.is_empty();
+                                    let closing = dbus_snap.notifications.active.is_empty();
                                     let expiring = !closing
-                                        && has_expiring_visible_toast(&dbus_snap.notifications);
+                                        && has_expiring_visible_toast(
+                                            &dbus_snap.notifications,
+                                            &config.notifications,
+                                            &notif_hover_pause,
+                                        );
                                     if anim_changed || anim_active || expiring {
                                         if let Some((w, h)) = notif.configured {
                                             let toasts = if !closing {
@@ -12716,6 +12940,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 notif,
                                                 &config,
                                                 &toasts,
+                                                &notif_hover_pause,
                                                 release_now,
                                                 None,
                                                 w,
@@ -13312,6 +13537,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         notif.pointer_enter_serial = Some(serial);
                         notif.pointer_pos = Some((x, y));
+                        if config.notifications.pause_on_hover {
+                            notif_hover_pause.pause(Instant::now());
+                        }
                         let scale = effective_scale(&notif.ids, notif.scale_120);
                         let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
                         let shape = if hit.is_some() {
@@ -13677,6 +13905,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         notif.pointer_enter_serial = None;
                         notif.last_cursor_shape = None;
                         notif.pointer_pos = None;
+                        if notif_hover_pause.resume(&dbus_snap.notifications.active, leave_now)
+                            && has_expiring_visible_toast(
+                                &dbus_snap.notifications,
+                                &config.notifications,
+                                &notif_hover_pause,
+                            )
+                        {
+                            if let Some((w, h)) = notif.configured {
+                                present_notifications(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    notif,
+                                    &config,
+                                    &dbus_snap.notifications.active,
+                                    &notif_hover_pause,
+                                    leave_now,
+                                    None,
+                                    w,
+                                    h,
+                                    true,
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = polkit_modal
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -15173,6 +15424,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut preview_popup,
                                                 &mut preview_texture_cache,
                                                 &mut notif_surface,
+                                                &mut notif_hover_pause,
                                                 &mut pending_screenshot,
                                                 &mut screenshot_overlay,
                                                 &mut screenshot_countdown,
@@ -16664,6 +16916,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut notif_surface,
+                            &mut notif_hover_pause,
                             &mut pending_screenshot,
                             &mut screenshot_overlay,
                             &mut screenshot_countdown,
@@ -17023,13 +17276,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let frame_now = Instant::now();
                         let anim_changed = notif.view.step_animations(frame_now);
                         if notif.view.is_fully_closed() {
-                            close_notification_surface(&mut notif_surface, &mut client);
+                            close_notification_surface(
+                                &mut notif_surface,
+                                &mut notif_hover_pause,
+                                &mut client,
+                            );
                         } else {
                             let anim_active = notif.view.has_active_animations();
-                            let closing = dbus_snap.notifications.dnd
-                                || dbus_snap.notifications.active.is_empty();
-                            let expiring =
-                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            let closing = dbus_snap.notifications.active.is_empty();
+                            let expiring = !closing
+                                && has_expiring_visible_toast(
+                                    &dbus_snap.notifications,
+                                    &config.notifications,
+                                    &notif_hover_pause,
+                                );
                             if anim_changed || anim_active || expiring {
                                 if let Some((w, h)) = notif.configured {
                                     let toasts = if !closing {
@@ -17043,6 +17303,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         notif,
                                         &config,
                                         &toasts,
+                                        &notif_hover_pause,
                                         frame_now,
                                         None,
                                         w,
@@ -18178,12 +18439,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if dbus.drain_wakeup() {
             dbus_snap = dbus.snapshot();
             let wakeup_now = Instant::now();
+            notif_hover_pause.retain_active(&dbus_snap.notifications.active);
             pending_expired.retain(|id| {
-                dbus_snap
-                    .notifications
-                    .active
-                    .iter()
-                    .any(|n| n.id == *id && n.expires_at.is_some_and(|exp| exp <= wakeup_now))
+                dbus_snap.notifications.active.iter().any(|n| {
+                    n.id == *id
+                        && notif_hover_pause
+                            .effective_expiry(n)
+                            .is_some_and(|exp| exp <= wakeup_now)
+                })
             });
             sync_tray_icon_textures(
                 gpu.as_mut(),
@@ -18222,6 +18485,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &dbus_snap.notifications,
                 &config,
                 &bars,
+                tema_ipc.state(),
+                &mut notif_hover_pause,
                 &mut client,
                 gpu.as_mut(),
                 wakeup_now,
@@ -18381,13 +18646,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
-        let expire_now = Instant::now();
-        for n in &dbus_snap.notifications.active {
-            if n.expires_at.is_some_and(|exp| exp <= expire_now) && pending_expired.insert(n.id) {
-                dbus.send_notification(NotificationCommand::Dismiss {
-                    id: n.id,
-                    reason: CLOSE_REASON_EXPIRED,
-                });
+        if !notif_hover_pause.is_paused() {
+            let expire_now = Instant::now();
+            for n in &dbus_snap.notifications.active {
+                if notif_hover_pause
+                    .effective_expiry(n)
+                    .is_some_and(|exp| exp <= expire_now)
+                    && pending_expired.insert(n.id)
+                {
+                    dbus.send_notification(NotificationCommand::Dismiss {
+                        id: n.id,
+                        reason: CLOSE_REASON_EXPIRED,
+                    });
+                }
             }
         }
 
@@ -18420,6 +18691,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &tray_icon_textures,
                 &media_art_tex,
                 &mut notif_surface,
+                &mut notif_hover_pause,
                 &audio,
                 &dbus_snap,
                 tema_ipc.state(),
@@ -18499,6 +18771,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &tray_icon_textures,
                         &media_art_tex,
                         &mut notif_surface,
+                        &mut notif_hover_pause,
                         &audio,
                         &dbus_snap,
                         tema_ipc.state(),
@@ -19208,7 +19481,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut pending_tray_menu_anchor,
         false,
     );
-    close_notification_surface(&mut notif_surface, &mut client);
+    close_notification_surface(&mut notif_surface, &mut notif_hover_pause, &mut client);
     cleanup_active_screenshot_capture(&mut active_screenshot_capture, &mut client);
     cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
     cleanup_window_inspector(&mut window_inspector, &mut client);
@@ -19560,8 +19833,10 @@ mod tests {
         use tema_shell::notifications::Urgency;
 
         let t0 = Instant::now();
+        let notif_cfg = NotificationsConfig::default();
+        let hover_pause = NotifHoverPause::default();
         let mut state = NotificationState::default();
-        assert!(!has_expiring_visible_toast(&state));
+        assert!(!has_expiring_visible_toast(&state, &notif_cfg, &hover_pause));
 
         state.push_or_replace(
             0,
@@ -19575,7 +19850,7 @@ mod tests {
             -1,
             t0,
         );
-        assert!(!has_expiring_visible_toast(&state));
+        assert!(!has_expiring_visible_toast(&state, &notif_cfg, &hover_pause));
 
         state.push_or_replace(
             0,
@@ -19589,7 +19864,15 @@ mod tests {
             5_000,
             t0,
         );
-        assert!(has_expiring_visible_toast(&state));
+        assert!(has_expiring_visible_toast(&state, &notif_cfg, &hover_pause));
+
+        let mut paused = hover_pause.clone();
+        paused.pause(t0);
+        assert!(!has_expiring_visible_toast(&state, &notif_cfg, &paused));
+
+        let mut no_countdown = notif_cfg.clone();
+        no_countdown.show_countdown = false;
+        assert!(!has_expiring_visible_toast(&state, &no_countdown, &hover_pause));
 
         let mut cfg = ShellConfig::default();
         cfg.bar.position = BarPosition::Top;
@@ -19607,6 +19890,135 @@ mod tests {
         assert_eq!(anchor, Anchor::BOTTOM | Anchor::RIGHT);
         assert_eq!(top_m, 0);
         assert_eq!(bottom_m, 8);
+    }
+
+    #[test]
+    fn notif_hover_pause_freezes_and_accrues_from_max_created_at() {
+        use tema_shell::notifications::Urgency;
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        let id1 = state.push_or_replace(
+            0,
+            "app".to_string(),
+            "First".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            5_000,
+            t0,
+        );
+        let first = state.active.iter().find(|n| n.id == id1).unwrap().clone();
+        let orig_exp1 = first.expires_at.unwrap();
+
+        let mut pause = NotifHoverPause::default();
+        let exclude = HashSet::new();
+        assert_eq!(pause.next_expiry(&state.active, &exclude), Some(orig_exp1));
+
+        // Pause at t0 + 1s
+        let t_pause = t0 + Duration::from_secs(1);
+        pause.pause(t_pause);
+        assert!(pause.is_paused());
+        assert_eq!(pause.next_expiry(&state.active, &exclude), None);
+
+        // New toast arrives while hovered at t0 + 3s
+        let t_arrive = t0 + Duration::from_secs(3);
+        let id2 = state.push_or_replace(
+            0,
+            "app".to_string(),
+            "Second".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            4_000,
+            t_arrive,
+        );
+        let second = state.active.iter().find(|n| n.id == id2).unwrap().clone();
+        let orig_exp2 = second.expires_at.unwrap();
+
+        // Resume at t0 + 5s:
+        // - first was paused for 4s (t_pause -> t_resume)
+        // - second was only paused for 2s (t_arrive -> t_resume), not 4s
+        let t_resume = t0 + Duration::from_secs(5);
+        assert!(pause.resume(&state.active, t_resume));
+        assert!(!pause.is_paused());
+
+        let eff1 = pause.effective_expiry(&first).unwrap();
+        let eff2 = pause.effective_expiry(&second).unwrap();
+        assert_eq!(eff1, orig_exp1 + Duration::from_secs(4));
+        assert_eq!(eff2, orig_exp2 + Duration::from_secs(2));
+        assert_eq!(pause.next_expiry(&state.active, &exclude), Some(eff2.min(eff1)));
+    }
+
+    #[test]
+    fn toast_anchor_and_margins_all_positions() {
+        let mut cfg = ShellConfig::default();
+
+        // Auto follows bar position
+        cfg.bar.position = BarPosition::Top;
+        cfg.notifications.position = NotificationPosition::Auto;
+        assert_eq!(
+            toast_anchor_and_margins(&cfg, None),
+            (Anchor::TOP | Anchor::RIGHT, (POPUP_BAR_GAP, NOTIF_MARGIN_GAP, 0, 0))
+        );
+
+        cfg.bar.position = BarPosition::Bottom;
+        assert_eq!(
+            toast_anchor_and_margins(&cfg, None),
+            (Anchor::BOTTOM | Anchor::RIGHT, (0, NOTIF_MARGIN_GAP, POPUP_BAR_GAP, 0))
+        );
+
+        // Explicit positions with top bar
+        cfg.bar.position = BarPosition::Top;
+        let cases = [
+            (
+                NotificationPosition::TopRight,
+                Anchor::TOP | Anchor::RIGHT,
+                (POPUP_BAR_GAP, NOTIF_MARGIN_GAP, 0, 0),
+            ),
+            (
+                NotificationPosition::TopLeft,
+                Anchor::TOP | Anchor::LEFT,
+                (POPUP_BAR_GAP, 0, 0, NOTIF_MARGIN_GAP),
+            ),
+            (NotificationPosition::TopCenter, Anchor::TOP, (POPUP_BAR_GAP, 0, 0, 0)),
+            (
+                NotificationPosition::BottomRight,
+                Anchor::BOTTOM | Anchor::RIGHT,
+                (0, NOTIF_MARGIN_GAP, NOTIF_MARGIN_GAP, 0),
+            ),
+            (
+                NotificationPosition::BottomLeft,
+                Anchor::BOTTOM | Anchor::LEFT,
+                (0, 0, NOTIF_MARGIN_GAP, NOTIF_MARGIN_GAP),
+            ),
+            (NotificationPosition::BottomCenter, Anchor::BOTTOM, (0, 0, NOTIF_MARGIN_GAP, 0)),
+        ];
+        for (pos, expected_anchor, expected_margins) in cases {
+            cfg.notifications.position = pos;
+            assert_eq!(
+                toast_anchor_and_margins(&cfg, None),
+                (expected_anchor, expected_margins),
+                "top bar mismatch for {pos:?}"
+            );
+        }
+
+        // Explicit top/bottom with bottom bar flips snug gap to bottom
+        cfg.bar.position = BarPosition::Bottom;
+        cfg.notifications.position = NotificationPosition::TopCenter;
+        assert_eq!(
+            toast_anchor_and_margins(&cfg, None),
+            (Anchor::TOP, (NOTIF_MARGIN_GAP, 0, 0, 0))
+        );
+        cfg.notifications.position = NotificationPosition::BottomCenter;
+        assert_eq!(
+            toast_anchor_and_margins(&cfg, None),
+            (Anchor::BOTTOM, (0, 0, POPUP_BAR_GAP, 0))
+        );
     }
 
     #[test]
