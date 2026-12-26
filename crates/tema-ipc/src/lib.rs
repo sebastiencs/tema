@@ -180,6 +180,8 @@ pub struct AnrWindow {
     pub title: String,
     pub pid: Option<u32>,
     pub xwayland: bool,
+    #[serde(default)]
+    pub snoozed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1184,6 +1186,7 @@ mod tests {
                 title: "Hung Window".to_string(),
                 pid: Some(1234),
                 xwayland: false,
+                snoozed: false,
             },
             AnrWindow {
                 window_id: 7,
@@ -1191,11 +1194,12 @@ mod tests {
                 title: "XTerm".to_string(),
                 pid: None,
                 xwayland: true,
+                snoozed: true,
             },
         ];
         assert_json(
             &Event::Anr { windows },
-            r#"{"event":"anr","windows":[{"window_id":42,"app_id":"org.example.App","title":"Hung Window","pid":1234,"xwayland":false},{"window_id":7,"app_id":"xterm","title":"XTerm","pid":null,"xwayland":true}]}"#,
+            r#"{"event":"anr","windows":[{"window_id":42,"app_id":"org.example.App","title":"Hung Window","pid":1234,"xwayland":false,"snoozed":false},{"window_id":7,"app_id":"xterm","title":"XTerm","pid":null,"xwayland":true,"snoozed":true}]}"#,
         );
     }
 }

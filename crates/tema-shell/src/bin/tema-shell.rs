@@ -931,6 +931,7 @@ struct AnrBadgeSurface {
     ids: LayerSurfaceIds,
     output_id: Option<u32>,
     output_name: Option<String>,
+    backdrop_surface_id: Option<u32>,
     margins: (i32, i32),
     scale_120: u32,
     configured: Option<(u32, u32)>,
@@ -1979,6 +1980,7 @@ fn open_anr_badge(
     bars: &[BarSurface],
     tema: &TemaState,
     output_name: Option<String>,
+    backdrop_surface_id: Option<u32>,
     left: i32,
     top: i32,
     now: Instant,
@@ -2004,7 +2006,7 @@ fn open_anr_badge(
     let ids = client
         .create_layer_surface(
             resolved_output_id,
-            zwlr_layer_shell_v1::LAYER_TOP,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
             "tema-shell-anr-badge",
             ANR_BADGE_LOGICAL_W,
             ANR_BADGE_LOGICAL_H,
@@ -2025,6 +2027,7 @@ fn open_anr_badge(
         ids,
         output_id: resolved_output_id,
         output_name,
+        backdrop_surface_id,
         margins: (left, top),
         scale_120: initial_scale_120,
         configured: None,
@@ -2047,6 +2050,7 @@ fn sync_anr_badge(
     config: &ShellConfig,
     bars: &[BarSurface],
     tema: &TemaState,
+    backdrop_surface_id: Option<u32>,
     now: Instant,
 ) -> Result<(), String> {
     let placement = badge_placement_for_anr(&tema.anr_windows, &tema.windows, &tema.workspaces);
@@ -2059,10 +2063,13 @@ fn sync_anr_badge(
                 return Ok(());
             }
             Some((out_name, left, top)) => {
-                if badge.output_name != *out_name {
+                let needs_restack_above_backdrop = backdrop_surface_id.is_some()
+                    && badge.backdrop_surface_id != backdrop_surface_id;
+                if badge.output_name != *out_name || needs_restack_above_backdrop {
                     cleanup_anr_badge(anr_badge, client);
                     let _ = client.flush();
                 } else {
+                    badge.backdrop_surface_id = backdrop_surface_id;
                     if badge.margins != (*left, *top) {
                         client.set_layer_margins(badge.ids.layer_surface_id, *top, 0, 0, *left);
                         badge.margins = (*left, *top);
@@ -2087,7 +2094,18 @@ fn sync_anr_badge(
 
     if anr_badge.is_none() {
         if let (Some(gpu_ref), Some((out_name, left, top))) = (gpu.as_deref(), placement) {
-            open_anr_badge(anr_badge, client, Some(gpu_ref), bars, tema, out_name, left, top, now)?;
+            open_anr_badge(
+                anr_badge,
+                client,
+                Some(gpu_ref),
+                bars,
+                tema,
+                out_name,
+                backdrop_surface_id,
+                left,
+                top,
+                now,
+            )?;
         }
     }
 
@@ -5477,7 +5495,7 @@ fn sync_anr_modal(
         return Ok(());
     }
 
-    let Some(target) = tema.anr_windows.first() else {
+    let Some(target) = tema.anr_windows.iter().find(|w| !w.snoozed) else {
         *dismissed_anr_window_id = None;
         if anr_modal.as_ref().is_some_and(|m| !m.view.is_closing()) {
             request_close_anr_modal(
@@ -10343,6 +10361,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &bars,
                 tema_ipc.state(),
+                backdrop.surface_id(),
                 now,
             )?;
             if let Some(preview) = preview_popup.as_mut() {
@@ -10612,6 +10631,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             &bars,
                             tema_ipc.state(),
+                            backdrop.surface_id(),
                             Instant::now(),
                         )?;
                     }
@@ -18239,6 +18259,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &bars,
                 tema_ipc.state(),
+                backdrop.surface_id(),
                 now,
             )?;
             sync_open_tray_menu(
@@ -19020,7 +19041,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if anr_modal.is_none()
             && polkit_modal.is_none()
             && pinentry_modal.is_none()
-            && !tema_ipc.state().anr_windows.is_empty()
+            && tema_ipc.state().anr_windows.iter().any(|w| !w.snoozed)
         {
             sync_anr_modal(
                 &mut anr_modal,
@@ -19057,6 +19078,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &bars,
                 tema_ipc.state(),
+                backdrop.surface_id(),
                 now,
             )?;
         }

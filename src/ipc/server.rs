@@ -1094,11 +1094,12 @@ mod tests {
             .unwrap();
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
 
-        let cleared = snapshot::build(&fixture.state);
-        assert!(cleared.anr.is_empty());
+        let snoozed = snapshot::build(&fixture.state);
+        assert_eq!(snoozed.anr.len(), 1);
+        assert!(snoozed.anr[0].snoozed);
         assert_eq!(
             sent_lines(&mut fixture.dispatcher, explicit_id),
-            vec![encoded_event(&cleared, proto::Topic::Anr)]
+            vec![encoded_event(&snoozed, proto::Topic::Anr)]
         );
         assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
     }

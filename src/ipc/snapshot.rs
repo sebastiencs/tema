@@ -47,6 +47,7 @@ fn anr(state: &State) -> Vec<proto::AnrWindow> {
             title: info.title,
             pid: info.pid,
             xwayland: info.xwayland,
+            snoozed: info.snoozed,
         })
         .collect()
 }

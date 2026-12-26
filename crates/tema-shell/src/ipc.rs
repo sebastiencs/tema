@@ -947,6 +947,7 @@ mod tests {
             title: "Hung".to_string(),
             pid: Some(1234),
             xwayland: false,
+            snoozed: false,
         }];
         assert!(apply_event(&mut state, Event::Anr { windows: anr.clone() }));
         assert_eq!(state.anr_windows, anr);

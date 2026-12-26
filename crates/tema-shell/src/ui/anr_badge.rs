@@ -232,6 +232,7 @@ mod tests {
             title: "Hung App".to_string(),
             pid: Some(4242),
             xwayland: false,
+            snoozed: false,
         }
     }
 

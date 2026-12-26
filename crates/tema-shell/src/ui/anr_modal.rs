@@ -458,6 +458,7 @@ mod tests {
             title: "Mozilla Firefox — Heavy Page".to_string(),
             pid: Some(1234),
             xwayland,
+            snoozed: false,
         }
     }
 
@@ -480,6 +481,7 @@ mod tests {
             title: "An Extremely Long Window Title That Wraps Across Lines".to_string(),
             pid: Some(5555),
             xwayland: false,
+            snoozed: false,
         };
 
         view.layout(&config, &win, ANR_LOGICAL_W as f32, ANR_LOGICAL_H as f32, 1.0, &mut text);

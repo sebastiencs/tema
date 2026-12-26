@@ -21,6 +21,7 @@ pub struct AnrWindowInfo {
     pub title: String,
     pub pid: Option<u32>,
     pub xwayland: bool,
+    pub snoozed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,14 +110,23 @@ pub(crate) fn ping_window(
     if timeout_ms == 0 {
         return;
     }
-    if state.anr.pending.contains_key(&window) || state.anr.unresponsive.contains_key(&window) {
+    if state.anr.pending.contains_key(&window) {
         return;
     }
-    if let Some(&until) = state.anr.snoozed_until.get(&window) {
+    let unsnoozed = if let Some(&until) = state.anr.snoozed_until.get(&window) {
         if until > now {
             return;
         }
         state.anr.snoozed_until.remove(&window);
+        true
+    } else {
+        false
+    };
+    if state.anr.unresponsive.contains_key(&window) {
+        if unsnoozed {
+            crate::ipc::mark_dirty(state, dispatcher);
+        }
+        return;
     }
 
     enum PingTarget {
@@ -223,6 +233,7 @@ pub(crate) fn on_wayland_pong(
     let unresponsive_changed = !matching_unresponsive.is_empty();
     for window in matching_unresponsive {
         state.anr.unresponsive.remove(&window);
+        state.anr.snoozed_until.remove(&window);
     }
 
     finish_pong(state, pending_changed, unresponsive_changed, dispatcher);
@@ -247,6 +258,7 @@ pub(crate) fn on_xwayland_pong(
     let unresponsive_changed = state.anr.unresponsive.get(&window).copied() == Some(serial);
     if unresponsive_changed {
         state.anr.unresponsive.remove(&window);
+        state.anr.snoozed_until.remove(&window);
     }
 
     finish_pong(state, pending_changed, unresponsive_changed, dispatcher);
@@ -279,7 +291,9 @@ pub(crate) fn on_timer_fired(state: &mut State, now: Instant, dispatcher: &mut D
     sync_timer(state, dispatcher);
 }
 
-/// Dismiss ANR state for `window` and snooze future pings for one timeout period.
+/// Snooze the ANR modal for `window` for one timeout period while keeping the
+/// window marked unresponsive (so dimming, busy cursor, and corner badge stay
+/// visible until the application actually pongs).
 pub(crate) fn wait_window(
     state: &mut State,
     window: WindowId,
@@ -287,7 +301,7 @@ pub(crate) fn wait_window(
     dispatcher: &mut Dispatcher,
 ) {
     let pending_removed = state.anr.pending.remove(&window).is_some();
-    let unresponsive_removed = state.anr.unresponsive.remove(&window).is_some();
+    let is_unresponsive = state.anr.unresponsive.contains_key(&window);
     let timeout_ms = state.config.general.anr_timeout_ms;
     if timeout_ms > 0 {
         state
@@ -300,10 +314,8 @@ pub(crate) fn wait_window(
     if pending_removed {
         sync_timer(state, dispatcher);
     }
-    if unresponsive_removed {
+    if is_unresponsive {
         crate::ipc::mark_dirty(state, dispatcher);
-        sync_anr_pointer_cursors(state, dispatcher);
-        request_all_outputs_redraw(state, dispatcher);
     }
 }
 
@@ -391,6 +403,7 @@ pub(crate) fn active_unresponsive(state: &State) -> Vec<AnrWindowInfo> {
                 title: toplevel.title().to_string(),
                 pid,
                 xwayland,
+                snoozed: state.anr.snoozed_until.contains_key(&window),
             })
         })
         .collect()
@@ -557,6 +570,7 @@ mod tests {
                 title: "Terminal".to_string(),
                 pid: Some(4242),
                 xwayland: false,
+                snoozed: false,
             }]
         );
         assert!(dispatcher4.test_has_queued_action::<AnrTimerAction>(|action| {
@@ -591,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_window_snoozes_and_clears_unresponsive() {
+    fn wait_window_snoozes_modal_while_keeping_unresponsive_until_pong() {
         let mut state = state_for_tests();
         state.ipc_enabled = true;
         let client_id = ClientId::from_raw(2);
@@ -601,26 +615,42 @@ mod tests {
         let t0 = Instant::now();
         let mut dispatcher = Dispatcher::default();
         ping_window(&mut state, window, t0, &mut dispatcher);
+        let serial = queued_pings(&dispatcher, client_id)[0].1;
         on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher);
         assert!(has_unresponsive(&state));
+        assert!(!active_unresponsive(&state)[0].snoozed);
 
         state.ipc_dirty = false;
         let t1 = t0 + Duration::from_millis(6000);
         let mut wait_dispatcher = Dispatcher::default();
         wait_window(&mut state, window, t1, &mut wait_dispatcher);
-        assert!(!has_unresponsive(&state));
-        assert!(active_unresponsive(&state).is_empty());
+        assert!(has_unresponsive(&state));
+        let active = active_unresponsive(&state);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].snoozed);
         assert!(state.ipc_dirty);
 
-        // Snoozed for one timeout period (5000ms).
+        // Snoozed for one timeout period (5000ms): ping_window does not unsnooze early.
+        state.ipc_dirty = false;
         let mut during_snooze = Dispatcher::default();
         ping_window(&mut state, window, t1 + Duration::from_millis(4999), &mut during_snooze);
         assert!(queued_pings(&during_snooze, client_id).is_empty());
+        assert!(active_unresponsive(&state)[0].snoozed);
+        assert!(!state.ipc_dirty);
 
-        // Snooze expires at t1 + 5000ms.
+        // Snooze expires at t1 + 5000ms: ping_window unsnoozes so the modal can re-open.
         let mut after_snooze = Dispatcher::default();
         ping_window(&mut state, window, t1 + Duration::from_millis(5000), &mut after_snooze);
-        assert_eq!(queued_pings(&after_snooze, client_id).len(), 1);
+        assert!(!active_unresponsive(&state)[0].snoozed);
+        assert!(state.ipc_dirty);
+
+        // Late pong clears both unresponsive and snoozed state.
+        wait_window(&mut state, window, t1 + Duration::from_millis(5100), &mut after_snooze);
+        assert!(active_unresponsive(&state)[0].snoozed);
+        let mut pong_dispatcher = Dispatcher::default();
+        on_wayland_pong(&mut state, client_id, serial, &mut pong_dispatcher);
+        assert!(!has_unresponsive(&state));
+        assert!(active_unresponsive(&state).is_empty());
     }
 
     #[test]
@@ -768,6 +798,7 @@ mod tests {
                 title: "XApp".to_string(),
                 pid: Some(98765),
                 xwayland: true,
+                snoozed: false,
             }]
         );
 
