@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -14,10 +13,10 @@ use crate::{
 use super::{
     widgets::{
         card_row, grouped_card, growing_column, icon_badge, icon_leading, mono_text_node,
-        pill_button, rounded_style, row_with_control, section_group, section_header_row,
-        segmented_pills, setting_header, text_node, toggle_switch, uniform_padding,
+        rounded_style, row_with_control, section_group, section_header_row, segmented_pills,
+        select_row, setting_header, text_node, toggle_switch, uniform_padding,
     },
-    HoverTarget, SettingsAction,
+    DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
 };
 
 const COMMON_TIMEZONES: [&str; 6] = [
@@ -60,6 +59,8 @@ pub(super) fn build_datetime_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -187,64 +188,46 @@ pub(super) fn build_datetime_page(
         } else {
             mono_text_node(&dt.timezone, theme, 11.5 * s, false, theme.muted)
         };
-        let mut tz_pills: Vec<UiNode> = COMMON_TIMEZONES
+        let current_tz =
+            if dt.timezone.is_empty() { "Not set".to_string() } else { dt.timezone.clone() };
+        let mut tz_options: Vec<DropdownOption> = COMMON_TIMEZONES
             .iter()
-            .map(|&tz| {
-                pill_button(
-                    theme,
-                    tz,
-                    dt.timezone == tz,
-                    Some(SettingsAction::SetTimezone(tz.to_string())),
-                    hovered,
-                    s,
-                    border_w,
-                    next_hit_id,
-                    hits,
-                )
+            .map(|&tz| DropdownOption {
+                label: tz.to_string(),
+                subtitle: None,
+                selected: dt.timezone == tz,
+                action: SettingsAction::SetTimezone(tz.to_string()),
             })
             .collect();
 
         if !dt.timezone.is_empty() && !COMMON_TIMEZONES.contains(&dt.timezone.as_str()) {
-            tz_pills.push(pill_button(
-                theme,
-                &dt.timezone,
-                true,
-                Some(SettingsAction::SetTimezone(dt.timezone.clone())),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            ));
+            tz_options.push(DropdownOption {
+                label: dt.timezone.clone(),
+                subtitle: None,
+                selected: true,
+                action: SettingsAction::SetTimezone(dt.timezone.clone()),
+            });
         }
 
-        let tz_group = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(16.0 * s),
-                    right: LengthPercentage::length(16.0 * s),
-                    top: LengthPercentage::length(11.0 * s),
-                    bottom: LengthPercentage::length(11.0 * s),
-                },
-                gap: Size {
-                    width: LengthPercentage::length(8.0 * s),
-                    height: LengthPercentage::length(8.0 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(tz_pills),
-        };
+        let tz_row = select_row(
+            "Time Zone",
+            None,
+            &current_tz,
+            DropdownId::Timezone,
+            tz_options,
+            open_dropdown,
+            hovered,
+            theme,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+            dropdowns,
+        );
 
         cards.push(section_group(
             section_header_row(theme, "Time Zone", Some(tz_trailing), s),
-            grouped_card(theme, vec![tz_group], s, border_w),
+            grouped_card(theme, vec![tz_row], s, border_w),
             s,
         ));
     }

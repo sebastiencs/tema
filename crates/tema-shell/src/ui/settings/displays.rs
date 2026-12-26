@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use {
     taffy::{
-        prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+        prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection,
         JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
     },
     tema_ipc::{Output, OutputModeInfo},
@@ -20,10 +20,11 @@ use super::{
     widgets::{
         card_row, grouped_card, growing_column, icon_badge, icon_leading, is_action_hovered,
         mono_text_node, pill_button, rounded_style, row_with_control, section_group,
-        section_header_row, segmented_pills, setting_header, slider_block, text_node,
+        section_header_row, segmented_pills, select_row, setting_header, slider_block, text_node,
         toggle_switch, uniform_padding,
     },
-    CompositorUiData, HoverTarget, SettingsAction, SettingsSlider, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
+    CompositorUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
+    SettingsSlider, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
 };
 
 const PREVIEW_STAGE_MAX_W: f32 = 400.0;
@@ -44,6 +45,8 @@ pub(super) fn build_displays_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -92,6 +95,8 @@ pub(super) fn build_displays_page(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             next_hit_id,
             hits,
         ));
@@ -423,6 +428,8 @@ fn build_selected_output_card(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
@@ -480,103 +487,75 @@ fn build_selected_output_card(
             s,
         ));
     } else {
-        let mut res_choices: Vec<((i32, i32), &Vec<String>)> = grouped
+        let current_res_label = active_res
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "Default".to_string());
+        let res_options: Vec<DropdownOption> = grouped
             .iter()
-            .take(6)
-            .map(|(res, modes)| (*res, modes))
-            .collect();
-        if let Some(ar) = active_res {
-            if !res_choices.iter().any(|(res, _)| *res == ar) {
-                if let Some((_, modes)) = grouped.iter().find(|(res, _)| *res == ar) {
-                    res_choices.push((ar, modes));
-                }
-            }
-        }
-        let res_pills: Vec<UiNode> = res_choices
-            .into_iter()
             .filter_map(|((w, h), modes)| {
                 let best_mode = modes.first()?;
-                let label = format!("{w}x{h}");
-                let active = active_res == Some((w, h));
-                Some(pill_button(
-                    theme,
-                    &label,
-                    active,
-                    Some(SettingsAction::SetOutputMode(selected.name.clone(), best_mode.clone())),
-                    hovered,
-                    s,
-                    border_w,
-                    next_hit_id,
-                    hits,
-                ))
+                Some(DropdownOption {
+                    label: format!("{w}x{h}"),
+                    subtitle: None,
+                    selected: active_res == Some((*w, *h)),
+                    action: SettingsAction::SetOutputMode(selected.name.clone(), best_mode.clone()),
+                })
             })
             .collect();
-        rows.push(card_row(
-            vec![growing_column(
-                vec![
-                    text_node("Resolution", theme, 13.0 * s, true, theme.text),
-                    wrap_pill_row(res_pills, s),
-                ],
-                8.0 * s,
-            )],
+        rows.push(select_row(
+            "Resolution",
+            None,
+            &current_res_label,
+            DropdownId::DisplayResolution,
+            res_options,
+            open_dropdown,
+            hovered,
+            theme,
             s,
+            border_w,
+            next_hit_id,
+            hits,
+            dropdowns,
         ));
 
         let (_, rate_modes) = active_res
             .and_then(|ar| grouped.iter().find(|(res, _)| *res == ar))
             .or_else(|| grouped.first())
             .expect("grouped verified non-empty");
-        let rate_entries: Vec<(String, bool, SettingsAction)> = rate_modes
+        let rate_options: Vec<DropdownOption> = rate_modes
             .iter()
             .map(|mode_str| {
                 let label = mode_refresh_label(mode_str);
                 let active = active_mode.as_deref() == Some(mode_str.as_str());
-                (
+                DropdownOption {
                     label,
-                    active,
-                    SettingsAction::SetOutputMode(selected.name.clone(), mode_str.clone()),
-                )
+                    subtitle: None,
+                    selected: active,
+                    action: SettingsAction::SetOutputMode(selected.name.clone(), mode_str.clone()),
+                }
             })
             .collect();
-        if rate_entries.len() <= 5 {
-            let options: Vec<(&str, bool, SettingsAction)> = rate_entries
-                .iter()
-                .map(|(label, active, act)| (label.as_str(), *active, act.clone()))
-                .collect();
-            let rate_pills =
-                segmented_pills(theme, &options, hovered, s, border_w, next_hit_id, hits);
-            rows.push(card_row(
-                vec![row_with_control(theme, "Refresh Rate", None, rate_pills, s)],
-                s,
-            ));
-        } else {
-            let rate_pills: Vec<UiNode> = rate_entries
-                .into_iter()
-                .map(|(label, active, action)| {
-                    pill_button(
-                        theme,
-                        &label,
-                        active,
-                        Some(action),
-                        hovered,
-                        s,
-                        border_w,
-                        next_hit_id,
-                        hits,
-                    )
-                })
-                .collect();
-            rows.push(card_row(
-                vec![growing_column(
-                    vec![
-                        text_node("Refresh Rate", theme, 13.0 * s, true, theme.text),
-                        wrap_pill_row(rate_pills, s),
-                    ],
-                    8.0 * s,
-                )],
-                s,
-            ));
-        }
+        let current_hz_label = rate_options
+            .iter()
+            .find(|opt| opt.selected)
+            .or_else(|| rate_options.first())
+            .map(|opt| opt.label.clone())
+            .unwrap_or_else(|| "Default".to_string());
+        rows.push(select_row(
+            "Refresh Rate",
+            None,
+            &current_hz_label,
+            DropdownId::DisplayRefreshRate,
+            rate_options,
+            open_dropdown,
+            hovered,
+            theme,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+            dropdowns,
+        ));
     }
 
     let scale_options = [
@@ -822,25 +801,6 @@ fn mode_refresh_label(mode: &str) -> String {
     match mode.split_once('@') {
         Some((_, hz)) if !hz.trim().is_empty() => format!("{} Hz", hz.trim()),
         _ => "Default".to_string(),
-    }
-}
-
-fn wrap_pill_row(pills: Vec<UiNode>, s: f32) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::length(8.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(pills),
     }
 }
 

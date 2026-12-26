@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, Dimension, Display, FlexDirection, LengthPercentage,
+    LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
@@ -16,9 +16,9 @@ use crate::{
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, pill_button, row_with_control, section_group,
-        section_header_row, segmented_pills, setting_header, text_node, toggle_switch,
+        section_header_row, segmented_pills, select_row, text_node, toggle_switch,
     },
-    DesktopUiData, HoverTarget, SettingsAction,
+    DesktopUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -55,81 +55,14 @@ fn notifications_segmented_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn labeled_wrapped_pills_row(
-    theme: &ThemeConfig,
-    title: &str,
-    subtitle: Option<&str>,
-    options: &[(&str, bool, SettingsAction)],
-    hovered: Option<&HoverTarget>,
-    s: f32,
-    border_w: f32,
-    next_hit_id: &mut u64,
-    hits: &mut HashMap<HitId, SettingsAction>,
-) -> UiNode {
-    let header = setting_header(theme, title, subtitle, s);
-    let pills: Vec<UiNode> = options
-        .iter()
-        .map(|(label, active, action)| {
-            pill_button(
-                theme,
-                label,
-                *active,
-                Some(action.clone()),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            )
-        })
-        .collect();
-    let wrap_row = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::length(8.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(pills),
-    };
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(16.0 * s),
-                right: LengthPercentage::length(16.0 * s),
-                top: LengthPercentage::length(11.0 * s),
-                bottom: LengthPercentage::length(11.0 * s),
-            },
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(8.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(vec![header, wrap_row]),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_notifications_page(
     config: &ShellConfig,
     desktop: &DesktopUiData,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -238,7 +171,7 @@ pub(super) fn build_notifications_page(
     );
 
     // Section 2 — Placement & Appearance
-    let position_options = [
+    let position_choices = [
         ("Auto", NotificationPosition::Auto),
         ("Top Right", NotificationPosition::TopRight),
         ("Top Left", NotificationPosition::TopLeft),
@@ -246,20 +179,35 @@ pub(super) fn build_notifications_page(
         ("Bottom Right", NotificationPosition::BottomRight),
         ("Bottom Left", NotificationPosition::BottomLeft),
         ("Bottom Center", NotificationPosition::BottomCenter),
-    ]
-    .map(|(label, pos)| {
-        (label, notif.position == pos, SettingsAction::SetNotificationsPosition(pos))
-    });
-    let position_row = labeled_wrapped_pills_row(
-        theme,
+    ];
+    let current_position_label = position_choices
+        .iter()
+        .find(|(_, pos)| notif.position == *pos)
+        .map(|(label, _)| *label)
+        .unwrap_or("Auto");
+    let position_options: Vec<DropdownOption> = position_choices
+        .into_iter()
+        .map(|(label, pos)| DropdownOption {
+            label: label.to_string(),
+            subtitle: None,
+            selected: notif.position == pos,
+            action: SettingsAction::SetNotificationsPosition(pos),
+        })
+        .collect();
+    let position_row = select_row(
         "Position",
         Some("Screen edge or corner for notification popups"),
-        &position_options,
+        current_position_label,
+        DropdownId::NotificationPosition,
+        position_options,
+        open_dropdown,
         hovered,
+        theme,
         s,
         border_w,
         next_hit_id,
         hits,
+        dropdowns,
     );
 
     let monitor_options =
@@ -375,48 +323,68 @@ pub(super) fn build_notifications_page(
     );
 
     // Section 3 — Timing & History
-    let timeout_low_options =
-        [("2s", 2_000), ("4s", 4_000), ("6s", 6_000), ("10s", 10_000), ("Never", 0)].map(
-            |(label, ms)| {
-                (
-                    label,
-                    notif.timeout_low_ms == ms,
-                    SettingsAction::SetNotificationsTimeoutLowMs(ms),
-                )
-            },
-        );
-    let timeout_low_row = labeled_wrapped_pills_row(
-        theme,
+    let timeout_low_choices =
+        [("2s", 2_000), ("4s", 4_000), ("6s", 6_000), ("10s", 10_000), ("Never", 0)];
+    let current_low_timeout_label = timeout_low_choices
+        .iter()
+        .find(|(_, ms)| notif.timeout_low_ms == *ms)
+        .map(|(label, _)| (*label).to_string())
+        .unwrap_or_else(|| format_timeout_ms(notif.timeout_low_ms));
+    let timeout_low_options: Vec<DropdownOption> = timeout_low_choices
+        .into_iter()
+        .map(|(label, ms)| DropdownOption {
+            label: label.to_string(),
+            subtitle: None,
+            selected: notif.timeout_low_ms == ms,
+            action: SettingsAction::SetNotificationsTimeoutLowMs(ms),
+        })
+        .collect();
+    let timeout_low_row = select_row(
         "Low Urgency Timeout",
         Some("Auto-dismiss duration for low-urgency popups"),
-        &timeout_low_options,
+        &current_low_timeout_label,
+        DropdownId::NotificationLowTimeout,
+        timeout_low_options,
+        open_dropdown,
         hovered,
+        theme,
         s,
         border_w,
         next_hit_id,
         hits,
+        dropdowns,
     );
 
-    let timeout_normal_options =
-        [("3s", 3_000), ("5s", 5_000), ("8s", 8_000), ("10s", 10_000), ("Never", 0)].map(
-            |(label, ms)| {
-                (
-                    label,
-                    notif.timeout_normal_ms == ms,
-                    SettingsAction::SetNotificationsTimeoutNormalMs(ms),
-                )
-            },
-        );
-    let timeout_normal_row = labeled_wrapped_pills_row(
-        theme,
+    let timeout_normal_choices =
+        [("3s", 3_000), ("5s", 5_000), ("8s", 8_000), ("10s", 10_000), ("Never", 0)];
+    let current_normal_timeout_label = timeout_normal_choices
+        .iter()
+        .find(|(_, ms)| notif.timeout_normal_ms == *ms)
+        .map(|(label, _)| (*label).to_string())
+        .unwrap_or_else(|| format_timeout_ms(notif.timeout_normal_ms));
+    let timeout_normal_options: Vec<DropdownOption> = timeout_normal_choices
+        .into_iter()
+        .map(|(label, ms)| DropdownOption {
+            label: label.to_string(),
+            subtitle: None,
+            selected: notif.timeout_normal_ms == ms,
+            action: SettingsAction::SetNotificationsTimeoutNormalMs(ms),
+        })
+        .collect();
+    let timeout_normal_row = select_row(
         "Normal Urgency Timeout",
         Some("Auto-dismiss duration for normal-urgency popups"),
-        &timeout_normal_options,
+        &current_normal_timeout_label,
+        DropdownId::NotificationNormalTimeout,
+        timeout_normal_options,
+        open_dropdown,
         hovered,
+        theme,
         s,
         border_w,
         next_hit_id,
         hits,
+        dropdowns,
     );
 
     let pause_on_hover_row = notifications_toggle_row(
@@ -779,6 +747,16 @@ pub(super) fn build_notifications_page(
     vec![interruption_section, placement_section, timing_section, sound_section, per_app_section]
 }
 
+fn format_timeout_ms(ms: u32) -> String {
+    if ms == 0 {
+        "Never".to_string()
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_default_apps_page(
     theme: &ThemeConfig,
@@ -786,76 +764,57 @@ pub(super) fn build_default_apps_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let mut default_apps_rows = Vec::with_capacity(desktop.default_apps.categories.len());
 
     for (category, current_id, candidates) in &desktop.default_apps.categories {
-        let cat_header = text_node(category.label(), theme, 12.0 * s, true, theme.secondary_text);
-        let body = if candidates.is_empty() {
-            text_node("No installed apps found", theme, 12.0 * s, false, theme.muted)
+        if candidates.is_empty() {
+            let mut empty_label =
+                text_node("No installed apps found", theme, 12.0 * s, false, theme.muted);
+            empty_label.style.flex_shrink = 0.0;
+            default_apps_rows.push(card_row(
+                vec![row_with_control(theme, category.label(), None, empty_label, s)],
+                s,
+            ));
         } else {
-            let pills: Vec<UiNode> = candidates
+            let current_label = current_id
+                .as_deref()
+                .and_then(|id| candidates.iter().find(|c| c.desktop_id == id))
+                .map(|c| c.name.as_str())
+                .or_else(|| current_id.as_deref().filter(|id| !id.is_empty()))
+                .unwrap_or("Not set");
+            let options: Vec<DropdownOption> = candidates
                 .iter()
-                .map(|c| {
-                    let active = current_id.as_deref() == Some(c.desktop_id.as_str());
-                    pill_button(
-                        theme,
-                        &c.name,
-                        active,
-                        Some(SettingsAction::SetDefaultApp {
-                            category: *category,
-                            desktop_id: c.desktop_id.clone(),
-                        }),
-                        hovered,
-                        s,
-                        border_w,
-                        next_hit_id,
-                        hits,
-                    )
+                .map(|c| DropdownOption {
+                    label: c.name.clone(),
+                    subtitle: None,
+                    selected: current_id.as_deref() == Some(c.desktop_id.as_str()),
+                    action: SettingsAction::SetDefaultApp {
+                        category: *category,
+                        desktop_id: c.desktop_id.clone(),
+                    },
                 })
                 .collect();
-            UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                    gap: Size {
-                        width: LengthPercentage::length(8.0 * s),
-                        height: LengthPercentage::length(8.0 * s),
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(pills),
-            }
-        };
-
-        default_apps_rows.push(UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(16.0 * s),
-                    right: LengthPercentage::length(16.0 * s),
-                    top: LengthPercentage::length(11.0 * s),
-                    bottom: LengthPercentage::length(11.0 * s),
-                },
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(6.0 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(vec![cat_header, body]),
-        });
+            default_apps_rows.push(select_row(
+                category.label(),
+                None,
+                current_label,
+                DropdownId::DefaultApp(*category),
+                options,
+                open_dropdown,
+                hovered,
+                theme,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+                dropdowns,
+            ));
+        }
     }
 
     let default_apps_section = section_group(

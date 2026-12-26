@@ -83,7 +83,6 @@ pub(super) fn build_page_content_with_options(
     dropdowns: &mut DropdownRegistry,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
-    let _ = (open_dropdown, dropdowns);
     let theme = &config.theme;
     let mut next_hit_id = FIRST_CONTENT_HIT_ID;
 
@@ -616,6 +615,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),
@@ -696,6 +697,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),
@@ -705,6 +708,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),
@@ -715,6 +720,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),

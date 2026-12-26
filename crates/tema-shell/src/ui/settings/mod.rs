@@ -2854,6 +2854,82 @@ mod tests {
         Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn open_dropdown_and_hit_option(
+        view: &mut SettingsView,
+        text: &mut TextEngine,
+        config: &ShellConfig,
+        compositor: &CompositorUiData,
+        dbus: &DbusSnapshot,
+        audio: &AudioState,
+        desktop: &DesktopUiData,
+        status: &SettingsStatus,
+        width: u32,
+        height: u32,
+        dropdown_id: DropdownId,
+        target: &SettingsAction,
+    ) {
+        if view.open_dropdown_id() != Some(dropdown_id) {
+            if view.close_dropdown() {
+                view.layout(
+                    text,
+                    config,
+                    compositor,
+                    dbus,
+                    audio,
+                    &SystemAboutInfo::default(),
+                    desktop,
+                    status,
+                    width,
+                    height,
+                    1.0,
+                );
+            }
+            let trigger = SettingsAction::ToggleDropdown(dropdown_id);
+            let (tx, ty) = hit_center(view, &trigger)
+                .unwrap_or_else(|| panic!("missing trigger hit rect for {dropdown_id:?}"));
+            assert!(tx >= 0.0 && tx < width as f32, "trigger x out of bounds for {dropdown_id:?}");
+            assert!(ty >= 0.0 && ty < height as f32, "trigger y out of bounds for {dropdown_id:?}");
+            assert_eq!(view.hit_test(tx, ty), Some(trigger));
+            assert!(view.toggle_dropdown(dropdown_id));
+            view.layout(
+                text,
+                config,
+                compositor,
+                dbus,
+                audio,
+                &SystemAboutInfo::default(),
+                desktop,
+                status,
+                width,
+                height,
+                1.0,
+            );
+        }
+
+        let (mut cx, mut cy) = hit_center(view, target)
+            .unwrap_or_else(|| panic!("missing dropdown option hit rect for {target:?}"));
+        if let Some(clip) = view.dropdown_list_rect {
+            for _ in 0..64 {
+                if cy >= clip.y + 1.0 && cy < clip.y + clip.height - 1.0 {
+                    break;
+                }
+                let list_cx = clip.x + clip.width * 0.5;
+                let list_cy = clip.y + clip.height * 0.5;
+                let step = if cy >= clip.y + clip.height - 1.0 { 5.0 } else { -5.0 };
+                if !view.scroll_axis_smooth(step, 1.0, Some((list_cx, list_cy))) {
+                    break;
+                }
+                (cx, cy) = hit_center(view, target).unwrap_or_else(|| {
+                    panic!("missing scrolled dropdown option hit rect for {target:?}")
+                });
+            }
+        }
+        assert!(cx >= 0.0 && cx < width as f32, "x out of bounds for {target:?}: {cx}");
+        assert!(cy >= 0.0 && cy < height as f32, "y out of bounds for {target:?}: {cy}");
+        assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
+    }
+
     #[test]
     fn appearance_page_exposes_all_three_theme_presets_and_nav_hits() {
         let mut view = SettingsView::new();
@@ -3165,8 +3241,8 @@ mod tests {
             SettingsAction::SetOutputPosition("eDP-1".to_string(), 0, 100),
             SettingsAction::AlignOutputsSideBySide,
             SettingsAction::SetOutputEnabled("eDP-1".to_string(), false),
-            SettingsAction::SetOutputMode("eDP-1".to_string(), "2560x1600@120".to_string()),
-            SettingsAction::SetOutputMode("eDP-1".to_string(), "1920x1200@60".to_string()),
+            SettingsAction::ToggleDropdown(DropdownId::DisplayResolution),
+            SettingsAction::ToggleDropdown(DropdownId::DisplayRefreshRate),
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Auto),
             SettingsAction::SetOutputScale("eDP-1".to_string(), OutputScaleSetting::Factor(1.5)),
             SettingsAction::SetVrr(VrrMode::Auto),
@@ -3178,6 +3254,46 @@ mod tests {
             assert!(cy >= 0.0 && cy < 1200.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+
+        for (dropdown_id, mode) in [
+            (DropdownId::DisplayResolution, "2560x1600@120"),
+            (DropdownId::DisplayResolution, "1920x1200@60"),
+            (DropdownId::DisplayRefreshRate, "2560x1600@120"),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &audio,
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1200,
+                dropdown_id,
+                &SettingsAction::SetOutputMode("eDP-1".to_string(), mode.to_string()),
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
 
         let temp_rect = view
             .slider_rects
@@ -3238,13 +3354,42 @@ mod tests {
         );
         for target in [
             SettingsAction::SetOutputEnabled("HDMI-A-1".to_string(), false),
-            SettingsAction::SetOutputMode("HDMI-A-1".to_string(), "1920x1080@60".to_string()),
+            SettingsAction::ToggleDropdown(DropdownId::DisplayResolution),
+            SettingsAction::ToggleDropdown(DropdownId::DisplayRefreshRate),
             SettingsAction::SetOutputPosition("HDMI-A-1".to_string(), 1807, 0),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+        open_dropdown_and_hit_option(
+            &mut view,
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            DropdownId::DisplayResolution,
+            &SettingsAction::SetOutputMode("HDMI-A-1".to_string(), "1920x1080@60".to_string()),
+        );
+        open_dropdown_and_hit_option(
+            &mut view,
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            DropdownId::DisplayRefreshRate,
+            &SettingsAction::SetOutputMode("HDMI-A-1".to_string(), "1920x1080@60".to_string()),
+        );
     }
 
     #[test]
@@ -4529,13 +4674,7 @@ mod tests {
             SettingsAction::SetNotificationsEnabled(false),
             SettingsAction::SetNotificationsSilenceInFullscreen(true),
             SettingsAction::SetNotificationsCriticalBypassDnd(false),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::Auto),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::TopRight),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::TopLeft),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::TopCenter),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomRight),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomLeft),
-            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomCenter),
+            SettingsAction::ToggleDropdown(DropdownId::NotificationPosition),
             SettingsAction::SetNotificationsMonitor(NotificationMonitor::Primary),
             SettingsAction::SetNotificationsMonitor(NotificationMonitor::Focused),
             SettingsAction::SetNotificationsWidth(300),
@@ -4550,21 +4689,81 @@ mod tests {
             SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Off),
             SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Private),
             SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Full),
-            SettingsAction::SetNotificationsTimeoutLowMs(2_000),
-            SettingsAction::SetNotificationsTimeoutLowMs(4_000),
-            SettingsAction::SetNotificationsTimeoutLowMs(6_000),
-            SettingsAction::SetNotificationsTimeoutLowMs(10_000),
-            SettingsAction::SetNotificationsTimeoutLowMs(0),
-            SettingsAction::SetNotificationsTimeoutNormalMs(3_000),
-            SettingsAction::SetNotificationsTimeoutNormalMs(5_000),
-            SettingsAction::SetNotificationsTimeoutNormalMs(8_000),
-            SettingsAction::SetNotificationsTimeoutNormalMs(10_000),
-            SettingsAction::SetNotificationsTimeoutNormalMs(0),
+            SettingsAction::ToggleDropdown(DropdownId::NotificationLowTimeout),
+            SettingsAction::ToggleDropdown(DropdownId::NotificationNormalTimeout),
             SettingsAction::SetNotificationsPauseOnHover(false),
             SettingsAction::SetNotificationsHistoryLimit(0),
             SettingsAction::SetNotificationsHistoryLimit(20),
             SettingsAction::SetNotificationsHistoryLimit(50),
             SettingsAction::SetNotificationsHistoryLimit(100),
+        ];
+
+        let dropdown_targets = [
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::Auto),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::TopRight),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::TopLeft),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::TopCenter),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::BottomRight),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::BottomLeft),
+            ),
+            (
+                DropdownId::NotificationPosition,
+                SettingsAction::SetNotificationsPosition(NotificationPosition::BottomCenter),
+            ),
+            (
+                DropdownId::NotificationLowTimeout,
+                SettingsAction::SetNotificationsTimeoutLowMs(2_000),
+            ),
+            (
+                DropdownId::NotificationLowTimeout,
+                SettingsAction::SetNotificationsTimeoutLowMs(4_000),
+            ),
+            (
+                DropdownId::NotificationLowTimeout,
+                SettingsAction::SetNotificationsTimeoutLowMs(6_000),
+            ),
+            (
+                DropdownId::NotificationLowTimeout,
+                SettingsAction::SetNotificationsTimeoutLowMs(10_000),
+            ),
+            (DropdownId::NotificationLowTimeout, SettingsAction::SetNotificationsTimeoutLowMs(0)),
+            (
+                DropdownId::NotificationNormalTimeout,
+                SettingsAction::SetNotificationsTimeoutNormalMs(3_000),
+            ),
+            (
+                DropdownId::NotificationNormalTimeout,
+                SettingsAction::SetNotificationsTimeoutNormalMs(5_000),
+            ),
+            (
+                DropdownId::NotificationNormalTimeout,
+                SettingsAction::SetNotificationsTimeoutNormalMs(8_000),
+            ),
+            (
+                DropdownId::NotificationNormalTimeout,
+                SettingsAction::SetNotificationsTimeoutNormalMs(10_000),
+            ),
+            (
+                DropdownId::NotificationNormalTimeout,
+                SettingsAction::SetNotificationsTimeoutNormalMs(0),
+            ),
         ];
 
         // Offline: DND and SendTestNotification have no hits, while all 13 persistent controls do.
@@ -4596,6 +4795,23 @@ mod tests {
             assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
         }
+        for (dropdown_id, target) in &dropdown_targets {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &AudioState::default(),
+                &offline,
+                &status,
+                920,
+                1600,
+                *dropdown_id,
+                target,
+            );
+        }
+        assert!(view.close_dropdown());
 
         // Online: SetDnd(true), SendTestNotification, and all 13 persistent controls have valid hits.
         let online = DesktopUiData {
@@ -4626,6 +4842,28 @@ mod tests {
             assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+        for (dropdown_id, target) in &dropdown_targets {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &AudioState::default(),
+                &online,
+                &status,
+                920,
+                1600,
+                *dropdown_id,
+                target,
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
     }
 
     #[test]
@@ -5058,25 +5296,42 @@ mod tests {
         );
 
         for target in [
-            SettingsAction::SetDefaultApp {
-                category: DefaultAppCategory::WebBrowser,
-                desktop_id: "chromium.desktop".to_string(),
-            },
-            SettingsAction::SetDefaultApp {
-                category: DefaultAppCategory::WebBrowser,
-                desktop_id: "firefox.desktop".to_string(),
-            },
-            SettingsAction::SetDefaultApp {
-                category: DefaultAppCategory::TextEditor,
-                desktop_id: "helix.desktop".to_string(),
-            },
+            SettingsAction::ToggleDropdown(DropdownId::DefaultApp(DefaultAppCategory::WebBrowser)),
+            SettingsAction::ToggleDropdown(DropdownId::DefaultApp(DefaultAppCategory::TextEditor)),
         ] {
             let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+                .unwrap_or_else(|| panic!("missing trigger hit rect for {target:?}"));
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+
+        for (category, desktop_id) in [
+            (DefaultAppCategory::WebBrowser, "chromium.desktop"),
+            (DefaultAppCategory::WebBrowser, "firefox.desktop"),
+            (DefaultAppCategory::TextEditor, "helix.desktop"),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &AudioState::default(),
+                &desktop,
+                &status,
+                920,
+                640,
+                DropdownId::DefaultApp(category),
+                &SettingsAction::SetDefaultApp { category, desktop_id: desktop_id.to_string() },
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
     }
 
     #[test]
@@ -5124,6 +5379,7 @@ mod tests {
         );
         assert!(hit_center(&view, &SettingsAction::SetNtp(true)).is_none());
         assert!(hit_center(&view, &SettingsAction::SetNtp(false)).is_none());
+        assert!(hit_center(&view, &SettingsAction::ToggleDropdown(DropdownId::Timezone)).is_none());
         assert!(hit_center(&view, &SettingsAction::SetTimezone("UTC".to_string())).is_none());
         for fmt in ["%H:%M", "%I:%M %p"] {
             let target = SettingsAction::SetBarClockFormat(fmt.to_string());
@@ -5214,13 +5470,7 @@ mod tests {
             SettingsAction::SetNtp(true),
             SettingsAction::SetBarClockFormat("%H:%M".to_string()),
             SettingsAction::SetBarClockFormat("%I:%M %p".to_string()),
-            SettingsAction::SetTimezone("UTC".to_string()),
-            SettingsAction::SetTimezone("Europe/Paris".to_string()),
-            SettingsAction::SetTimezone("Europe/London".to_string()),
-            SettingsAction::SetTimezone("America/New_York".to_string()),
-            SettingsAction::SetTimezone("America/Los_Angeles".to_string()),
-            SettingsAction::SetTimezone("Asia/Tokyo".to_string()),
-            SettingsAction::SetTimezone("Australia/Sydney".to_string()),
+            SettingsAction::ToggleDropdown(DropdownId::Timezone),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
@@ -5228,6 +5478,37 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+
+        for tz in [
+            "UTC",
+            "Europe/Paris",
+            "Europe/London",
+            "America/New_York",
+            "America/Los_Angeles",
+            "Asia/Tokyo",
+            "Australia/Sydney",
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &AudioState::default(),
+                &DesktopUiData::default(),
+                &status,
+                920,
+                640,
+                DropdownId::Timezone,
+                &SettingsAction::SetTimezone(tz.to_string()),
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
     }
 
     #[test]
@@ -5945,75 +6226,139 @@ mod tests {
             collect_texts(node, &mut texts);
         }
 
-        // Resolution pills appear once per unique resolution (3840x2160 also appears on the tile),
-        // capped to top 6 by area.
+        // Trigger buttons show the active resolution and refresh rate.
         assert_eq!(texts.iter().filter(|t| t.as_str() == "3840x2160").count(), 2);
-        for res in ["2560x1440", "1920x1080", "1600x900", "1280x1024", "1280x720"] {
-            assert_eq!(
-                texts.iter().filter(|t| t.as_str() == res).count(),
-                1,
-                "expected resolution {res:?} once in {texts:?}"
-            );
-        }
-        assert!(
-            !texts.iter().any(|t| t == "1024x768"),
-            "expected >6th resolution capped: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t == "800x600"),
-            "expected >6th resolution capped: {texts:?}"
-        );
+        assert_eq!(texts.iter().filter(|t| t.as_str() == "240 Hz").count(), 1);
+        assert!(hit_center(&view, &SettingsAction::ToggleDropdown(DropdownId::DisplayResolution))
+            .is_some());
+        assert!(hit_center(&view, &SettingsAction::ToggleDropdown(DropdownId::DisplayRefreshRate))
+            .is_some());
 
-        // Refresh rates for active 3840x2160 appear without duplication.
-        for hz in ["240 Hz", "120 Hz", "60 Hz"] {
-            assert_eq!(
-                texts.iter().filter(|t| t.as_str() == hz).count(),
-                1,
-                "expected refresh rate {hz:?} once in {texts:?}"
-            );
-        }
-
-        // Best refresh rate for inactive 2560x1440 IS emitted; non-best rate is NOT emitted.
-        assert!(
-            view.content_hits
-                .values()
-                .any(|a| *a == SettingsAction::SetOutputMode("DP-1".into(), "2560x1440@144".into())),
-            "expected best mode for 2560x1440 in content_hits"
-        );
-        assert!(
-            !view
-                .content_hits
-                .values()
-                .any(|a| *a == SettingsAction::SetOutputMode("DP-1".into(), "2560x1440@60".into())),
-            "unexpected non-best refresh rate for inactive 2560x1440 in content_hits"
-        );
-
-        // If an active resolution is outside the top 6, it is appended so it remains visible.
-        let mut active_low_comp = compositor;
-        active_low_comp
-            .settings
-            .output_modes
-            .insert("DP-1".into(), "800x600@60".into());
-        let mut low_hits = HashMap::new();
-        let low_nodes = pages::build_page_content(
-            SettingsPage::Displays,
+        // Opening Resolution lists ALL 8 unique resolutions without .take(6) truncation and without duplication.
+        assert!(view.toggle_dropdown(DropdownId::DisplayResolution));
+        view.layout(
+            &mut text,
             &config,
-            &active_low_comp,
+            &compositor,
             &DbusSnapshot::default(),
             &AudioState::default(),
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
-            None,
+            &status,
+            920,
+            1200,
             1.0,
-            1.0,
-            &mut low_hits,
         );
-        let mut low_texts = Vec::new();
-        for node in &low_nodes {
-            collect_texts(node, &mut low_texts);
+        assert!(view.dropdown_max_scroll > 0.0, "8 resolutions should overflow max_menu_h");
+
+        let expected_res_modes = [
+            "3840x2160@240",
+            "2560x1440@144",
+            "1920x1080@144",
+            "1600x900@60",
+            "1280x1024@60",
+            "1280x720@60",
+            "1024x768@60",
+            "800x600@60",
+        ];
+        assert_eq!(view.dropdown_list_hits.len(), expected_res_modes.len());
+        for mode_spec in expected_res_modes {
+            let target = SettingsAction::SetOutputMode("DP-1".into(), mode_spec.into());
+            assert_eq!(
+                view.dropdown_list_hits
+                    .values()
+                    .filter(|a| *a == &target)
+                    .count(),
+                1,
+                "expected {mode_spec:?} once in resolution dropdown"
+            );
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &DbusSnapshot::default(),
+                &AudioState::default(),
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1200,
+                DropdownId::DisplayResolution,
+                &target,
+            );
         }
-        assert!(low_texts.iter().any(|t| t == "800x600"), "active >6th res should appear");
-        assert!(!low_texts.iter().any(|t| t == "1024x768"), "inactive >6th res stays capped");
+        let clip = view.dropdown_list_rect.expect("missing dropdown_list_rect");
+        assert!(view.scroll_axis_smooth(
+            10.0,
+            1.0,
+            Some((clip.x + clip.width * 0.5, clip.y + clip.height * 0.5)),
+        ));
+        assert!(
+            view.dropdown_scroll > 0.0,
+            "scrolling over dropdown_list_rect must advance scroll"
+        );
+        open_dropdown_and_hit_option(
+            &mut view,
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            DropdownId::DisplayResolution,
+            &SettingsAction::SetOutputMode("DP-1".into(), "800x600@60".into()),
+        );
+
+        // Non-best rate for inactive 2560x1440 is NOT emitted in the resolution dropdown.
+        assert!(
+            !view
+                .dropdown_list_hits
+                .values()
+                .any(|a| *a == SettingsAction::SetOutputMode("DP-1".into(), "2560x1440@60".into())),
+            "unexpected non-best refresh rate for inactive 2560x1440 in resolution dropdown"
+        );
+
+        // Opening Refresh Rate lists all unique rates for active 3840x2160 without duplication.
+        assert!(view.close_dropdown());
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            1200,
+            1.0,
+        );
+        for mode_spec in ["3840x2160@240", "3840x2160@120", "3840x2160@60"] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &DbusSnapshot::default(),
+                &AudioState::default(),
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1200,
+                DropdownId::DisplayRefreshRate,
+                &SettingsAction::SetOutputMode("DP-1".into(), mode_spec.into()),
+            );
+        }
+        assert_eq!(view.dropdown_list_hits.len(), 3);
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
     }
 
     #[test]
