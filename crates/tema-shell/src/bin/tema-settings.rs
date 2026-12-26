@@ -32,7 +32,8 @@ use tema_shell::{
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{
         validate_firewall_port, DbusRuntime, DbusSnapshot, FingerprintCommand, FirewallCommand,
-        FirmwareCommand, LocaleCommand, LocaleState, PermissionCommand, SharingCommand,
+        FirmwareCommand, FirmwareState, LocaleCommand, LocaleState, PermissionCommand,
+        SharingCommand,
     },
     ddc::{
         external_output_label, is_external_physical_output, DdcRuntime, DdcSnapshot,
@@ -2622,6 +2623,10 @@ fn firmware_action_to_command(action: &SettingsAction) -> Option<FirmwareCommand
     }
 }
 
+fn should_refresh_firmware_on_page_select(page: SettingsPage, fw: &FirmwareState) -> bool {
+    page == SettingsPage::Firmware && !fw.initialized && !fw.busy
+}
+
 fn sharing_command_for_action(action: &SettingsAction) -> Option<SharingCommand> {
     match action {
         SettingsAction::RefreshSharing => Some(SharingCommand::Refresh),
@@ -2960,6 +2965,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_locale(LocaleCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::UsersAbout) {
         dbus.send_fingerprint(FingerprintCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::Firmware) {
         dbus.send_firmware(FirmwareCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::Privacy) {
         dbus.send_permission(PermissionCommand::Refresh);
@@ -3063,7 +3069,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     || dbus_snap.printers.discovering
                     || dbus_snap.printers.ppds_loading
                     || dbus_snap.printers.options_loading_for.is_some()))
-            || (window.view.active_page() == SettingsPage::UsersAbout && dbus_snap.firmware.busy);
+            || (window.view.active_page() == SettingsPage::Firmware && dbus_snap.firmware.busy);
         let timeout_ms: u16 = if scanning_active {
             90
         } else {
@@ -3516,11 +3522,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         if prev != SettingsPage::UsersAbout {
                                             dbus.send_fingerprint(FingerprintCommand::Refresh);
                                         }
-                                        if !dbus_snap.firmware.initialized
-                                            && !dbus_snap.firmware.busy
-                                        {
-                                            dbus.send_firmware(FirmwareCommand::Refresh);
-                                        }
+                                    } else if should_refresh_firmware_on_page_select(
+                                        page,
+                                        &dbus_snap.firmware,
+                                    ) {
+                                        dbus.send_firmware(FirmwareCommand::Refresh);
                                     } else if page == SettingsPage::Sharing {
                                         dbus.send_sharing(SharingCommand::Refresh);
                                     } else if page == SettingsPage::Notifications {
@@ -4369,6 +4375,12 @@ mod tests {
         let devices =
             parse_cli_args_from([OsString::from("--page"), OsString::from("devices")]).unwrap();
         assert_eq!(devices.initial_page, Some(SettingsPage::Devices));
+
+        for flag in ["firmware", "fwupd"] {
+            let parsed = parse_cli_args_from([OsString::from("--page"), OsString::from(flag)])
+                .unwrap_or_else(|err| panic!("failed to parse --page {flag}: {err}"));
+            assert_eq!(parsed.initial_page, Some(SettingsPage::Firmware));
+        }
 
         assert!(parse_cli_args_from([OsString::from("--page")]).is_err());
         assert!(parse_cli_args_from([OsString::from("--page"), OsString::from("bogus")]).is_err());
@@ -5352,6 +5364,19 @@ mod tests {
             firmware_action_to_command(&SettingsAction::SelectPage(SettingsPage::UsersAbout)),
             None
         );
+    }
+
+    #[test]
+    fn firmware_page_select_triggers_refresh_only_when_uninitialized_and_idle() {
+        let idle_uninit = FirmwareState { initialized: false, busy: false, ..Default::default() };
+        assert!(should_refresh_firmware_on_page_select(SettingsPage::Firmware, &idle_uninit));
+        assert!(!should_refresh_firmware_on_page_select(SettingsPage::UsersAbout, &idle_uninit));
+
+        let initialized = FirmwareState { initialized: true, busy: false, ..Default::default() };
+        assert!(!should_refresh_firmware_on_page_select(SettingsPage::Firmware, &initialized));
+
+        let busy = FirmwareState { initialized: false, busy: true, ..Default::default() };
+        assert!(!should_refresh_firmware_on_page_select(SettingsPage::Firmware, &busy));
     }
 
     #[test]

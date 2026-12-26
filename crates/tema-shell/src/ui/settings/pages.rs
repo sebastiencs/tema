@@ -701,6 +701,16 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::Devices => {
             build_devices_page(config, hovered, s, border_w, &mut next_hit_id, hits)
         }
+        SettingsPage::Firmware => super::firmware::build_firmware_page(
+            &dbus.firmware,
+            spinner_frame,
+            theme,
+            hovered,
+            s,
+            border_w,
+            &mut next_hit_id,
+            hits,
+        ),
         SettingsPage::Notifications => super::desktop::build_notifications_page(
             config,
             desktop,
@@ -801,18 +811,6 @@ pub(super) fn build_page_content_with_options(
                 hits,
             ) {
                 sections.push(fp_section);
-            }
-            if let Some(fw_node) = super::firmware::build_firmware_section(
-                &dbus.firmware,
-                spinner_frame,
-                theme,
-                hovered,
-                s,
-                border_w,
-                &mut next_hit_id,
-                hits,
-            ) {
-                sections.push(fw_node);
             }
             sections
         }

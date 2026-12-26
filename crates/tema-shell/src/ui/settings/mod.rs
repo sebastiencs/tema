@@ -139,6 +139,7 @@ pub enum SettingsPage {
     Keyboard,
     Printers,
     Devices,
+    Firmware,
     Notifications,
     Privacy,
     DefaultApps,
@@ -168,6 +169,7 @@ impl SettingsPage {
             "keyboard" => Some(Self::Keyboard),
             "printers" => Some(Self::Printers),
             "devices" => Some(Self::Devices),
+            "firmware" | "fwupd" => Some(Self::Firmware),
             "notifications" | "notifications_apps" => Some(Self::Notifications),
             "privacy" | "permissions" => Some(Self::Privacy),
             "default_apps" | "apps" => Some(Self::DefaultApps),
@@ -196,6 +198,7 @@ impl SettingsPage {
             Self::Keyboard => "Keyboard & Shortcuts",
             Self::Printers => "Printers",
             Self::Devices => "Devices",
+            Self::Firmware => "Firmware",
             Self::Notifications => "Notifications",
             Self::Privacy => "Privacy & Permissions",
             Self::DefaultApps => "Default Applications",
@@ -4731,6 +4734,7 @@ mod tests {
         );
         assert!(labels.iter().any(|t| t == "Printers"), "missing Printers nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Devices"), "missing Devices nav pill: {labels:?}");
+        assert!(labels.iter().any(|t| t == "Firmware"), "missing Firmware nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Notifications"),
             "missing Notifications nav pill: {labels:?}"
@@ -4765,6 +4769,7 @@ mod tests {
             SettingsPage::Keyboard,
             SettingsPage::Printers,
             SettingsPage::Devices,
+            SettingsPage::Firmware,
             SettingsPage::Notifications,
             SettingsPage::DefaultApps,
             SettingsPage::StartupApps,
@@ -5753,7 +5758,8 @@ mod tests {
     fn users_about_page_renders_user_and_system_info() {
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
-        let dbus = DbusSnapshot::default();
+        let mut dbus = DbusSnapshot::default();
+        dbus.firmware.available = true;
         let audio = AudioState::default();
         let about = SystemAboutInfo {
             username: "alice".to_string(),
@@ -5811,6 +5817,10 @@ mod tests {
         ] {
             assert!(texts.iter().any(|t| t == expected), "missing {expected:?} in {texts:?}");
         }
+        assert!(
+            !texts.iter().any(|t| t == "Firmware Updates"),
+            "Users & About should not render Firmware Updates: {texts:?}"
+        );
 
         // Verify fallback monogram when display_name is blank and when both names are empty.
         let blank_display = SystemAboutInfo {

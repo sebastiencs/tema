@@ -14,7 +14,7 @@ use crate::{
 use super::{
     widgets::{
         card_row, grouped_card, growing_column, pill_button, rounded_style, section_header_row,
-        status_pill, text_node, uniform_padding, zero_rgba,
+        setting_header, status_pill, text_node, uniform_padding, zero_rgba,
     },
     HoverTarget, SettingsAction,
 };
@@ -237,7 +237,7 @@ fn build_device_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_firmware_section(
+fn build_firmware_section(
     fw: &FirmwareState,
     spinner_frame: u8,
     theme: &ThemeConfig,
@@ -370,6 +370,39 @@ pub(super) fn build_firmware_section(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_firmware_page(
+    fw: &FirmwareState,
+    spinner_frame: u8,
+    theme: &ThemeConfig,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
+    if let Some(section) =
+        build_firmware_section(fw, spinner_frame, theme, hovered, s, border_w, next_hit_id, hits)
+    {
+        return vec![section];
+    }
+
+    let subtitle = if !fw.initialized {
+        "Checking fwupd service…"
+    } else {
+        "fwupd service is not available on this system."
+    };
+    vec![
+        section_header_row(theme, "Firmware Updates", None, s),
+        grouped_card(
+            theme,
+            vec![card_row(vec![setting_header(theme, "Firmware Updates", Some(subtitle), s)], s)],
+            s,
+            border_w,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -438,6 +471,69 @@ mod tests {
             collect_texts(node, &mut texts);
         }
         assert!(!texts.iter().any(|t| t == "Firmware Updates"));
+    }
+
+    #[test]
+    fn firmware_page_renders_checking_and_unavailable_states() {
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let about = SystemAboutInfo::default();
+        let desktop = DesktopUiData::default();
+
+        let mut checking_dbus = DbusSnapshot::default();
+        checking_dbus.firmware =
+            FirmwareState { initialized: false, available: false, ..Default::default() };
+        let mut checking_hits = HashMap::new();
+        let checking_nodes = pages::build_page_content(
+            SettingsPage::Firmware,
+            &config,
+            &compositor,
+            &checking_dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            &mut checking_hits,
+        );
+        let mut checking_texts = Vec::new();
+        for node in &checking_nodes {
+            collect_texts(node, &mut checking_texts);
+        }
+        assert!(checking_texts.iter().any(|t| t == "Firmware Updates"));
+        assert!(checking_texts
+            .iter()
+            .any(|t| t == "Checking fwupd service…"));
+        assert!(checking_hits.is_empty());
+
+        let mut unavailable_dbus = DbusSnapshot::default();
+        unavailable_dbus.firmware =
+            FirmwareState { initialized: true, available: false, ..Default::default() };
+        let mut unavailable_hits = HashMap::new();
+        let unavailable_nodes = pages::build_page_content(
+            SettingsPage::Firmware,
+            &config,
+            &compositor,
+            &unavailable_dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            &mut unavailable_hits,
+        );
+        let mut unavailable_texts = Vec::new();
+        for node in &unavailable_nodes {
+            collect_texts(node, &mut unavailable_texts);
+        }
+        assert!(unavailable_texts.iter().any(|t| t == "Firmware Updates"));
+        assert!(unavailable_texts
+            .iter()
+            .any(|t| t == "fwupd service is not available on this system."));
+        assert!(unavailable_hits.is_empty());
     }
 
     #[test]
@@ -565,7 +661,7 @@ mod tests {
         assert!(!busy_texts.iter().any(|t| t == "Install All Updates"));
         assert!(busy_hits.is_empty(), "expected no interactive hits while busy: {busy_hits:?}");
 
-        // Available with empty device list renders a muted empty-state row and mounts on UsersAbout.
+        // Available with empty device list renders a muted empty-state row and mounts on Firmware.
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let mut dbus = DbusSnapshot::default();
@@ -575,7 +671,7 @@ mod tests {
         let desktop = DesktopUiData::default();
         let mut page_hits = HashMap::new();
         let page_nodes = pages::build_page_content(
-            SettingsPage::UsersAbout,
+            SettingsPage::Firmware,
             &config,
             &compositor,
             &dbus,
