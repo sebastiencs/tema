@@ -1285,16 +1285,19 @@ mod tests {
                     app_name: "Slack".into(),
                     mode: NotificationAppMode::Silent,
                     bypass_dnd: true,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "SpamApp".into(),
                     mode: NotificationAppMode::Blocked,
                     bypass_dnd: true,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Calendar".into(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: true,
+                    sound: None,
                 },
             ],
             ..NotificationPolicy::default()
@@ -1433,11 +1436,13 @@ mod tests {
                     app_name: "Calendar".into(),
                     mode: NotificationAppMode::Silent,
                     bypass_dnd: false,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Firefox".into(),
                     mode: NotificationAppMode::Blocked,
                     bypass_dnd: false,
+                    sound: None,
                 },
             ],
             ..NotificationPolicy::default()
@@ -1469,6 +1474,7 @@ mod tests {
                 app_name: "MyApp".into(),
                 mode: NotificationAppMode::Blocked,
                 bypass_dnd: false,
+                sound: None,
             }],
             ..NotificationPolicy::default()
         });

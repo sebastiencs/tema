@@ -486,6 +486,7 @@ pub(super) fn build_notifications_page(
                     .map(|r| r.mode)
                     .unwrap_or(NotificationAppMode::Default);
                 let bypass_dnd = configured_rule.is_some_and(|r| r.bypass_dnd);
+                let sound = configured_rule.and_then(|r| r.sound);
 
                 let name_col = UiNode {
                     style: Style {
@@ -523,6 +524,7 @@ pub(super) fn build_notifications_page(
                             app_name: app_name.clone(),
                             mode: target,
                             bypass_dnd,
+                            sound,
                         }),
                     )
                 });
@@ -544,6 +546,7 @@ pub(super) fn build_notifications_page(
                             app_name: app_name.clone(),
                             mode,
                             bypass_dnd: !bypass_dnd,
+                            sound,
                         })),
                         hovered,
                         s,

@@ -47,8 +47,8 @@ mod tests {
         super::{ast::TMP_SEQ, *},
         crate::config::{
             parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, NotificationAppMode,
-            NotificationAppRule, NotificationMonitor, NotificationPosition, SwitcherAnimation,
-            SwitcherStyle, ThemePreset, WallpaperMode,
+            NotificationAppRule, NotificationMonitor, NotificationPosition,
+            NotificationSoundPreset, SwitcherAnimation, SwitcherStyle, ThemePreset, WallpaperMode,
         },
         std::{
             collections::BTreeMap,
@@ -1669,6 +1669,7 @@ shell {
                     app_name: "Firefox".to_string(),
                     mode: NotificationAppMode::Silent,
                     bypass_dnd: false,
+                    sound: None,
                 }),
                 ..Default::default()
             },
@@ -1688,11 +1689,13 @@ shell {
                     app_name: "Slack".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: false,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Firefox".to_string(),
                     mode: NotificationAppMode::Silent,
                     bypass_dnd: false,
+                    sound: None,
                 },
             ]
         );
@@ -1705,6 +1708,7 @@ shell {
                     app_name: "firefox".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: true,
+                    sound: None,
                 }),
                 ..Default::default()
             },
@@ -1722,11 +1726,13 @@ shell {
                     app_name: "Slack".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: false,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Firefox".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: true,
+                    sound: None,
                 },
             ]
         );
@@ -1752,6 +1758,7 @@ shell {
                 app_name: "Slack".to_string(),
                 mode: NotificationAppMode::Default,
                 bypass_dnd: false,
+                sound: None,
             }]
         );
 
@@ -1775,6 +1782,7 @@ shell {
                     app_name: "   ".to_string(),
                     mode: NotificationAppMode::Blocked,
                     bypass_dnd: false,
+                    sound: None,
                 }),
                 ..Default::default()
             },
@@ -1787,6 +1795,131 @@ shell {
             assert!(
                 matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field == "notifications.app"),
                 "expected InvalidValue on notifications.app, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_sound_patch_and_file_removal_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Keep shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+        app "Slack" mode="default" bypass-dnd=#false
+    }
+}
+"#;
+
+        // 1. Upsert all sound fields + per-app sound override.
+        let with_sound = apply_unified_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                notifications_sound_enabled: Some(false),
+                notifications_sound_preset: Some(NotificationSoundPreset::Custom),
+                notifications_sound_file: Some(Some("  /tmp/chime.ogg  ".to_string())),
+                notifications_sound_volume: Some(45),
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: Some(false),
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert sound fields and app sound");
+        assert!(with_sound.contains("// Unified header"));
+        assert!(with_sound.contains("// Keep shell comment"));
+        assert!(with_sound.contains("// Keep notification comment"));
+
+        let (cfg1, saw1) = crate::config::parse_unified_kdl(&with_sound).expect("parse 1");
+        assert!(saw1);
+        assert!(!cfg1.notifications.sound_enabled);
+        assert_eq!(cfg1.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg1.notifications.sound_file, Some(PathBuf::from("/tmp/chime.ogg")));
+        assert_eq!(cfg1.notifications.sound_volume, 45);
+        assert_eq!(
+            cfg1.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: Some(false),
+            }]
+        );
+
+        // 2. Remove `sound-file` via Some(None) and clear per-app `sound` via None.
+        let without_file = apply_unified_shell_patch_to_str(
+            &with_sound,
+            &ShellSettingsPatch {
+                notifications_sound_file: Some(None),
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                    sound: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("remove sound-file and clear app sound");
+        assert!(without_file.contains("// Unified header"));
+        assert!(without_file.contains("// Keep shell comment"));
+        assert!(without_file.contains("// Keep notification comment"));
+        assert!(!without_file.contains("sound-file"));
+
+        let (cfg2, _) = crate::config::parse_unified_kdl(&without_file).expect("parse 2");
+        assert_eq!(cfg2.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg2.notifications.sound_file, None);
+        assert_eq!(
+            cfg2.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: true,
+                sound: None,
+            }]
+        );
+
+        // 3. Standalone `notifications_sound_file: Some(None)` removes only `sound-file`.
+        let standalone_source = "shell {\n    notifications {\n        sound-preset \"custom\"\n        sound-file \"/tmp/a.wav\"\n    }\n}\n";
+        let standalone_removed = apply_unified_shell_patch_to_str(
+            standalone_source,
+            &ShellSettingsPatch { notifications_sound_file: Some(None), ..Default::default() },
+        )
+        .expect("standalone sound-file removal");
+        assert!(!standalone_removed.contains("sound-file"));
+        let (cfg3, _) = crate::config::parse_unified_kdl(&standalone_removed).expect("parse 3");
+        assert_eq!(cfg3.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg3.notifications.sound_file, None);
+
+        // 4. Removing `sound-file` when there is no `shell` block is a no-op.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let noop = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch { notifications_sound_file: Some(None), ..Default::default() },
+        )
+        .expect("noop sound-file removal");
+        assert_eq!(noop, no_shell);
+
+        // 5. Rejects out-of-range volume and empty/whitespace sound-file.
+        for bad_patch in [
+            ShellSettingsPatch { notifications_sound_volume: Some(101), ..Default::default() },
+            ShellSettingsPatch {
+                notifications_sound_file: Some(Some("   ".to_string())),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_unified_shell_patch_to_str(no_shell, &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
             );
         }
     }

@@ -3335,11 +3335,13 @@ mod tests {
                 app_name: "Firefox".into(),
                 mode: NotificationAppMode::Default,
                 bypass_dnd: true,
+                sound: None,
             },
             NotificationAppRule {
                 app_name: "Slack".into(),
                 mode: NotificationAppMode::Silent,
                 bypass_dnd: false,
+                sound: None,
             },
         ];
         let desktop = DesktopUiData {
@@ -3372,16 +3374,19 @@ mod tests {
                 app_name: "Firefox".into(),
                 mode: NotificationAppMode::Silent,
                 bypass_dnd: true,
+                sound: None,
             }),
             SettingsAction::SetNotificationAppRule(NotificationAppRule {
                 app_name: "Firefox".into(),
                 mode: NotificationAppMode::Blocked,
                 bypass_dnd: true,
+                sound: None,
             }),
             SettingsAction::SetNotificationAppRule(NotificationAppRule {
                 app_name: "Firefox".into(),
                 mode: NotificationAppMode::Default,
                 bypass_dnd: false,
+                sound: None,
             }),
             SettingsAction::RemoveNotificationAppRule("Firefox".into()),
             // Seen-only "Signal" (unconfigured Default, bypass_dnd = false) -> mode pills + Bypass DND, no Reset
@@ -3389,11 +3394,13 @@ mod tests {
                 app_name: "Signal".into(),
                 mode: NotificationAppMode::Blocked,
                 bypass_dnd: false,
+                sound: None,
             }),
             SettingsAction::SetNotificationAppRule(NotificationAppRule {
                 app_name: "Signal".into(),
                 mode: NotificationAppMode::Default,
                 bypass_dnd: true,
+                sound: None,
             }),
             // Configured "Slack" (Silent) -> Reset exists, Bypass DND hidden
             SettingsAction::RemoveNotificationAppRule("Slack".into()),
@@ -3416,6 +3423,7 @@ mod tests {
                 app_name: "Slack".into(),
                 mode: NotificationAppMode::Silent,
                 bypass_dnd: true,
+                sound: None,
             }),
         )
         .is_none());

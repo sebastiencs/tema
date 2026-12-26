@@ -4,7 +4,8 @@ use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue
 
 use crate::config::{
     AnimationStyle, BarPosition, LauncherLayout, NotificationAppMode, NotificationAppRule,
-    NotificationMonitor, NotificationPosition, SwitcherAnimation, SwitcherStyle, ThemePreset,
+    NotificationMonitor, NotificationPosition, NotificationSoundPreset, SwitcherAnimation,
+    SwitcherStyle, ThemePreset,
 };
 
 use super::{
@@ -46,6 +47,12 @@ pub struct ShellSettingsPatch {
     pub notifications_show_countdown: Option<bool>,
     pub notifications_hide_body: Option<bool>,
     pub notifications_pause_on_hover: Option<bool>,
+    pub notifications_sound_enabled: Option<bool>,
+    pub notifications_sound_preset: Option<NotificationSoundPreset>,
+    /// `None` = leave untouched; `Some(None)` = remove `sound-file` child node;
+    /// `Some(Some(path))` = set `sound-file "<path>"`.
+    pub notifications_sound_file: Option<Option<String>>,
+    pub notifications_sound_volume: Option<u32>,
     pub notifications_app_rule_upsert: Option<NotificationAppRule>,
     pub notifications_app_rule_remove: Option<String>,
 }
@@ -124,6 +131,15 @@ fn notification_app_mode_str(mode: NotificationAppMode) -> &'static str {
     }
 }
 
+fn notification_sound_preset_str(preset: NotificationSoundPreset) -> &'static str {
+    match preset {
+        NotificationSoundPreset::Subtle => "subtle",
+        NotificationSoundPreset::Chime => "chime",
+        NotificationSoundPreset::Pop => "pop",
+        NotificationSoundPreset::Custom => "custom",
+    }
+}
+
 fn first_positional_str(node: &KdlNode) -> Option<&str> {
     node.entries()
         .iter()
@@ -186,6 +202,7 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
         (patch.notifications_history_limit, "notifications.history-limit", 0, 200),
         (patch.notifications_timeout_low_ms, "notifications.timeout-low-ms", 0, 60_000),
         (patch.notifications_timeout_normal_ms, "notifications.timeout-normal-ms", 0, 60_000),
+        (patch.notifications_sound_volume, "notifications.sound-volume", 0, 100),
     ] {
         if let Some(v) = val {
             if !(min..=max).contains(&v) {
@@ -194,6 +211,14 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
                     message: format!("expected integer in {min}..={max}, got {v}"),
                 });
             }
+        }
+    }
+    if let Some(Some(path)) = &patch.notifications_sound_file {
+        if path.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.sound-file".into(),
+                message: "sound file path must not be empty".into(),
+            });
         }
     }
     if let Some(rule) = &patch.notifications_app_rule_upsert {
@@ -229,6 +254,10 @@ fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
         || patch.notifications_show_countdown.is_some()
         || patch.notifications_hide_body.is_some()
         || patch.notifications_pause_on_hover.is_some()
+        || patch.notifications_sound_enabled.is_some()
+        || patch.notifications_sound_preset.is_some()
+        || matches!(patch.notifications_sound_file, Some(Some(_)))
+        || patch.notifications_sound_volume.is_some()
         || patch.notifications_app_rule_upsert.is_some()
 }
 
@@ -537,6 +566,7 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             (patch.notifications_history_limit, "history-limit"),
             (patch.notifications_timeout_low_ms, "timeout-low-ms"),
             (patch.notifications_timeout_normal_ms, "timeout-normal-ms"),
+            (patch.notifications_sound_volume, "sound-volume"),
         ] {
             if let Some(val) = opt {
                 upsert_child_scalar(
@@ -553,10 +583,27 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             (patch.notifications_show_countdown, "show-countdown"),
             (patch.notifications_hide_body, "hide-body"),
             (patch.notifications_pause_on_hover, "pause-on-hover"),
+            (patch.notifications_sound_enabled, "sound-enabled"),
         ] {
             if let Some(val) = opt {
                 upsert_child_scalar(notif_block, key, KdlValue::Bool(val), &child_indent);
             }
+        }
+        if let Some(preset) = patch.notifications_sound_preset {
+            upsert_child_scalar(
+                notif_block,
+                "sound-preset",
+                KdlValue::String(notification_sound_preset_str(preset).into()),
+                &child_indent,
+            );
+        }
+        if let Some(Some(path)) = &patch.notifications_sound_file {
+            upsert_child_scalar(
+                notif_block,
+                "sound-file",
+                KdlValue::String(path.trim().to_string()),
+                &child_indent,
+            );
         }
         if let Some(rule) = &patch.notifications_app_rule_upsert {
             let trimmed_name = rule.app_name.trim();
@@ -569,6 +616,10 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             }) {
                 upsert_property(existing, "mode", mode_val);
                 upsert_property(existing, "bypass-dnd", bypass_val);
+                match rule.sound {
+                    Some(sound) => upsert_property(existing, "sound", KdlValue::Bool(sound)),
+                    None => remove_property(existing, "sound"),
+                }
             } else {
                 ensure_last_node_terminated(notif_block);
                 let mut node = build_plain_node("app", &child_indent);
@@ -578,7 +629,25 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
                     .push(KdlEntry::new_prop(KdlIdentifier::from("mode"), mode_val));
                 node.entries_mut()
                     .push(KdlEntry::new_prop(KdlIdentifier::from("bypass-dnd"), bypass_val));
+                if let Some(sound) = rule.sound {
+                    node.entries_mut().push(KdlEntry::new_prop(
+                        KdlIdentifier::from("sound"),
+                        KdlValue::Bool(sound),
+                    ));
+                }
                 notif_block.nodes_mut().push(node);
+            }
+        }
+    }
+
+    if matches!(patch.notifications_sound_file, Some(None)) {
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "notifications" {
+                if let Some(children) = node.children_mut() {
+                    children
+                        .nodes_mut()
+                        .retain(|child| normalize_shell_key(child.name().value()) != "sound_file");
+                }
             }
         }
     }
@@ -643,6 +712,7 @@ pub fn apply_unified_shell_patch_to_str(
         let shell_block = ensure_block_node(&mut doc, "shell");
         apply_shell_patch_to_doc(shell_block, patch, "    ");
     } else if matches!(patch.launcher_terminal, Some(None))
+        || matches!(patch.notifications_sound_file, Some(None))
         || patch.notifications_app_rule_remove.is_some()
     {
         for node in doc.nodes_mut() {

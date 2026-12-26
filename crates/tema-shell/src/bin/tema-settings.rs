@@ -1266,6 +1266,7 @@ fn handle_submit_add_notification_app(
                 app_name: name,
                 mode: NotificationAppMode::Silent,
                 bypass_dnd: false,
+                sound: None,
             }),
             config,
             config_path,

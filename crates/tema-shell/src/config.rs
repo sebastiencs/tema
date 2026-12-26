@@ -299,11 +299,21 @@ pub enum NotificationAppMode {
     Blocked,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NotificationSoundPreset {
+    #[default]
+    Subtle,
+    Chime,
+    Pop,
+    Custom,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationAppRule {
     pub app_name: String,
     pub mode: NotificationAppMode,
     pub bypass_dnd: bool,
+    pub sound: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -321,6 +331,10 @@ pub struct NotificationsConfig {
     pub show_countdown: bool,
     pub hide_body: bool,
     pub pause_on_hover: bool,
+    pub sound_enabled: bool,
+    pub sound_preset: NotificationSoundPreset,
+    pub sound_file: Option<PathBuf>,
+    pub sound_volume: u32,
     pub app_rules: Vec<NotificationAppRule>,
 }
 
@@ -340,6 +354,10 @@ impl Default for NotificationsConfig {
             show_countdown: true,
             hide_body: false,
             pause_on_hover: true,
+            sound_enabled: true,
+            sound_preset: NotificationSoundPreset::Subtle,
+            sound_file: None,
+            sound_volume: 70,
             app_rules: Vec::new(),
         }
     }
@@ -1747,6 +1765,7 @@ fn parse_notification_app_rule_node(node: &KdlNode) -> Result<NotificationAppRul
 
     let mut mode = NotificationAppMode::Default;
     let mut bypass_dnd = false;
+    let mut sound = None;
     for entry in node.entries() {
         let Some(prop) = entry.name() else {
             continue;
@@ -1769,6 +1788,9 @@ fn parse_notification_app_rule_node(node: &KdlNode) -> Result<NotificationAppRul
             "bypass_dnd" => {
                 bypass_dnd = expect_bool("notifications.app.bypass_dnd", entry.value())?;
             }
+            "sound" => {
+                sound = Some(expect_bool("notifications.app.sound", entry.value())?);
+            }
             other => {
                 return Err(invalid(
                     format!("notifications.app.{other}"),
@@ -1778,7 +1800,7 @@ fn parse_notification_app_rule_node(node: &KdlNode) -> Result<NotificationAppRul
         }
     }
 
-    Ok(NotificationAppRule { app_name, mode, bypass_dnd })
+    Ok(NotificationAppRule { app_name, mode, bypass_dnd, sound })
 }
 
 fn parse_notifications_node(
@@ -1862,6 +1884,33 @@ fn parse_notifications_node(
             "show_countdown" => notif.show_countdown = expect_bool(&field, value)?,
             "hide_body" => notif.hide_body = expect_bool(&field, value)?,
             "pause_on_hover" => notif.pause_on_hover = expect_bool(&field, value)?,
+            "sound_enabled" => notif.sound_enabled = expect_bool(&field, value)?,
+            "sound_preset" => {
+                let s = expect_string(&field, value)?;
+                notif.sound_preset = match s.trim().to_ascii_lowercase().as_str() {
+                    "subtle" => NotificationSoundPreset::Subtle,
+                    "chime" => NotificationSoundPreset::Chime,
+                    "pop" => NotificationSoundPreset::Pop,
+                    "custom" => NotificationSoundPreset::Custom,
+                    _ => {
+                        return Err(invalid(
+                            &field,
+                            format!(
+                                "expected \"subtle\", \"chime\", \"pop\", or \"custom\", got `{s}`"
+                            ),
+                        ));
+                    }
+                };
+            }
+            "sound_file" => {
+                let s = expect_string(&field, value)?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid(&field, "sound file path must not be empty"));
+                }
+                notif.sound_file = Some(PathBuf::from(trimmed));
+            }
+            "sound_volume" => notif.sound_volume = parse_bounded_u32(&field, value, 0, 100)?,
             _ => {
                 return Err(invalid(&field, format!("unknown child node `{raw_name}`")));
             }
@@ -2695,16 +2744,19 @@ mod tests {
                     app_name: "firefox".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: true,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Slack".to_string(),
                     mode: NotificationAppMode::Default,
                     bypass_dnd: false,
+                    sound: None,
                 },
                 NotificationAppRule {
                     app_name: "Signal".to_string(),
                     mode: NotificationAppMode::Blocked,
                     bypass_dnd: true,
+                    sound: None,
                 },
             ]
         );
@@ -2727,6 +2779,110 @@ mod tests {
             "notifications { app \"Firefox\" { nested; } }",
         ];
         for snippet in invalid_snippets {
+            let err = parse_kdl(snippet).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { .. }),
+                "expected InvalidValue for `{snippet}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_notification_sound_fields_and_per_app_sound() {
+        let defaults = NotificationsConfig::default();
+        assert!(defaults.sound_enabled);
+        assert_eq!(defaults.sound_preset, NotificationSoundPreset::Subtle);
+        assert_eq!(defaults.sound_file, None);
+        assert_eq!(defaults.sound_volume, 70);
+
+        let kdl = r#"
+            notifications {
+                sound-enabled #false
+                sound-preset "chime"
+                sound-file "  /usr/share/sounds/chime.ogg  "
+                sound-volume 45
+                app "Slack" mode="default" bypass-dnd=#false sound=#false
+                app "Signal" sound=#true
+                app "Firefox"
+            }
+        "#;
+
+        let check = |cfg: &ShellConfig| {
+            assert!(!cfg.notifications.sound_enabled);
+            assert_eq!(cfg.notifications.sound_preset, NotificationSoundPreset::Chime);
+            assert_eq!(
+                cfg.notifications.sound_file,
+                Some(PathBuf::from("/usr/share/sounds/chime.ogg"))
+            );
+            assert_eq!(cfg.notifications.sound_volume, 45);
+            assert_eq!(
+                cfg.notifications.app_rules,
+                vec![
+                    NotificationAppRule {
+                        app_name: "Slack".to_string(),
+                        mode: NotificationAppMode::Default,
+                        bypass_dnd: false,
+                        sound: Some(false),
+                    },
+                    NotificationAppRule {
+                        app_name: "Signal".to_string(),
+                        mode: NotificationAppMode::Default,
+                        bypass_dnd: false,
+                        sound: Some(true),
+                    },
+                    NotificationAppRule {
+                        app_name: "Firefox".to_string(),
+                        mode: NotificationAppMode::Default,
+                        bypass_dnd: false,
+                        sound: None,
+                    },
+                ]
+            );
+        };
+
+        let standalone = parse_kdl(kdl).expect("parse sound fields");
+        check(&standalone);
+
+        let unified = format!("shell {{\n{kdl}\n}}\n");
+        let (unified_cfg, saw_shell) = parse_unified_kdl(&unified).expect("parse unified sound");
+        assert!(saw_shell);
+        check(&unified_cfg);
+
+        // `sound-preset "custom"` without `sound-file` is valid; `pop` and boundary volumes work.
+        let custom_no_file = parse_kdl(
+            r#"
+            notifications {
+                sound-preset "custom"
+                sound-volume 0
+            }
+            "#,
+        )
+        .expect("custom preset without sound-file");
+        assert_eq!(custom_no_file.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(custom_no_file.notifications.sound_file, None);
+        assert_eq!(custom_no_file.notifications.sound_volume, 0);
+
+        let pop_full = parse_kdl(
+            r#"
+            notifications {
+                sound-preset "POP"
+                sound-volume 100
+            }
+            "#,
+        )
+        .expect("pop preset and max volume");
+        assert_eq!(pop_full.notifications.sound_preset, NotificationSoundPreset::Pop);
+        assert_eq!(pop_full.notifications.sound_volume, 100);
+
+        for snippet in [
+            "notifications { sound-volume 101 }",
+            "notifications { sound-volume -1 }",
+            "notifications { sound-preset \"bell\" }",
+            "notifications { sound-file \"\" }",
+            "notifications { sound-file \"   \" }",
+            "notifications { sound-enabled \"yes\" }",
+            "notifications { app \"Slack\" sound=\"no\" }",
+        ] {
             let err = parse_kdl(snippet).unwrap_err();
             assert!(
                 matches!(err, ConfigError::InvalidValue { .. }),
