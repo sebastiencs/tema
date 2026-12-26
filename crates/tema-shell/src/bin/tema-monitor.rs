@@ -210,6 +210,8 @@ struct WindowState {
     details_open: bool,
     view: MonitorAppView,
     pointer_pos: Option<(f64, f64)>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
     shm_buffers: Vec<ShmBuffer>,
     // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
     targets: Vec<Option<EglRenderTarget>>,
@@ -233,11 +235,39 @@ impl WindowState {
             details_open: false,
             view: MonitorAppView::new(),
             pointer_pos: None,
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
             shm_buffers: Vec::new(),
             targets: Vec::new(),
             swapchain,
             swapchain_generation,
         }
+    }
+}
+
+fn monitor_cursor_shape(view: &MonitorAppView, phys_x: f32, phys_y: f32) -> u32 {
+    if view.is_over_search_box(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else if view.is_over_interactive(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
+fn update_cursor_shape(
+    client: &mut WaylandClient,
+    window: &mut WindowState,
+    phys_x: f32,
+    phys_y: f32,
+) {
+    let Some(serial) = window.pointer_enter_serial else {
+        return;
+    };
+    let shape = monitor_cursor_shape(&window.view, phys_x, phys_y);
+    if window.last_cursor_shape != Some(shape) {
+        client.set_cursor_shape(serial, shape);
+        window.last_cursor_shape = Some(shape);
     }
 }
 
@@ -973,16 +1003,20 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                     if surface_id == ids.surface_id =>
                 {
                     window.pointer_pos = Some((x, y));
-                    client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    window.pointer_enter_serial = Some(serial);
+                    window.last_cursor_shape = None;
                     let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
                     let phys_x = x as f32 * scale;
                     let phys_y = y as f32 * scale;
                     if window.view.set_hovered(phys_x, phys_y) {
                         window.dirty = true;
                     }
+                    update_cursor_shape(&mut client, &mut window, phys_x, phys_y);
                 }
                 ShellEvent::PointerLeave { surface_id } if surface_id == ids.surface_id => {
                     window.pointer_pos = None;
+                    window.pointer_enter_serial = None;
+                    window.last_cursor_shape = None;
                     if window.view.clear_hover() {
                         window.dirty = true;
                     }
@@ -995,6 +1029,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                     if window.view.set_hovered(phys_x, phys_y) {
                         window.dirty = true;
                     }
+                    update_cursor_shape(&mut client, &mut window, phys_x, phys_y);
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed: true }
                     if surface_id == ids.surface_id && button == wl_pointer::BTN_LEFT =>
@@ -1237,5 +1272,78 @@ mod tests {
         assert_eq!(window.view.status_banner(), Some(("Unmounted /mnt/usb", false)));
         assert!(window.dirty);
         assert!(window.layout_dirty);
+    }
+
+    #[test]
+    fn cursor_shape_matches_search_interactive_and_modal_targets() {
+        use tema_shell::{
+            config::{ThemeConfig, ThemePreset},
+            process_ctl::{ProcessSignal, ProcessTarget},
+            render::TextEngine,
+            ui::monitor_app::MonitorAppAction,
+        };
+
+        let mut view = MonitorAppView::new();
+        let mut text = TextEngine::new();
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        let snap = TelemetryCollector::new().monitor_snapshot();
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+
+        let find_point = |v: &MonitorAppView, pred: &dyn Fn(Option<MonitorAppAction>) -> bool| {
+            for y in (4..680).step_by(8) {
+                for x in (4..980).step_by(12) {
+                    if pred(v.hit_test(x as f32, y as f32)) {
+                        return Some((x as f32, y as f32));
+                    }
+                }
+            }
+            None
+        };
+
+        let (sx, sy) =
+            find_point(&view, &|a| a == Some(MonitorAppAction::FocusSearch)).expect("search box");
+        assert_eq!(monitor_cursor_shape(&view, sx, sy), wp_cursor_shape_device_v1::SHAPE_TEXT);
+
+        let (tx, ty) =
+            find_point(&view, &|a| a == Some(MonitorAppAction::SwitchTab(MonitorTab::Services)))
+                .expect("services tab button");
+        assert_eq!(monitor_cursor_shape(&view, tx, ty), wp_cursor_shape_device_v1::SHAPE_POINTER);
+
+        let (ex, ey) = find_point(&view, &|a| a.is_none()).expect("non-interactive background");
+        assert_eq!(monitor_cursor_shape(&view, ex, ey), wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+
+        // Services tab also gets SHAPE_TEXT over search box.
+        view.set_tab(MonitorTab::Services);
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        let (sv_sx, sv_sy) = find_point(&view, &|a| a == Some(MonitorAppAction::FocusSearch))
+            .expect("services search box");
+        assert_eq!(
+            monitor_cursor_shape(&view, sv_sx, sv_sy),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+
+        // Modal open: backdrop & card get SHAPE_DEFAULT, modal buttons get SHAPE_POINTER.
+        view.open_confirm_modal(
+            ProcessTarget { pid: 1000, starttime: 1, name: "worker".to_string() },
+            ProcessSignal::Terminate,
+            0,
+        );
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        assert_eq!(
+            monitor_cursor_shape(&view, sv_sx, sv_sy),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+        assert_eq!(monitor_cursor_shape(&view, 4.0, 4.0), wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+        assert_eq!(
+            monitor_cursor_shape(&view, 490.0, 340.0),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
+        let (confirm_x, confirm_y) =
+            find_point(&view, &|a| a == Some(MonitorAppAction::ConfirmModal))
+                .expect("modal confirm button");
+        assert_eq!(
+            monitor_cursor_shape(&view, confirm_x, confirm_y),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
     }
 }

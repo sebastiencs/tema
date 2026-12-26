@@ -1105,6 +1105,27 @@ impl MonitorAppView {
         self.chrome_hits.get(&id).cloned()
     }
 
+    /// Return `true` when physical coordinates `(phys_x, phys_y)` lie over the search box.
+    pub fn is_over_search_box(&self, phys_x: f32, phys_y: f32) -> bool {
+        matches!(self.hit_test(phys_x, phys_y), Some(MonitorAppAction::FocusSearch))
+    }
+
+    /// Return `true` when `(phys_x, phys_y)` lies over an interactive control (excluding the search box and modal backdrop/card).
+    pub fn is_over_interactive(&self, phys_x: f32, phys_y: f32) -> bool {
+        if self.modal.is_some() {
+            let Some(id) = self.modal_layout.hit_test(phys_x, phys_y) else {
+                return false;
+            };
+            if id == HIT_MODAL_BACKDROP || id == HIT_MODAL_CARD {
+                return false;
+            }
+            return self.modal_hits.contains_key(&id);
+        }
+
+        self.hit_test(phys_x, phys_y)
+            .is_some_and(|a| !matches!(a, MonitorAppAction::FocusSearch))
+    }
+
     /// Route keyboard input through modal, global shortcuts, search input, and table navigation.
     pub fn handle_key(
         &mut self,
@@ -1792,58 +1813,17 @@ impl MonitorAppView {
         border_w: f32,
         next_hit_id: &mut u64,
     ) -> UiNode {
-        let search_hit =
-            alloc_hit(next_hit_id, &mut self.chrome_hits, MonitorAppAction::FocusSearch);
-        let search_hovered = matches!(self.hovered_action, Some(MonitorAppAction::FocusSearch));
-        let (search_text, search_color) = if self.search_focused {
-            let (before, after) = self.search.split_at_cursor();
-            (format!("{before}|{after}"), theme.text)
-        } else if !self.search.is_empty() {
-            (self.search.text().to_string(), theme.text)
-        } else {
-            ("Search name, user, PID... (Ctrl+F)".to_string(), theme.muted)
-        };
-        let search_border =
-            if self.search_focused || search_hovered { theme.highlight } else { theme.accent };
-        let search_box = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                flex_grow: 1.0,
-                flex_basis: Dimension::length(0.0),
-                min_size: Size {
-                    width: LengthPercentageAuto::length(160.0 * s),
-                    height: LengthPercentageAuto::auto(),
-                },
-                box_sizing: BoxSizing::BorderBox,
-                size: Size {
-                    width: Dimension::auto(),
-                    height: Dimension::length(30.0 * s),
-                },
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(10.0 * s),
-                    right: LengthPercentage::length(10.0 * s),
-                    top: LengthPercentage::ZERO,
-                    bottom: LengthPercentage::ZERO,
-                },
-                border: uniform_padding(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.surface,
-                8.0 * s,
-                border_w,
-                search_border,
-            )),
-            hit_id: Some(search_hit),
-            content: UiContent::Container(vec![text_node(
-                search_text,
-                12.0 * s,
-                false,
-                search_color,
-            )]),
-        };
+        let search_box = build_search_box(
+            &self.search,
+            self.search_focused,
+            self.hovered_action.as_ref(),
+            "Search name, user, PID... (Ctrl+F)",
+            theme,
+            s,
+            border_w,
+            next_hit_id,
+            &mut self.chrome_hits,
+        );
 
         let tree_pill = self.pill_button(
             theme,
@@ -2768,6 +2748,116 @@ pub(crate) fn build_pill_button(
         background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border_color)),
         hit_id: Some(hit_id),
         content: UiContent::Container(vec![text_node(label, 11.5 * s, active || danger, fg)]),
+    }
+}
+
+pub(super) fn recessed_input_fill(bg: Rgba) -> Rgba {
+    Rgba::new(
+        (f32::from(bg.r) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.g) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.b) * 0.72).round().clamp(0.0, 255.0) as u8,
+        245,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_search_box(
+    search: &TextInput,
+    search_focused: bool,
+    hovered_action: Option<&MonitorAppAction>,
+    placeholder: &str,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, MonitorAppAction>,
+) -> UiNode {
+    let search_hit = alloc_hit(next_hit_id, hits, MonitorAppAction::FocusSearch);
+    let search_hovered = matches!(hovered_action, Some(MonitorAppAction::FocusSearch));
+    let search_border =
+        if search_focused || search_hovered { theme.highlight } else { theme.accent };
+    let search_border_w = if search_focused { (1.5 * s).max(1.5) } else { border_w };
+    let search_fill = recessed_input_fill(theme.background);
+
+    let caret_bar = |margin_right: f32| UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(1.5 * s),
+                height: Dimension::length(14.5 * s),
+            },
+            margin: taffy::Rect {
+                left: LengthPercentageAuto::ZERO,
+                right: LengthPercentageAuto::length(margin_right),
+                top: LengthPercentageAuto::ZERO,
+                bottom: LengthPercentageAuto::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            0.75 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let children = if search_focused {
+        if search.is_empty() {
+            vec![caret_bar(2.0 * s), text_node(placeholder, 12.0 * s, false, theme.muted)]
+        } else {
+            let (before, after) = search.split_at_cursor();
+            let mut nodes = Vec::with_capacity(3);
+            if !before.is_empty() {
+                nodes.push(text_node(before, 12.0 * s, false, theme.text));
+            }
+            nodes.push(caret_bar(0.0));
+            if !after.is_empty() {
+                nodes.push(text_node(after, 12.0 * s, false, theme.text));
+            }
+            nodes
+        }
+    } else if !search.is_empty() {
+        vec![text_node(search.text(), 12.0 * s, false, theme.text)]
+    } else {
+        vec![text_node(placeholder, 12.0 * s, false, theme.muted)]
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(160.0 * s),
+                height: LengthPercentageAuto::auto(),
+            },
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(30.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(search_border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            search_fill,
+            8.0 * s,
+            search_border_w,
+            search_border,
+        )),
+        hit_id: Some(search_hit),
+        content: UiContent::Container(children),
     }
 }
 
@@ -4185,5 +4275,185 @@ mod tests {
             (series_auto_max(&[f32::NAN, 10.0], &[f32::INFINITY, 100.0], 1.0) - 110.0).abs() < 1e-3
         );
         assert!((series_auto_max(&[5.0], &[2.0], 50.0) - 55.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn search_box_renders_recessed_fill_caret_bar_and_cursor_queries() {
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        let mut text = TextEngine::new();
+        let snap = large_snapshot(5);
+        let mut view = MonitorAppView::new();
+
+        // Recessed fill formula: 0.72 RGB, alpha 245.
+        let expected_fill = recessed_input_fill(theme.background);
+        assert_eq!(expected_fill.a, 245);
+
+        // Unfocused & empty: recessed fill, no caret bar.
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        assert!(view.chrome_layout.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. }
+                if style.fill == expected_fill && (style.radius - 8.0).abs() < 1e-3
+        )));
+        assert!(!view.chrome_layout.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. }
+                if (style.radius - 0.75).abs() < 1e-3
+                    && style.border_width == 0.0
+                    && style.fill == theme.highlight
+        )));
+
+        // Focused & empty: caret bar rendered, highlight border 1.5 px, placeholder without '|'.
+        view.apply_action(&MonitorAppAction::FocusSearch);
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        assert!(view.chrome_layout.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { rect, style }
+                if rect.width > 0.0
+                    && rect.width <= 3.0
+                    && rect.height >= 12.0
+                    && style.fill == theme.highlight
+                    && style.border_width == 0.0
+                    && (style.radius - 0.75).abs() < 1e-3
+        )));
+        assert!(view.chrome_layout.draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::RoundedRect { style, .. }
+                if style.fill == expected_fill
+                    && style.border_color == theme.highlight
+                    && (style.border_width - 1.5).abs() < 1e-3
+        )));
+
+        // Focused & non-empty with cursor in middle: split_at_cursor() places caret between "ab" and "c".
+        assert_eq!(view.handle_key(keysyms::KEY_a, "a", NO_MODS), MonitorKeyOutcome::Redraw);
+        assert_eq!(view.handle_key(keysyms::KEY_b, "b", NO_MODS), MonitorKeyOutcome::Redraw);
+        assert_eq!(view.handle_key(keysyms::KEY_c, "c", NO_MODS), MonitorKeyOutcome::Redraw);
+        assert_eq!(view.handle_key(keysyms::KEY_Left, "", NO_MODS), MonitorKeyOutcome::Redraw);
+
+        let mut search_hits = HashMap::new();
+        let mut next_hit = 1;
+        let search_node = build_search_box(
+            &view.search,
+            view.search_focused,
+            None,
+            "Search name, user, PID... (Ctrl+F)",
+            &theme,
+            1.0,
+            1.0,
+            &mut next_hit,
+            &mut search_hits,
+        );
+        let UiContent::Container(children) = &search_node.content else {
+            panic!("expected search box container");
+        };
+        assert_eq!(children.len(), 3);
+        assert!(matches!(
+            &children[0].content,
+            UiContent::Text(spec) if spec.text == "ab"
+        ));
+        assert!(matches!(
+            children[1].background,
+            UiBackground::RoundedRect(style) if style.fill == theme.highlight
+        ));
+        assert!(matches!(
+            &children[2].content,
+            UiContent::Text(spec) if spec.text == "c"
+        ));
+
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        let search_rect = view
+            .chrome_layout
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style } if style.fill == expected_fill => Some(*rect),
+                _ => None,
+            })
+            .expect("search box rect");
+        let caret_x = view
+            .chrome_layout
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if rect.width > 0.0
+                        && rect.width <= 3.0
+                        && rect.height >= 12.0
+                        && style.fill == theme.highlight
+                        && style.border_width == 0.0
+                        && (style.radius - 0.75).abs() < 1e-3 =>
+                {
+                    Some(rect.x)
+                }
+                _ => None,
+            })
+            .expect("caret bar rect");
+        let text_xs: Vec<f32> = view
+            .chrome_layout
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { x, y, .. }
+                    if *x >= search_rect.x
+                        && *x <= search_rect.x + search_rect.width
+                        && *y >= search_rect.y
+                        && *y <= search_rect.y + search_rect.height =>
+                {
+                    Some(*x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_xs.len(), 2);
+        assert!(text_xs[0] < caret_x && caret_x < text_xs[1]);
+
+        // Cursor hit queries: search box vs interactive controls vs empty space.
+        let (sx, sy) =
+            hit_center_in_chrome(&view, &MonitorAppAction::FocusSearch).expect("search box hit");
+        assert!(view.is_over_search_box(sx, sy));
+        assert!(!view.is_over_interactive(sx, sy));
+
+        let (tx, ty) =
+            hit_center_in_chrome(&view, &MonitorAppAction::SwitchTab(MonitorTab::Services))
+                .expect("services tab hit");
+        assert!(!view.is_over_search_box(tx, ty));
+        assert!(view.is_over_interactive(tx, ty));
+
+        // Modal open: search box is blocked, backdrop & card are non-interactive, Cancel button is interactive.
+        view.open_confirm_modal(
+            ProcessTarget { pid: 1000, starttime: 1, name: "worker-000".to_string() },
+            ProcessSignal::Terminate,
+            0,
+        );
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+        assert!(!view.is_over_search_box(sx, sy));
+        assert!(!view.is_over_interactive(sx, sy));
+        assert!(!view.is_over_interactive(5.0, 5.0));
+
+        let card_hr = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_MODAL_CARD)
+            .expect("modal card hit rect");
+        assert!(!view.is_over_interactive(card_hr.rect.x + 8.0, card_hr.rect.y + 8.0));
+
+        let cancel_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == MonitorAppAction::CancelModal).then_some(*id)
+            })
+            .expect("modal cancel button hit id");
+        let cancel_hr = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == cancel_id)
+            .expect("modal cancel button rect");
+        assert!(view.is_over_interactive(
+            cancel_hr.rect.x + cancel_hr.rect.width * 0.5,
+            cancel_hr.rect.y + cancel_hr.rect.height * 0.5,
+        ));
     }
 }
