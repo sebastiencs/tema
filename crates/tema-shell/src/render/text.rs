@@ -549,6 +549,7 @@ pub struct TextEngine {
     text_rendering: crate::config::TextRenderingMode,
     atlas: GlyphAtlas,
     resolved_families: HashMap<String, String>,
+    colr_font_ids: HashMap<cosmic_text::fontdb::ID, bool>,
     shape_cache: HashMap<ShapeCacheKey, ShapedText>,
     shape_cache_generation: u64,
 }
@@ -583,6 +584,7 @@ impl TextEngine {
             text_rendering: crate::config::TextRenderingMode::default(),
             atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
             resolved_families: HashMap::new(),
+            colr_font_ids: HashMap::new(),
             shape_cache: HashMap::new(),
             shape_cache_generation: 0,
         }
@@ -604,6 +606,40 @@ impl TextEngine {
     }
 
     fn rasterize_glyph(&mut self, cache_key: CacheKey) -> Option<SwashImage> {
+        let cached_has_colr = self.colr_font_ids.get(&cache_key.font_id).copied();
+        if cached_has_colr != Some(false) {
+            if let Some(font) = self
+                .font_system
+                .get_font(cache_key.font_id, cache_key.font_weight)
+            {
+                let face_index = self
+                    .font_system
+                    .db()
+                    .face(cache_key.font_id)
+                    .map(|f| f.index)
+                    .unwrap_or(0);
+                let has_colr = match cached_has_colr {
+                    Some(v) => v,
+                    None => {
+                        let v = super::colrv1::font_has_colr(font.data(), face_index);
+                        self.colr_font_ids.insert(cache_key.font_id, v);
+                        v
+                    }
+                };
+                if has_colr {
+                    if let Some(img) = super::colrv1::rasterize_colr_glyph(
+                        font.data(),
+                        face_index,
+                        cache_key.glyph_id,
+                        f32::from_bits(cache_key.font_size_bits),
+                        [255, 255, 255, 255],
+                    ) {
+                        return Some(img);
+                    }
+                }
+            }
+        }
+
         if !self.text_rendering.uses_stem_darkening() {
             return self
                 .swash_cache
@@ -1137,5 +1173,32 @@ mod tests {
         assert_eq!(engine.text_rendering(), TextRenderingMode::Stock);
         assert_eq!(engine.atlas().generation(), 2);
         assert!(engine.shape_cache.is_empty());
+    }
+
+    #[test]
+    fn shape_line_produces_color_quads_for_colrv1_emoji_when_installed() {
+        let path = "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+
+        let mut engine = TextEngine::new();
+        let shaped = engine.shape_line("😀 🚀", "sans-serif", 24.0, false, None);
+        assert!(shaped.width > 0.0);
+        assert!(shaped.height > 0.0);
+        assert!(
+            shaped.quads.iter().any(|q| q.is_color),
+            "expected at least one color emoji quad in default stem-darkening mode, got {:?}",
+            shaped.quads
+        );
+        assert!(engine.colr_font_ids.values().any(|&has_colr| has_colr));
+
+        engine.set_text_rendering(crate::config::TextRenderingMode::Stock);
+        let stock_shaped = engine.shape_line("😀 🚀", "sans-serif", 24.0, false, None);
+        assert!(
+            stock_shaped.quads.iter().any(|q| q.is_color),
+            "expected at least one color emoji quad in Stock mode, got {:?}",
+            stock_shaped.quads
+        );
     }
 }
