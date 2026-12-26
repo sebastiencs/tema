@@ -174,7 +174,7 @@ pub fn build_ffmpeg_args(
         ]);
     }
 
-    args.extend(["-vsync".to_string(), "vfr".to_string()]);
+    args.extend(["-fps_mode".to_string(), "vfr".to_string()]);
 
     match config.container {
         RecordingContainer::Mp4 | RecordingContainer::Mkv => {
@@ -242,7 +242,7 @@ pub fn build_ffmpeg_args(
     args
 }
 
-/// Builds `ffmpeg` arguments for muxing already-encoded H.264 packets (`-c:v copy -vsync passthrough`)
+/// Builds `ffmpeg` arguments for muxing already-encoded H.264 packets (`-c:v copy -fps_mode passthrough`)
 /// from a streaming Matroska pipe (`pipe:0`) into MP4 or MKV, with optional PipeWire PCM audio.
 pub fn build_ffmpeg_copy_args(config: &RecordingConfig, audio_fd: Option<i32>) -> Vec<String> {
     let mut args = vec![
@@ -272,7 +272,7 @@ pub fn build_ffmpeg_copy_args(config: &RecordingConfig, audio_fd: Option<i32>) -
     args.extend([
         "-c:v".to_string(),
         "copy".to_string(),
-        "-vsync".to_string(),
+        "-fps_mode".to_string(),
         "passthrough".to_string(),
     ]);
 
@@ -1048,7 +1048,7 @@ mod tests {
         assert!(mp4_x264
             .windows(4)
             .any(|w| w == ["-f", "matroska", "-i", "pipe:0"]));
-        assert!(mp4_x264.windows(2).any(|w| w == ["-vsync", "vfr"]));
+        assert!(mp4_x264.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
         assert!(mp4_x264.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(mp4_x264.windows(2).any(|w| w == ["-preset", "ultrafast"]));
         assert!(mp4_x264
@@ -1069,7 +1069,7 @@ mod tests {
 
         let mkv_cfg = test_config(RecordingContainer::Mkv, "/tmp/out.mkv");
         let mkv_args = build_ffmpeg_args(&mkv_cfg, false, Some(9));
-        assert!(mkv_args.windows(2).any(|w| w == ["-vsync", "vfr"]));
+        assert!(mkv_args.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
         assert!(mkv_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(!mkv_args.iter().any(|a| a == "-movflags"));
         assert!(mkv_args
@@ -1078,7 +1078,7 @@ mod tests {
 
         let webm_cfg = test_config(RecordingContainer::Webm, "/tmp/out.webm");
         let webm_args = build_ffmpeg_args(&webm_cfg, true, Some(11));
-        assert!(webm_args.windows(2).any(|w| w == ["-vsync", "vfr"]));
+        assert!(webm_args.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
         assert!(webm_args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
         assert!(webm_args.windows(2).any(|w| w == ["-deadline", "realtime"]));
         assert!(webm_args.windows(2).any(|w| w == ["-cpu-used", "6"]));
@@ -1105,7 +1105,7 @@ mod tests {
         assert!(mp4_no_audio.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(mp4_no_audio
             .windows(2)
-            .any(|w| w == ["-vsync", "passthrough"]));
+            .any(|w| w == ["-fps_mode", "passthrough"]));
         assert!(mp4_no_audio
             .windows(2)
             .any(|w| w == ["-movflags", "+faststart"]));
@@ -1123,7 +1123,9 @@ mod tests {
         let mkv_cfg = test_config(RecordingContainer::Mkv, "/tmp/vaapi.mkv");
         let mkv_audio = build_ffmpeg_copy_args(&mkv_cfg, Some(8));
         assert!(mkv_audio.windows(2).any(|w| w == ["-c:v", "copy"]));
-        assert!(mkv_audio.windows(2).any(|w| w == ["-vsync", "passthrough"]));
+        assert!(mkv_audio
+            .windows(2)
+            .any(|w| w == ["-fps_mode", "passthrough"]));
         assert!(!mkv_audio.iter().any(|a| a == "-movflags"));
         assert!(mkv_audio
             .windows(4)
@@ -1213,10 +1215,8 @@ mod tests {
     fn connect_mock_capture_client() -> (WaylandClient, WaylandSocket, u32) {
         static NEXT_SOCK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sock_seq = NEXT_SOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let sock_path = std::env::temp_dir().join(format!(
-            "tema-recorder-pipeline-test-{}-{sock_seq}.sock",
-            std::process::id()
-        ));
+        let sock_path = std::env::temp_dir()
+            .join(format!("tema-recorder-pipeline-test-{}-{sock_seq}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 

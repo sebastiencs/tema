@@ -98,15 +98,15 @@ use tema_shell::{
         BentoMonitorView, CalendarPopupAction, CalendarPopupView, ClipboardKeyOutcome,
         ClipboardUiAction, ClipboardView, ConfigErrorBannerView, ControlCenterAction,
         ControlCenterDrawer, ControlCenterSlider, ControlCenterView, EmojiKeyOutcome,
-        EmojiUiAction, EmojiView, LauncherIconCache,
-        LauncherUiAction, LauncherView, LuksModalAction, LuksModalView, LuksUnlockRequest,
-        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, OsdController,
-        OsdPayload, OsdTickOutcome, PasswordEvent, PasswordInput, PinentryKeyOutcome,
-        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
-        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
-        RecordingOverlayOptions, RecordingOverlayPressOutcome, ScreenshotCountdownView,
-        ScreenshotFeedbackAction, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
-        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        EmojiUiAction, EmojiView, LauncherIconCache, LauncherUiAction, LauncherView,
+        LuksModalAction, LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView,
+        MonitorAction, NotificationStackView, OsdController, OsdPayload, OsdTickOutcome,
+        OverlayCursorTarget, PasswordEvent, PasswordInput, PinentryKeyOutcome, PinentryModalAction,
+        PinentryModalState, PinentryModalView, PinentrySubmitOutcome, PolkitModalAction,
+        PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData, RecordingOverlayOptions,
+        RecordingOverlayPressOutcome, ScreenshotCountdownView, ScreenshotFeedbackAction,
+        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
+        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
@@ -1685,6 +1685,16 @@ fn scale_crop_rect(
     }
 }
 
+fn overlay_cursor_shape(target: OverlayCursorTarget) -> u32 {
+    match target {
+        OverlayCursorTarget::ToolbarButton | OverlayCursorTarget::CanvasPointer => {
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        }
+        OverlayCursorTarget::ToolbarBackground => wp_cursor_shape_device_v1::SHAPE_DEFAULT,
+        OverlayCursorTarget::CanvasCrosshair => wp_cursor_shape_device_v1::SHAPE_CROSSHAIR,
+    }
+}
+
 fn present_screenshot_overlay(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -1716,7 +1726,8 @@ fn present_screenshot_overlay(
             return Ok(());
         };
 
-        overlay.dirty = false;
+        overlay.view.tick_toolbar_animation(Instant::now());
+        overlay.dirty = overlay.view.is_toolbar_animating();
         let target = overlay.targets[slot_idx]
             .as_ref()
             .expect("render target initialized");
@@ -1851,7 +1862,7 @@ fn stop_active_recording(
                     ("open", "Open", ShellNotificationAction::OpenFile { path }),
                     ("copy", "Copy Path", ShellNotificationAction::CopyText { text }),
                 ],
-                -1,
+                15_000,
                 internal_toast_actions,
             );
         }
@@ -20109,15 +20120,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         ov.pointer_enter_serial = Some(serial);
                         ov.pointer_pos = Some((x, y));
-                        let shape = if ov.view.is_window_pick() {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_CROSSHAIR
-                        };
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let (phys_w, phys_h) = ov
+                            .configured
+                            .map(|(w, h)| ((w as f32) * scale, (h as f32) * scale))
+                            .unwrap_or((1920.0, 1080.0));
+                        let shape = overlay_cursor_shape(
+                            ov.view
+                                .cursor_target_at(phys_x, phys_y, phys_w, phys_h, scale),
+                        );
                         client.set_cursor_shape(serial, shape);
                         ov.last_cursor_shape = Some(shape);
-                        let scale = effective_scale(&ov.ids, ov.scale_120);
-                        if ov.view.on_motion((x as f32) * scale, (y as f32) * scale) {
+                        let toolbar_changed = ov.view.on_toolbar_motion(
+                            phys_x,
+                            phys_y,
+                            phys_w,
+                            phys_h,
+                            scale,
+                            Instant::now(),
+                        );
+                        let motion_changed = ov.view.on_motion(phys_x, phys_y);
+                        if toolbar_changed || motion_changed {
                             ov.dirty = true;
                             if !ov.frame_pending {
                                 if let Some((w, h)) = ov.configured {
@@ -20524,6 +20549,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         ov.pointer_enter_serial = None;
                         ov.last_cursor_shape = None;
                         ov.pointer_pos = None;
+                        if ov.view.clear_toolbar_hover(Instant::now()) {
+                            ov.dirty = true;
+                            if !ov.frame_pending {
+                                if let Some((w, h)) = ov.configured {
+                                    present_screenshot_overlay(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ov,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(ov) = window_inspector
                         .as_mut()
                         .filter(|o| o.ids.surface_id == surface_id)
@@ -21225,19 +21266,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|o| o.ids.surface_id == surface_id)
                     {
                         ov.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&ov.ids, ov.scale_120);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let (phys_w, phys_h) = ov
+                            .configured
+                            .map(|(w, h)| ((w as f32) * scale, (h as f32) * scale))
+                            .unwrap_or((1920.0, 1080.0));
                         if let Some(serial) = ov.pointer_enter_serial {
-                            let shape = if ov.view.is_window_pick() {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_CROSSHAIR
-                            };
+                            let shape = overlay_cursor_shape(
+                                ov.view
+                                    .cursor_target_at(phys_x, phys_y, phys_w, phys_h, scale),
+                            );
                             if ov.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 ov.last_cursor_shape = Some(shape);
                             }
                         }
-                        let scale = effective_scale(&ov.ids, ov.scale_120);
-                        if ov.view.on_motion((x as f32) * scale, (y as f32) * scale) {
+                        let toolbar_changed = ov.view.on_toolbar_motion(
+                            phys_x,
+                            phys_y,
+                            phys_w,
+                            phys_h,
+                            scale,
+                            Instant::now(),
+                        );
+                        let motion_changed = ov.view.on_motion(phys_x, phys_y);
+                        if toolbar_changed || motion_changed {
                             ov.dirty = true;
                             if !ov.frame_pending {
                                 if let Some((w, h)) = ov.configured {
@@ -25769,7 +25824,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|o| o.ids.surface_id == surface_id)
                     {
                         ov.frame_pending = false;
-                        if ov.dirty {
+                        if ov.dirty || ov.view.is_toolbar_animating() {
                             if let Some((w, h)) = ov.configured {
                                 present_screenshot_overlay(
                                     &mut client,

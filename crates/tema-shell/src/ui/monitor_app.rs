@@ -882,11 +882,7 @@ impl MonitorAppView {
             self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
             let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
-            offset_layout(
-                &mut table_layout,
-                self.table_rect.x,
-                self.table_rect.y - self.scroll_y,
-            );
+            offset_layout(&mut table_layout, self.table_rect.x, self.table_rect.y - self.scroll_y);
             self.table_layout = table_layout;
         } else if self.tab == MonitorTab::Services
             && self.table_rect.width > 1.0
@@ -916,11 +912,7 @@ impl MonitorAppView {
             self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
             let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
-            offset_layout(
-                &mut table_layout,
-                self.table_rect.x,
-                self.table_rect.y - self.scroll_y,
-            );
+            offset_layout(&mut table_layout, self.table_rect.x, self.table_rect.y - self.scroll_y);
             self.table_layout = table_layout;
         } else {
             self.max_scroll_y = 0.0;

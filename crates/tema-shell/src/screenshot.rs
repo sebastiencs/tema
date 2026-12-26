@@ -485,32 +485,57 @@ pub fn resize_rgba_thumbnail(
     Ok((resized.into_raw(), dst_w, dst_h))
 }
 
-/// Best-effort open a saved screenshot file with `xdg-open` on a detached thread.
+/// Best-effort open a saved screenshot or recording file using `gio open` (falling back to
+/// `xdg-open`) on a detached thread.
 pub fn open_screenshot_file(path: &Path) {
     let path = path.to_path_buf();
     if let Err(err) = std::thread::Builder::new()
-        .name("tema-xdg-open".into())
+        .name("tema-open-file".into())
         .spawn(move || {
-            let mut child = match Command::new("xdg-open")
+            let try_gio = Command::new("gio")
+                .arg("open")
                 .arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => child,
-                Err(err) => {
-                    log::debug!("xdg-open unavailable for {}: {err}", path.display());
+                .stderr(Stdio::piped())
+                .output();
+            if let Ok(output) = try_gio {
+                if output.status.success() {
                     return;
                 }
-            };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                log::warn!(
+                    "gio open failed for {} (status {}): {}",
+                    path.display(),
+                    output.status,
+                    stderr.trim()
+                );
+            }
 
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on xdg-open process: {err}");
+            match Command::new("xdg-open")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    log::warn!(
+                        "xdg-open failed for {} (status {}): {}",
+                        path.display(),
+                        output.status,
+                        stderr.trim()
+                    );
+                }
+                Err(err) => {
+                    log::warn!("xdg-open unavailable for {}: {err}", path.display());
+                }
             }
         })
     {
-        log::debug!("failed to spawn xdg-open helper thread: {err}");
+        log::warn!("failed to spawn open-file helper thread: {err}");
     }
 }
 

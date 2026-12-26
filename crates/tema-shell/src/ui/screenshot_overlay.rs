@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crate::{
     config::{RecordingUserConfig, Rgba, ShellConfig},
     recorder::AudioCaptureMode,
@@ -7,6 +9,42 @@ use crate::{
 
 const SCRIM_COLOR: Rgba = Rgba::new(10, 14, 22, 115);
 const MIN_SELECTION_PX: u32 = 4;
+const TOOLBAR_HOVER_ANIM_SECS: f32 = 0.120;
+const TOOLBAR_BUTTON_COUNT: usize = 7;
+
+/// Cursor target classification for [`ScreenshotOverlayView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCursorTarget {
+    CanvasCrosshair,
+    CanvasPointer,
+    ToolbarBackground,
+    ToolbarButton,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingToolbarButton {
+    Output,
+    Zone,
+    Window,
+    SysAudio,
+    Mic,
+    Cursor,
+    Record,
+}
+
+impl RecordingToolbarButton {
+    const fn index(self) -> usize {
+        match self {
+            Self::Output => 0,
+            Self::Zone => 1,
+            Self::Window => 2,
+            Self::SysAudio => 3,
+            Self::Mic => 4,
+            Self::Cursor => 5,
+            Self::Record => 6,
+        }
+    }
+}
 
 /// A candidate window displayed in interactive Window screenshot picking mode.
 #[derive(Clone, Debug)]
@@ -86,6 +124,9 @@ enum OverlayMode {
         anchor: Option<(f32, f32)>,
         current: Option<(f32, f32)>,
         dragging: bool,
+        hovered_toolbar_btn: Option<RecordingToolbarButton>,
+        toolbar_hover_t: [f32; TOOLBAR_BUTTON_COUNT],
+        toolbar_anim_last: Option<Instant>,
     },
 }
 
@@ -124,8 +165,127 @@ impl ScreenshotOverlayView {
                 anchor: None,
                 current: None,
                 dragging: false,
+                hovered_toolbar_btn: None,
+                toolbar_hover_t: [0.0; TOOLBAR_BUTTON_COUNT],
+                toolbar_anim_last: None,
             },
         }
+    }
+
+    /// Classify the pointer target at `(phys_x, phys_y)` for cursor shape selection.
+    pub fn cursor_target_at(
+        &self,
+        phys_x: f32,
+        phys_y: f32,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+    ) -> OverlayCursorTarget {
+        match &self.mode {
+            OverlayMode::Recording { options, .. } => {
+                let rects = recording_toolbar_rects(phys_w, phys_h, scale, options.mode);
+                if hit_test_toolbar_button(&rects, phys_x, phys_y).is_some() {
+                    OverlayCursorTarget::ToolbarButton
+                } else if rect_contains(rects.bar, phys_x, phys_y) {
+                    OverlayCursorTarget::ToolbarBackground
+                } else if options.mode == RecordingPickMode::Window {
+                    OverlayCursorTarget::CanvasPointer
+                } else {
+                    OverlayCursorTarget::CanvasCrosshair
+                }
+            }
+            OverlayMode::WindowPick { .. } => OverlayCursorTarget::CanvasPointer,
+            OverlayMode::Zone { .. } => OverlayCursorTarget::CanvasCrosshair,
+        }
+    }
+
+    /// Update toolbar button hover state at `(phys_x, phys_y)` and start a 120 ms ease transition.
+    pub fn on_toolbar_motion(
+        &mut self,
+        phys_x: f32,
+        phys_y: f32,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        now: Instant,
+    ) -> bool {
+        let OverlayMode::Recording { options, hovered_toolbar_btn, toolbar_anim_last, .. } =
+            &mut self.mode
+        else {
+            return false;
+        };
+        let rects = recording_toolbar_rects(phys_w, phys_h, scale, options.mode);
+        let next = hit_test_toolbar_button(&rects, phys_x, phys_y);
+        if *hovered_toolbar_btn == next {
+            return false;
+        }
+        *hovered_toolbar_btn = next;
+        *toolbar_anim_last = Some(now);
+        true
+    }
+
+    /// Clear toolbar button hover state (e.g. on `PointerLeave`), easing any active button back down.
+    pub fn clear_toolbar_hover(&mut self, now: Instant) -> bool {
+        let OverlayMode::Recording { hovered_toolbar_btn, toolbar_anim_last, .. } = &mut self.mode
+        else {
+            return false;
+        };
+        if hovered_toolbar_btn.take().is_some() {
+            *toolbar_anim_last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advance the 120 ms per-button hover animations to `now`, returning `true` if any button is still animating.
+    pub fn tick_toolbar_animation(&mut self, now: Instant) -> bool {
+        let OverlayMode::Recording {
+            hovered_toolbar_btn, toolbar_hover_t, toolbar_anim_last, ..
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        let dt = toolbar_anim_last
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.0);
+        *toolbar_anim_last = Some(now);
+        let step = (dt / TOOLBAR_HOVER_ANIM_SECS).clamp(0.0, 1.0);
+        let active_idx = hovered_toolbar_btn.map(RecordingToolbarButton::index);
+        let mut animating = false;
+        for (idx, t) in toolbar_hover_t.iter_mut().enumerate() {
+            let target = if active_idx == Some(idx) { 1.0 } else { 0.0 };
+            if (*t - target).abs() <= 1e-4 {
+                *t = target;
+            } else {
+                if *t < target {
+                    *t = (*t + step).min(target);
+                } else {
+                    *t = (*t - step).max(target);
+                }
+                if (*t - target).abs() > 1e-4 {
+                    animating = true;
+                } else {
+                    *t = target;
+                }
+            }
+        }
+        if !animating {
+            *toolbar_anim_last = None;
+        }
+        animating
+    }
+
+    /// Return `true` while any recording toolbar button hover animation is still in progress.
+    pub fn is_toolbar_animating(&self) -> bool {
+        let OverlayMode::Recording { hovered_toolbar_btn, toolbar_hover_t, .. } = &self.mode else {
+            return false;
+        };
+        let active_idx = hovered_toolbar_btn.map(RecordingToolbarButton::index);
+        toolbar_hover_t.iter().enumerate().any(|(idx, &t)| {
+            let target = if active_idx == Some(idx) { 1.0 } else { 0.0 };
+            (t - target).abs() > 1e-4
+        })
     }
 
     /// Whether this overlay is in interactive Recording mode.
@@ -410,7 +570,9 @@ impl ScreenshotOverlayView {
                     );
                 }
             }
-            OverlayMode::Recording { options, targets, hovered, dragging, .. } => {
+            OverlayMode::Recording {
+                options, targets, hovered, dragging, toolbar_hover_t, ..
+            } => {
                 match options.mode {
                     RecordingPickMode::Output => {
                         render_idle_hint(
@@ -470,7 +632,16 @@ impl ScreenshotOverlayView {
                         }
                     }
                 }
-                render_recording_toolbar(config, phys_w, phys_h, s, *options, renderer, text);
+                render_recording_toolbar(
+                    config,
+                    phys_w,
+                    phys_h,
+                    s,
+                    *options,
+                    toolbar_hover_t,
+                    renderer,
+                    text,
+                );
             }
         }
     }
@@ -571,41 +742,125 @@ fn find_hovered_target(targets: &[WindowPickTarget], phys_x: f32, phys_y: f32) -
         .map(|(idx, _)| idx)
 }
 
+fn hit_test_toolbar_button(
+    rects: &RecordingToolbarRects,
+    phys_x: f32,
+    phys_y: f32,
+) -> Option<RecordingToolbarButton> {
+    if rect_contains(rects.output, phys_x, phys_y) {
+        Some(RecordingToolbarButton::Output)
+    } else if rect_contains(rects.zone, phys_x, phys_y) {
+        Some(RecordingToolbarButton::Zone)
+    } else if rect_contains(rects.window, phys_x, phys_y) {
+        Some(RecordingToolbarButton::Window)
+    } else if rect_contains(rects.sys_audio, phys_x, phys_y) {
+        Some(RecordingToolbarButton::SysAudio)
+    } else if rect_contains(rects.mic, phys_x, phys_y) {
+        Some(RecordingToolbarButton::Mic)
+    } else if rect_contains(rects.cursor, phys_x, phys_y) {
+        Some(RecordingToolbarButton::Cursor)
+    } else if rects
+        .record
+        .is_some_and(|r| rect_contains(r, phys_x, phys_y))
+    {
+        Some(RecordingToolbarButton::Record)
+    } else {
+        None
+    }
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        (f32::from(ca) + (f32::from(cb) - f32::from(ca)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_recording_toolbar(
     config: &ShellConfig,
     phys_w: f32,
     phys_h: f32,
     s: f32,
     options: RecordingOverlayOptions,
+    hover_t: &[f32; TOOLBAR_BUTTON_COUNT],
     renderer: &mut GlesRenderer,
     text: &mut TextEngine,
 ) {
     let theme = &config.theme;
     let rects = recording_toolbar_rects(phys_w, phys_h, s, options.mode);
+    let white = Rgba::new(255, 255, 255, 255);
 
-    let toggle_colors = |active: bool| {
+    let toggle_colors = |active: bool, t: f32| {
+        let ease = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(2);
         if active {
-            (theme.highlight, theme.highlight, theme.background, true)
+            let fill = lerp_rgba(theme.highlight, white, 0.16 * ease);
+            let border = lerp_rgba(theme.highlight, white, 0.38 * ease);
+            (fill, border, theme.background, true, ease)
         } else {
-            (theme.surface, theme.accent, theme.secondary_text, false)
+            let fill = lerp_rgba(theme.surface, theme.accent, 0.55 * ease);
+            let border = lerp_rgba(theme.accent, theme.highlight, 0.85 * ease);
+            let fg = lerp_rgba(theme.secondary_text, theme.text, ease);
+            (fill, border, fg, false, ease)
         }
     };
 
     let mut buttons = vec![
-        (rects.output, "Output", toggle_colors(options.mode == RecordingPickMode::Output)),
-        (rects.zone, "Zone", toggle_colors(options.mode == RecordingPickMode::Zone)),
-        (rects.window, "Window", toggle_colors(options.mode == RecordingPickMode::Window)),
-        (rects.sys_audio, "Sys Audio", toggle_colors(options.system_audio)),
-        (rects.mic, "Mic", toggle_colors(options.mic_audio)),
-        (rects.cursor, "Cursor", toggle_colors(options.paint_cursors)),
+        (
+            rects.output,
+            "Output",
+            toggle_colors(
+                options.mode == RecordingPickMode::Output,
+                hover_t[RecordingToolbarButton::Output.index()],
+            ),
+        ),
+        (
+            rects.zone,
+            "Zone",
+            toggle_colors(
+                options.mode == RecordingPickMode::Zone,
+                hover_t[RecordingToolbarButton::Zone.index()],
+            ),
+        ),
+        (
+            rects.window,
+            "Window",
+            toggle_colors(
+                options.mode == RecordingPickMode::Window,
+                hover_t[RecordingToolbarButton::Window.index()],
+            ),
+        ),
+        (
+            rects.sys_audio,
+            "Sys Audio",
+            toggle_colors(options.system_audio, hover_t[RecordingToolbarButton::SysAudio.index()]),
+        ),
+        (
+            rects.mic,
+            "Mic",
+            toggle_colors(options.mic_audio, hover_t[RecordingToolbarButton::Mic.index()]),
+        ),
+        (
+            rects.cursor,
+            "Cursor",
+            toggle_colors(options.paint_cursors, hover_t[RecordingToolbarButton::Cursor.index()]),
+        ),
     ];
     if let Some(record_rect) = rects.record {
-        buttons.push((record_rect, "Record", (theme.danger, theme.danger, theme.background, true)));
+        let t = hover_t[RecordingToolbarButton::Record.index()].clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(2);
+        let fill = lerp_rgba(theme.danger, white, 0.18 * ease);
+        let border = lerp_rgba(theme.danger, white, 0.48 * ease);
+        buttons.push((record_rect, "Record", (fill, border, theme.background, true, ease)));
     }
 
     let shaped_buttons: Vec<_> = buttons
         .into_iter()
-        .map(|(rect, label, (fill, border, fg, bold))| {
+        .map(|(mut rect, label, (fill, border, fg, bold, ease))| {
+            rect.y -= 1.5 * s * ease;
             let shaped = text.shape_line(label, &theme.font, 12.0 * s, bold, None);
             (rect, shaped, fill, border, fg)
         })
