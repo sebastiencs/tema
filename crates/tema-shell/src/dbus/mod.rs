@@ -30,6 +30,7 @@ use crate::{
     storage::{StorageCommand, StorageOpFeedback, StorageState},
     system::{BrightnessState, DateTimeState, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
+    vpn::{VpnCommand, VpnServicesState},
 };
 
 mod bluetooth;
@@ -41,6 +42,7 @@ mod printers;
 mod storage;
 mod system;
 mod tray;
+mod vpn;
 
 pub use polkit::{
     PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
@@ -82,6 +84,7 @@ pub struct DbusSnapshot {
     pub storage: StorageState,
     pub gaming_batteries: Vec<PeripheralBattery>,
     pub printers: PrintersState,
+    pub vpn: VpnServicesState,
 }
 
 enum RuntimeCommand {
@@ -94,6 +97,7 @@ enum RuntimeCommand {
     Bluetooth(BluetoothCommand),
     Storage(StorageCommand),
     Printers(PrinterCommand),
+    Vpn(VpnCommand),
     Shutdown,
 }
 
@@ -134,6 +138,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the printers backend (`SettingsClient` only).
     pub fn supports_printers(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs standalone VPN backends (`SettingsClient` only).
+    pub fn supports_vpn(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -351,6 +360,11 @@ impl DbusRuntime {
     /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
     pub fn send_printer(&self, cmd: PrinterCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Printers(cmd));
+    }
+
+    /// Queue a standalone VPN command (handled in `SettingsClient` mode).
+    pub fn send_vpn(&self, cmd: VpnCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Vpn(cmd));
     }
 }
 
@@ -737,6 +751,17 @@ async fn run_dbus_loop(
                         );
                     }
                 }
+                RuntimeCommand::Vpn(vpn_cmd) => {
+                    if !mode.supports_vpn() {
+                        log::debug!("ignoring vpn command in daemon mode");
+                    } else {
+                        vpn::spawn_vpn_command(
+                            Arc::clone(&snapshot),
+                            wakeup_write_fd.clone(),
+                            vpn_cmd,
+                        );
+                    }
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -958,6 +983,13 @@ async fn run_dbus_loop(
                         wakeup_write_fd.clone(),
                         printer_cmd,
                     );
+                }
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Vpn(vpn_cmd))) => {
+                if !mode.supports_vpn() {
+                    log::debug!("ignoring vpn command in daemon mode");
+                } else {
+                    vpn::spawn_vpn_command(Arc::clone(&snapshot), wakeup_write_fd.clone(), vpn_cmd);
                 }
             }
             LoopEvent::PolkitHelper(Ok((cookie, res))) => {
@@ -1664,6 +1696,13 @@ mod tests {
     fn dbus_mode_supports_printers_only_in_settings_client() {
         assert!(DbusMode::SettingsClient.supports_printers());
         assert!(!DbusMode::Daemon.supports_printers());
+    }
+
+    #[test]
+    fn settings_client_mode_supports_vpn_and_daemon_does_not() {
+        assert!(DbusMode::SettingsClient.supports_vpn());
+        assert!(!DbusMode::Daemon.supports_vpn());
+        assert_eq!(DbusSnapshot::default().vpn, VpnServicesState::default());
     }
 
     #[test]

@@ -28,5 +28,6 @@ pub mod system;
 pub mod telemetry;
 pub mod tray;
 pub mod ui;
+pub mod vpn;
 pub mod wayland;
 pub use tema_ipc;
