@@ -3152,6 +3152,108 @@ mod tests {
     }
 
     #[test]
+    fn notifications_page_exposes_all_controls_online_and_keeps_persistent_controls_offline() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Notifications);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        let persistent_targets = vec![
+            SettingsAction::SetNotificationsEnabled(false),
+            SettingsAction::SetNotificationsSilenceInFullscreen(true),
+            SettingsAction::SetNotificationsCriticalBypassDnd(false),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::Auto),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopRight),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopLeft),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopCenter),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomRight),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomLeft),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomCenter),
+            SettingsAction::SetNotificationsMonitor(NotificationMonitor::Primary),
+            SettingsAction::SetNotificationsMonitor(NotificationMonitor::Focused),
+            SettingsAction::SetNotificationsWidth(300),
+            SettingsAction::SetNotificationsWidth(360),
+            SettingsAction::SetNotificationsWidth(420),
+            SettingsAction::SetNotificationsMaxVisible(2),
+            SettingsAction::SetNotificationsMaxVisible(4),
+            SettingsAction::SetNotificationsMaxVisible(6),
+            SettingsAction::SetNotificationsMaxVisible(8),
+            SettingsAction::SetNotificationsShowCountdown(false),
+            SettingsAction::SetNotificationsHideBody(true),
+            SettingsAction::SetNotificationsTimeoutLowMs(2_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(4_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(6_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(10_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(0),
+            SettingsAction::SetNotificationsTimeoutNormalMs(3_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(5_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(8_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(10_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(0),
+            SettingsAction::SetNotificationsPauseOnHover(false),
+            SettingsAction::SetNotificationsHistoryLimit(0),
+            SettingsAction::SetNotificationsHistoryLimit(20),
+            SettingsAction::SetNotificationsHistoryLimit(50),
+            SettingsAction::SetNotificationsHistoryLimit(100),
+        ];
+
+        // Offline: DND and SendTestNotification have no hits, while all 13 persistent controls do.
+        let offline = DesktopUiData { dnd: None, default_apps: DefaultAppsState::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &offline,
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetDnd(true)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetDnd(false)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SendTestNotification).is_none());
+        for target in &persistent_targets {
+            let (cx, cy) = hit_center(&view, target)
+                .unwrap_or_else(|| panic!("offline: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
+        }
+
+        // Online: SetDnd(true), SendTestNotification, and all 13 persistent controls have valid hits.
+        let online = DesktopUiData { dnd: Some(false), default_apps: DefaultAppsState::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        for target in [SettingsAction::SetDnd(true), SettingsAction::SendTestNotification]
+            .into_iter()
+            .chain(persistent_targets)
+        {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("online: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
     fn default_apps_page_emits_default_app_actions() {
         let mut view = SettingsView::new();
         view.set_active_page(SettingsPage::DefaultApps);

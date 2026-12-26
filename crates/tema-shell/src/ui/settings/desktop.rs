@@ -6,17 +6,119 @@ use taffy::{
 };
 
 use crate::{
-    config::{ShellConfig, ThemeConfig},
+    config::{NotificationMonitor, NotificationPosition, ShellConfig, ThemeConfig},
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
 use super::{
     widgets::{
-        card_row, grouped_card, growing_column, icon_badge, icon_leading, pill_button,
-        section_group, section_header_row, setting_header, text_node, toggle_switch,
+        card_row, ghost_button, grouped_card, pill_button, row_with_control, section_group,
+        section_header_row, segmented_pills, setting_header, text_node, toggle_switch,
     },
     DesktopUiData, HoverTarget, SettingsAction,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn notifications_toggle_row(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    value: bool,
+    action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let toggle = toggle_switch(theme, value, action, hovered, s, border_w, next_hit_id, hits);
+    card_row(vec![row_with_control(theme, title, subtitle, toggle, s)], s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notifications_segmented_row(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let pills = segmented_pills(theme, options, hovered, s, border_w, next_hit_id, hits);
+    card_row(vec![row_with_control(theme, title, subtitle, pills, s)], s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn labeled_wrapped_pills_row(
+    theme: &ThemeConfig,
+    title: &str,
+    subtitle: Option<&str>,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let header = setting_header(theme, title, subtitle, s);
+    let pills: Vec<UiNode> = options
+        .iter()
+        .map(|(label, active, action)| {
+            pill_button(
+                theme,
+                label,
+                *active,
+                Some(action.clone()),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            )
+        })
+        .collect();
+    let wrap_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(pills),
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * s),
+                right: LengthPercentage::length(16.0 * s),
+                top: LengthPercentage::length(11.0 * s),
+                bottom: LengthPercentage::length(11.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![header, wrap_row]),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_notifications_page(
@@ -29,8 +131,11 @@ pub(super) fn build_notifications_page(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let theme = &config.theme;
-    let notifications_card = if let Some(dnd) = desktop.dnd {
-        let toggle = toggle_switch(
+    let notif = &config.notifications;
+
+    // Section 1 — Interruption & Do Not Disturb
+    let dnd_control = if let Some(dnd) = desktop.dnd {
+        toggle_switch(
             theme,
             dnd,
             SettingsAction::SetDnd(!dnd),
@@ -39,48 +144,298 @@ pub(super) fn build_notifications_page(
             border_w,
             next_hit_id,
             hits,
-        );
-        let row = card_row(
+        )
+    } else {
+        let mut offline_text =
+            text_node("tema-shell is not running", theme, 11.5 * s, false, theme.muted);
+        offline_text.style.flex_shrink = 0.0;
+        offline_text
+    };
+    let dnd_row = card_row(
+        vec![row_with_control(
+            theme,
+            "Do Not Disturb",
+            Some("Silence notification popups in tema-shell"),
+            dnd_control,
+            s,
+        )],
+        s,
+    );
+    let show_popups_row = notifications_toggle_row(
+        theme,
+        "Show Popups",
+        Some("Display floating notification popups on screen"),
+        notif.enabled,
+        SettingsAction::SetNotificationsEnabled(!notif.enabled),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+    let silence_fullscreen_row = notifications_toggle_row(
+        theme,
+        "Silence in Fullscreen",
+        Some("Suppress non-critical popups while a window is fullscreen"),
+        notif.silence_in_fullscreen,
+        SettingsAction::SetNotificationsSilenceInFullscreen(!notif.silence_in_fullscreen),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+    let critical_bypass_row = notifications_toggle_row(
+        theme,
+        "Critical Bypasses DND",
+        Some("Allow urgent notifications while Do Not Disturb is active"),
+        notif.critical_bypass_dnd,
+        SettingsAction::SetNotificationsCriticalBypassDnd(!notif.critical_bypass_dnd),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+    let test_btn = ghost_button(
+        theme,
+        "Send Test",
+        false,
+        desktop.dnd.map(|_| SettingsAction::SendTestNotification),
+        hovered,
+        s,
+        next_hit_id,
+        hits,
+    );
+    let preview_row = card_row(
+        vec![row_with_control(
+            theme,
+            "Test Notification",
+            Some("Send a sample toast with current settings"),
+            test_btn,
+            s,
+        )],
+        s,
+    );
+    let interruption_section = section_group(
+        section_header_row(theme, "Interruption & Do Not Disturb", None, s),
+        grouped_card(
+            theme,
             vec![
-                icon_leading(
-                    icon_badge("\u{f009a}", theme, dnd, s, border_w),
-                    growing_column(
-                        vec![setting_header(
-                            theme,
-                            "Do Not Disturb",
-                            Some("Silence notification popups in tema-shell"),
-                            s,
-                        )],
-                        0.0,
-                    ),
-                    s,
-                ),
-                toggle,
+                dnd_row,
+                show_popups_row,
+                silence_fullscreen_row,
+                critical_bypass_row,
+                preview_row,
             ],
             s,
-        );
-        grouped_card(theme, vec![row], s, border_w)
-    } else {
-        let row = card_row(
-            vec![icon_leading(
-                icon_badge("\u{f009a}", theme, false, s, border_w),
-                growing_column(
-                    vec![setting_header(
-                        theme,
-                        "Notifications",
-                        Some("tema-shell is not running — Do Not Disturb is unavailable."),
-                        s,
-                    )],
-                    0.0,
-                ),
-                s,
-            )],
-            s,
-        );
-        grouped_card(theme, vec![row], s, border_w)
-    };
+            border_w,
+        ),
+        s,
+    );
 
-    vec![notifications_card]
+    // Section 2 — Placement & Appearance
+    let position_options = [
+        ("Auto", NotificationPosition::Auto),
+        ("Top Right", NotificationPosition::TopRight),
+        ("Top Left", NotificationPosition::TopLeft),
+        ("Top Center", NotificationPosition::TopCenter),
+        ("Bottom Right", NotificationPosition::BottomRight),
+        ("Bottom Left", NotificationPosition::BottomLeft),
+        ("Bottom Center", NotificationPosition::BottomCenter),
+    ]
+    .map(|(label, pos)| {
+        (label, notif.position == pos, SettingsAction::SetNotificationsPosition(pos))
+    });
+    let position_row = labeled_wrapped_pills_row(
+        theme,
+        "Position",
+        Some("Screen edge or corner for notification popups"),
+        &position_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let monitor_options =
+        [("Primary", NotificationMonitor::Primary), ("Focused", NotificationMonitor::Focused)].map(
+            |(label, mon)| {
+                (label, notif.monitor == mon, SettingsAction::SetNotificationsMonitor(mon))
+            },
+        );
+    let monitor_row = notifications_segmented_row(
+        theme,
+        "Monitor",
+        Some("Display used to show notification popups"),
+        &monitor_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let width_options = [("Compact", 300), ("Standard", 360), ("Wide", 420)]
+        .map(|(label, w)| (label, notif.width == w, SettingsAction::SetNotificationsWidth(w)));
+    let width_row = notifications_segmented_row(
+        theme,
+        "Toast Width",
+        Some("Horizontal width of popup notifications"),
+        &width_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let max_visible_options = [("2", 2), ("4", 4), ("6", 6), ("8", 8)].map(|(label, n)| {
+        (label, notif.max_visible == n, SettingsAction::SetNotificationsMaxVisible(n))
+    });
+    let max_visible_row = notifications_segmented_row(
+        theme,
+        "Max Visible",
+        Some("Maximum stacked popups shown at once"),
+        &max_visible_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let countdown_row = notifications_toggle_row(
+        theme,
+        "Show Countdown Bar",
+        Some("Display remaining time bar on timed popups"),
+        notif.show_countdown,
+        SettingsAction::SetNotificationsShowCountdown(!notif.show_countdown),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let hide_body_row = notifications_toggle_row(
+        theme,
+        "Hide Message Body",
+        Some("Hide notification body text on floating popups"),
+        notif.hide_body,
+        SettingsAction::SetNotificationsHideBody(!notif.hide_body),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let placement_section = section_group(
+        section_header_row(theme, "Placement & Appearance", None, s),
+        grouped_card(
+            theme,
+            vec![
+                position_row,
+                monitor_row,
+                width_row,
+                max_visible_row,
+                countdown_row,
+                hide_body_row,
+            ],
+            s,
+            border_w,
+        ),
+        s,
+    );
+
+    // Section 3 — Timing & History
+    let timeout_low_options =
+        [("2s", 2_000), ("4s", 4_000), ("6s", 6_000), ("10s", 10_000), ("Never", 0)].map(
+            |(label, ms)| {
+                (
+                    label,
+                    notif.timeout_low_ms == ms,
+                    SettingsAction::SetNotificationsTimeoutLowMs(ms),
+                )
+            },
+        );
+    let timeout_low_row = labeled_wrapped_pills_row(
+        theme,
+        "Low Urgency Timeout",
+        Some("Auto-dismiss duration for low-urgency popups"),
+        &timeout_low_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let timeout_normal_options =
+        [("3s", 3_000), ("5s", 5_000), ("8s", 8_000), ("10s", 10_000), ("Never", 0)].map(
+            |(label, ms)| {
+                (
+                    label,
+                    notif.timeout_normal_ms == ms,
+                    SettingsAction::SetNotificationsTimeoutNormalMs(ms),
+                )
+            },
+        );
+    let timeout_normal_row = labeled_wrapped_pills_row(
+        theme,
+        "Normal Urgency Timeout",
+        Some("Auto-dismiss duration for normal-urgency popups"),
+        &timeout_normal_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let pause_on_hover_row = notifications_toggle_row(
+        theme,
+        "Pause on Hover",
+        Some("Keep timed popups open while the pointer is over them"),
+        notif.pause_on_hover,
+        SettingsAction::SetNotificationsPauseOnHover(!notif.pause_on_hover),
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let history_limit_options =
+        [("Off", 0), ("20", 20), ("50", 50), ("100", 100)].map(|(label, n)| {
+            (label, notif.history_limit == n, SettingsAction::SetNotificationsHistoryLimit(n))
+        });
+    let history_limit_row = notifications_segmented_row(
+        theme,
+        "History Limit",
+        Some("Maximum notifications retained in Control Center"),
+        &history_limit_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
+    let timing_section = section_group(
+        section_header_row(theme, "Timing & History", None, s),
+        grouped_card(
+            theme,
+            vec![timeout_low_row, timeout_normal_row, pause_on_hover_row, history_limit_row],
+            s,
+            border_w,
+        ),
+        s,
+    );
+
+    vec![interruption_section, placement_section, timing_section]
 }
 
 #[allow(clippy::too_many_arguments)]
