@@ -30,6 +30,8 @@ bitflags::bitflags! {
 
 pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FORMAT_XRGB2101010: u32 = 0x3033_5258;
+pub const DRM_FORMAT_ARGB2101010: u32 = 0x3033_5241;
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 

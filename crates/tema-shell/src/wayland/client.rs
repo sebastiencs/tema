@@ -233,6 +233,22 @@ impl CaptureConstraints {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureFrameInfo {
+    pub transform: u32,
+    pub damage: Vec<DamageRect>,
+    /// Presentation timestamp in nanoseconds (`(tv_sec_hi << 32 | tv_sec_lo) * 1e9 + tv_nsec`).
+    pub presentation_time_ns: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellEvent {
     OutputReady(OutputInfo),
@@ -369,6 +385,8 @@ pub struct WaylandClient {
     foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
     toplevel_by_identifier: HashMap<String, u32>,
     pending_capture_constraints: HashMap<u32, CaptureConstraints>,
+    pending_capture_frame_info: HashMap<u32, CaptureFrameInfo>,
+    ready_capture_frame_info: HashMap<u32, CaptureFrameInfo>,
     cursor_session_events: Vec<CursorSessionEvent>,
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
@@ -421,6 +439,8 @@ impl WaylandClient {
             foreign_toplevels: HashMap::new(),
             toplevel_by_identifier: HashMap::new(),
             pending_capture_constraints: HashMap::new(),
+            pending_capture_frame_info: HashMap::new(),
+            ready_capture_frame_info: HashMap::new(),
             cursor_session_events: Vec::new(),
             outputs: Vec::new(),
             output_versions: HashMap::new(),
@@ -1105,6 +1125,12 @@ impl WaylandClient {
         self.socket
             .send(ext_image_copy_capture_frame_v1::destroy(frame_id));
         self.objects.remove(&frame_id);
+        self.pending_capture_frame_info.remove(&frame_id);
+        self.ready_capture_frame_info.remove(&frame_id);
+    }
+
+    pub fn take_capture_frame_info(&mut self, frame_id: u32) -> Option<CaptureFrameInfo> {
+        self.ready_capture_frame_info.remove(&frame_id)
     }
 
     pub fn destroy_capture_session(&mut self, source_id: u32, session_id: u32) {
@@ -2163,15 +2189,51 @@ impl WaylandClient {
                         ext_image_copy_capture_frame_v1::decode(msg.opcode, &msg.payload)?
                     {
                         match evt {
-                            ext_image_copy_capture_frame_v1::Event::Transform { .. }
-                            | ext_image_copy_capture_frame_v1::Event::Damage { .. }
-                            | ext_image_copy_capture_frame_v1::Event::PresentationTime { .. } => {}
+                            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                                self.pending_capture_frame_info
+                                    .entry(msg.object_id)
+                                    .or_default()
+                                    .transform = transform;
+                            }
+                            ext_image_copy_capture_frame_v1::Event::Damage {
+                                x,
+                                y,
+                                width,
+                                height,
+                            } => {
+                                self.pending_capture_frame_info
+                                    .entry(msg.object_id)
+                                    .or_default()
+                                    .damage
+                                    .push(DamageRect { x, y, width, height });
+                            }
+                            ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                                tv_sec_hi,
+                                tv_sec_lo,
+                                tv_nsec,
+                            } => {
+                                let secs = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
+                                let ns = secs
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(tv_nsec as u64);
+                                self.pending_capture_frame_info
+                                    .entry(msg.object_id)
+                                    .or_default()
+                                    .presentation_time_ns = Some(ns);
+                            }
                             ext_image_copy_capture_frame_v1::Event::Ready => {
+                                let info = self
+                                    .pending_capture_frame_info
+                                    .remove(&msg.object_id)
+                                    .unwrap_or_default();
+                                self.ready_capture_frame_info.insert(msg.object_id, info);
                                 events.push(ShellEvent::CaptureFrameReady {
                                     frame_id: msg.object_id,
                                 });
                             }
                             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                                self.pending_capture_frame_info.remove(&msg.object_id);
+                                self.ready_capture_frame_info.remove(&msg.object_id);
                                 events.push(ShellEvent::CaptureFrameFailed {
                                     frame_id: msg.object_id,
                                     reason,
@@ -4652,5 +4714,167 @@ mod tests {
         assert!(msgs.iter().any(|m| {
             m.object_id == dev_id && m.opcode == ext_data_control_device_v1::req::DESTROY
         }));
+    }
+
+    #[test]
+    fn capture_frame_records_transform_damage_and_presentation_time() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_output", 4));
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 4, "ext_output_image_capture_source_manager_v1", 1),
+            );
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 5, "ext_image_copy_capture_manager_v1", 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut output_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || output_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == wl_output::INTERFACE {
+                            output_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let output_id = output_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+            (server, output_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, output_id) = server_thread.join().unwrap();
+
+        let (source_id, session_id) = client
+            .create_output_capture_session(output_id, false)
+            .unwrap();
+        let cap_buf = client
+            .create_capture_shm_buffer(16, 16, wl_shm::FORMAT_XRGB8888)
+            .unwrap();
+
+        // 1) Frame with Transform, multiple Damage rects, and PresentationTime (including tv_sec_hi).
+        let frame1_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 16, 16, true);
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(3);
+        send_evt(&mut server, b.finish(frame1_id, ext_image_copy_capture_frame_v1::evt::TRANSFORM));
+
+        let mut b = MsgBuilder::new();
+        b.i32(1).i32(2).i32(10).i32(12);
+        send_evt(&mut server, b.finish(frame1_id, ext_image_copy_capture_frame_v1::evt::DAMAGE));
+
+        let mut b = MsgBuilder::new();
+        b.i32(4).i32(5).i32(6).i32(7);
+        send_evt(&mut server, b.finish(frame1_id, ext_image_copy_capture_frame_v1::evt::DAMAGE));
+
+        let mut b = MsgBuilder::new();
+        b.u32(1).u32(2).u32(345_678_901);
+        send_evt(
+            &mut server,
+            b.finish(frame1_id, ext_image_copy_capture_frame_v1::evt::PRESENTATION_TIME),
+        );
+
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(frame1_id, ext_image_copy_capture_frame_v1::evt::READY),
+        );
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameReady { frame_id: frame1_id }));
+
+        let expected_secs = (1u64 << 32) | 2u64;
+        let expected_ns = expected_secs * 1_000_000_000 + 345_678_901;
+        assert_eq!(
+            client.take_capture_frame_info(frame1_id),
+            Some(CaptureFrameInfo {
+                transform: 3,
+                damage: vec![
+                    DamageRect { x: 1, y: 2, width: 10, height: 12 },
+                    DamageRect { x: 4, y: 5, width: 6, height: 7 },
+                ],
+                presentation_time_ns: Some(expected_ns),
+            })
+        );
+        // Consumed on first take.
+        assert_eq!(client.take_capture_frame_info(frame1_id), None);
+        client.destroy_capture_frame(frame1_id);
+
+        // 2) Failed frame discards pending metadata.
+        let frame2_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 16, 16, false);
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(2);
+        send_evt(&mut server, b.finish(frame2_id, ext_image_copy_capture_frame_v1::evt::TRANSFORM));
+        let mut b = MsgBuilder::new();
+        b.u32(ext_image_copy_capture_frame_v1::FAILURE_UNKNOWN);
+        send_evt(&mut server, b.finish(frame2_id, ext_image_copy_capture_frame_v1::evt::FAILED));
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameFailed {
+            frame_id: frame2_id,
+            reason: ext_image_copy_capture_frame_v1::FAILURE_UNKNOWN,
+        }));
+        assert!(!client.pending_capture_frame_info.contains_key(&frame2_id));
+        assert_eq!(client.take_capture_frame_info(frame2_id), None);
+        client.destroy_capture_frame(frame2_id);
+
+        // 3) destroy_capture_frame cleans up unconsumed ready/pending entries.
+        let frame3_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 16, 16, false);
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(1);
+        send_evt(&mut server, b.finish(frame3_id, ext_image_copy_capture_frame_v1::evt::TRANSFORM));
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(frame3_id, ext_image_copy_capture_frame_v1::evt::READY),
+        );
+        let _ = client.dispatch_pending().unwrap();
+        assert!(client.ready_capture_frame_info.contains_key(&frame3_id));
+        client.destroy_capture_frame(frame3_id);
+        assert!(!client.ready_capture_frame_info.contains_key(&frame3_id));
+        assert!(!client.pending_capture_frame_info.contains_key(&frame3_id));
+
+        client.destroy_capture_session(source_id, session_id);
+        client.destroy_buffer(cap_buf.buffer_id);
     }
 }
