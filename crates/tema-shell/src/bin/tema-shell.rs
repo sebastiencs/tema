@@ -21,6 +21,7 @@ use nix::{
 };
 
 use tema_shell::{
+    agenda::{AgendaRuntime, AgendaSnapshot},
     audio::{AudioBackend, AudioCommand},
     bluetooth::{BluetoothCommand, BluetoothDevice},
     calendar,
@@ -79,20 +80,20 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        badge_placement_for_anr, calendar_popup_logical_height, calendar_popup_logical_width,
-        fade_rgba, launcher_logical_size, layout::HitId, switcher_logical_size_for_cards,
-        AnrBadgeView, AnrModalAction, AnrModalView, AudioPopupAction, AudioPopupSlider,
-        AudioPopupTab, AudioPopupView, BarAction, BarView, BentoMonitorView, CalendarPopupAction,
-        CalendarPopupView, ClipboardKeyOutcome, ClipboardUiAction, ClipboardView,
-        ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer, ControlCenterSlider,
-        ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView, LuksModalAction,
-        LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView, MonitorAction,
-        NotificationStackView, OsdController, OsdPayload, OsdTickOutcome, PasswordEvent,
-        PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
-        PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        badge_placement_for_anr, calendar_popup_logical_height,
+        calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size, layout::HitId,
+        switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
+        AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
+        BentoMonitorView, CalendarPopupAction, CalendarPopupView, ClipboardKeyOutcome,
+        ClipboardUiAction, ClipboardView, ConfigErrorBannerView, ControlCenterAction,
+        ControlCenterDrawer, ControlCenterSlider, ControlCenterView, LauncherIconCache,
+        LauncherUiAction, LauncherView, LuksModalAction, LuksModalView, LuksUnlockRequest,
+        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, OsdController,
+        OsdPayload, OsdTickOutcome, PasswordEvent, PasswordInput, PinentryKeyOutcome,
+        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
@@ -6270,6 +6271,43 @@ fn resize_audio_popup(
     }
 }
 
+fn calendar_popup_show_agenda(config: &ShellConfig, agenda_snap: &AgendaSnapshot) -> bool {
+    agenda_snap.enabled || !config.calendar.ics_paths.is_empty()
+}
+
+fn sync_calendar_popup_size_and_margins(
+    cal: &mut CalendarPopupSurface,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    new_w: u32,
+    new_h: u32,
+) {
+    if new_w != cal.logical_w || new_h != cal.logical_h {
+        cal.logical_w = new_w;
+        cal.logical_h = new_h;
+        client.set_layer_size(cal.host.ids.layer_surface_id, new_w, new_h);
+        if cal.host.configured.is_some() {
+            cal.host.configured = Some((new_w, new_h));
+        }
+        let (_bar_pos, top_margin, bottom_margin, _anchor, right_margin, left_margin) =
+            calendar_popup_anchor_and_margins(
+                config,
+                cal.output_id,
+                cal.output_name.as_deref(),
+                bars,
+                new_w,
+            );
+        client.set_layer_margins(
+            cal.host.ids.layer_surface_id,
+            top_margin,
+            right_margin,
+            bottom_margin,
+            left_margin,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_notifications(
     client: &mut WaylandClient,
@@ -10312,6 +10350,8 @@ fn open_calendar_popup(
     config: &ShellConfig,
     dbus: &DbusRuntime,
     weather_snap: &Arc<WeatherSnapshot>,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
     bars: &[BarSurface],
     session_locked: bool,
     target_output: Option<(u32, Option<String>)>,
@@ -10350,8 +10390,20 @@ fn open_calendar_popup(
 
     if let Some(cal) = calendar_popup.as_mut() {
         cal.closing = false;
+        cal.view.set_config(config.calendar.clone());
         cal.view.set_weather_config(config.weather.clone());
         cal.view.set_weather(Arc::clone(weather_snap));
+        cal.view.set_agenda(Arc::clone(agenda_snap));
+        let (y, m) = cal.view.displayed_year_month();
+        if (y, m) != (agenda_snap.window_year, agenda_snap.window_month) {
+            agenda.set_window(y, m);
+        }
+        let new_w = calendar_popup_logical_width_with_agenda(
+            config.calendar.show_week_numbers,
+            calendar_popup_show_agenda(config, agenda_snap),
+        );
+        let new_h = calendar_popup_logical_height(config.weather.enabled);
+        sync_calendar_popup_size_and_margins(cal, config, bars, client, new_w, new_h);
         cal.view.start_open(config.animations.style, now);
         if let Some((w, h)) = cal.host.configured {
             present_calendar_popup(client, gpu, cal, config, None, w, h, cal.view.is_animating())?;
@@ -10449,7 +10501,10 @@ fn open_calendar_popup(
         .open(client, output_id)
         .map_err(|e| format!("open calendar popup backdrop: {e}"))?;
 
-    let logical_w = calendar_popup_logical_width(config.calendar.show_week_numbers);
+    let logical_w = calendar_popup_logical_width_with_agenda(
+        config.calendar.show_week_numbers,
+        calendar_popup_show_agenda(config, agenda_snap),
+    );
     let logical_h = calendar_popup_logical_height(config.weather.enabled);
     let (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin) =
         calendar_popup_anchor_and_margins(
@@ -10463,6 +10518,11 @@ fn open_calendar_popup(
     let mut view = CalendarPopupView::new(calendar::local_today(), config.calendar.clone());
     view.set_weather_config(config.weather.clone());
     view.set_weather(Arc::clone(weather_snap));
+    view.set_agenda(Arc::clone(agenda_snap));
+    let (y, m) = view.displayed_year_month();
+    if (y, m) != (agenda_snap.window_year, agenda_snap.window_month) {
+        agenda.set_window(y, m);
+    }
     view.start_open(config.animations.style, now);
 
     let ids = match client.create_layer_surface(
@@ -10559,6 +10619,8 @@ fn toggle_calendar_popup(
     config: &ShellConfig,
     dbus: &DbusRuntime,
     weather_snap: &Arc<WeatherSnapshot>,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
     bars: &[BarSurface],
     session_locked: bool,
     target_output: Option<(u32, Option<String>)>,
@@ -10619,6 +10681,8 @@ fn toggle_calendar_popup(
         config,
         dbus,
         weather_snap,
+        agenda,
+        agenda_snap,
         bars,
         session_locked,
         target_output,
@@ -10996,6 +11060,8 @@ fn reload_config(
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
     tema: &TemaState,
     weather: &WeatherRuntime,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
 ) -> Result<bool, String> {
     match config::load_from_path(config_path) {
         Ok(new_config) => {
@@ -11005,6 +11071,7 @@ fn reload_config(
                 &config.notifications,
             )));
             weather.set_config(config.weather.clone());
+            agenda.set_config(config.calendar.clone());
             if !config.notifications.pause_on_hover && notif_hover_pause.is_paused() {
                 notif_hover_pause.resume(&dbus_snap.notifications.active, Instant::now());
             }
@@ -11235,7 +11302,10 @@ fn reload_config(
             }
             if let Some(cal) = calendar_popup.as_mut() {
                 cal.view.set_config(config.calendar.clone());
-                let new_w = calendar_popup_logical_width(config.calendar.show_week_numbers);
+                let new_w = calendar_popup_logical_width_with_agenda(
+                    config.calendar.show_week_numbers,
+                    calendar_popup_show_agenda(config, agenda_snap),
+                );
                 let new_h = calendar_popup_logical_height(config.weather.enabled);
                 let (bar_pos, top_margin, bottom_margin, _anchor, right_margin, left_margin) =
                     calendar_popup_anchor_and_margins(
@@ -11735,6 +11805,8 @@ fn apply_reload_config(
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     weather: &WeatherRuntime,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
 ) -> Result<(), String> {
     if reload_config(
         config_path,
@@ -11779,6 +11851,8 @@ fn apply_reload_config(
         dbus_snap,
         tema,
         weather,
+        agenda,
+        agenda_snap,
     )? {
         device_rule_engine.clear();
         let now = Instant::now();
@@ -11919,6 +11993,8 @@ fn execute_launcher_activation(
     device_rule_engine: &mut DeviceRuleEngine,
     screenshot_delay_secs: u8,
     weather: &WeatherRuntime,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
 ) -> Result<(), String> {
     if let LauncherItemKind::ShellRun { command } = &item.kind {
         if command.trim().is_empty() {
@@ -12172,6 +12248,8 @@ fn execute_launcher_activation(
                     bars_dirty,
                     device_rule_engine,
                     weather,
+                    agenda,
+                    agenda_snap,
                 )?;
             }
         },
@@ -12239,6 +12317,8 @@ fn handle_launcher_key_dispatch(
     device_rule_engine: &mut DeviceRuleEngine,
     screenshot_delay_secs: u8,
     weather: &WeatherRuntime,
+    agenda: &AgendaRuntime,
+    agenda_snap: &Arc<AgendaSnapshot>,
     now: Instant,
 ) -> Result<(), String> {
     let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) else {
@@ -12352,6 +12432,8 @@ fn handle_launcher_key_dispatch(
             device_rule_engine,
             screenshot_delay_secs,
             weather,
+            agenda,
+            agenda_snap,
         ),
     }
 }
@@ -13651,6 +13733,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut dbus_snap = dbus.snapshot();
     let weather = WeatherRuntime::start(config.weather.clone());
     let mut weather_snap = weather.snapshot();
+    let today = calendar::local_today();
+    let agenda = AgendaRuntime::start(config.calendar.clone(), today.year, today.month);
+    let mut agenda_snap = agenda.snapshot();
     let mut last_network_reconnect_seq = dbus_snap.network_reconnect_seq;
     let mut last_sound_seq = dbus_snap.notifications.sound_seq;
     let mut last_sound_played_at: Option<Instant> = None;
@@ -13862,6 +13947,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
         let weather_fd = weather.wakeup_fd();
+        let agenda_fd = agenda.wakeup_fd();
         let desktop_watcher_fd = desktop_watcher
             .as_ref()
             .map(|dw| unsafe { BorrowedFd::borrow_raw(dw.as_raw_fd()) });
@@ -13878,7 +13964,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let clip_wake_fd = clip_wake_read
             .as_ref()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) });
-        let mut pollfds = Vec::with_capacity(12);
+        let mut pollfds = Vec::with_capacity(13);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -13897,6 +13983,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         if let Some(fd) = weather_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = agenda_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         let desktop_poll_idx = desktop_watcher_fd.map(|fd| {
@@ -14534,6 +14623,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut device_rule_engine,
                     screenshot_delay_secs,
                     &weather,
+                    &agenda,
+                    &agenda_snap,
                     now,
                 )?;
             }
@@ -14573,7 +14664,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
             if let Some(cal) = calendar_popup.as_mut() {
+                let prev_ym = cal.view.displayed_year_month();
                 if cal.view.sync_today(calendar::local_today()) {
+                    let (new_y, new_m) = cal.view.displayed_year_month();
+                    if (new_y, new_m) != prev_ym {
+                        agenda.set_window(new_y, new_m);
+                    }
                     cal.dirty = true;
                     if !cal.host.frame_pending {
                         if let Some((w, h)) = cal.host.configured {
@@ -20140,6 +20236,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut device_rule_engine,
                                                 screenshot_delay_secs,
                                                 &weather,
+                                                &agenda,
+                                                &agenda_snap,
                                             )?;
                                         }
                                         if selection_changed {
@@ -20966,20 +21064,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     {
                                         if action == CalendarPopupAction::RefreshWeather {
                                             weather.refresh_now();
-                                        } else if cal.view.apply_action(action) {
-                                            cal.dirty = true;
-                                            if !cal.host.frame_pending {
-                                                if let Some((w, h)) = cal.host.configured {
-                                                    present_calendar_popup(
-                                                        &mut client,
-                                                        gpu.as_mut(),
-                                                        cal,
-                                                        &config,
-                                                        None,
-                                                        w,
-                                                        h,
-                                                        cal.view.is_animating(),
-                                                    )?;
+                                        } else {
+                                            let prev_ym = cal.view.displayed_year_month();
+                                            if cal.view.apply_action(action) {
+                                                let (new_y, new_m) =
+                                                    cal.view.displayed_year_month();
+                                                if (new_y, new_m) != prev_ym {
+                                                    agenda.set_window(new_y, new_m);
+                                                }
+                                                cal.dirty = true;
+                                                if !cal.host.frame_pending {
+                                                    if let Some((w, h)) = cal.host.configured {
+                                                        present_calendar_popup(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            cal,
+                                                            &config,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            cal.view.is_animating(),
+                                                        )?;
+                                                    }
                                                 }
                                             }
                                         }
@@ -21728,6 +21834,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &config,
                                                     &dbus,
                                                     &weather_snap,
+                                                    &agenda,
+                                                    &agenda_snap,
                                                     &bars,
                                                     tema_ipc.state().session_locked,
                                                     Some((output_id, output_name)),
@@ -22214,6 +22322,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut device_rule_engine,
                             screenshot_delay_secs,
                             &weather,
+                            &agenda,
+                            &agenda_snap,
                             key_now,
                         )?;
                         continue;
@@ -24545,6 +24655,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
+        if agenda.drain_wakeup() {
+            agenda_snap = agenda.snapshot();
+            if let Some(cal) = calendar_popup.as_mut() {
+                cal.view.set_agenda(Arc::clone(&agenda_snap));
+                if !cal.closing {
+                    let new_w = calendar_popup_logical_width_with_agenda(
+                        config.calendar.show_week_numbers,
+                        calendar_popup_show_agenda(&config, &agenda_snap),
+                    );
+                    sync_calendar_popup_size_and_margins(
+                        cal,
+                        &config,
+                        &bars,
+                        &mut client,
+                        new_w,
+                        cal.logical_h,
+                    );
+                }
+                cal.dirty = true;
+                if !cal.host.frame_pending {
+                    if let Some((w, h)) = cal.host.configured {
+                        present_calendar_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            cal,
+                            &config,
+                            None,
+                            w,
+                            h,
+                            cal.view.is_animating(),
+                        )?;
+                    }
+                }
+            }
+        }
+
         if !notif_hover_pause.is_paused() {
             let expire_now = Instant::now();
             for n in &dbus_snap.notifications.active {
@@ -24611,6 +24757,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut bars_dirty,
                 &mut device_rule_engine,
                 &weather,
+                &agenda,
+                &agenda_snap,
             )?;
             sync_osd_on_config_reload(
                 &mut osd,
@@ -24735,6 +24883,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut bars_dirty,
                         &mut device_rule_engine,
                         &weather,
+                        &agenda,
+                        &agenda_snap,
                     )?;
                     sync_osd_on_config_reload(
                         &mut osd,
@@ -25162,6 +25312,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         &dbus,
                         &weather_snap,
+                        &agenda,
+                        &agenda_snap,
                         &bars,
                         tema_ipc.state().session_locked,
                         target_output,
