@@ -5418,7 +5418,6 @@ mod tests {
 
     #[test]
     fn sharing_action_maps_to_expected_command() {
-        use tema_shell::dbus::SharingUnitScope;
         assert_eq!(
             sharing_command_for_action(&SettingsAction::RefreshSharing),
             Some(SharingCommand::Refresh)

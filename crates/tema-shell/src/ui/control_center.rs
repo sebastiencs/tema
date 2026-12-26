@@ -3639,9 +3639,10 @@ mod tests {
         let mut text = TextEngine::new();
         let mut view = ControlCenterView::new();
         let phys_w = CC_LOGICAL_W as f32;
-        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+        let ddc = DdcSnapshot::default();
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
 
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, phys_h);
 
         let (cam_x, _) = hit_center_for(
@@ -3679,7 +3680,7 @@ mod tests {
         // Setting recording_active invalidates layout cache and highlights the pill in theme.danger.
         let recomputes_before = view.layout_recompute_count;
         view.set_recording_active(true);
-        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, recomputes_before + 1);
         assert_all_ops_in_bounds(&view, phys_w, phys_h);
 

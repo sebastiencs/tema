@@ -1211,8 +1211,12 @@ mod tests {
     }
 
     fn connect_mock_capture_client() -> (WaylandClient, WaylandSocket, u32) {
-        let sock_path = std::env::temp_dir()
-            .join(format!("tema-recorder-pipeline-test-{}.sock", std::process::id()));
+        static NEXT_SOCK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sock_seq = NEXT_SOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sock_path = std::env::temp_dir().join(format!(
+            "tema-recorder-pipeline-test-{}-{sock_seq}.sock",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 

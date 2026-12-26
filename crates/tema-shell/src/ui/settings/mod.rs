@@ -5825,6 +5825,7 @@ mod tests {
         );
 
         let mut power_hits = HashMap::new();
+        let mut power_dropdowns = HashMap::new();
         let mut next_hit_id = 1;
         let power_nodes = power::build_power_page(
             &config.theme,
@@ -5833,9 +5834,14 @@ mod tests {
             &ddc,
             &dbus.power_profile,
             &compositor.settings,
+            &config.power,
+            &dbus.upower_root,
+            dbus.power_capabilities,
             None,
             1.0,
             1.0,
+            None,
+            &mut power_dropdowns,
             &mut next_hit_id,
             &mut power_hits,
         );
@@ -9805,6 +9811,7 @@ mod tests {
             &config,
             &compositor,
             &dbus,
+            &DdcSnapshot::default(),
             &audio,
             &about,
             &desktop,
@@ -9881,6 +9888,7 @@ mod tests {
             &config,
             &compositor,
             &dbus,
+            &DdcSnapshot::default(),
             &audio,
             &about,
             &desktop,
@@ -10042,6 +10050,7 @@ mod tests {
             &config,
             &compositor,
             &dbus,
+            &DdcSnapshot::default(),
             &audio,
             &about,
             &desktop,
