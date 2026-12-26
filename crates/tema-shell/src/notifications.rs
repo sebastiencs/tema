@@ -58,14 +58,54 @@ pub struct Notification {
     pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
+    pub timeout_duration: Option<Duration>,
 }
 
-/// Combined active toast stack, newest-first history, and Do-Not-Disturb state.
+/// Admission, timeout, and history retention policy derived from [`crate::config::NotificationsConfig`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationPolicy {
+    pub enabled: bool,
+    pub history_limit: usize,
+    pub timeout_low_ms: u64,
+    pub timeout_normal_ms: u64,
+    pub critical_bypass_dnd: bool,
+    pub silence_in_fullscreen: bool,
+}
+
+impl Default for NotificationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            history_limit: MAX_HISTORY,
+            timeout_low_ms: DEFAULT_TIMEOUT_LOW_MS,
+            timeout_normal_ms: DEFAULT_TIMEOUT_NORMAL_MS,
+            critical_bypass_dnd: true,
+            silence_in_fullscreen: false,
+        }
+    }
+}
+
+impl From<&crate::config::NotificationsConfig> for NotificationPolicy {
+    fn from(cfg: &crate::config::NotificationsConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            history_limit: cfg.history_limit as usize,
+            timeout_low_ms: u64::from(cfg.timeout_low_ms),
+            timeout_normal_ms: u64::from(cfg.timeout_normal_ms),
+            critical_bypass_dnd: cfg.critical_bypass_dnd,
+            silence_in_fullscreen: cfg.silence_in_fullscreen,
+        }
+    }
+}
+
+/// Combined active toast stack, newest-first history, policy, and suppression state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationState {
     pub active: Vec<Notification>,
     pub history: Vec<Notification>,
     pub dnd: bool,
+    pub policy: NotificationPolicy,
+    pub fullscreen_active: bool,
     next_id: u32,
 }
 
@@ -75,12 +115,66 @@ impl Default for NotificationState {
             active: Vec::new(),
             history: Vec::new(),
             dnd: false,
+            policy: NotificationPolicy::default(),
+            fullscreen_active: false,
             next_id: 1,
         }
     }
 }
 
 impl NotificationState {
+    /// Whether popups of `urgency` are currently allowed to enter/stay in `active`.
+    pub fn should_show_popup(&self, urgency: Urgency) -> bool {
+        policy_allows_popup(&self.policy, self.dnd, self.fullscreen_active, urgency)
+    }
+
+    /// Prune any active toasts no longer allowed by current policy/DND/fullscreen state,
+    /// returning their IDs so the D-Bus server can emit `NotificationClosed`.
+    pub fn prune_suppressed(&mut self) -> Vec<u32> {
+        let mut pruned = Vec::new();
+        let policy = &self.policy;
+        let dnd = self.dnd;
+        let fullscreen_active = self.fullscreen_active;
+        self.active.retain(|n| {
+            if policy_allows_popup(policy, dnd, fullscreen_active, n.urgency) {
+                true
+            } else {
+                pruned.push(n.id);
+                false
+            }
+        });
+        pruned
+    }
+
+    /// Update `policy`, truncating history to `policy.history_limit` and pruning suppressed active toasts.
+    /// Returns `(changed, pruned_ids)`.
+    pub fn set_policy(&mut self, policy: NotificationPolicy) -> (bool, Vec<u32>) {
+        let policy_changed = self.policy != policy;
+        let history_truncated = self.history.len() > policy.history_limit;
+        self.policy = policy;
+        self.history.truncate(self.policy.history_limit);
+        let pruned = self.prune_suppressed();
+        (policy_changed || history_truncated || !pruned.is_empty(), pruned)
+    }
+
+    /// Update `fullscreen_active`, pruning suppressed active toasts if needed.
+    /// Returns `(changed, pruned_ids)`.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> (bool, Vec<u32>) {
+        let state_changed = self.fullscreen_active != fullscreen;
+        self.fullscreen_active = fullscreen;
+        let pruned = self.prune_suppressed();
+        (state_changed || !pruned.is_empty(), pruned)
+    }
+
+    /// Update `dnd`, pruning suppressed active toasts if needed.
+    /// Returns `(changed, pruned_ids)`.
+    pub fn set_dnd(&mut self, dnd: bool) -> (bool, Vec<u32>) {
+        let state_changed = self.dnd != dnd;
+        self.dnd = dnd;
+        let pruned = self.prune_suppressed();
+        (state_changed || !pruned.is_empty(), pruned)
+    }
+
     /// Insert or replace a notification, returning its non-zero assigned ID.
     #[allow(clippy::too_many_arguments)]
     pub fn push_or_replace(
@@ -107,7 +201,8 @@ impl NotificationState {
             assigned
         };
 
-        let expires_at = compute_expires_at(urgency, expire_timeout_ms, now);
+        let (expires_at, timeout_duration) =
+            compute_expiry(urgency, expire_timeout_ms, &self.policy, now);
         let notif = Notification {
             id,
             app_name,
@@ -119,9 +214,10 @@ impl NotificationState {
             icon_rgba,
             created_at: now,
             expires_at,
+            timeout_duration,
         };
 
-        if !self.dnd {
+        if self.should_show_popup(urgency) {
             if replaces_id > 0 {
                 if let Some(slot) = self.active.iter_mut().find(|n| n.id == id) {
                     *slot = notif.clone();
@@ -131,15 +227,21 @@ impl NotificationState {
             } else {
                 self.active.push(notif.clone());
             }
+        } else if replaces_id > 0 {
+            self.active.retain(|n| n.id != id);
         }
 
-        let mut hist_entry = notif;
-        hist_entry.icon_rgba = None;
-        if replaces_id > 0 {
-            self.history.retain(|n| n.id != id);
+        if self.policy.history_limit > 0 {
+            let mut hist_entry = notif;
+            hist_entry.icon_rgba = None;
+            if replaces_id > 0 {
+                self.history.retain(|n| n.id != id);
+            }
+            self.history.insert(0, hist_entry);
+            self.history.truncate(self.policy.history_limit);
+        } else {
+            self.history.clear();
         }
-        self.history.insert(0, hist_entry);
-        self.history.truncate(MAX_HISTORY);
 
         id
     }
@@ -183,19 +285,50 @@ pub enum NotificationCommand {
     SetDnd(bool),
     ToggleDnd,
     ClearHistory,
+    SetPolicy(NotificationPolicy),
+    SetFullscreen(bool),
 }
 
-fn compute_expires_at(urgency: Urgency, expire_timeout_ms: i32, now: Instant) -> Option<Instant> {
+fn policy_allows_popup(
+    policy: &NotificationPolicy,
+    dnd: bool,
+    fullscreen_active: bool,
+    urgency: Urgency,
+) -> bool {
+    if !policy.enabled {
+        return false;
+    }
+    let silenced = dnd || (policy.silence_in_fullscreen && fullscreen_active);
+    if silenced {
+        urgency == Urgency::Critical && policy.critical_bypass_dnd
+    } else {
+        true
+    }
+}
+
+fn compute_expiry(
+    urgency: Urgency,
+    expire_timeout_ms: i32,
+    policy: &NotificationPolicy,
+    now: Instant,
+) -> (Option<Instant>, Option<Duration>) {
     if expire_timeout_ms == 0 {
-        return None;
+        return (None, None);
     }
     if expire_timeout_ms > 0 {
-        return now.checked_add(Duration::from_millis(expire_timeout_ms as u64));
+        let dur = Duration::from_millis(expire_timeout_ms as u64);
+        return (now.checked_add(dur), Some(dur));
     }
-    match urgency {
-        Urgency::Low => now.checked_add(Duration::from_millis(DEFAULT_TIMEOUT_LOW_MS)),
-        Urgency::Normal => now.checked_add(Duration::from_millis(DEFAULT_TIMEOUT_NORMAL_MS)),
-        Urgency::Critical => None,
+    let ms = match urgency {
+        Urgency::Low => policy.timeout_low_ms,
+        Urgency::Normal => policy.timeout_normal_ms,
+        Urgency::Critical => return (None, None),
+    };
+    if ms == 0 {
+        (None, None)
+    } else {
+        let dur = Duration::from_millis(ms);
+        (now.checked_add(dur), Some(dur))
     }
 }
 
@@ -645,5 +778,372 @@ mod tests {
         assert_eq!(icon, Some((1, 1, vec![5, 5, 5, 255])));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn policy_dnd_and_critical_bypass() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        // Active Normal + Critical before DND.
+        let id_norm = state.push_or_replace(
+            0,
+            "app".into(),
+            "Norm".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let id_crit = state.push_or_replace(
+            0,
+            "app".into(),
+            "Crit".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active.len(), 2);
+
+        // Enabling DND with default critical_bypass_dnd=true prunes Normal, keeps Critical.
+        let (changed, pruned) = state.set_dnd(true);
+        assert!(changed);
+        assert_eq!(pruned, vec![id_norm]);
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit]);
+
+        // Under DND, Normal is suppressed while Critical is admitted.
+        let id_norm2 = state.push_or_replace(
+            0,
+            "app".into(),
+            "Norm2".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let id_crit2 = state.push_or_replace(
+            0,
+            "app".into(),
+            "Crit2".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit, id_crit2]);
+        assert!(state.history.iter().any(|n| n.id == id_norm2));
+
+        // Replacing an active Critical toast with a suppressed Normal toast removes it from active.
+        let replaced = state.push_or_replace(
+            id_crit2,
+            "app".into(),
+            "Downgraded".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(replaced, id_crit2);
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit]);
+
+        // Disabling critical_bypass_dnd prunes remaining Critical and blocks new Critical popups.
+        let mut policy = state.policy.clone();
+        policy.critical_bypass_dnd = false;
+        let (changed, pruned) = state.set_policy(policy);
+        assert!(changed);
+        assert_eq!(pruned, vec![id_crit]);
+        assert!(state.active.is_empty());
+
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Crit3".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(state.active.is_empty());
+    }
+
+    #[test]
+    fn policy_fullscreen_silence_and_pruning() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        let id_norm = state.push_or_replace(
+            0,
+            "app".into(),
+            "Normal".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        let id_crit = state.push_or_replace(
+            0,
+            "app".into(),
+            "Critical".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+
+        // With silence_in_fullscreen = false, entering fullscreen keeps Normal active.
+        let (changed, pruned) = state.set_fullscreen(true);
+        assert!(changed);
+        assert!(pruned.is_empty());
+        assert_eq!(state.active.len(), 2);
+
+        // Enabling silence_in_fullscreen while fullscreen is active prunes Normal and keeps Critical.
+        let mut policy = state.policy.clone();
+        policy.silence_in_fullscreen = true;
+        let (changed, pruned) = state.set_policy(policy);
+        assert!(changed);
+        assert_eq!(pruned, vec![id_norm]);
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit]);
+
+        // Leaving fullscreen allows Normal popups again, and re-entering prunes Normal.
+        let (changed, pruned) = state.set_fullscreen(false);
+        assert!(changed);
+        assert!(pruned.is_empty());
+        let id_norm2 = state.push_or_replace(
+            0,
+            "app".into(),
+            "Normal 2".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit, id_norm2]);
+
+        let (changed, pruned) = state.set_fullscreen(true);
+        assert!(changed);
+        assert_eq!(pruned, vec![id_norm2]);
+        assert_eq!(state.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id_crit]);
+    }
+
+    #[test]
+    fn policy_enabled_false_records_history_only() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        let id_crit = state.push_or_replace(
+            0,
+            "app".into(),
+            "Active Critical".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+
+        // enabled = false prunes even Critical toasts and caps history at history_limit.
+        let (changed, pruned) = state.set_policy(NotificationPolicy {
+            enabled: false,
+            history_limit: 2,
+            ..NotificationPolicy::default()
+        });
+        assert!(changed);
+        assert_eq!(pruned, vec![id_crit]);
+        assert!(state.active.is_empty());
+
+        for (summary, urgency) in [("N1", Urgency::Normal), ("C2", Urgency::Critical)] {
+            state.push_or_replace(
+                0,
+                "app".into(),
+                summary.into(),
+                String::new(),
+                urgency,
+                false,
+                vec![],
+                None,
+                -1,
+                t0,
+            );
+        }
+        assert!(state.active.is_empty());
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.history[0].summary, "C2");
+        assert_eq!(state.history[1].summary, "N1");
+
+        // history_limit = 0 truncates existing history and keeps new history empty.
+        let (changed, pruned) = state.set_policy(NotificationPolicy {
+            enabled: false,
+            history_limit: 0,
+            ..NotificationPolicy::default()
+        });
+        assert!(changed);
+        assert!(pruned.is_empty());
+        assert!(state.history.is_empty());
+
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Dropped".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(state.active.is_empty());
+        assert!(state.history.is_empty());
+    }
+
+    #[test]
+    fn policy_custom_timeouts_and_never_expire() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+
+        let cfg = crate::config::NotificationsConfig {
+            timeout_low_ms: 1_500,
+            timeout_normal_ms: 8_000,
+            ..Default::default()
+        };
+        let (changed, _) = state.set_policy(NotificationPolicy::from(&cfg));
+        assert!(changed);
+
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Low".into(),
+            String::new(),
+            Urgency::Low,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Normal".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Explicit".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            2_500,
+            t0,
+        );
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Zero".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            0,
+            t0,
+        );
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "Crit".into(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+
+        assert_eq!(state.active[0].expires_at, Some(t0 + Duration::from_millis(1_500)));
+        assert_eq!(state.active[0].timeout_duration, Some(Duration::from_millis(1_500)));
+        assert_eq!(state.active[1].expires_at, Some(t0 + Duration::from_millis(8_000)));
+        assert_eq!(state.active[1].timeout_duration, Some(Duration::from_millis(8_000)));
+        assert_eq!(state.active[2].expires_at, Some(t0 + Duration::from_millis(2_500)));
+        assert_eq!(state.active[2].timeout_duration, Some(Duration::from_millis(2_500)));
+        assert_eq!(state.active[3].expires_at, None);
+        assert_eq!(state.active[3].timeout_duration, None);
+        assert_eq!(state.active[4].expires_at, None);
+        assert_eq!(state.active[4].timeout_duration, None);
+
+        // Policy timeout of 0 means never expire for that urgency when expire_timeout_ms < 0.
+        state.set_policy(NotificationPolicy {
+            timeout_low_ms: 0,
+            timeout_normal_ms: 0,
+            ..NotificationPolicy::default()
+        });
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "LowNever".into(),
+            String::new(),
+            Urgency::Low,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        state.push_or_replace(
+            0,
+            "app".into(),
+            "NormNever".into(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert_eq!(state.active[5].expires_at, None);
+        assert_eq!(state.active[5].timeout_duration, None);
+        assert_eq!(state.active[6].expires_at, None);
+        assert_eq!(state.active[6].timeout_duration, None);
     }
 }

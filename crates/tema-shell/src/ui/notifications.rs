@@ -690,6 +690,7 @@ mod tests {
             icon_rgba: Some((2, 2, vec![255; 16])),
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
+            timeout_duration: Some(Duration::from_secs(5)),
         };
 
         let n2 = Notification {
@@ -703,6 +704,7 @@ mod tests {
             icon_rgba: None,
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
 
         assert_eq!(NotificationStackView::preferred_height(&[]), 0);
@@ -861,6 +863,7 @@ mod tests {
             icon_rgba: Some((2, 2, vec![255; 16])),
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
         let toasts = vec![n1];
         let phys_w = TOAST_LOGICAL_W as f32;

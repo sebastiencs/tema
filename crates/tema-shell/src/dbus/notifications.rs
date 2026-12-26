@@ -213,20 +213,27 @@ pub(super) async fn handle_notification_command(
             }
         }
         NotificationCommand::SetDnd(dnd) => {
+            let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.notifications.dnd == dnd {
-                    false
-                } else {
-                    snap.notifications.dnd = dnd;
-                    true
-                }
+                let (changed, pruned) = snap.notifications.set_dnd(dnd);
+                pruned_ids = pruned;
+                changed
             });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
         }
         NotificationCommand::ToggleDnd => {
+            let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.notifications.dnd = !snap.notifications.dnd;
-                true
+                let next_dnd = !snap.notifications.dnd;
+                let (changed, pruned) = snap.notifications.set_dnd(next_dnd);
+                pruned_ids = pruned;
+                changed
             });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
         }
         NotificationCommand::ClearHistory => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -237,6 +244,28 @@ pub(super) async fn handle_notification_command(
                     true
                 }
             });
+        }
+        NotificationCommand::SetPolicy(policy) => {
+            let mut pruned_ids = Vec::new();
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let (changed, pruned) = snap.notifications.set_policy(policy);
+                pruned_ids = pruned;
+                changed
+            });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
+        }
+        NotificationCommand::SetFullscreen(fullscreen) => {
+            let mut pruned_ids = Vec::new();
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let (changed, pruned) = snap.notifications.set_fullscreen(fullscreen);
+                pruned_ids = pruned;
+                changed
+            });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
         }
     }
 }
