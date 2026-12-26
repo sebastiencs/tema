@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod capture;
 pub mod mux;
+pub mod pipeline;
 
 pub use {
     audio::{
@@ -11,4 +12,9 @@ pub use {
         CaptureRing, CaptureSlotBuffer, CaptureSourceTarget, CapturedFrame, DEFAULT_RING_SLOTS,
     },
     mux::{MkvVideoCodec, MkvWriter},
+    pipeline::{
+        build_ffmpeg_args, crop_bgra_frame, probe_nvenc_available, resolve_even_crop,
+        FfmpegFallbackEncoder, RecorderSession, RecordingConfig, RecordingContainer,
+        RecordingState,
+    },
 };
