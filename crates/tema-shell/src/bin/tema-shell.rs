@@ -48,7 +48,10 @@ use tema_shell::{
         GlesTexture, RectF, SwapchainError, TextEngine,
     },
     screenshot::{self, CropRect, ScreenshotMode},
-    storage::{format_capacity_bytes, StorageCommand, StorageFeedbackKind, VolumeKind},
+    storage::{
+        format_capacity_bytes, StorageCommand, StorageFeedbackKind, StorageState, VolumeKind,
+        ZeroizePassphrase,
+    },
     system::{PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
@@ -58,17 +61,18 @@ use tema_shell::{
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
         BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
         ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
-        MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
-        PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
-        PinentryModalView, PinentrySubmitOutcome, PolkitModalAction, PolkitModalView,
-        PopupBackdrop, PreviewAction, PreviewCardData, ScreenshotCountdownView,
-        ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
+        LuksModalAction, LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView,
+        MonitorAction, NotificationStackView, PasswordEvent, PasswordInput, PinentryKeyOutcome,
+        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        ScreenshotCountdownView, ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData,
+        ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
         ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
         CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
-        MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
+        POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -628,6 +632,30 @@ struct PolkitModalSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
+}
+
+struct LuksModalSurface {
+    request: LuksUnlockRequest,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: LuksModalView,
+    password: PasswordInput,
+    frame_pending: bool,
+    last_frame_at: Instant,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+}
+
+enum LuksFeedbackOutcome {
+    None,
+    Close,
+    Error(String),
 }
 
 struct PinentryModalSurface {
@@ -2958,6 +2986,7 @@ fn close_backdrop_if_unused(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -2967,6 +2996,7 @@ fn close_backdrop_if_unused(
     if polkit_modal.is_none()
         && pinentry_modal.is_none()
         && anr_modal.is_none()
+        && luks_modal.is_none()
         && control_center.is_none()
         && tray_menu_popup.is_none()
         && launcher_popup.is_none()
@@ -3047,6 +3077,7 @@ fn close_tray_menu_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -3063,6 +3094,7 @@ fn close_tray_menu_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3085,6 +3117,7 @@ fn request_close_tray_menu(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -3110,6 +3143,7 @@ fn request_close_tray_menu(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -3138,6 +3172,7 @@ fn request_close_tray_menu(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -3277,6 +3312,7 @@ fn close_polkit_modal(
     backdrop: &mut PopupBackdrop,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3290,6 +3326,7 @@ fn close_polkit_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3305,6 +3342,7 @@ fn request_close_polkit_modal(
     backdrop: &mut PopupBackdrop,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3336,6 +3374,95 @@ fn request_close_polkit_modal(
             backdrop,
             pinentry_modal,
             anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            client,
+        );
+    }
+    Ok(())
+}
+
+fn cleanup_luks_modal(modal: &mut LuksModalSurface, client: &mut WaylandClient) {
+    modal.targets.clear();
+    modal.swapchain.clear(client);
+    for buf in modal.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&modal.ids);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_luks_modal(
+    luks_modal: &mut Option<LuksModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut modal) = luks_modal.take() {
+        cleanup_luks_modal(&mut modal, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            client,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_luks_modal(
+    luks_modal: &mut Option<LuksModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    let should_destroy = if let Some(modal) = luks_modal.as_mut() {
+        if !modal.view.is_closing() {
+            modal.view.start_close(config.animations.style, now);
+        }
+        if modal.view.close_complete() || modal.configured.is_none() {
+            true
+        } else {
+            let _ = backdrop.set_opacity(client, modal.view.open_progress());
+            if let Some((w, h)) = modal.configured {
+                present_luks_modal(client, gpu, modal, config, None, w, h, true)?;
+            }
+            false
+        }
+    } else {
+        false
+    };
+    if should_destroy {
+        close_luks_modal(
+            luks_modal,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3362,6 +3489,7 @@ fn finish_pinentry_modal(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3375,6 +3503,7 @@ fn finish_pinentry_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3396,6 +3525,7 @@ fn request_close_pinentry_modal(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3433,6 +3563,7 @@ fn request_close_pinentry_modal(
             backdrop,
             polkit_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3458,6 +3589,7 @@ fn close_anr_modal(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3471,6 +3603,7 @@ fn close_anr_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3486,6 +3619,7 @@ fn request_close_anr_modal(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3517,6 +3651,7 @@ fn request_close_anr_modal(
             backdrop,
             polkit_modal,
             pinentry_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3536,6 +3671,7 @@ fn dismiss_anr_wait(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3553,6 +3689,7 @@ fn dismiss_anr_wait(
         backdrop,
         polkit_modal,
         pinentry_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -3573,6 +3710,7 @@ fn dismiss_anr_force_quit(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3590,6 +3728,7 @@ fn dismiss_anr_force_quit(
         backdrop,
         polkit_modal,
         pinentry_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -3646,6 +3785,7 @@ fn close_control_center(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -3660,6 +3800,7 @@ fn close_control_center(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3676,6 +3817,7 @@ fn request_close_control_center(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -3698,6 +3840,7 @@ fn request_close_control_center(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -3719,6 +3862,7 @@ fn request_close_control_center(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -3769,6 +3913,7 @@ fn close_audio_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3782,6 +3927,7 @@ fn close_audio_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3798,6 +3944,7 @@ fn request_close_audio_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -3817,6 +3964,7 @@ fn request_close_audio_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3837,6 +3985,7 @@ fn request_close_audio_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3864,6 +4013,7 @@ fn close_launcher(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -3877,6 +4027,7 @@ fn close_launcher(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -3981,6 +4132,7 @@ fn request_close_launcher(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     audio_popup: &Option<AudioPopupSurface>,
@@ -4002,6 +4154,7 @@ fn request_close_launcher(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -4022,6 +4175,7 @@ fn request_close_launcher(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -4043,6 +4197,7 @@ fn close_backdrop_popups(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -4054,6 +4209,7 @@ fn close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -4068,6 +4224,7 @@ fn close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -4085,6 +4242,7 @@ fn close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -4098,6 +4256,7 @@ fn close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -4120,6 +4279,7 @@ fn request_close_backdrop_popups(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -4138,6 +4298,7 @@ fn request_close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -4158,6 +4319,7 @@ fn request_close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -4178,6 +4340,7 @@ fn request_close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -4195,6 +4358,7 @@ fn request_close_backdrop_popups(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -4210,6 +4374,7 @@ fn request_close_backdrop_popups(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -5285,6 +5450,94 @@ fn present_polkit_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_luks_modal(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    modal: &mut LuksModalSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&modal.ids, modal.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            modal.ids.surface_id,
+            &mut modal.swapchain,
+            &mut modal.swapchain_generation,
+            &mut modal.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = modal.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        modal.view.build_and_render(
+            config,
+            &modal.request,
+            &modal.password,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+
+        let wl_buffer_id = modal.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &modal.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &modal.ids,
+                serial,
+                logical_w,
+                logical_h,
+                modal.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid luks modal: {e}"))?;
+        modal.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn present_pinentry_modal(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -5463,6 +5716,7 @@ fn sync_anr_modal(
     dismissed_anr_window_id: &mut Option<u64>,
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     tema: &TemaState,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
@@ -5486,12 +5740,13 @@ fn sync_anr_modal(
     config: &ShellConfig,
     dbus: &DbusRuntime,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() {
+    if polkit_modal.is_some() || pinentry_modal.is_some() || luks_modal.is_some() {
         close_anr_modal(
             anr_modal,
             backdrop,
             polkit_modal,
             pinentry_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -5509,6 +5764,7 @@ fn sync_anr_modal(
                 backdrop,
                 polkit_modal,
                 pinentry_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -5552,6 +5808,7 @@ fn sync_anr_modal(
         backdrop,
         polkit_modal,
         pinentry_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -5567,6 +5824,7 @@ fn sync_anr_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -5579,6 +5837,7 @@ fn sync_anr_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -5592,6 +5851,7 @@ fn sync_anr_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -5607,6 +5867,7 @@ fn sync_anr_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         audio_popup,
@@ -5640,6 +5901,7 @@ fn sync_anr_modal(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -5684,6 +5946,7 @@ fn open_pinentry_modal(
     pinentry_modal: &mut Option<PinentryModalSurface>,
     polkit_modal: &Option<PolkitModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     request: PinentryRequest,
     pending_client: PendingPinentryClient,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -5714,6 +5977,7 @@ fn open_pinentry_modal(
             backdrop,
             polkit_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -5721,7 +5985,10 @@ fn open_pinentry_modal(
             client,
         );
     }
-    if polkit_modal.as_ref().is_some_and(|m| !m.view.is_closing()) || pinentry_modal.is_some() {
+    if polkit_modal.as_ref().is_some_and(|m| !m.view.is_closing())
+        || pinentry_modal.is_some()
+        || luks_modal.is_some()
+    {
         pending_client.send_reply(PinentryReply::Busy);
         return Ok(());
     }
@@ -5731,6 +5998,7 @@ fn open_pinentry_modal(
         backdrop,
         polkit_modal,
         pinentry_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -5745,6 +6013,7 @@ fn open_pinentry_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -5757,6 +6026,7 @@ fn open_pinentry_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -5770,6 +6040,7 @@ fn open_pinentry_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -5785,6 +6056,7 @@ fn open_pinentry_modal(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         audio_popup,
@@ -5864,6 +6136,7 @@ fn handle_pinentry_submit(
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
@@ -5886,6 +6159,7 @@ fn handle_pinentry_submit(
                 backdrop,
                 polkit_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6081,11 +6355,258 @@ fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f3
     }
 }
 
+fn luks_hit_is_interactive(modal: &LuksModalSurface, phys_x: f32, phys_y: f32) -> bool {
+    match modal.view.hit_test(phys_x, phys_y) {
+        Some(LuksModalAction::Cancel | LuksModalAction::ToggleReveal) => true,
+        Some(LuksModalAction::Submit) => {
+            !modal.password.is_submitting() && !modal.password.is_empty()
+        }
+        None => false,
+    }
+}
+
+fn submit_luks_passphrase(
+    modal: &mut LuksModalSurface,
+    dbus: &DbusRuntime,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    modal.password.set_submitting(true);
+    let passphrase = ZeroizePassphrase::new(modal.password.take_password());
+    dbus.send_storage(StorageCommand::Unlock {
+        object_path: modal.request.object_path.clone(),
+        passphrase,
+        mount_after: true,
+        open_after: modal.request.open_after,
+    });
+    if let Some((w, h)) = modal.configured {
+        present_luks_modal(
+            client,
+            gpu,
+            modal,
+            config,
+            None,
+            w,
+            h,
+            modal.view.is_animating() || modal.password.is_animating(),
+        )?;
+    }
+    Ok(())
+}
+
+fn build_luks_unlock_request(
+    storage: &StorageState,
+    object_path: &str,
+    open_after: bool,
+) -> Option<LuksUnlockRequest> {
+    let vol = storage
+        .volumes
+        .iter()
+        .find(|v| v.object_path == object_path && v.kind == VolumeKind::Encrypted && v.locked)?;
+    let drive_name = storage
+        .drives
+        .iter()
+        .find(|d| d.object_path == vol.drive_path)
+        .map(|d| d.display_name());
+    Some(LuksUnlockRequest {
+        object_path: vol.object_path.clone(),
+        drive_path: vol.drive_path.clone(),
+        label: vol.display_label(drive_name.as_deref()),
+        size_label: format_capacity_bytes(vol.size_bytes),
+        open_after,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_luks_modal(
+    luks_modal: &mut Option<LuksModalSurface>,
+    request: LuksUnlockRequest,
+    session_locked: bool,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &mut Option<AnrModalSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    switcher_popup: &mut Option<WindowSwitcherSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    window_inspector: &mut Option<WindowInspectorSurface>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+) -> Result<(), String> {
+    if polkit_modal.is_some() || pinentry_modal.is_some() || session_locked {
+        return Ok(());
+    }
+    if luks_modal.is_some() {
+        close_luks_modal(
+            luks_modal,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            client,
+        );
+    }
+
+    close_anr_modal(
+        anr_modal,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        client,
+    );
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    close_window_switcher(switcher_popup, client);
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        client,
+        dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
+    close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    close_media_popup(media_popup, media_hover, client);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        launcher_popup,
+        audio_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        luks_modal,
+        control_center,
+        tray_menu_popup,
+        audio_popup,
+        client,
+    );
+    if screenshot_overlay.is_some() {
+        cleanup_screenshot_overlay(screenshot_overlay, client);
+    }
+    if window_inspector.is_some() {
+        cleanup_window_inspector(window_inspector, client);
+    }
+
+    backdrop
+        .open_dimmed(client, None)
+        .map_err(|e| format!("open luks backdrop: {e}"))?;
+
+    let ids = match client.create_layer_surface(
+        None,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-luks",
+        LUKS_LOGICAL_W,
+        LUKS_LOGICAL_H,
+        Anchor::empty(),
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                luks_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                client,
+            );
+            return Err(format!("create_layer_surface luks: {err}"));
+        }
+    };
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut view = LuksModalView::new();
+    let open_now = Instant::now();
+    view.start_open(config.animations.style, open_now);
+    let object_path = request.object_path.clone();
+    let label = request.label.clone();
+    *luks_modal = Some(LuksModalSurface {
+        request,
+        ids,
+        configured: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        password: PasswordInput::new(),
+        frame_pending: false,
+        last_frame_at: open_now,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+    });
+    log::info!("opened LUKS unlock modal object={object_path} label={label}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_polkit_modal(
     polkit_modal: &mut Option<PolkitModalSurface>,
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
+    luks_modal: &mut Option<LuksModalSurface>,
     cancelled_polkit_cookie: &mut Option<String>,
     polkit: &PolkitState,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -6116,6 +6637,7 @@ fn sync_polkit_modal(
                 backdrop,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6144,6 +6666,7 @@ fn sync_polkit_modal(
             backdrop,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -6157,6 +6680,7 @@ fn sync_polkit_modal(
                 backdrop,
                 polkit_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -6169,6 +6693,19 @@ fn sync_polkit_modal(
             backdrop,
             polkit_modal,
             pinentry_modal,
+            luks_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            client,
+        );
+        close_luks_modal(
+            luks_modal,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -6183,6 +6720,7 @@ fn sync_polkit_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -6195,6 +6733,7 @@ fn sync_polkit_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -6208,6 +6747,7 @@ fn sync_polkit_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -6223,6 +6763,7 @@ fn sync_polkit_modal(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -6632,6 +7173,7 @@ fn sync_window_switcher(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
     key_repeat: &mut KeyRepeatState,
     control_center: &mut Option<ControlCenterSurface>,
@@ -6656,6 +7198,7 @@ fn sync_window_switcher(
         || polkit_modal.is_some()
         || pinentry_modal.is_some()
         || anr_modal.is_some()
+        || luks_modal.is_some()
     {
         close_window_switcher(switcher_popup, client);
         return Ok(());
@@ -6725,6 +7268,7 @@ fn sync_window_switcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         audio_popup,
@@ -6743,6 +7287,7 @@ fn sync_window_switcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -6755,6 +7300,7 @@ fn sync_window_switcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -6766,6 +7312,7 @@ fn sync_window_switcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -7058,6 +7605,7 @@ fn handle_bar_monitor_hover(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     dbus: &DbusRuntime,
     next_sample_at: &mut Instant,
@@ -7065,7 +7613,12 @@ fn handle_bar_monitor_hover(
     bars_dirty: &mut bool,
 ) -> Result<(), String> {
     let over_stats = hit.is_some_and(|id| bars[bar_idx].view.is_stats_hit(id));
-    if over_stats && polkit_modal.is_none() && pinentry_modal.is_none() && anr_modal.is_none() {
+    if over_stats
+        && polkit_modal.is_none()
+        && pinentry_modal.is_none()
+        && anr_modal.is_none()
+        && luks_modal.is_none()
+    {
         let was_hovered_pill = monitor_hover.hovered_pill;
         monitor_hover.on_enter_pill();
         if !was_hovered_pill {
@@ -7087,6 +7640,7 @@ fn handle_bar_monitor_hover(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 collector,
                 client,
                 gpu,
@@ -7225,6 +7779,7 @@ fn open_monitor_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -7237,7 +7792,11 @@ fn open_monitor_popup(
     pinned: bool,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
 
@@ -7260,6 +7819,7 @@ fn open_monitor_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -7272,6 +7832,7 @@ fn open_monitor_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -7283,6 +7844,7 @@ fn open_monitor_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -7439,6 +8001,7 @@ fn toggle_monitor_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -7497,6 +8060,7 @@ fn toggle_monitor_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         collector,
         client,
         gpu,
@@ -7534,6 +8098,7 @@ fn handle_bar_media_hover(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     dbus: &DbusRuntime,
     media_state: &MediaState,
@@ -7541,7 +8106,12 @@ fn handle_bar_media_hover(
     bars: &[BarSurface],
 ) -> Result<(), String> {
     let over_media = hit.is_some_and(|id| bars[bar_idx].view.is_media_hit(id));
-    if over_media && polkit_modal.is_none() && pinentry_modal.is_none() && anr_modal.is_none() {
+    if over_media
+        && polkit_modal.is_none()
+        && pinentry_modal.is_none()
+        && anr_modal.is_none()
+        && luks_modal.is_none()
+    {
         let was_hovered_pill = media_hover.hovered_pill;
         media_hover.on_enter_pill();
         if !was_hovered_pill {
@@ -7563,6 +8133,7 @@ fn handle_bar_media_hover(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 collector,
                 client,
                 gpu,
@@ -7599,6 +8170,7 @@ fn open_media_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -7614,6 +8186,7 @@ fn open_media_popup(
     if polkit_modal.is_some()
         || pinentry_modal.is_some()
         || anr_modal.is_some()
+        || luks_modal.is_some()
         || media_state.player_name.is_none()
         || media_state.status == PlaybackStatus::Stopped
     {
@@ -7639,6 +8212,7 @@ fn open_media_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -7651,6 +8225,7 @@ fn open_media_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -7662,6 +8237,7 @@ fn open_media_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -7811,6 +8387,7 @@ fn toggle_media_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -7872,6 +8449,7 @@ fn toggle_media_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         collector,
         client,
         gpu,
@@ -7903,6 +8481,7 @@ fn toggle_control_center(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -7932,6 +8511,7 @@ fn toggle_control_center(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         collector,
         client,
         gpu,
@@ -7965,6 +8545,7 @@ fn toggle_control_center_with_drawer(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
@@ -7979,7 +8560,11 @@ fn toggle_control_center_with_drawer(
     initial_drawer: Option<ControlCenterDrawer>,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
     if control_center.as_ref().is_some_and(|cc| !cc.closing) {
@@ -8015,6 +8600,7 @@ fn toggle_control_center_with_drawer(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             tray_menu_popup,
             launcher_popup,
             audio_popup,
@@ -8042,6 +8628,7 @@ fn toggle_control_center_with_drawer(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -8053,6 +8640,7 @@ fn toggle_control_center_with_drawer(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -8136,6 +8724,7 @@ fn toggle_control_center_with_drawer(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -8206,6 +8795,7 @@ fn open_audio_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -8216,7 +8806,11 @@ fn open_audio_popup(
     target_output: Option<(u32, Option<String>)>,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
 
@@ -8235,6 +8829,7 @@ fn open_audio_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -8277,6 +8872,7 @@ fn open_audio_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -8289,6 +8885,7 @@ fn open_audio_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -8304,6 +8901,7 @@ fn open_audio_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         audio_popup,
@@ -8339,6 +8937,7 @@ fn open_audio_popup(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -8413,6 +9012,7 @@ fn toggle_audio_popup(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -8423,7 +9023,11 @@ fn toggle_audio_popup(
     target_output: Option<(u32, Option<String>)>,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
     if audio_popup.as_ref().is_some_and(|ap| !ap.closing) {
@@ -8433,6 +9037,7 @@ fn toggle_audio_popup(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             launcher_popup,
@@ -8461,6 +9066,7 @@ fn toggle_audio_popup(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         collector,
         client,
         gpu,
@@ -8596,6 +9202,7 @@ fn sync_open_tray_menu(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -8616,7 +9223,11 @@ fn sync_open_tray_menu(
     dbus: &DbusRuntime,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
     let Some(open_menu) = open_menu else {
@@ -8626,6 +9237,7 @@ fn sync_open_tray_menu(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             launcher_popup,
             audio_popup,
@@ -8675,6 +9287,7 @@ fn sync_open_tray_menu(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -8690,6 +9303,7 @@ fn sync_open_tray_menu(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -8702,6 +9316,7 @@ fn sync_open_tray_menu(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -8767,6 +9382,7 @@ fn sync_open_tray_menu(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -8840,6 +9456,7 @@ fn reload_config(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -8943,6 +9560,7 @@ fn reload_config(
                         polkit_modal,
                         pinentry_modal,
                         anr_modal,
+                        luks_modal,
                         control_center,
                         launcher_popup,
                         audio_popup,
@@ -9025,6 +9643,7 @@ fn reload_config(
                         polkit_modal,
                         pinentry_modal,
                         anr_modal,
+                        luks_modal,
                         tray_menu_popup,
                         launcher_popup,
                         audio_popup,
@@ -9072,6 +9691,7 @@ fn reload_config(
                         polkit_modal,
                         pinentry_modal,
                         anr_modal,
+                        luks_modal,
                         control_center,
                         tray_menu_popup,
                         launcher_popup,
@@ -9218,6 +9838,7 @@ fn open_launcher(
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
+    luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
     config: &ShellConfig,
@@ -9229,7 +9850,11 @@ fn open_launcher(
     mode: LauncherMode,
     now: Instant,
 ) -> Result<(), String> {
-    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+    if polkit_modal.is_some()
+        || pinentry_modal.is_some()
+        || anr_modal.is_some()
+        || luks_modal.is_some()
+    {
         return Ok(());
     }
 
@@ -9241,6 +9866,7 @@ fn open_launcher(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -9269,6 +9895,7 @@ fn open_launcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         tray_menu_popup,
         launcher_popup,
         audio_popup,
@@ -9281,6 +9908,7 @@ fn open_launcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         launcher_popup,
@@ -9292,6 +9920,7 @@ fn open_launcher(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         launcher_popup,
         audio_popup,
@@ -9338,6 +9967,7 @@ fn open_launcher(
                 polkit_modal,
                 pinentry_modal,
                 anr_modal,
+                luks_modal,
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
@@ -9413,6 +10043,7 @@ fn apply_reload_config(
     polkit_modal: &mut Option<PolkitModalSurface>,
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
+    luks_modal: &mut Option<LuksModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -9448,6 +10079,7 @@ fn apply_reload_config(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         backdrop,
         dbus,
         pending_tray_menu_anchor,
@@ -9509,13 +10141,27 @@ fn apply_reload_config(
             if let Some((w, h)) = modal.configured {
                 present_anr_modal(
                     client,
-                    gpu,
+                    gpu.as_deref_mut(),
                     modal,
                     config,
                     None,
                     w,
                     h,
                     modal.view.is_animating(),
+                )?;
+            }
+        }
+        if let Some(modal) = luks_modal.as_mut() {
+            if let Some((w, h)) = modal.configured {
+                present_luks_modal(
+                    client,
+                    gpu,
+                    modal,
+                    config,
+                    None,
+                    w,
+                    h,
+                    modal.view.is_animating() || modal.password.is_animating(),
                 )?;
             }
         }
@@ -9534,6 +10180,7 @@ fn execute_launcher_activation(
     polkit_modal: &mut Option<PolkitModalSurface>,
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
+    luks_modal: &mut Option<LuksModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -9584,6 +10231,7 @@ fn execute_launcher_activation(
         polkit_modal,
         pinentry_modal,
         anr_modal,
+        luks_modal,
         control_center,
         tray_menu_popup,
         audio_popup,
@@ -9720,6 +10368,7 @@ fn execute_launcher_activation(
                     polkit_modal,
                     pinentry_modal,
                     anr_modal,
+                    luks_modal,
                     collector,
                     client,
                     gpu,
@@ -9751,6 +10400,7 @@ fn execute_launcher_activation(
                     polkit_modal,
                     pinentry_modal,
                     anr_modal,
+                    luks_modal,
                     collector,
                     client,
                     gpu,
@@ -9786,6 +10436,7 @@ fn execute_launcher_activation(
                     polkit_modal,
                     pinentry_modal,
                     anr_modal,
+                    luks_modal,
                     backdrop,
                     dbus,
                     pending_tray_menu_anchor,
@@ -9818,6 +10469,7 @@ fn handle_launcher_key_dispatch(
     polkit_modal: &mut Option<PolkitModalSurface>,
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
+    luks_modal: &mut Option<LuksModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     audio_popup: &mut Option<AudioPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -9897,6 +10549,7 @@ fn handle_launcher_key_dispatch(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             tray_menu_popup,
             audio_popup,
@@ -9915,6 +10568,7 @@ fn handle_launcher_key_dispatch(
             polkit_modal,
             pinentry_modal,
             anr_modal,
+            luks_modal,
             control_center,
             audio_popup,
             tray_menu_popup,
@@ -9977,6 +10631,7 @@ enum ShellNotificationAction {
     StorageMount { object_path: String, open_after: bool },
     StorageOpen { mount_point: String },
     StorageEject { drive_path: String },
+    StorageUnlock { object_path: String },
     MonitorExtend { output: String },
     MonitorMirror { output: String, source: String },
     MonitorExternalOnly { disable_output: String, keep_output: String },
@@ -10241,9 +10896,10 @@ fn sync_storage_events(
     known_storage_volumes: &mut HashSet<String>,
     last_storage_feedback_seq: &mut u64,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
-) {
+    luks_modal_target: Option<(&str, &str, bool)>,
+) -> LuksFeedbackOutcome {
     if !dbus_snap.storage.initial_sync_done {
-        return;
+        return LuksFeedbackOutcome::None;
     }
 
     if !*storage_baseline_initialized {
@@ -10259,7 +10915,7 @@ fn sync_storage_events(
             .last()
             .map_or(0, |f| f.seq);
         *storage_baseline_initialized = true;
-        return;
+        return LuksFeedbackOutcome::None;
     }
 
     let mut pushed_toast = false;
@@ -10350,7 +11006,13 @@ fn sync_storage_events(
                         session_locked,
                         "Encrypted Drive Connected",
                         format!("{label} ({cap})"),
-                        Vec::new(),
+                        vec![(
+                            "unlock",
+                            "Unlock",
+                            ShellNotificationAction::StorageUnlock {
+                                object_path: v.object_path.clone(),
+                            },
+                        )],
                         internal_toast_actions,
                     );
                 }
@@ -10360,13 +11022,25 @@ fn sync_storage_events(
     }
     *known_storage_volumes = current_volumes;
 
+    let mut outcome = LuksFeedbackOutcome::None;
     for fb in &dbus_snap.storage.recent_feedback {
         if fb.seq <= *last_storage_feedback_seq {
             continue;
         }
         *last_storage_feedback_seq = fb.seq;
         match &fb.kind {
-            StorageFeedbackKind::Mounted { drive_path, label, mount_point, open_after, .. } => {
+            StorageFeedbackKind::Mounted {
+                object_path,
+                drive_path,
+                label,
+                mount_point,
+                open_after,
+            } => {
+                if luks_modal_target.is_some_and(|(obj, drv, _)| {
+                    object_path == obj || (!drv.is_empty() && drive_path == drv)
+                }) {
+                    outcome = LuksFeedbackOutcome::Close;
+                }
                 if *open_after && !session_locked {
                     open_path_in_file_manager(config, mount_point);
                 }
@@ -10420,7 +11094,10 @@ fn sync_storage_events(
                     );
                 }
             }
-            StorageFeedbackKind::Unlocked { label, .. } => {
+            StorageFeedbackKind::Unlocked { object_path, label, .. } => {
+                if luks_modal_target.is_some_and(|(obj, _, _)| object_path == obj) {
+                    outcome = LuksFeedbackOutcome::Close;
+                }
                 if config.devices.notify_storage {
                     pushed_toast |= push_storage_toast(
                         dbus,
@@ -10443,14 +11120,18 @@ fn sync_storage_events(
                 );
             }
             StorageFeedbackKind::Error { target_name, message } => {
-                pushed_toast |= push_storage_toast(
-                    dbus,
-                    session_locked,
-                    "Storage Error",
-                    format!("{target_name}: {message}"),
-                    Vec::new(),
-                    internal_toast_actions,
-                );
+                if luks_modal_target.is_some_and(|(_, _, submitting)| submitting) {
+                    outcome = LuksFeedbackOutcome::Error(message.clone());
+                } else {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Storage Error",
+                        format!("{target_name}: {message}"),
+                        Vec::new(),
+                        internal_toast_actions,
+                    );
+                }
             }
         }
     }
@@ -10458,6 +11139,7 @@ fn sync_storage_events(
     if pushed_toast {
         *dbus_snap = dbus.snapshot();
     }
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10637,6 +11319,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut polkit_modal: Option<PolkitModalSurface> = None;
     let mut cancelled_polkit_cookie: Option<String> = None;
     let mut anr_modal: Option<AnrModalSurface> = None;
+    let mut luks_modal: Option<LuksModalSurface> = None;
     let mut anr_badge: Option<AnrBadgeSurface> = None;
     let mut dismissed_anr_window_id: Option<u64> = None;
     let mut pending_screenshot: Option<PendingScreenshot> = None;
@@ -10938,6 +11621,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut backdrop,
                 &polkit_modal,
                 &anr_modal,
+                &luks_modal,
                 &control_center,
                 &tray_menu_popup,
                 &launcher_popup,
@@ -10955,6 +11639,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut pinentry_modal,
                         &polkit_modal,
                         &mut anr_modal,
+                        &luks_modal,
                         req,
                         pending_client,
                         &mut monitor_popup,
@@ -11019,6 +11704,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &polkit_modal,
                 &pinentry_modal,
                 &anr_modal,
+                &luks_modal,
                 &mut launcher_popup,
                 &mut key_repeat,
                 &mut control_center,
@@ -11053,6 +11739,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut dismissed_anr_window_id,
                 &polkit_modal,
                 &pinentry_modal,
+                &luks_modal,
                 tema_ipc.state(),
                 &mut monitor_popup,
                 &mut monitor_hover,
@@ -11188,6 +11875,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut polkit_modal,
                     &mut pinentry_modal,
                     &mut anr_modal,
+                    &mut luks_modal,
                     &mut control_center,
                     &mut audio_popup,
                     &mut tray_menu_popup,
@@ -11432,6 +12120,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
@@ -11449,6 +12138,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
@@ -11481,6 +12171,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &launcher_popup,
                             &audio_popup,
@@ -11501,6 +12192,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
@@ -11668,6 +12360,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
@@ -11705,6 +12398,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -11739,6 +12433,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &launcher_popup,
                                 &audio_popup,
@@ -11910,6 +12605,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             h,
                             motion_active,
                         )?;
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { LUKS_LOGICAL_W } else { width };
+                        let h = if height == 0 { LUKS_LOGICAL_H } else { height };
+                        modal.configured = Some((w, h));
+                        let motion_active = modal.view.tick(Instant::now());
+                        let _ = backdrop.set_opacity(&mut client, modal.view.open_progress());
+                        present_luks_modal(
+                            &mut client,
+                            gpu.as_mut(),
+                            modal,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            motion_active || modal.password.is_animating(),
+                        )?;
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -11926,6 +12640,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
@@ -12093,6 +12808,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -12111,6 +12827,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut backdrop,
                             &polkit_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
@@ -12135,6 +12852,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &pinentry_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -12143,6 +12861,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             );
                             continue;
                         }
+                    }
+                    if luks_modal.as_ref().is_some_and(|m| {
+                        backdrop.surface_id() == Some(surface_id) || m.ids.surface_id == surface_id
+                    }) {
+                        close_luks_modal(
+                            &mut luks_modal,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &audio_popup,
+                            &mut client,
+                        );
+                        continue;
                     }
                     if backdrop.surface_id() == Some(surface_id) {
                         close_backdrop_popups(
@@ -12155,6 +12890,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -12190,6 +12926,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &tray_menu_popup,
                             &launcher_popup,
                             &audio_popup,
@@ -12208,6 +12945,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
@@ -12225,6 +12963,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &launcher_popup,
                             &audio_popup,
@@ -12246,6 +12985,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
@@ -12579,6 +13319,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 modal.view.is_animating(),
                             )?;
                         }
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.scale_120 = scale_120;
+                        if let Some((w, h)) = modal.configured {
+                            present_luks_modal(
+                                &mut client,
+                                gpu.as_mut(),
+                                modal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                modal.view.is_animating() || modal.password.is_animating(),
+                            )?;
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -12747,6 +13504,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_notif = false;
                     let mut released_polkit = false;
                     let mut released_pinentry = false;
+                    let mut released_luks = false;
                     let mut released_launcher = false;
                     let mut released_screenshot_overlay = false;
                     let mut released_window_inspector = false;
@@ -12854,6 +13612,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if let Some(modal) = anr_modal.as_mut() {
                                 if modal.swapchain.mark_released(buffer_id) {
                                     handled = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(modal) = luks_modal.as_mut() {
+                                if modal.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_luks = true;
                                 }
                             }
                         }
@@ -13097,6 +13863,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     if !handled {
+                        if let Some(modal) = luks_modal.as_mut() {
+                            if let Some(pos) = modal
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                modal.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_luks = true;
+                            }
+                        }
+                    }
+                    if !handled {
                         if let Some(launcher) = launcher_popup.as_mut() {
                             if let Some(pos) = launcher
                                 .shm_buffers
@@ -13244,6 +14024,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &polkit_modal,
                                         &pinentry_modal,
                                         &anr_modal,
+                                        &luks_modal,
                                         &tray_menu_popup,
                                         &launcher_popup,
                                         &audio_popup,
@@ -13287,6 +14068,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &polkit_modal,
                                         &pinentry_modal,
                                         &anr_modal,
+                                        &luks_modal,
                                         &control_center,
                                         &tray_menu_popup,
                                         &launcher_popup,
@@ -13327,6 +14109,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &polkit_modal,
                                         &pinentry_modal,
                                         &anr_modal,
+                                        &luks_modal,
                                         &control_center,
                                         &launcher_popup,
                                         &audio_popup,
@@ -13493,6 +14276,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -13545,6 +14329,59 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &anr_modal,
+                                &luks_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &audio_popup,
+                                &mut client,
+                            );
+                        }
+                    }
+                    if released_luks {
+                        let mut close_now = false;
+                        if let Some(modal) = luks_modal.as_mut() {
+                            if (modal.view.is_animating() || modal.password.is_animating())
+                                && !modal.frame_pending
+                            {
+                                let release_now = Instant::now();
+                                let dt = release_now
+                                    .saturating_duration_since(modal.last_frame_at)
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.05);
+                                modal.last_frame_at = release_now;
+                                let motion_active = modal.view.tick(release_now);
+                                let _ =
+                                    backdrop.set_opacity(&mut client, modal.view.open_progress());
+                                if modal.view.close_complete() {
+                                    close_now = true;
+                                } else {
+                                    let changed = modal.password.step_animation(dt);
+                                    let active = motion_active || modal.password.is_animating();
+                                    if changed || active || modal.view.is_closing() {
+                                        if let Some((w, h)) = modal.configured {
+                                            present_luks_modal(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                modal,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if close_now {
+                            close_luks_modal(
+                                &mut luks_modal,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -13566,6 +14403,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &polkit_modal,
                                         &pinentry_modal,
                                         &anr_modal,
+                                        &luks_modal,
                                         &control_center,
                                         &tray_menu_popup,
                                         &audio_popup,
@@ -13779,6 +14617,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut collector,
                             &dbus,
                             &mut next_sample_at,
@@ -13807,6 +14646,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut collector,
                             &dbus,
                             &dbus_snap.media,
@@ -14091,6 +14931,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .hit_test((x as f32) * scale, (y as f32) * scale)
                             .is_some()
                         {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        modal.last_cursor_shape = Some(shape);
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = Some(serial);
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        let shape = if luks_hit_is_interactive(
+                            modal,
+                            (x as f32) * scale,
+                            (y as f32) * scale,
+                        ) {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
                         } else {
                             wp_cursor_shape_device_v1::SHAPE_DEFAULT
@@ -14420,6 +15278,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         modal.pointer_enter_serial = None;
                         modal.last_cursor_shape = None;
                         modal.pointer_pos = None;
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = None;
+                        modal.last_cursor_shape = None;
+                        modal.pointer_pos = None;
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -14578,6 +15443,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut collector,
                             &dbus,
                             &mut next_sample_at,
@@ -14606,6 +15472,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut collector,
                             &dbus,
                             &dbus_snap.media,
@@ -14958,6 +15825,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 .hit_test((x as f32) * scale, (y as f32) * scale)
                                 .is_some()
                             {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if modal.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                modal.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        if let Some(serial) = modal.pointer_enter_serial {
+                            let shape = if luks_hit_is_interactive(
+                                modal,
+                                (x as f32) * scale,
+                                (y as f32) * scale,
+                            ) {
                                 wp_cursor_shape_device_v1::SHAPE_POINTER
                             } else {
                                 wp_cursor_shape_device_v1::SHAPE_DEFAULT
@@ -15553,6 +16441,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     )?;
                                 }
                             }
+                        } else if let Some(modal) = luks_modal.as_mut() {
+                            if !modal.view.is_closing() {
+                                let now = Instant::now();
+                                modal.view.trigger_nudge(now);
+                                modal.last_frame_at = now;
+                                if let Some((w, h)) = modal.configured {
+                                    present_luks_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        true,
+                                    )?;
+                                }
+                            }
                         } else {
                             let audio_state = audio.state();
                             request_close_backdrop_popups(
@@ -15565,6 +16471,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -15616,6 +16523,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut backdrop,
                                                 &pinentry_modal,
                                                 &anr_modal,
+                                                &luks_modal,
                                                 &control_center,
                                                 &tray_menu_popup,
                                                 &launcher_popup,
@@ -15674,6 +16582,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &anr_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
@@ -15691,6 +16600,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &anr_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
@@ -15761,6 +16671,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &anr_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
@@ -15793,6 +16704,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &pinentry_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
@@ -15811,6 +16723,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut backdrop,
                                             &polkit_modal,
                                             &pinentry_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
@@ -15821,6 +16734,67 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         )?;
                                     }
                                     None => {}
+                                }
+                            }
+                        } else if let Some(modal) = luks_modal
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = modal.pointer_pos {
+                                    let scale = effective_scale(&modal.ids, modal.scale_120);
+                                    match modal
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        Some(LuksModalAction::ToggleReveal) => {
+                                            modal.view.toggle_reveal();
+                                            if let Some((w, h)) = modal.configured {
+                                                present_luks_modal(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    modal,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    modal.view.is_animating()
+                                                        || modal.password.is_animating(),
+                                                )?;
+                                            }
+                                        }
+                                        Some(LuksModalAction::Cancel) => {
+                                            request_close_luks_modal(
+                                                &mut luks_modal,
+                                                &mut backdrop,
+                                                &polkit_modal,
+                                                &pinentry_modal,
+                                                &anr_modal,
+                                                &control_center,
+                                                &tray_menu_popup,
+                                                &launcher_popup,
+                                                &audio_popup,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                Instant::now(),
+                                            )?;
+                                        }
+                                        Some(LuksModalAction::Submit) => {
+                                            if !modal.password.is_submitting()
+                                                && !modal.password.is_empty()
+                                            {
+                                                submit_luks_passphrase(
+                                                    modal,
+                                                    &dbus,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                )?;
+                                            }
+                                        }
+                                        None => {}
+                                    }
                                 }
                             }
                         } else if let Some(launcher) = launcher_popup
@@ -15884,6 +16858,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut polkit_modal,
                                                 &mut pinentry_modal,
                                                 &mut anr_modal,
+                                                &mut luks_modal,
                                                 &mut control_center,
                                                 &mut audio_popup,
                                                 &mut tray_menu_popup,
@@ -16360,6 +17335,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -16412,6 +17388,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -16440,6 +17417,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -16455,6 +17433,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -16470,6 +17449,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -16492,6 +17472,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     object_path,
                                                     open_after: false,
                                                 });
+                                            }
+                                            ControlCenterAction::UnlockDriveVolume(object_path) => {
+                                                if let Some(req) = build_luks_unlock_request(
+                                                    &dbus_snap.storage,
+                                                    &object_path,
+                                                    false,
+                                                ) {
+                                                    open_luks_modal(
+                                                        &mut luks_modal,
+                                                        req,
+                                                        tema_ipc.state().session_locked,
+                                                        &polkit_modal,
+                                                        &pinentry_modal,
+                                                        &mut anr_modal,
+                                                        &mut monitor_popup,
+                                                        &mut monitor_hover,
+                                                        &mut media_popup,
+                                                        &mut media_hover,
+                                                        &mut control_center,
+                                                        &mut audio_popup,
+                                                        &mut preview_popup,
+                                                        &mut preview_texture_cache,
+                                                        &mut switcher_popup,
+                                                        &mut tray_menu_popup,
+                                                        &mut pending_tray_menu_anchor,
+                                                        &mut launcher_popup,
+                                                        &mut key_repeat,
+                                                        &mut screenshot_overlay,
+                                                        &mut window_inspector,
+                                                        &mut backdrop,
+                                                        &mut collector,
+                                                        &mut client,
+                                                        &config,
+                                                        &dbus,
+                                                    )?;
+                                                }
                                             }
                                             ControlCenterAction::EjectDrive(drive_path) => {
                                                 dbus.send_storage(StorageCommand::PowerOffDrive {
@@ -16631,6 +17647,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &control_center,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
@@ -16663,6 +17680,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &polkit_modal,
                                             &pinentry_modal,
                                             &anr_modal,
+                                            &luks_modal,
                                             &control_center,
                                             &launcher_popup,
                                             &audio_popup,
@@ -16785,6 +17803,48 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                         drive_path,
                                                                     },
                                                                 );
+                                                            }
+                                                            ShellNotificationAction::StorageUnlock {
+                                                                object_path,
+                                                            } => {
+                                                                if let Some(req) =
+                                                                    build_luks_unlock_request(
+                                                                        &dbus_snap.storage,
+                                                                        &object_path,
+                                                                        config.devices.auto_open,
+                                                                    )
+                                                                {
+                                                                    open_luks_modal(
+                                                                        &mut luks_modal,
+                                                                        req,
+                                                                        tema_ipc
+                                                                            .state()
+                                                                            .session_locked,
+                                                                        &polkit_modal,
+                                                                        &pinentry_modal,
+                                                                        &mut anr_modal,
+                                                                        &mut monitor_popup,
+                                                                        &mut monitor_hover,
+                                                                        &mut media_popup,
+                                                                        &mut media_hover,
+                                                                        &mut control_center,
+                                                                        &mut audio_popup,
+                                                                        &mut preview_popup,
+                                                                        &mut preview_texture_cache,
+                                                                        &mut switcher_popup,
+                                                                        &mut tray_menu_popup,
+                                                                        &mut pending_tray_menu_anchor,
+                                                                        &mut launcher_popup,
+                                                                        &mut key_repeat,
+                                                                        &mut screenshot_overlay,
+                                                                        &mut window_inspector,
+                                                                        &mut backdrop,
+                                                                        &mut collector,
+                                                                        &mut client,
+                                                                        &config,
+                                                                        &dbus,
+                                                                    )?;
+                                                                }
                                                             }
                                                             ShellNotificationAction::MonitorExtend {
                                                                 output,
@@ -16954,6 +18014,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             if polkit_modal.is_some()
                                                 || pinentry_modal.is_some()
                                                 || anr_modal.is_some()
+                                                || luks_modal.is_some()
                                             {
                                                 continue;
                                             }
@@ -16973,6 +18034,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &polkit_modal,
                                                 &pinentry_modal,
                                                 &anr_modal,
+                                                &luks_modal,
                                                 &mut collector,
                                                 &mut client,
                                                 gpu.as_mut(),
@@ -17005,6 +18067,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             if polkit_modal.is_some()
                                                 || pinentry_modal.is_some()
                                                 || anr_modal.is_some()
+                                                || luks_modal.is_some()
                                             {
                                                 continue;
                                             }
@@ -17020,6 +18083,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -17032,6 +18096,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &control_center,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
@@ -17058,6 +18123,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &control_center,
                                                     &launcher_popup,
                                                     &audio_popup,
@@ -17090,6 +18156,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             if polkit_modal.is_some()
                                                 || pinentry_modal.is_some()
                                                 || anr_modal.is_some()
+                                                || luks_modal.is_some()
                                             {
                                                 continue;
                                             }
@@ -17111,6 +18178,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &polkit_modal,
                                                 &pinentry_modal,
                                                 &anr_modal,
+                                                &luks_modal,
                                                 &mut collector,
                                                 &mut client,
                                                 gpu.as_mut(),
@@ -17141,6 +18209,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 if polkit_modal.is_some()
                                                     || pinentry_modal.is_some()
                                                     || anr_modal.is_some()
+                                                    || luks_modal.is_some()
                                                 {
                                                     continue;
                                                 }
@@ -17160,6 +18229,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &mut collector,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -17176,6 +18246,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 if polkit_modal.is_some()
                                                     || pinentry_modal.is_some()
                                                     || anr_modal.is_some()
+                                                    || luks_modal.is_some()
                                                 {
                                                     continue;
                                                 }
@@ -17196,6 +18267,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &mut collector,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -17215,6 +18287,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 if polkit_modal.is_some()
                                                     || pinentry_modal.is_some()
                                                     || anr_modal.is_some()
+                                                    || luks_modal.is_some()
                                                 {
                                                     continue;
                                                 }
@@ -17235,6 +18308,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &polkit_modal,
                                                     &pinentry_modal,
                                                     &anr_modal,
+                                                    &luks_modal,
                                                     &mut collector,
                                                     &mut client,
                                                     gpu.as_mut(),
@@ -17409,6 +18483,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -17473,6 +18548,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &mut backdrop,
                                     &polkit_modal,
                                     &anr_modal,
+                                    &luks_modal,
                                     &control_center,
                                     &tray_menu_popup,
                                     &launcher_popup,
@@ -17489,6 +18565,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &mut backdrop,
                                     &polkit_modal,
                                     &anr_modal,
+                                    &luks_modal,
                                     &control_center,
                                     &tray_menu_popup,
                                     &launcher_popup,
@@ -17544,6 +18621,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &pinentry_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -17552,6 +18630,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 gpu.as_mut(),
                                 &config,
                             )?;
+                        }
+                        continue;
+                    }
+                    if let Some(modal) = luks_modal.as_mut() {
+                        if modal.view.is_closing() {
+                            continue;
+                        }
+                        if pressed && keysym == 0xff1b {
+                            request_close_luks_modal(
+                                &mut luks_modal,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &audio_popup,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                Instant::now(),
+                            )?;
+                            continue;
+                        }
+                        match modal.password.handle_key(keysym, &utf8, pressed) {
+                            PasswordEvent::Changed | PasswordEvent::Cleared => {
+                                if let Some((w, h)) = modal.configured {
+                                    present_luks_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        modal.view.is_animating() || modal.password.is_animating(),
+                                    )?;
+                                }
+                            }
+                            PasswordEvent::Submit => {
+                                submit_luks_passphrase(
+                                    modal,
+                                    &dbus,
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    &config,
+                                )?;
+                            }
+                            PasswordEvent::None => {}
                         }
                         continue;
                     }
@@ -17579,6 +18707,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut polkit_modal,
                             &mut pinentry_modal,
                             &mut anr_modal,
+                            &mut luks_modal,
                             &mut control_center,
                             &mut audio_popup,
                             &mut tray_menu_popup,
@@ -17640,6 +18769,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -17783,6 +18913,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
                                 &audio_popup,
@@ -17824,6 +18955,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -17862,6 +18994,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &launcher_popup,
                                 &audio_popup,
@@ -17997,6 +19130,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -18053,6 +19187,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -18102,6 +19237,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut backdrop,
                                 &polkit_modal,
                                 &pinentry_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
@@ -18120,6 +19256,61 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 motion_active,
                             )?;
                         }
+                    } else if let Some(modal) = luks_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let dt = frame_now
+                            .saturating_duration_since(modal.last_frame_at)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.05);
+                        modal.last_frame_at = frame_now;
+                        let motion_active = modal.view.tick(frame_now);
+                        let _ = backdrop.set_opacity(&mut client, modal.view.open_progress());
+                        if modal.view.close_complete() {
+                            close_luks_modal(
+                                &mut luks_modal,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &audio_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let changed = modal.password.step_animation(dt);
+                            let active = motion_active || modal.password.is_animating();
+                            if changed || active || modal.view.is_closing() {
+                                if let Some((w, h)) = modal.configured {
+                                    present_luks_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            } else if let Some((w, h)) = modal.configured {
+                                present_luks_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    false,
+                                )?;
+                            }
+                        }
                     } else if let Some(launcher) = launcher_popup
                         .as_mut()
                         .filter(|l| l.ids.surface_id == surface_id)
@@ -18135,6 +19326,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
@@ -19133,16 +20325,65 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 .map(|n| n.id)
                 .collect();
             internal_toast_actions.retain_active(&active_ids);
-            sync_storage_events(
-                &dbus,
-                &mut dbus_snap,
-                &config,
-                tema_ipc.state().session_locked,
-                &mut storage_baseline_initialized,
-                &mut known_storage_volumes,
-                &mut last_storage_feedback_seq,
-                &mut internal_toast_actions,
-            );
+            let luks_feedback = {
+                let luks_modal_target = luks_modal.as_ref().map(|m| {
+                    (
+                        m.request.object_path.as_str(),
+                        m.request.drive_path.as_str(),
+                        m.password.is_submitting(),
+                    )
+                });
+                sync_storage_events(
+                    &dbus,
+                    &mut dbus_snap,
+                    &config,
+                    tema_ipc.state().session_locked,
+                    &mut storage_baseline_initialized,
+                    &mut known_storage_volumes,
+                    &mut last_storage_feedback_seq,
+                    &mut internal_toast_actions,
+                    luks_modal_target,
+                )
+            };
+            match luks_feedback {
+                LuksFeedbackOutcome::None => {}
+                LuksFeedbackOutcome::Close => {
+                    request_close_luks_modal(
+                        &mut luks_modal,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &control_center,
+                        &tray_menu_popup,
+                        &launcher_popup,
+                        &audio_popup,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        wakeup_now,
+                    )?;
+                }
+                LuksFeedbackOutcome::Error(msg) => {
+                    if let Some(modal) = luks_modal.as_mut() {
+                        modal.last_frame_at = wakeup_now;
+                        modal.password.trigger_error(msg);
+                        modal.view.trigger_shake(wakeup_now);
+                        if let Some((w, h)) = modal.configured {
+                            present_luks_modal(
+                                &mut client,
+                                gpu.as_mut(),
+                                modal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                true,
+                            )?;
+                        }
+                    }
+                }
+            }
             sync_tray_icon_textures(
                 gpu.as_mut(),
                 &dbus_snap.tray.items,
@@ -19188,6 +20429,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut polkit_modal,
                 &mut pinentry_modal,
                 &mut anr_modal,
+                &mut luks_modal,
                 &mut cancelled_polkit_cookie,
                 &dbus_snap.polkit,
                 &mut monitor_popup,
@@ -19225,6 +20467,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &polkit_modal,
                 &pinentry_modal,
                 &anr_modal,
+                &luks_modal,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut monitor_popup,
@@ -19372,6 +20615,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut polkit_modal,
                 &mut pinentry_modal,
                 &mut anr_modal,
+                &mut luks_modal,
                 &mut backdrop,
                 &dbus,
                 &mut pending_tray_menu_anchor,
@@ -19394,6 +20638,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &polkit_modal,
                     &pinentry_modal,
                     &anr_modal,
+                    &luks_modal,
                     &mut launcher_popup,
                     &mut key_repeat,
                     &mut control_center,
@@ -19451,6 +20696,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut polkit_modal,
                         &mut pinentry_modal,
                         &mut anr_modal,
+                        &mut luks_modal,
                         &mut backdrop,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -19473,6 +20719,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut launcher_popup,
                             &mut key_repeat,
                             &mut control_center,
@@ -19496,7 +20743,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 CtlRequest::ToggleStats => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl toggle-stats while modal is open");
                         continue;
                     }
@@ -19508,6 +20759,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
@@ -19539,6 +20791,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &mut collector,
                         &mut client,
                         gpu.as_mut(),
@@ -19556,7 +20809,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     dbus.send_notification(NotificationCommand::ToggleDnd);
                 }
                 CtlRequest::ToggleLauncher { mode } => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl toggle-launcher while modal is open");
                         continue;
                     }
@@ -19574,6 +20831,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &control_center,
                                 &tray_menu_popup,
                                 &audio_popup,
@@ -19632,6 +20890,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &polkit_modal,
                                 &pinentry_modal,
                                 &anr_modal,
+                                &luks_modal,
                                 &mut collector,
                                 &mut client,
                                 &config,
@@ -19647,7 +20906,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 CtlRequest::ToggleAudio => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl toggle-audio while modal is open");
                         continue;
                     }
@@ -19689,6 +20952,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &mut collector,
                         &mut client,
                         gpu.as_mut(),
@@ -19701,7 +20965,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
                 CtlRequest::ToggleControlCenter => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl toggle-control-center while modal is open");
                         continue;
                     }
@@ -19713,6 +20981,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &control_center,
                             &tray_menu_popup,
                             &audio_popup,
@@ -19745,6 +21014,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &mut collector,
                         &mut client,
                         gpu.as_mut(),
@@ -19760,7 +21030,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
                 CtlRequest::Screenshot { mode, delay_secs } => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl screenshot while modal is open");
                         continue;
                     }
@@ -19789,6 +21063,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &polkit_modal,
                             &pinentry_modal,
                             &anr_modal,
+                            &luks_modal,
                             &mut client,
                             gpu.as_mut(),
                             &config,
@@ -19888,7 +21163,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
                 CtlRequest::Inspect => {
-                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                    if polkit_modal.is_some()
+                        || pinentry_modal.is_some()
+                        || anr_modal.is_some()
+                        || luks_modal.is_some()
+                    {
                         log::debug!("ignoring ctl inspect while modal is open");
                         continue;
                     }
@@ -19904,6 +21183,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &tray_menu_popup,
                         &launcher_popup,
                         &audio_popup,
@@ -19916,6 +21196,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &control_center,
                         &tray_menu_popup,
                         &launcher_popup,
@@ -19938,6 +21219,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &control_center,
                         &launcher_popup,
                         &audio_popup,
@@ -19953,6 +21235,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &polkit_modal,
                         &pinentry_modal,
                         &anr_modal,
+                        &luks_modal,
                         &control_center,
                         &tray_menu_popup,
                         &audio_popup,
@@ -19999,6 +21282,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if anr_modal.is_none()
             && polkit_modal.is_none()
             && pinentry_modal.is_none()
+            && luks_modal.is_none()
             && tema_ipc.state().anr_windows.iter().any(|w| !w.snoozed)
         {
             sync_anr_modal(
@@ -20006,6 +21290,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut dismissed_anr_window_id,
                 &polkit_modal,
                 &pinentry_modal,
+                &luks_modal,
                 tema_ipc.state(),
                 &mut monitor_popup,
                 &mut monitor_hover,
@@ -20084,6 +21369,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &pinentry_modal,
         &anr_modal,
+        &luks_modal,
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
@@ -20096,6 +21382,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &polkit_modal,
         &anr_modal,
+        &luks_modal,
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
@@ -20107,6 +21394,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut backdrop,
         &polkit_modal,
         &pinentry_modal,
+        &luks_modal,
+        &control_center,
+        &tray_menu_popup,
+        &launcher_popup,
+        &audio_popup,
+        &mut client,
+    );
+    close_luks_modal(
+        &mut luks_modal,
+        &mut backdrop,
+        &polkit_modal,
+        &pinentry_modal,
+        &anr_modal,
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
@@ -20120,6 +21420,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &polkit_modal,
         &pinentry_modal,
         &anr_modal,
+        &luks_modal,
         &control_center,
         &tray_menu_popup,
         &audio_popup,
@@ -20133,6 +21434,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &polkit_modal,
         &pinentry_modal,
         &anr_modal,
+        &luks_modal,
         &tray_menu_popup,
         &launcher_popup,
         &audio_popup,
@@ -20145,6 +21447,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &polkit_modal,
         &pinentry_modal,
         &anr_modal,
+        &luks_modal,
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
@@ -20158,6 +21461,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &polkit_modal,
         &pinentry_modal,
         &anr_modal,
+        &luks_modal,
         &control_center,
         &launcher_popup,
         &audio_popup,
@@ -20201,6 +21505,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(polkit_modal);
     drop(pinentry_modal);
     drop(anr_modal);
+    drop(luks_modal);
     drop(preview_popup);
     drop(switcher_popup);
     drop(control_center);
