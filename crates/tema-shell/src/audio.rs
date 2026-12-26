@@ -394,6 +394,7 @@ struct BoundMetadata {
 struct ChimeBuffer {
     samples: Vec<f32>,
     pos: usize,
+    draining: bool,
 }
 
 // `_listener` must precede `stream` so the listener hook drops before `pw_stream` is destroyed.
@@ -412,38 +413,43 @@ fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, 
     };
     let stream = StreamRc::new(core.clone(), "tema-shell-notification", props)
         .map_err(|err| format!("StreamRc::new failed: {err}"))?;
-    let state = Rc::new(RefCell::new(ChimeBuffer { samples, pos: 0 }));
-    let state_cb = Rc::clone(&state);
+    let state = Rc::new(RefCell::new(ChimeBuffer { samples, pos: 0, draining: false }));
+    let state_process = Rc::clone(&state);
+    let state_drained = Rc::clone(&state);
 
     let listener = stream
         .add_local_listener::<()>()
         .process(move |stream, _| {
-            let mut finished = false;
+            let mut should_flush = false;
             {
                 let Some(mut buf) = stream.dequeue_buffer() else {
                     return;
                 };
                 if let Some(data) = buf.datas_mut().first_mut() {
-                    let bytes_written = if let Some(slice) = data.data() {
-                        let max_samples = slice.len() / 4;
-                        let mut chime = state_cb.borrow_mut();
-                        let remaining = chime.samples.len().saturating_sub(chime.pos);
-                        let to_write = remaining.min(max_samples);
-                        for (dst, &sample) in slice
-                            .chunks_exact_mut(4)
-                            .zip(&chime.samples[chime.pos..chime.pos + to_write])
-                        {
-                            dst.copy_from_slice(&sample.to_le_bytes());
+                    let bytes_written = {
+                        let mut chime = state_process.borrow_mut();
+                        if chime.draining {
+                            Some(0)
+                        } else if let Some(slice) = data.data() {
+                            let max_samples = slice.len() / 4;
+                            let remaining = chime.samples.len().saturating_sub(chime.pos);
+                            let to_write = remaining.min(max_samples);
+                            for (dst, &sample) in slice
+                                .chunks_exact_mut(4)
+                                .zip(&chime.samples[chime.pos..chime.pos + to_write])
+                            {
+                                dst.copy_from_slice(&sample.to_le_bytes());
+                            }
+                            let bytes_written = to_write * 4;
+                            chime.pos += to_write;
+                            if chime.pos >= chime.samples.len() {
+                                chime.draining = true;
+                                should_flush = true;
+                            }
+                            Some(bytes_written)
+                        } else {
+                            None
                         }
-                        let bytes_written = to_write * 4;
-                        if bytes_written < slice.len() {
-                            slice[bytes_written..].fill(0);
-                        }
-                        chime.pos += to_write;
-                        finished = chime.pos >= chime.samples.len();
-                        Some(bytes_written)
-                    } else {
-                        None
                     };
                     if let Some(bytes_written) = bytes_written {
                         let chunk = data.chunk_mut();
@@ -453,7 +459,12 @@ fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, 
                     }
                 }
             }
-            if finished {
+            if should_flush {
+                let _ = stream.flush(true);
+            }
+        })
+        .drained(move |stream, _| {
+            if state_drained.borrow().draining {
                 let _ = stream.set_active(false);
             }
         })
@@ -914,6 +925,7 @@ fn run_pipewire_thread(
                         let mut buf = cs.state.borrow_mut();
                         buf.samples = samples;
                         buf.pos = 0;
+                        buf.draining = false;
                     }
                     if let Err(err) = cs.stream.set_active(true) {
                         log::debug!("failed to activate notification chime stream: {err}");

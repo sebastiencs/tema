@@ -6109,6 +6109,7 @@ fn play_notification_sound(audio: &AudioBackend, cfg: &NotificationsConfig) {
                     match Command::new("pw-play")
                         .arg("--volume")
                         .arg(&vol_arg)
+                        .arg("--")
                         .arg(&path)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
