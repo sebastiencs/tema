@@ -41,6 +41,7 @@ pub mod settings;
 pub mod storage;
 pub mod system;
 pub mod telemetry;
+pub mod theme_export;
 pub mod tray;
 pub mod ui;
 pub mod vpn;
