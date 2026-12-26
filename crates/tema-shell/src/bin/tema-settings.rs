@@ -1294,6 +1294,7 @@ fn printer_command_for_action(action: &SettingsAction) -> Option<PrinterCommand>
             Some(PrinterCommand::RestartJob { job_id: *job_id })
         }
         SettingsAction::DismissPrinterFeedback => Some(PrinterCommand::ClearFeedback),
+        SettingsAction::LoadPrinterPpds => Some(PrinterCommand::LoadPpds),
         _ => None,
     }
 }
@@ -1309,6 +1310,9 @@ fn handle_printer_action(
             window.view.set_confirming_remove_printer(None);
         }
         dbus.send_printer(cmd);
+        if let SettingsAction::SetPrinterEnabled { name, enabled: true } = action {
+            dbus.send_printer(PrinterCommand::SetAcceptJobs { name, accepting: true });
+        }
         return;
     }
 
@@ -1327,14 +1331,75 @@ fn handle_printer_action(
             window
                 .view
                 .select_discovered_printer(&uri, &info, &location);
+            if !tema_shell::printers::uri_supports_everywhere(&uri)
+                && dbus_snap.printers.ppds.entries.is_empty()
+                && !dbus_snap.printers.ppds_loading
+                && dbus_snap.printers.ppds_error.is_none()
+            {
+                dbus.send_printer(PrinterCommand::LoadPpds);
+            }
         }
         SettingsAction::FocusAddPrinterField(field) => {
             window.view.focus_add_printer_field(field);
+        }
+        SettingsAction::SelectAddPrinterPpd(ppd) => {
+            window.view.select_add_printer_ppd(ppd);
         }
         SettingsAction::SubmitAddPrinter => {
             if let Ok((name, uri, ppd, info, location)) = window.view.take_add_printer_submission()
             {
                 dbus.send_printer(PrinterCommand::AddPrinter { name, uri, ppd, info, location });
+            }
+        }
+        SettingsAction::OpenPrinterOptions(name) => {
+            window.dragging_slider = None;
+            window.view.open_printer_options_modal(name.clone());
+            dbus.send_printer(PrinterCommand::LoadPrinterOptions { name });
+        }
+        SettingsAction::SelectPrinterOption { key, value } => {
+            window.view.select_printer_option(key, value);
+        }
+        SettingsAction::SubmitPrinterOptions => {
+            if let Some((name, changes)) = window
+                .view
+                .take_printer_options_submission(&dbus_snap.printers.loaded_options)
+            {
+                dbus.send_printer(PrinterCommand::SaveOptions { name, changes });
+            }
+        }
+        SettingsAction::OpenPrinterDetails(name) => {
+            window.dragging_slider = None;
+            if let Some(printer) = dbus_snap.printers.printers.iter().find(|p| p.name == name) {
+                window.view.open_printer_details_modal(printer);
+                if dbus_snap.printers.ppds.entries.is_empty()
+                    && !dbus_snap.printers.ppds_loading
+                    && dbus_snap.printers.ppds_error.is_none()
+                {
+                    dbus.send_printer(PrinterCommand::LoadPpds);
+                }
+            }
+        }
+        SettingsAction::FocusPrinterDetailsField(field) => {
+            window.view.focus_printer_details_field(field);
+        }
+        SettingsAction::TogglePrinterDetailsShared => {
+            window.view.toggle_printer_details_shared();
+        }
+        SettingsAction::SelectPrinterDetailsPpd(ppd) => {
+            window.view.select_printer_details_ppd(ppd);
+        }
+        SettingsAction::SubmitPrinterDetails => {
+            if let Ok((name, info, location, device_uri, shared, new_ppd)) =
+                window.view.take_printer_details_submission()
+            {
+                dbus.send_printer(PrinterCommand::UpdateDetails {
+                    name,
+                    info,
+                    location,
+                    device_uri,
+                    shared,
+                    new_ppd,
+                });
             }
         }
         SettingsAction::RequestRemovePrinter(name) => {
@@ -1703,7 +1768,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             || (window.view.active_page() == SettingsPage::Bluetooth
                 && dbus_snap.bluetooth.discovering)
             || (window.view.active_page() == SettingsPage::Printers
-                && (dbus_snap.printers.busy || dbus_snap.printers.discovering));
+                && (dbus_snap.printers.busy
+                    || dbus_snap.printers.discovering
+                    || dbus_snap.printers.ppds_loading
+                    || dbus_snap.printers.options_loading_for.is_some()));
         let timeout_ms: u16 = if scanning_active {
             90
         } else {
@@ -1875,7 +1943,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         &mut window,
                                     );
                                 }
-                                act @ SettingsAction::SubmitAddPrinter => {
+                                act @ (SettingsAction::SubmitAddPrinter
+                                | SettingsAction::SubmitPrinterOptions
+                                | SettingsAction::SubmitPrinterDetails) => {
                                     handle_printer_action(act, &dbus, &dbus_snap, &mut window);
                                 }
                                 act => handle_wifi_action(act, &dbus, &mut window),
@@ -2070,7 +2140,17 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::HoldPrintJob(_)
                                 | SettingsAction::ResumePrintJob(_)
                                 | SettingsAction::RestartPrintJob(_)
-                                | SettingsAction::DismissPrinterFeedback) => {
+                                | SettingsAction::DismissPrinterFeedback
+                                | SettingsAction::OpenPrinterOptions(_)
+                                | SettingsAction::SelectPrinterOption { .. }
+                                | SettingsAction::SubmitPrinterOptions
+                                | SettingsAction::OpenPrinterDetails(_)
+                                | SettingsAction::FocusPrinterDetailsField(_)
+                                | SettingsAction::TogglePrinterDetailsShared
+                                | SettingsAction::SelectPrinterDetailsPpd(_)
+                                | SettingsAction::SubmitPrinterDetails
+                                | SettingsAction::SelectAddPrinterPpd(_)
+                                | SettingsAction::LoadPrinterPpds) => {
                                     handle_printer_action(act, &dbus, &dbus_snap, &mut window);
                                     window.dirty = true;
                                     window.layout_dirty = true;
@@ -3310,5 +3390,25 @@ mod tests {
             None
         );
         assert_eq!(printer_command_for_action(&SettingsAction::CancelRemovePrinter), None);
+        assert_eq!(
+            printer_command_for_action(&SettingsAction::LoadPrinterPpds),
+            Some(PrinterCommand::LoadPpds)
+        );
+        assert_eq!(
+            printer_command_for_action(&SettingsAction::OpenPrinterOptions("Office".into())),
+            None
+        );
+        assert_eq!(
+            printer_command_for_action(&SettingsAction::OpenPrinterDetails("Office".into())),
+            None
+        );
+        assert_eq!(
+            printer_command_for_action(&SettingsAction::SelectPrinterOption {
+                key: "media".into(),
+                value: "iso_a4_210x297mm".into(),
+            }),
+            None
+        );
+        assert_eq!(printer_command_for_action(&SettingsAction::TogglePrinterDetailsShared), None);
     }
 }
