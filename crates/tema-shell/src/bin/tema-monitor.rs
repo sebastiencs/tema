@@ -4,7 +4,7 @@ use std::{
     io::Write,
     os::fd::BorrowedFd,
     path::PathBuf,
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use nix::{
 
 use tema_shell::{
     config::{self, ConfigWatcher, ShellConfig},
+    monitor_dbus::{MonitorDbusCommand, MonitorDbusEvent, MonitorDbusWorker},
     process_ctl::{send_process_signal, set_process_nice, ProcessSignal, ProcessTarget},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
@@ -482,6 +483,73 @@ fn execute_signal_and_update(
     }
 }
 
+fn ensure_dbus_worker(worker: &mut Option<MonitorDbusWorker>) -> &MonitorDbusWorker {
+    worker.get_or_insert_with(MonitorDbusWorker::start)
+}
+
+fn apply_dbus_event(
+    ev: MonitorDbusEvent,
+    collector: &mut TelemetryCollector,
+    snapshot: &mut MonitorSnapshot,
+    window: &mut WindowState,
+    last_sample_at: &mut Instant,
+    now: Instant,
+) {
+    match ev {
+        MonitorDbusEvent::UnmountResult { mount_point, result } => match result {
+            Ok(()) => {
+                window
+                    .view
+                    .set_status_banner(format!("Unmounted {mount_point}"), false);
+                refresh_telemetry(collector, snapshot, window, last_sample_at, now);
+            }
+            Err(err) => {
+                window
+                    .view
+                    .set_status_banner(format!("Failed to unmount {mount_point}: {err}"), true);
+            }
+        },
+        MonitorDbusEvent::ServicesLoaded { systemd_available, units, error } => {
+            window.view.set_services_loaded(systemd_available, units);
+            if let Some(err) = error {
+                window.view.set_status_banner(err, true);
+            }
+        }
+        MonitorDbusEvent::ServiceActionResult { unit, action, result, .. } => match result {
+            Ok(()) => {
+                window
+                    .view
+                    .set_status_banner(format!("{} succeeded for {unit}", action.label()), false);
+            }
+            Err(err) => {
+                window.view.set_status_banner(
+                    format!("{} failed for {unit}: {err}", action.label()),
+                    true,
+                );
+            }
+        },
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
+}
+
+fn drain_dbus_worker(
+    dbus_worker: Option<&MonitorDbusWorker>,
+    collector: &mut TelemetryCollector,
+    snapshot: &mut MonitorSnapshot,
+    window: &mut WindowState,
+    last_sample_at: &mut Instant,
+    now: Instant,
+) {
+    let Some(worker) = dbus_worker else {
+        return;
+    };
+    let _ = worker.drain_wakeup();
+    while let Ok(ev) = worker.try_recv() {
+        apply_dbus_event(ev, collector, snapshot, window, last_sample_at, now);
+    }
+}
+
 /// Returns `true` when the application should close.
 #[allow(clippy::too_many_arguments)]
 fn handle_monitor_action(
@@ -491,6 +559,7 @@ fn handle_monitor_action(
     collector: &mut TelemetryCollector,
     snapshot: &mut MonitorSnapshot,
     window: &mut WindowState,
+    dbus_worker: &mut Option<MonitorDbusWorker>,
     last_sample_at: &mut Instant,
     now: Instant,
 ) -> bool {
@@ -613,6 +682,60 @@ fn handle_monitor_action(
                 }
             }
         }
+        MonitorAppAction::SwitchTab(MonitorTab::Services) => {
+            window
+                .view
+                .apply_action(&MonitorAppAction::SwitchTab(MonitorTab::Services));
+            if !window.view.services.loaded && !window.view.services.loading {
+                window.view.set_services_loading(true);
+                ensure_dbus_worker(dbus_worker).send(MonitorDbusCommand::RefreshServices);
+            }
+        }
+        MonitorAppAction::OpenMount(path) => {
+            match Command::new("xdg-open")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("tema-mon-xdg-open-reaper".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        })
+                    {
+                        log::warn!("failed to spawn xdg-open reaper thread: {err}");
+                    }
+                }
+                Err(err) => {
+                    window
+                        .view
+                        .set_status_banner(format!("Failed to open {path}: {err}"), true);
+                }
+            }
+        }
+        MonitorAppAction::UnmountMount(path) => {
+            window
+                .view
+                .set_status_banner(format!("Unmounting {path}..."), false);
+            ensure_dbus_worker(dbus_worker).send(MonitorDbusCommand::UnmountMountPoint(path));
+        }
+        MonitorAppAction::RefreshServices => {
+            window.view.set_services_loading(true);
+            ensure_dbus_worker(dbus_worker).send(MonitorDbusCommand::RefreshServices);
+        }
+        MonitorAppAction::TriggerServiceAction { scope, unit, action } => {
+            window
+                .view
+                .set_status_banner(format!("{} {unit}...", action.label()), false);
+            ensure_dbus_worker(dbus_worker).send(MonitorDbusCommand::ControlService {
+                scope,
+                unit,
+                action,
+            });
+        }
         other => {
             window.view.apply_action(&other);
         }
@@ -656,6 +779,11 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
     let mut gpu = init_gpu(&client);
     let mut window = WindowState::new();
     window.view.set_tab(opts.initial_tab);
+    let mut dbus_worker: Option<MonitorDbusWorker> = None;
+    if opts.initial_tab == MonitorTab::Services {
+        window.view.set_services_loading(true);
+        ensure_dbus_worker(&mut dbus_worker).send(MonitorDbusCommand::RefreshServices);
+    }
 
     let mut collector = TelemetryCollector::new();
     collector.set_monitor_mode(true);
@@ -684,10 +812,17 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
         let shell_watcher_fd = shell_watcher
             .as_ref()
             .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
+        let dbus_wakeup_fd = dbus_worker
+            .as_ref()
+            .and_then(|w| w.wakeup_fd())
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
 
-        let mut pollfds = Vec::with_capacity(2);
+        let mut pollfds = Vec::with_capacity(3);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = dbus_wakeup_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -745,6 +880,15 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                 }
             }
         }
+
+        drain_dbus_worker(
+            dbus_worker.as_ref(),
+            &mut collector,
+            &mut snapshot,
+            &mut window,
+            &mut last_sample_at,
+            now,
+        );
 
         let events = match client.dispatch_pending() {
             Ok(events) => events,
@@ -811,6 +955,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                                 &mut collector,
                                 &mut snapshot,
                                 &mut window,
+                                &mut dbus_worker,
                                 &mut last_sample_at,
                                 Instant::now(),
                             ) {
@@ -868,6 +1013,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                             &mut collector,
                             &mut snapshot,
                             &mut window,
+                            &mut dbus_worker,
                             &mut last_sample_at,
                             Instant::now(),
                         ) {
@@ -1018,5 +1164,78 @@ mod tests {
         let unknown_flag =
             parse_cli_args_from([OsString::from("--bogus")]).expect_err("unknown flag must fail");
         assert!(unknown_flag.contains("unknown argument"));
+    }
+
+    #[test]
+    fn apply_dbus_event_updates_services_and_status_banners() {
+        use tema_shell::monitor_dbus::{ServiceActionKind, ServiceScope, SystemdUnitEntry};
+
+        let mut collector = TelemetryCollector::new();
+        let mut last_sample_at = Instant::now();
+        let mut snapshot = collector.monitor_snapshot();
+        let mut window = WindowState::new();
+        window.view.set_services_loading(true);
+
+        apply_dbus_event(
+            MonitorDbusEvent::ServicesLoaded {
+                systemd_available: true,
+                units: vec![SystemdUnitEntry {
+                    name: "ssh.service".to_string(),
+                    description: "OpenBSD Secure Shell server".to_string(),
+                    load_state: "loaded".to_string(),
+                    active_state: "active".to_string(),
+                    sub_state: "running".to_string(),
+                    scope: ServiceScope::System,
+                }],
+                error: None,
+            },
+            &mut collector,
+            &mut snapshot,
+            &mut window,
+            &mut last_sample_at,
+            Instant::now(),
+        );
+        assert!(window.view.services.loaded);
+        assert!(!window.view.services.loading);
+        assert!(window.view.services.systemd_available);
+        assert_eq!(window.view.services.units.len(), 1);
+        assert!(window.dirty);
+        assert!(window.layout_dirty);
+
+        window.dirty = false;
+        window.layout_dirty = false;
+        apply_dbus_event(
+            MonitorDbusEvent::ServiceActionResult {
+                scope: ServiceScope::System,
+                unit: "ssh.service".to_string(),
+                action: ServiceActionKind::Restart,
+                result: Err("Access denied".to_string()),
+            },
+            &mut collector,
+            &mut snapshot,
+            &mut window,
+            &mut last_sample_at,
+            Instant::now(),
+        );
+        assert_eq!(
+            window.view.status_banner(),
+            Some(("Restart failed for ssh.service: Access denied", true))
+        );
+        assert!(window.dirty);
+        assert!(window.layout_dirty);
+
+        window.dirty = false;
+        window.layout_dirty = false;
+        apply_dbus_event(
+            MonitorDbusEvent::UnmountResult { mount_point: "/mnt/usb".to_string(), result: Ok(()) },
+            &mut collector,
+            &mut snapshot,
+            &mut window,
+            &mut last_sample_at,
+            Instant::now(),
+        );
+        assert_eq!(window.view.status_banner(), Some(("Unmounted /mnt/usb", false)));
+        assert!(window.dirty);
+        assert!(window.layout_dirty);
     }
 }

@@ -10,6 +10,7 @@ use {
 
 use crate::{
     config::{Rgba, ThemeConfig},
+    monitor_dbus::{filter_service_units, ServiceActionKind, ServiceScope, SystemdUnitEntry},
     process_ctl::{ProcessSignal, ProcessTarget},
     render::{scene::rect_intersects, GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     telemetry::{
@@ -20,6 +21,12 @@ use crate::{
         layout::{
             compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, TextSpec, UiBackground,
             UiContent, UiNode,
+        },
+        monitor_filesystems::{build_filesystems_header, build_filesystems_rows},
+        monitor_services::{
+            build_services_header, build_services_selection_bar, build_services_toolbar,
+            build_services_virtual_rows, ServiceScopeFilter, ServiceStateFilter, ServicesTabState,
+            SERVICES_ROW_HEIGHT_LOGICAL,
         },
         text_input::{TextInput, TextInputEvent},
     },
@@ -51,7 +58,7 @@ enum ResourceGraphKind {
 
 const ROW_HEIGHT_LOGICAL: f32 = 30.0;
 const HEADER_HEIGHT_LOGICAL: f32 = 48.0;
-const COL_HEADER_HEIGHT_LOGICAL: f32 = 28.0;
+pub(crate) const COL_HEADER_HEIGHT_LOGICAL: f32 = 28.0;
 
 const COL_PID_W: f32 = 72.0;
 const COL_USER_W: f32 = 96.0;
@@ -59,8 +66,8 @@ const COL_CPU_W: f32 = 72.0;
 const COL_MEM_W: f32 = 92.0;
 const COL_DISK_W: f32 = 108.0;
 const COL_STATE_W: f32 = 56.0;
-const TABLE_ROW_PAD_X: f32 = 10.0;
-const TABLE_COL_GAP: f32 = 8.0;
+pub(crate) const TABLE_ROW_PAD_X: f32 = 10.0;
+pub(crate) const TABLE_COL_GAP: f32 = 8.0;
 
 /// Active top-level tab in [`MonitorAppView`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -180,6 +187,20 @@ pub enum MonitorAppAction {
     ConfirmModal,
     CancelModal,
     CloseDetails,
+    OpenMount(String),
+    UnmountMount(String),
+    SetServiceScopeFilter(ServiceScopeFilter),
+    SetServiceStateFilter(ServiceStateFilter),
+    SelectService {
+        scope: ServiceScope,
+        unit: String,
+    },
+    TriggerServiceAction {
+        scope: ServiceScope,
+        unit: String,
+        action: ServiceActionKind,
+    },
+    RefreshServices,
     FocusSearch,
     ClearStatusBanner,
     StartWindowDrag,
@@ -227,6 +248,7 @@ pub struct MonitorAppView {
     resource_graphs: Vec<(RectF, ResourceGraphKind)>,
     resources_content_height: f32,
     virtualized_row_count: usize,
+    pub services: ServicesTabState,
 }
 
 impl Default for MonitorAppView {
@@ -270,16 +292,47 @@ impl MonitorAppView {
             resource_graphs: Vec::new(),
             resources_content_height: 0.0,
             virtualized_row_count: 0,
+            services: ServicesTabState::default(),
         }
     }
 
     pub fn set_tab(&mut self, tab: MonitorTab) {
         if self.tab != tab {
+            if matches!(
+                (self.tab, tab),
+                (MonitorTab::Processes, MonitorTab::Services)
+                    | (MonitorTab::Services, MonitorTab::Processes)
+            ) {
+                self.search.clear();
+            }
             self.tab = tab;
             self.scroll_y = 0.0;
             self.max_scroll_y = 0.0;
             self.search_focused = false;
             self.hovered_action = None;
+        }
+    }
+
+    pub fn set_services_loading(&mut self, loading: bool) {
+        self.services.loading = loading;
+    }
+
+    pub fn set_services_loaded(&mut self, systemd_available: bool, units: Vec<SystemdUnitEntry>) {
+        self.services.loaded = true;
+        self.services.loading = false;
+        self.services.systemd_available = systemd_available;
+        self.services.units = units;
+        if !systemd_available {
+            self.services.selected = None;
+        } else if let Some((scope, ref name)) = self.services.selected {
+            if !self
+                .services
+                .units
+                .iter()
+                .any(|u| u.scope == scope && u.name == *name)
+            {
+                self.services.selected = None;
+            }
         }
     }
 
@@ -367,6 +420,48 @@ impl MonitorAppView {
         self.status_banner.as_ref().map(|(m, e)| (m.as_str(), *e))
     }
 
+    #[cfg(test)]
+    pub(crate) fn table_hits_for_test(&self) -> &HashMap<HitId, MonitorAppAction> {
+        &self.table_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_hit_rect_for_test(&self, id: HitId) -> Option<RectF> {
+        self.table_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == id)
+            .map(|hr| hr.rect)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_rect_for_test(&self) -> RectF {
+        self.table_rect
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_scroll_y_for_test(&self) -> f32 {
+        self.max_scroll_y
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_draw_op_count_for_test(&self) -> usize {
+        self.table_layout.draw_ops.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chrome_hit_center_for_test(
+        &self,
+        target: &MonitorAppAction,
+    ) -> Option<(f32, f32)> {
+        let id = self
+            .chrome_hits
+            .iter()
+            .find_map(|(id, act)| (act == target).then_some(*id))?;
+        let hr = self.chrome_layout.hit_rects.iter().find(|hr| hr.id == id)?;
+        Some((hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5))
+    }
+
     /// Update hover state from physical coordinates, returning `true` if hover target changed.
     pub fn set_hovered(&mut self, x: f32, y: f32) -> bool {
         let next = self
@@ -452,13 +547,30 @@ impl MonitorAppView {
                 self.details = None;
             }
             MonitorAppAction::FocusSearch => {
-                self.tab = MonitorTab::Processes;
+                if !matches!(self.tab, MonitorTab::Processes | MonitorTab::Services) {
+                    self.set_tab(MonitorTab::Processes);
+                }
                 self.search_focused = true;
+            }
+            MonitorAppAction::SetServiceScopeFilter(filter) => {
+                self.services.scope_filter = *filter;
+                self.scroll_y = 0.0;
+            }
+            MonitorAppAction::SetServiceStateFilter(filter) => {
+                self.services.state_filter = *filter;
+                self.scroll_y = 0.0;
+            }
+            MonitorAppAction::SelectService { scope, unit } => {
+                self.services.selected = Some((*scope, unit.clone()));
             }
             MonitorAppAction::ClearStatusBanner => self.clear_status_banner(),
             MonitorAppAction::RequestSignal(_)
             | MonitorAppAction::SetNice(_)
             | MonitorAppAction::ConfirmModal
+            | MonitorAppAction::OpenMount(_)
+            | MonitorAppAction::UnmountMount(_)
+            | MonitorAppAction::TriggerServiceAction { .. }
+            | MonitorAppAction::RefreshServices
             | MonitorAppAction::StartWindowDrag
             | MonitorAppAction::CloseWindow => {}
         }
@@ -541,12 +653,12 @@ impl MonitorAppView {
         self.scroll_y = (self.scroll_y + delta_px).clamp(0.0, self.max_scroll_y);
     }
 
-    fn ensure_selection_visible(&mut self, idx: usize) {
+    fn ensure_selection_visible(&mut self, idx: usize, row_h_logical: f32) {
         if self.table_rect.height <= 0.0 {
             return;
         }
         let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
-        let row_h = ROW_HEIGHT_LOGICAL * s;
+        let row_h = row_h_logical * s;
         let row_top = idx as f32 * row_h;
         let row_bottom = row_top + row_h;
         if row_top < self.scroll_y {
@@ -752,6 +864,64 @@ impl MonitorAppView {
                 }
             });
             self.resources_layout = resources_layout;
+        } else if self.tab == MonitorTab::FileSystems
+            && self.table_rect.width > 1.0
+            && self.table_rect.height > 1.0
+        {
+            let mut next_hit_id = FIRST_TABLE_HIT_ID;
+            let (root, content_h) = build_filesystems_rows(
+                &snapshot.mounts,
+                self.table_rect.width,
+                self.hovered_action.as_ref(),
+                theme,
+                s,
+                border_w,
+                &mut next_hit_id,
+                &mut self.table_hits,
+            );
+            self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+            let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
+            offset_layout(
+                &mut table_layout,
+                self.table_rect.x,
+                self.table_rect.y - self.scroll_y,
+            );
+            self.table_layout = table_layout;
+        } else if self.tab == MonitorTab::Services
+            && self.table_rect.width > 1.0
+            && self.table_rect.height > 1.0
+        {
+            let filtered_indices = filter_service_units(
+                &self.services.units,
+                self.services.scope_filter.as_scope(),
+                self.services.state_filter.as_str(),
+                self.search.text(),
+            );
+            let mut next_hit_id = FIRST_TABLE_HIT_ID;
+            let (root, content_h) = build_services_virtual_rows(
+                &self.services,
+                &filtered_indices,
+                self.table_rect.width,
+                self.table_rect.height,
+                self.scroll_y,
+                self.hovered_action.as_ref(),
+                theme,
+                s,
+                border_w,
+                &mut next_hit_id,
+                &mut self.table_hits,
+            );
+            self.virtualized_row_count = self.table_hits.len();
+            self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+            let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
+            offset_layout(
+                &mut table_layout,
+                self.table_rect.x,
+                self.table_rect.y - self.scroll_y,
+            );
+            self.table_layout = table_layout;
         } else {
             self.max_scroll_y = 0.0;
             self.scroll_y = 0.0;
@@ -789,8 +959,10 @@ impl MonitorAppView {
     ) {
         self.chrome_layout.paint(renderer, text);
 
-        if self.tab == MonitorTab::Processes
-            && self.table_rect.width > 1.0
+        if matches!(
+            self.tab,
+            MonitorTab::Processes | MonitorTab::FileSystems | MonitorTab::Services
+        ) && self.table_rect.width > 1.0
             && self.table_rect.height > 1.0
         {
             renderer.set_clip(Some(self.table_rect));
@@ -925,8 +1097,10 @@ impl MonitorAppView {
             return self.modal_hits.get(&id).cloned();
         }
 
-        if self.tab == MonitorTab::Processes
-            && self.table_rect.width > 0.0
+        if matches!(
+            self.tab,
+            MonitorTab::Processes | MonitorTab::FileSystems | MonitorTab::Services
+        ) && self.table_rect.width > 0.0
             && self.table_rect.height > 0.0
             && rect_contains(self.table_rect, x, y)
         {
@@ -961,13 +1135,15 @@ impl MonitorAppView {
             return MonitorKeyOutcome::Redraw;
         }
 
-        // 2. Ctrl+F focuses search (available from any tab).
+        // 2. Ctrl+F focuses search (available from any tab; preserves Services tab).
         if modifiers.ctrl
             && !modifiers.alt
             && !modifiers.logo
             && (keysym == keysyms::KEY_f || keysym == keysyms::KEY_F)
         {
-            self.tab = MonitorTab::Processes;
+            if !matches!(self.tab, MonitorTab::Processes | MonitorTab::Services) {
+                self.set_tab(MonitorTab::Processes);
+            }
             self.search_focused = true;
             return MonitorKeyOutcome::Action(MonitorAppAction::FocusSearch);
         }
@@ -1014,8 +1190,46 @@ impl MonitorAppView {
             if self.details.as_ref().is_some_and(|d| d.pid != next_pid) {
                 self.details = None;
             }
-            self.ensure_selection_visible(next_idx);
+            self.ensure_selection_visible(next_idx, ROW_HEIGHT_LOGICAL);
             return MonitorKeyOutcome::Action(MonitorAppAction::SelectProcess(next_pid));
+        }
+        if self.tab == MonitorTab::Services
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.logo
+            && (keysym == keysyms::KEY_Up || keysym == keysyms::KEY_Down)
+        {
+            let filtered_indices = filter_service_units(
+                &self.services.units,
+                self.services.scope_filter.as_scope(),
+                self.services.state_filter.as_str(),
+                self.search.text(),
+            );
+            if filtered_indices.is_empty() {
+                return MonitorKeyOutcome::Unhandled;
+            }
+            let current_pos = self.services.selected.as_ref().and_then(|(scope, name)| {
+                filtered_indices.iter().position(|&idx| {
+                    let unit = &self.services.units[idx];
+                    unit.scope == *scope && unit.name == *name
+                })
+            });
+            let next_pos = match current_pos {
+                None => 0,
+                Some(idx) if keysym == keysyms::KEY_Down => {
+                    (idx + 1).min(filtered_indices.len() - 1)
+                }
+                Some(idx) => idx.saturating_sub(1),
+            };
+            let unit = &self.services.units[filtered_indices[next_pos]];
+            let scope = unit.scope;
+            let name = unit.name.clone();
+            self.services.selected = Some((scope, name.clone()));
+            self.ensure_selection_visible(next_pos, SERVICES_ROW_HEIGHT_LOGICAL);
+            return MonitorKeyOutcome::Action(MonitorAppAction::SelectService {
+                scope,
+                unit: name,
+            });
         }
 
         // 5. Focused search TextInput consumes typing, Enter blurs search.
@@ -1172,8 +1386,63 @@ impl MonitorAppView {
                     content: UiContent::Container(Vec::new()),
                 });
             }
-            other_tab => {
-                body_children.push(self.build_placeholder_tab(other_tab, theme, s, border_w));
+            MonitorTab::FileSystems => {
+                body_children.push(build_filesystems_header(theme, s, border_w));
+                body_children.push(UiNode {
+                    style: Style {
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(0.0),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(0.0),
+                            height: LengthPercentageAuto::length(60.0 * s),
+                        },
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: Some(HIT_TABLE_SLOT),
+                    content: UiContent::Container(Vec::new()),
+                });
+            }
+            MonitorTab::Services => {
+                body_children.push(build_services_toolbar(
+                    &self.services,
+                    &self.search,
+                    self.search_focused,
+                    self.hovered_action.as_ref(),
+                    theme,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    &mut self.chrome_hits,
+                ));
+                if let Some(bar) = build_services_selection_bar(
+                    &self.services,
+                    self.hovered_action.as_ref(),
+                    theme,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    &mut self.chrome_hits,
+                ) {
+                    body_children.push(bar);
+                }
+                body_children.push(build_services_header(theme, s, border_w));
+                body_children.push(UiNode {
+                    style: Style {
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(0.0),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(0.0),
+                            height: LengthPercentageAuto::length(60.0 * s),
+                        },
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: Some(HIT_TABLE_SLOT),
+                    content: UiContent::Container(Vec::new()),
+                });
             }
         }
 
@@ -2513,51 +2782,73 @@ impl MonitorAppView {
         next_hit_id: &mut u64,
         in_modal: bool,
     ) -> UiNode {
-        let hovered = self.hovered_action.as_ref() == Some(&action);
         let hit_map = if in_modal { &mut self.modal_hits } else { &mut self.chrome_hits };
-        let hit_id = alloc_hit(next_hit_id, hit_map, action);
-
-        let (fill, border_color, fg) = if danger {
-            let alpha = if hovered { 0.30 } else { 0.18 };
-            (fade_rgba(theme.danger, alpha), theme.danger, theme.danger)
-        } else if active {
-            (fade_rgba(theme.highlight, 0.22), theme.highlight, theme.highlight)
-        } else if hovered {
-            (fade_rgba(theme.accent, 0.5), theme.highlight, theme.text)
-        } else {
-            (fade_rgba(theme.surface, 0.9), theme.accent, theme.secondary_text)
-        };
-
-        UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                justify_content: JustifyContent::CENTER,
-                flex_shrink: 0.0,
-                box_sizing: BoxSizing::BorderBox,
-                padding: taffy::Rect {
-                    left: LengthPercentage::length(10.0 * s),
-                    right: LengthPercentage::length(10.0 * s),
-                    top: LengthPercentage::length(5.0 * s),
-                    bottom: LengthPercentage::length(5.0 * s),
-                },
-                border: uniform_padding(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                fill,
-                8.0 * s,
-                border_w,
-                border_color,
-            )),
-            hit_id: Some(hit_id),
-            content: UiContent::Container(vec![text_node(label, 11.5 * s, active || danger, fg)]),
-        }
+        build_pill_button(
+            theme,
+            label,
+            active,
+            danger,
+            action,
+            self.hovered_action.as_ref(),
+            s,
+            border_w,
+            next_hit_id,
+            hit_map,
+        )
     }
 }
 
-fn alloc_hit(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pill_button(
+    theme: &ThemeConfig,
+    label: &str,
+    active: bool,
+    danger: bool,
+    action: MonitorAppAction,
+    hovered_action: Option<&MonitorAppAction>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hit_map: &mut HashMap<HitId, MonitorAppAction>,
+) -> UiNode {
+    let hovered = hovered_action == Some(&action);
+    let hit_id = alloc_hit(next_hit_id, hit_map, action);
+
+    let (fill, border_color, fg) = if danger {
+        let alpha = if hovered { 0.30 } else { 0.18 };
+        (fade_rgba(theme.danger, alpha), theme.danger, theme.danger)
+    } else if active {
+        (fade_rgba(theme.highlight, 0.22), theme.highlight, theme.highlight)
+    } else if hovered {
+        (fade_rgba(theme.accent, 0.5), theme.highlight, theme.text)
+    } else {
+        (fade_rgba(theme.surface, 0.9), theme.accent, theme.secondary_text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(5.0 * s),
+                bottom: LengthPercentage::length(5.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border_color)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(label, 11.5 * s, active || danger, fg)]),
+    }
+}
+
+pub(crate) fn alloc_hit(
     next_id: &mut u64,
     hits: &mut HashMap<HitId, MonitorAppAction>,
     action: MonitorAppAction,
@@ -2568,7 +2859,7 @@ fn alloc_hit(
     id
 }
 
-fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+pub(crate) fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
     taffy::Rect {
         left: LengthPercentage::length(v),
         right: LengthPercentage::length(v),
@@ -2577,11 +2868,11 @@ fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
     }
 }
 
-fn zero_rgba() -> Rgba {
+pub(crate) fn zero_rgba() -> Rgba {
     Rgba::new(0, 0, 0, 0)
 }
 
-fn rounded_style(
+pub(crate) fn rounded_style(
     fill: Rgba,
     radius: f32,
     border_width: f32,
@@ -2598,7 +2889,7 @@ fn rounded_style(
     }
 }
 
-fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) -> UiNode {
+pub(crate) fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) -> UiNode {
     UiNode {
         style: Style::default(),
         background: UiBackground::None,
@@ -2613,7 +2904,7 @@ fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) ->
     }
 }
 
-fn bounded_text_node(
+pub(crate) fn bounded_text_node(
     label: impl Into<String>,
     size_px: f32,
     bold: bool,
@@ -2640,7 +2931,7 @@ fn bounded_text_node(
     }
 }
 
-fn mono_text_node(
+pub(crate) fn mono_text_node(
     label: impl Into<String>,
     theme: &ThemeConfig,
     size_px: f32,
@@ -2676,7 +2967,7 @@ fn icon_node(glyph: &str, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiN
     }
 }
 
-fn fixed_cell(child: UiNode, width: f32, justify_content: JustifyContent) -> UiNode {
+pub(crate) fn fixed_cell(child: UiNode, width: f32, justify_content: JustifyContent) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,
