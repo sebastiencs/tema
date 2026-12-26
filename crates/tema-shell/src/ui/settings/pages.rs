@@ -13,6 +13,7 @@ use crate::{
         ThemePreset,
     },
     dbus::DbusSnapshot,
+    ddc::DdcSnapshot,
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
@@ -44,11 +45,13 @@ pub(super) fn build_page_content(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let mut dropdowns = HashMap::new();
+    let ddc = DdcSnapshot::default();
     build_page_content_with_options(
         page,
         config,
         compositor,
         dbus,
+        &ddc,
         audio,
         about,
         desktop,
@@ -74,6 +77,7 @@ pub(super) fn build_page_content_with_options(
     config: &ShellConfig,
     compositor: &CompositorUiData,
     dbus: &DbusSnapshot,
+    ddc: &DdcSnapshot,
     audio: &AudioState,
     about: &SystemAboutInfo,
     desktop: &DesktopUiData,
@@ -149,6 +153,7 @@ pub(super) fn build_page_content_with_options(
             theme,
             &dbus.battery,
             &dbus.brightness,
+            ddc,
             &dbus.power_profile,
             &compositor.settings,
             &config.power,
@@ -615,6 +620,7 @@ pub(super) fn build_page_content_with_options(
         SettingsPage::Displays => super::displays::build_displays_page(
             theme,
             compositor,
+            ddc,
             hovered,
             s,
             border_w,

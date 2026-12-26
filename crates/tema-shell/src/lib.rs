@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod ctl;
 pub mod dbus;
+pub mod ddc;
 pub mod device_rules;
 pub mod emoji;
 pub mod fprintd;

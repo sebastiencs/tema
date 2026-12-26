@@ -31,6 +31,10 @@ use tema_shell::{
         validate_firewall_port, DbusRuntime, DbusSnapshot, FingerprintCommand, FirewallCommand,
         FirmwareCommand, LocaleCommand, LocaleState, PermissionCommand, SharingCommand,
     },
+    ddc::{
+        external_output_label, is_external_physical_output, DdcRuntime, DdcSnapshot,
+        ExternalOutputHint,
+    },
     ipc::TemaIpcClient,
     launcher::desktop,
     network::NetworkCommand,
@@ -831,6 +835,7 @@ fn apply_shell_action(
         | SettingsAction::SetAudioNodeVolume { .. }
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
+        | SettingsAction::SetDdcBrightnessPct { .. }
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetIdleScreenBlank(_)
         | SettingsAction::SetIdleLock(_)
@@ -1343,6 +1348,7 @@ fn apply_compositor_action(
         | SettingsAction::SetAudioNodeVolume { .. }
         | SettingsAction::SetAudioNodeMute { .. }
         | SettingsAction::SetBrightnessPct(_)
+        | SettingsAction::SetDdcBrightnessPct { .. }
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetPowerLidCloseAc(_)
         | SettingsAction::SetPowerLidCloseBattery(_)
@@ -2329,9 +2335,36 @@ fn handle_sound_action(
     }
 }
 
+fn external_ddc_hints(outputs: &[tema_ipc::Output]) -> Vec<ExternalOutputHint> {
+    outputs
+        .iter()
+        .filter(|o| o.enabled && is_external_physical_output(o))
+        .map(|o| ExternalOutputHint { connector: o.name.clone(), label: external_output_label(o) })
+        .collect()
+}
+
+fn sync_ddc_outputs(
+    ddc: &DdcRuntime,
+    outputs: &[tema_ipc::Output],
+    last_hints: &mut Option<Vec<ExternalOutputHint>>,
+    force: bool,
+) {
+    let hints = external_ddc_hints(outputs);
+    if !force && last_hints.as_ref() == Some(&hints) {
+        return;
+    }
+    if (force && !hints.is_empty()) || last_hints.is_some() || !hints.is_empty() {
+        ddc.rediscover(hints.clone());
+    }
+    *last_hints = Some(hints);
+}
+
 fn handle_power_action(
     dbus: &DbusRuntime,
     dbus_snap: &DbusSnapshot,
+    ddc: &DdcRuntime,
+    ddc_snap: &mut DdcSnapshot,
+    view: &mut SettingsView,
     action: SettingsAction,
 ) -> bool {
     match action {
@@ -2339,6 +2372,22 @@ fn handle_power_action(
             if dbus_snap.brightness.percent() != pct {
                 dbus.send_system(SystemCommand::SetBrightnessPct(pct));
                 return true;
+            }
+            false
+        }
+        SettingsAction::SetDdcBrightnessPct { connector, percent } => {
+            let pct = percent.min(100);
+            if let Some(display) = ddc_snap
+                .displays
+                .iter_mut()
+                .find(|d| d.connector == connector)
+            {
+                if display.percent != pct {
+                    display.percent = pct;
+                    ddc.set_brightness_pct(connector, pct);
+                    view.set_ddc(ddc_snap.clone());
+                    return true;
+                }
             }
             false
         }
@@ -2806,6 +2855,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
     let audio = AudioBackend::start();
     let mut audio_snap: AudioState = audio.state();
+    let ddc = DdcRuntime::start();
+    let mut ddc_snap = ddc.snapshot();
+    window.view.set_ddc(ddc_snap.clone());
+    let mut last_ddc_hints: Option<Vec<ExternalOutputHint>> = None;
+    if matches!(opts.initial_page, Some(SettingsPage::Power | SettingsPage::Displays)) {
+        sync_ddc_outputs(&ddc, &compositor_ui.outputs, &mut last_ddc_hints, false);
+    }
     let about_info = SystemAboutInfo::collect();
 
     let mut desktop_ui = DesktopUiData {
@@ -2855,7 +2911,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let audio_fd = audio
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(6);
+        let ddc_fd = ddc
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(7);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
@@ -2870,6 +2929,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
         if let Some(fd) = audio_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = ddc_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
 
@@ -2928,6 +2990,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let ipc_changed = tema_ipc.try_connect(now) | tema_ipc.drain_events(now);
         if ipc_changed || compositor_ui.ipc_connected != tema_ipc.is_connected() {
             sync_compositor_from_ipc(&mut compositor_ui, &tema_ipc);
+            if matches!(window.view.active_page(), SettingsPage::Power | SettingsPage::Displays) {
+                sync_ddc_outputs(&ddc, &compositor_ui.outputs, &mut last_ddc_hints, false);
+            }
             window.dirty = true;
             window.layout_dirty = true;
         }
@@ -2954,6 +3019,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             let next_snap = audio.state();
             if next_snap != audio_snap {
                 audio_snap = next_snap;
+                window.dirty = true;
+                window.layout_dirty = true;
+            }
+        }
+
+        if ddc.drain_wakeup() {
+            let next_snap = ddc.snapshot();
+            if next_snap != ddc_snap {
+                ddc_snap = next_snap;
+                window.view.set_ddc(ddc_snap.clone());
                 window.dirty = true;
                 window.layout_dirty = true;
             }
@@ -3153,8 +3228,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetInputVolume(_)) => {
                                     handle_sound_action(&audio, &audio_snap, act)
                                 }
-                                act @ SettingsAction::SetBrightnessPct(_) => {
-                                    handle_power_action(&dbus, &dbus_snap, act)
+                                act @ (SettingsAction::SetBrightnessPct(_)
+                                | SettingsAction::SetDdcBrightnessPct { .. }) => {
+                                    handle_power_action(
+                                        &dbus,
+                                        &dbus_snap,
+                                        &ddc,
+                                        &mut ddc_snap,
+                                        &mut window.view,
+                                        act,
+                                    )
                                 }
                                 other => apply_setting_action(
                                     other,
@@ -3201,8 +3284,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::SetInputVolume(_)) => {
                                     handle_sound_action(&audio, &audio_snap, act)
                                 }
-                                act @ SettingsAction::SetBrightnessPct(_) => {
-                                    handle_power_action(&dbus, &dbus_snap, act)
+                                act @ (SettingsAction::SetBrightnessPct(_)
+                                | SettingsAction::SetDdcBrightnessPct { .. }) => {
+                                    handle_power_action(
+                                        &dbus,
+                                        &dbus_snap,
+                                        &ddc,
+                                        &mut ddc_snap,
+                                        &mut window.view,
+                                        act,
+                                    )
                                 }
                                 other => apply_setting_action(
                                     other,
@@ -3260,6 +3351,19 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     } else if page == SettingsPage::Power {
                                         dbus.send_system(SystemCommand::RefreshBrightness);
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
+                                        sync_ddc_outputs(
+                                            &ddc,
+                                            &compositor_ui.outputs,
+                                            &mut last_ddc_hints,
+                                            true,
+                                        );
+                                    } else if page == SettingsPage::Displays {
+                                        sync_ddc_outputs(
+                                            &ddc,
+                                            &compositor_ui.outputs,
+                                            &mut last_ddc_hints,
+                                            true,
+                                        );
                                     } else if page == SettingsPage::DateTime {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::Locale {
@@ -3406,8 +3510,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                 }
                                 act @ (SettingsAction::SetBrightnessPct(_)
+                                | SettingsAction::SetDdcBrightnessPct { .. }
                                 | SettingsAction::SetPowerProfile(_)) => {
-                                    if handle_power_action(&dbus, &dbus_snap, act) {
+                                    if handle_power_action(
+                                        &dbus,
+                                        &dbus_snap,
+                                        &ddc,
+                                        &mut ddc_snap,
+                                        &mut window.view,
+                                        act,
+                                    ) {
                                         window.dirty = true;
                                         window.layout_dirty = true;
                                     }

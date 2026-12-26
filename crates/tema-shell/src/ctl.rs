@@ -38,6 +38,22 @@ pub struct LockNotificationItem {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrightnessCtlAction {
+    Get,
+    Set { percent: u8 },
+    Up { step: u8 },
+    Down { step: u8 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrightnessDisplayReply {
+    pub output: String,
+    pub percent: u8,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum OsdTriggerKind {
     Volume { percent: u8, muted: bool },
@@ -76,6 +92,11 @@ pub enum CtlRequest {
     Osd {
         kind: OsdTriggerKind,
     },
+    Brightness {
+        action: BrightnessCtlAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     Inspect,
     Quit,
 }
@@ -87,6 +108,7 @@ pub enum CtlReply {
     Dnd { enabled: bool },
     NotificationApps { apps: Vec<String> },
     LockNotifications { mode: String, total_count: usize, items: Vec<LockNotificationItem> },
+    Brightness { displays: Vec<BrightnessDisplayReply> },
     Error { message: String },
 }
 
@@ -133,7 +155,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, osd, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, osd, brightness, inspect, quit)"
         )),
     }
 }
@@ -141,7 +163,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, osd, brightness, inspect, quit)".to_string(),
         );
     };
 
@@ -165,6 +187,10 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
 
     if cmd == "osd" {
         return parse_osd_ctl_args(&args[1..]);
+    }
+
+    if cmd == "brightness" {
+        return parse_brightness_ctl_args(&args[1..]);
     }
 
     if cmd != "screenshot" {
@@ -341,6 +367,87 @@ fn parse_osd_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
     };
 
     Ok(CtlRequest::Osd { kind })
+}
+
+fn parse_brightness_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
+    let mut idx = 0;
+    let mut output: Option<String> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+
+    while idx < args.len() {
+        let token = args[idx].as_str();
+        if token == "--output" {
+            if output.is_some() {
+                return Err("duplicate --output flag".to_string());
+            }
+            let raw = args
+                .get(idx + 1)
+                .ok_or_else(|| "missing output name after --output".to_string())?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--output name must not be empty".to_string());
+            }
+            output = Some(trimmed.to_string());
+            idx += 2;
+        } else if token.starts_with("--") {
+            return Err(format!("unexpected flag '{token}' for `brightness`"));
+        } else {
+            positionals.push(token);
+            idx += 1;
+        }
+    }
+
+    let action = match positionals.first().copied() {
+        None => BrightnessCtlAction::Get,
+        Some("get") => {
+            if let Some(extra) = positionals.get(1) {
+                return Err(format!("unexpected argument '{extra}' after `brightness get`"));
+            }
+            BrightnessCtlAction::Get
+        }
+        Some("set") => {
+            let raw = positionals.get(1).ok_or_else(|| {
+                "missing brightness percent after `brightness set` (expected integer 0..=100)"
+                    .to_string()
+            })?;
+            if let Some(extra) = positionals.get(2) {
+                return Err(format!(
+                    "unexpected argument '{extra}' after `brightness set <0-100>`"
+                ));
+            }
+            let percent = parse_bounded_percent(raw, 100, "brightness percent")?;
+            BrightnessCtlAction::Set { percent }
+        }
+        Some("up") => {
+            if let Some(extra) = positionals.get(2) {
+                return Err(format!("unexpected argument '{extra}' after `brightness up [step]`"));
+            }
+            let step = match positionals.get(1) {
+                Some(raw) => parse_bounded_percent(raw, 100, "brightness step")?,
+                None => 5,
+            };
+            BrightnessCtlAction::Up { step }
+        }
+        Some("down") => {
+            if let Some(extra) = positionals.get(2) {
+                return Err(format!(
+                    "unexpected argument '{extra}' after `brightness down [step]`"
+                ));
+            }
+            let step = match positionals.get(1) {
+                Some(raw) => parse_bounded_percent(raw, 100, "brightness step")?,
+                None => 5,
+            };
+            BrightnessCtlAction::Down { step }
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown brightness subcommand '{other}' (expected one of: get, set, up, down)"
+            ));
+        }
+    };
+
+    Ok(CtlRequest::Brightness { action, output })
 }
 
 #[derive(Debug)]
@@ -1050,5 +1157,137 @@ mod tests {
         assert_eq!(json, r#"{"command":"toggle-emoji"}"#);
         let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize toggle-emoji");
         assert_eq!(decoded, CtlRequest::ToggleEmoji);
+    }
+
+    #[test]
+    fn brightness_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness"])),
+            Ok(CtlRequest::Brightness { action: BrightnessCtlAction::Get, output: None })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "get"])),
+            Ok(CtlRequest::Brightness { action: BrightnessCtlAction::Get, output: None })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "get", "--output", "DP-1"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Get,
+                output: Some("DP-1".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "set", "75"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Set { percent: 75 },
+                output: None,
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "set", "0", "--output", "HDMI-A-1"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Set { percent: 0 },
+                output: Some("HDMI-A-1".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "up"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Up { step: 5 },
+                output: None,
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "up", "12", "--output", "DP-2"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Up { step: 12 },
+                output: Some("DP-2".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "down"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Down { step: 5 },
+                output: None,
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["brightness", "--output", "eDP-1", "down", "10"])),
+            Ok(CtlRequest::Brightness {
+                action: BrightnessCtlAction::Down { step: 10 },
+                output: Some("eDP-1".to_string()),
+            })
+        );
+
+        for invalid in [
+            &["brightness", "bogus"][..],
+            &["brightness", "get", "extra"],
+            &["brightness", "set"],
+            &["brightness", "set", "101"],
+            &["brightness", "set", "-1"],
+            &["brightness", "set", "abc"],
+            &["brightness", "set", "50", "extra"],
+            &["brightness", "up", "101"],
+            &["brightness", "up", "10", "extra"],
+            &["brightness", "down", "101"],
+            &["brightness", "down", "10", "extra"],
+            &["brightness", "--output"],
+            &["brightness", "--output", "   "],
+            &["brightness", "--output", "DP-1", "--output", "DP-2"],
+            &["brightness", "--unknown"],
+        ] {
+            assert!(
+                parse_ctl_cli_args(&to_args(invalid)).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+
+        for req in [
+            CtlRequest::Brightness { action: BrightnessCtlAction::Get, output: None },
+            CtlRequest::Brightness {
+                action: BrightnessCtlAction::Set { percent: 80 },
+                output: Some("DP-1".to_string()),
+            },
+            CtlRequest::Brightness { action: BrightnessCtlAction::Up { step: 5 }, output: None },
+            CtlRequest::Brightness {
+                action: BrightnessCtlAction::Down { step: 10 },
+                output: Some("eDP-1".to_string()),
+            },
+        ] {
+            let json = serde_json::to_string(&req).expect("serialize brightness request");
+            let decoded: CtlRequest =
+                serde_json::from_str(&json).expect("deserialize brightness request");
+            assert_eq!(decoded, req);
+        }
+
+        let omitted_output: CtlRequest =
+            serde_json::from_str(r#"{"command":"brightness","action":"get"}"#)
+                .expect("deserialize brightness without output");
+        assert_eq!(
+            omitted_output,
+            CtlRequest::Brightness { action: BrightnessCtlAction::Get, output: None }
+        );
+
+        let reply = CtlReply::Brightness {
+            displays: vec![
+                BrightnessDisplayReply {
+                    output: "eDP-1".to_string(),
+                    percent: 60,
+                    kind: "internal".to_string(),
+                },
+                BrightnessDisplayReply {
+                    output: "DP-1".to_string(),
+                    percent: 85,
+                    kind: "ddc".to_string(),
+                },
+            ],
+        };
+        let reply_json = serde_json::to_string(&reply).expect("serialize brightness reply");
+        let decoded_reply: CtlReply =
+            serde_json::from_str(&reply_json).expect("deserialize brightness reply");
+        assert_eq!(decoded_reply, reply);
     }
 }

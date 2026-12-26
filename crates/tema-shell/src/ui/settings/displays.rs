@@ -10,6 +10,7 @@ use {
 
 use crate::{
     config::ThemeConfig,
+    ddc::{is_internal_connector, DdcSnapshot, DDC_PERMISSION_HINT},
     settings::kdl_edit::{
         OutputScaleSetting, VrrMode, MAX_NIGHT_BRIGHTNESS, MAX_OUTPUT_COORD, MIN_NIGHT_BRIGHTNESS,
     },
@@ -24,7 +25,7 @@ use super::{
         toggle_switch, uniform_padding,
     },
     CompositorUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
-    SettingsSlider, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
+    SettingsSlider, MAX_DDC_SLIDERS, NIGHT_TEMP_MAX, NIGHT_TEMP_MIN,
 };
 
 const PREVIEW_STAGE_MAX_W: f32 = 400.0;
@@ -42,6 +43,7 @@ pub fn output_logical_size(o: &Output) -> (f32, f32) {
 pub(super) fn build_displays_page(
     theme: &ThemeConfig,
     compositor: &CompositorUiData,
+    ddc: &DdcSnapshot,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -92,6 +94,7 @@ pub(super) fn build_displays_page(
             theme,
             compositor,
             selected,
+            ddc,
             hovered,
             s,
             border_w,
@@ -425,6 +428,7 @@ fn build_selected_output_card(
     theme: &ThemeConfig,
     compositor: &CompositorUiData,
     selected: &Output,
+    ddc: &DdcSnapshot,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -585,6 +589,42 @@ fn build_selected_output_card(
     let scale_pills =
         segmented_pills(theme, &scale_entries, hovered, s, border_w, next_hit_id, hits);
     rows.push(card_row(vec![row_with_control(theme, "Scale", None, scale_pills, s)], s));
+
+    if let Some((idx, display)) = ddc
+        .displays
+        .iter()
+        .take(MAX_DDC_SLIDERS)
+        .enumerate()
+        .find(|(_, d)| d.connector == selected.name)
+    {
+        let pct = display.percent.min(100);
+        let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
+        let subtitle = if display.label != display.connector {
+            format!("DDC/CI · {} (0%–100%)", display.label)
+        } else {
+            "DDC/CI hardware brightness (0%–100%)".to_string()
+        };
+        rows.push(card_row(
+            vec![slider_block(
+                theme,
+                "Brightness",
+                Some(&subtitle),
+                format!("{pct}%"),
+                SettingsSlider::DdcBrightness(idx),
+                ratio,
+                hovered,
+                s,
+                border_w,
+            )],
+            s,
+        ));
+    } else if ddc.permission_denied && !is_internal_connector(&selected.name) {
+        let hint = ddc
+            .permission_hint
+            .as_deref()
+            .unwrap_or(DDC_PERMISSION_HINT);
+        rows.push(card_row(vec![text_node(hint, theme, 11.5 * s, false, theme.muted)], s));
+    }
 
     let live_scale = (selected.scale.is_finite() && selected.scale > 0.0).then_some(selected.scale);
     let scale_subtitle = match configured_scale {

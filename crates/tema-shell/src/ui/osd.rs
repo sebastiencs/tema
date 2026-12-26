@@ -45,6 +45,7 @@ pub enum OsdPayload {
     Volume { percent: u8, muted: bool },
     MicMute { muted: bool },
     Brightness { percent: u8 },
+    ExternalBrightness { label: String, percent: u8 },
     KeyboardLayout { name: String },
     CapsLock { active: bool },
     NumLock { active: bool },
@@ -53,22 +54,30 @@ pub enum OsdPayload {
 
 impl OsdPayload {
     fn same_kind(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Volume { .. }, Self::Volume { .. })
-                | (Self::MicMute { .. }, Self::MicMute { .. })
-                | (Self::Brightness { .. }, Self::Brightness { .. })
-                | (Self::KeyboardLayout { .. }, Self::KeyboardLayout { .. })
-                | (Self::CapsLock { .. }, Self::CapsLock { .. })
-                | (Self::NumLock { .. }, Self::NumLock { .. })
-                | (Self::Custom { .. }, Self::Custom { .. })
-        )
+        match (self, other) {
+            (
+                Self::ExternalBrightness { label: a, .. },
+                Self::ExternalBrightness { label: b, .. },
+            ) => a == b,
+            _ => matches!(
+                (self, other),
+                (Self::Volume { .. }, Self::Volume { .. })
+                    | (Self::MicMute { .. }, Self::MicMute { .. })
+                    | (Self::Brightness { .. }, Self::Brightness { .. })
+                    | (Self::KeyboardLayout { .. }, Self::KeyboardLayout { .. })
+                    | (Self::CapsLock { .. }, Self::CapsLock { .. })
+                    | (Self::NumLock { .. }, Self::NumLock { .. })
+                    | (Self::Custom { .. }, Self::Custom { .. })
+            ),
+        }
     }
 
     fn progress_ratio(&self) -> Option<f32> {
         match self {
             Self::Volume { percent, .. } => Some((f32::from(*percent) / 100.0).clamp(0.0, 1.0)),
-            Self::Brightness { percent } => Some((f32::from(*percent) / 100.0).clamp(0.0, 1.0)),
+            Self::Brightness { percent } | Self::ExternalBrightness { percent, .. } => {
+                Some((f32::from(*percent) / 100.0).clamp(0.0, 1.0))
+            }
             Self::Custom { progress: Some(p), .. } => Some((f32::from(*p) / 100.0).clamp(0.0, 1.0)),
             Self::MicMute { .. }
             | Self::KeyboardLayout { .. }
@@ -673,6 +682,23 @@ impl OsdVisualSpec {
                     bar_color: Some(theme.highlight),
                 }
             }
+            OsdPayload::ExternalBrightness { label, percent } => {
+                let trimmed = label.trim();
+                let title =
+                    if trimmed.is_empty() { "Brightness".to_string() } else { trimmed.to_string() };
+                let pct = (*percent).min(100);
+                Self {
+                    icon_glyph: GLYPH_BRIGHTNESS,
+                    icon_color: theme.highlight,
+                    icon_bg: fade_rgba(theme.highlight, 0.16),
+                    border_color: theme.accent,
+                    title,
+                    value_text: Some(format!("{pct}%")),
+                    value_color: theme.secondary_text,
+                    value_bold: false,
+                    bar_color: Some(theme.highlight),
+                }
+            }
             OsdPayload::KeyboardLayout { name } => {
                 let trimmed = name.trim();
                 let layout_name =
@@ -992,6 +1018,7 @@ mod tests {
             OsdPayload::MicMute { muted: true },
             OsdPayload::MicMute { muted: false },
             OsdPayload::Brightness { percent: 75 },
+            OsdPayload::ExternalBrightness { label: "Dell U2723QE".into(), percent: 45 },
             OsdPayload::KeyboardLayout {
                 name: "Very Long Keyboard Layout Name That Must Truncate Cleanly".into(),
             },
@@ -1046,5 +1073,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn external_brightness_osd_formats_label_and_progress() {
+        let mut text = TextEngine::new();
+        let theme = ThemeConfig::default();
+
+        let dell = OsdPayload::ExternalBrightness { label: "Dell U2723QE".into(), percent: 60 };
+        let spec = OsdVisualSpec::from_payload(&dell, &theme);
+        assert_eq!(spec.title, "Dell U2723QE");
+        assert_eq!(spec.value_text.as_deref(), Some("60%"));
+        assert_eq!(spec.icon_glyph, GLYPH_BRIGHTNESS);
+        assert!(spec.bar_color.is_some());
+        assert_eq!(dell.progress_ratio(), Some(0.6));
+
+        let empty_label = OsdPayload::ExternalBrightness { label: "   ".into(), percent: 140 };
+        let empty_spec = OsdVisualSpec::from_payload(&empty_label, &theme);
+        assert_eq!(empty_spec.title, "Brightness");
+        assert_eq!(empty_spec.value_text.as_deref(), Some("100%"));
+        assert_eq!(empty_label.progress_ratio(), Some(1.0));
+
+        let dell_next =
+            OsdPayload::ExternalBrightness { label: "Dell U2723QE".into(), percent: 80 };
+        let lg = OsdPayload::ExternalBrightness { label: "LG 27GN950".into(), percent: 40 };
+        let internal = OsdPayload::Brightness { percent: 50 };
+        assert!(dell.same_kind(&dell_next));
+        assert!(!dell.same_kind(&lg));
+        assert!(!dell.same_kind(&internal));
+
+        let mut osd = OsdController::new();
+        let t0 = Instant::now();
+        osd.show(dell, t0, 1500);
+        assert!(!osd.progress.is_active());
+        assert!((osd.progress.value() - 0.6).abs() < 1e-4);
+
+        // Updating the same monitor animates progress.
+        osd.show(dell_next, t0 + Duration::from_millis(10), 1500);
+        assert!(osd.progress.is_active());
+
+        // Switching to a different monitor snaps progress immediately.
+        osd.show(lg, t0 + Duration::from_millis(20), 1500);
+        assert!(!osd.progress.is_active());
+        assert!((osd.progress.value() - 0.4).abs() < 1e-4);
+
+        let out =
+            osd.build_layout(&mut text, &theme, 1.0, OSD_LOGICAL_W as f32, OSD_LOGICAL_H as f32);
+        assert!(!out.draw_ops.is_empty());
     }
 }

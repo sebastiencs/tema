@@ -18,6 +18,7 @@ use crate::{
     dbus::{
         DbusSnapshot, FirewallProtocol, PermissionCategory, PermissionDecision, SharingUnitScope,
     },
+    ddc::DdcSnapshot,
     launcher::desktop::DesktopEntry,
     network::VpnImportKind,
     render::{GlesRenderer, RectF, TextEngine},
@@ -80,6 +81,8 @@ const HIT_SLIDER_INPUT_VOLUME: HitId = HitId(10);
 const HIT_SLIDER_TOUCHPAD_ACCEL_SPEED: HitId = HitId(11);
 const HIT_SLIDER_MOUSE_ACCEL_SPEED: HitId = HitId(12);
 const HIT_SLIDER_BRIGHTNESS: HitId = HitId(13);
+const HIT_SLIDER_DDC_BASE: u64 = 20;
+pub(super) const MAX_DDC_SLIDERS: usize = 8;
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_CONTENT_HIT_ID: u64 = 1000;
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
@@ -320,6 +323,7 @@ pub enum SettingsSlider {
     TouchpadAccelSpeed,
     MouseAccelSpeed,
     Brightness,
+    DdcBrightness(usize),
 }
 
 impl SettingsSlider {
@@ -338,6 +342,7 @@ impl SettingsSlider {
             Self::TouchpadAccelSpeed => HIT_SLIDER_TOUCHPAD_ACCEL_SPEED,
             Self::MouseAccelSpeed => HIT_SLIDER_MOUSE_ACCEL_SPEED,
             Self::Brightness => HIT_SLIDER_BRIGHTNESS,
+            Self::DdcBrightness(idx) => HitId(HIT_SLIDER_DDC_BASE + idx as u64),
         }
     }
 
@@ -356,6 +361,12 @@ impl SettingsSlider {
             HIT_SLIDER_TOUCHPAD_ACCEL_SPEED => Some(Self::TouchpadAccelSpeed),
             HIT_SLIDER_MOUSE_ACCEL_SPEED => Some(Self::MouseAccelSpeed),
             HIT_SLIDER_BRIGHTNESS => Some(Self::Brightness),
+            HitId(raw)
+                if raw >= HIT_SLIDER_DDC_BASE
+                    && raw < HIT_SLIDER_DDC_BASE + MAX_DDC_SLIDERS as u64 =>
+            {
+                Some(Self::DdcBrightness((raw - HIT_SLIDER_DDC_BASE) as usize))
+            }
             _ => None,
         }
     }
@@ -488,6 +499,10 @@ pub enum SettingsAction {
         muted: bool,
     },
     SetBrightnessPct(u8),
+    SetDdcBrightnessPct {
+        connector: String,
+        percent: u8,
+    },
     SetPowerProfile(String),
     SetIdleScreenBlank(Option<u64>),
     SetIdleLock(Option<u64>),
@@ -779,6 +794,8 @@ pub struct SettingsView {
     tailscale_peers_expanded: bool,
     selected_enroll_finger: String,
     selected_firewall_zone: Option<String>,
+    ddc: DdcSnapshot,
+    ddc_connectors: Vec<String>,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -848,6 +865,8 @@ impl SettingsView {
             tailscale_peers_expanded: false,
             selected_enroll_finger: "right-index-finger".to_string(),
             selected_firewall_zone: None,
+            ddc: DdcSnapshot::default(),
+            ddc_connectors: Vec::new(),
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -1764,6 +1783,20 @@ impl SettingsView {
         self.active_page
     }
 
+    /// Update the external DDC/CI display brightness snapshot displayed on Power and Displays pages.
+    pub fn set_ddc(&mut self, ddc: DdcSnapshot) {
+        if self.ddc != ddc {
+            self.ddc_connectors = ddc
+                .displays
+                .iter()
+                .take(MAX_DDC_SLIDERS)
+                .map(|d| d.connector.clone())
+                .collect();
+            self.ddc = ddc;
+            self.layout_valid = false;
+        }
+    }
+
     /// Update the animated spinner frame used while Wi-Fi, Bluetooth, or Printers is busy.
     pub fn set_spinner_frame(&mut self, frame: u8) {
         self.spinner_frame = frame;
@@ -2297,7 +2330,7 @@ impl SettingsView {
             return None;
         }
         let ratio = ((phys_x - rect.x) / rect.width).clamp(0.0, 1.0);
-        Some(slider_value_from_ratio(slider, ratio))
+        slider_value_from_ratio(slider, ratio, &self.ddc_connectors)
     }
 
     /// Compute the split chrome + scrollable content layouts for `(phys_w, phys_h)` at `scale`.
@@ -2438,6 +2471,7 @@ impl SettingsView {
             config,
             compositor,
             dbus,
+            &self.ddc,
             audio,
             about,
             desktop,
@@ -3202,9 +3236,13 @@ pub fn format_captured_shortcut(keysym: u32, modifiers: KeyModifiers) -> Option<
     Some(parts.join("+"))
 }
 
-fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction {
+fn slider_value_from_ratio(
+    slider: SettingsSlider,
+    ratio: f32,
+    ddc_connectors: &[String],
+) -> Option<SettingsAction> {
     let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.0 };
-    match slider {
+    let action = match slider {
         SettingsSlider::BarHeight => {
             let val = (24.0 + r * 72.0).round() as u32;
             SettingsAction::SetBarHeight(val.clamp(BAR_HEIGHT_MIN, BAR_HEIGHT_MAX))
@@ -3264,7 +3302,13 @@ fn slider_value_from_ratio(slider: SettingsSlider, ratio: f32) -> SettingsAction
             let val = (5.0 + r * 95.0).round() as u8;
             SettingsAction::SetBrightnessPct(val.clamp(5, 100))
         }
-    }
+        SettingsSlider::DdcBrightness(idx) => {
+            let connector = ddc_connectors.get(idx)?.clone();
+            let percent = (r * 100.0).round().clamp(0.0, 100.0) as u8;
+            SettingsAction::SetDdcBrightnessPct { connector, percent }
+        }
+    };
+    Some(action)
 }
 
 fn accel_speed_from_ratio(r: f32) -> f32 {
@@ -5508,6 +5552,281 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn power_and_displays_pages_render_ddc_sliders_and_permission_hint() {
+        use crate::ddc::{DdcDisplay, DDC_PERMISSION_HINT};
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Power);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+        let dbus = DbusSnapshot::default();
+
+        let ddc = DdcSnapshot {
+            displays: vec![
+                DdcDisplay {
+                    connector: "DP-1".to_string(),
+                    label: "LG UltraGear".to_string(),
+                    i2c_bus: 4,
+                    current: 60,
+                    max_value: 100,
+                    percent: 60,
+                },
+                DdcDisplay {
+                    connector: "HDMI-A-1".to_string(),
+                    label: "Dell U2723QE".to_string(),
+                    i2c_bus: 5,
+                    current: 128,
+                    max_value: 255,
+                    percent: 50,
+                },
+            ],
+            permission_denied: true,
+            permission_hint: Some(DDC_PERMISSION_HINT.to_string()),
+        };
+        view.set_ddc(ddc.clone());
+
+        let compositor = CompositorUiData {
+            outputs: vec![
+                tema_ipc::Output {
+                    name: "DP-1".to_string(),
+                    make: "LG".to_string(),
+                    model: "LG UltraGear".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 144_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                    mirror_of: None,
+                    supersample: None,
+                },
+                tema_ipc::Output {
+                    name: "eDP-1".to_string(),
+                    make: "BOE".to_string(),
+                    model: "Built-in".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    x: 2560,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                    mirror_of: None,
+                    supersample: None,
+                },
+                tema_ipc::Output {
+                    name: "DP-2".to_string(),
+                    make: "BenQ".to_string(),
+                    model: "PD2705U".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    x: 4480,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    active_workspace: None,
+                    powered: true,
+                    modes: Vec::new(),
+                    mirror_of: None,
+                    supersample: None,
+                },
+            ],
+            selected_output: Some("DP-1".to_string()),
+            ..Default::default()
+        };
+
+        // Power page renders both DDC sliders and the permission hint row.
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            800,
+            1.0,
+        );
+
+        let ddc0_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(0)).then_some(*r))
+            .expect("missing DdcBrightness(0) slider rect on Power page");
+        let ddc1_rect = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(1)).then_some(*r))
+            .expect("missing DdcBrightness(1) slider rect on Power page");
+
+        assert_eq!(
+            view.slider_at(ddc0_rect.x, ddc0_rect.y + ddc0_rect.height * 0.5),
+            Some((
+                SettingsSlider::DdcBrightness(0),
+                SettingsAction::SetDdcBrightnessPct { connector: "DP-1".to_string(), percent: 0 },
+            ))
+        );
+        assert_eq!(
+            view.slider_at(
+                ddc1_rect.x + ddc1_rect.width - 0.1,
+                ddc1_rect.y + ddc1_rect.height * 0.5
+            ),
+            Some((
+                SettingsSlider::DdcBrightness(1),
+                SettingsAction::SetDdcBrightnessPct {
+                    connector: "HDMI-A-1".to_string(),
+                    percent: 100,
+                },
+            ))
+        );
+        assert_eq!(
+            view.slider_value_for_x(
+                SettingsSlider::DdcBrightness(0),
+                ddc0_rect.x + ddc0_rect.width * 0.5
+            ),
+            Some(SettingsAction::SetDdcBrightnessPct {
+                connector: "DP-1".to_string(),
+                percent: 50,
+            })
+        );
+        assert_eq!(
+            slider_value_from_ratio(SettingsSlider::DdcBrightness(5), 0.5, &["DP-1".into()]),
+            None
+        );
+
+        let mut power_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let power_nodes = power::build_power_page(
+            &config.theme,
+            &dbus.battery,
+            &dbus.brightness,
+            &ddc,
+            &dbus.power_profile,
+            &compositor.settings,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut power_hits,
+        );
+        let mut power_texts = Vec::new();
+        for node in &power_nodes {
+            collect_texts(node, &mut power_texts);
+        }
+        for expected in ["LG UltraGear", "Dell U2723QE", DDC_PERMISSION_HINT] {
+            assert!(
+                power_texts.iter().any(|t| t == expected),
+                "missing {expected:?} on Power page: {power_texts:?}"
+            );
+        }
+
+        // Displays page: matching external output DP-1 renders DdcBrightness(0) slider.
+        view.set_active_page(SettingsPage::Displays);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        let disp_ddc0 = view
+            .slider_rects
+            .iter()
+            .find_map(|(s, r)| (*s == SettingsSlider::DdcBrightness(0)).then_some(*r))
+            .expect("missing DdcBrightness(0) slider rect on Displays page for DP-1");
+        assert_eq!(
+            view.slider_value_for_x(
+                SettingsSlider::DdcBrightness(0),
+                disp_ddc0.x + disp_ddc0.width * 0.75
+            ),
+            Some(SettingsAction::SetDdcBrightnessPct {
+                connector: "DP-1".to_string(),
+                percent: 75,
+            })
+        );
+
+        // Displays page: external output DP-2 without DDC match shows EACCES permission hint.
+        let denied_only = DdcSnapshot {
+            displays: Vec::new(),
+            permission_denied: true,
+            permission_hint: None,
+        };
+        let mut ext_comp = compositor.clone();
+        ext_comp.selected_output = Some("DP-2".to_string());
+        let mut ext_hits = HashMap::new();
+        let mut ext_dropdowns = HashMap::new();
+        let mut next_hit_id = 1;
+        let ext_nodes = displays::build_displays_page(
+            &config.theme,
+            &ext_comp,
+            &denied_only,
+            None,
+            1.0,
+            1.0,
+            None,
+            &mut ext_dropdowns,
+            &mut next_hit_id,
+            &mut ext_hits,
+        );
+        let mut ext_texts = Vec::new();
+        for node in &ext_nodes {
+            collect_texts(node, &mut ext_texts);
+        }
+        assert!(
+            ext_texts.iter().any(|t| t == DDC_PERMISSION_HINT),
+            "expected EACCES permission hint for external DP-2: {ext_texts:?}"
+        );
+
+        // Displays page: internal output eDP-1 never shows the DDC permission hint.
+        let mut edp_comp = compositor;
+        edp_comp.selected_output = Some("eDP-1".to_string());
+        let mut edp_hits = HashMap::new();
+        let mut edp_dropdowns = HashMap::new();
+        let mut next_hit_id = 1;
+        let edp_nodes = displays::build_displays_page(
+            &config.theme,
+            &edp_comp,
+            &denied_only,
+            None,
+            1.0,
+            1.0,
+            None,
+            &mut edp_dropdowns,
+            &mut next_hit_id,
+            &mut edp_hits,
+        );
+        let mut edp_texts = Vec::new();
+        for node in &edp_nodes {
+            collect_texts(node, &mut edp_texts);
+        }
+        assert!(
+            !edp_texts.iter().any(|t| t == DDC_PERMISSION_HINT),
+            "unexpected DDC permission hint for internal eDP-1: {edp_texts:?}"
+        );
     }
 
     #[test]
