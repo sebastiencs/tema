@@ -7,8 +7,8 @@ use taffy::{
 
 use crate::{
     config::{
-        NotificationAppMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
-        NotificationSoundPreset, ShellConfig, ThemeConfig,
+        LockScreenNotificationMode, NotificationAppMode, NotificationAppRule, NotificationMonitor,
+        NotificationPosition, NotificationSoundPreset, ShellConfig, ThemeConfig,
     },
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
@@ -335,6 +335,26 @@ pub(super) fn build_notifications_page(
         hits,
     );
 
+    let lock_screen_options = [
+        ("Off", LockScreenNotificationMode::Off),
+        ("Private", LockScreenNotificationMode::Private),
+        ("Full", LockScreenNotificationMode::Full),
+    ]
+    .map(|(label, mode)| {
+        (label, notif.lock_screen == mode, SettingsAction::SetNotificationsLockScreen(mode))
+    });
+    let lock_screen_row = notifications_segmented_row(
+        theme,
+        "Lock Screen",
+        Some("Choose what appears on the lock screen"),
+        &lock_screen_options,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    );
+
     let placement_section = section_group(
         section_header_row(theme, "Placement & Appearance", None, s),
         grouped_card(
@@ -346,6 +366,7 @@ pub(super) fn build_notifications_page(
                 max_visible_row,
                 countdown_row,
                 hide_body_row,
+                lock_screen_row,
             ],
             s,
             border_w,

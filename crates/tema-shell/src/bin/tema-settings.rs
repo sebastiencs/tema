@@ -520,6 +520,12 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::SetNotificationsLockScreen(mode) => {
+            if config.notifications.lock_screen == mode {
+                return false;
+            }
+            ShellSettingsPatch { notifications_lock_screen: Some(mode), ..Default::default() }
+        }
         SettingsAction::SetNotificationsPauseOnHover(pause_on_hover) => {
             if config.notifications.pause_on_hover == pause_on_hover {
                 return false;
@@ -1101,6 +1107,7 @@ fn apply_compositor_action(
         | SettingsAction::SetNotificationsSilenceInFullscreen(_)
         | SettingsAction::SetNotificationsShowCountdown(_)
         | SettingsAction::SetNotificationsHideBody(_)
+        | SettingsAction::SetNotificationsLockScreen(_)
         | SettingsAction::SetNotificationsPauseOnHover(_)
         | SettingsAction::SetNotificationsSoundEnabled(_)
         | SettingsAction::SetNotificationsSoundPreset(_)
