@@ -12203,7 +12203,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut dismissed_config_errors: Option<Vec<String>> = None;
 
     let desktop_dirs = desktop::xdg_application_dirs();
-    let mut desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
+    let mut desktop_entries: Vec<DesktopEntry> = Vec::new();
+    let (desktop_scan_tx, desktop_scan_rx) = std::sync::mpsc::channel::<Vec<DesktopEntry>>();
+    let desktop_dirs_bg = desktop_dirs.clone();
+    let desktop_wakeup = dbus.wakeup_handle();
+    let mut desktop_scan_rx = match std::thread::Builder::new()
+        .name("tema-desktop-scan".into())
+        .spawn(move || {
+            let entries = desktop::scan_desktop_dirs(&desktop_dirs_bg);
+            let _ = desktop_scan_tx.send(entries);
+            desktop_wakeup.wake();
+        }) {
+        Ok(_) => Some(desktop_scan_rx),
+        Err(err) => {
+            log::warn!("failed to spawn desktop scan thread, falling back to sync scan: {err}");
+            desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
+            None
+        }
+    };
     let mut desktop_watcher = match DesktopWatcher::new(&desktop_dirs) {
         Ok(dw) => Some(dw),
         Err(err) => {
@@ -12442,6 +12459,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if desktop_ready {
             if let Some(dw) = desktop_watcher.as_mut() {
                 if dw.drain_changed() {
+                    desktop_scan_rx = None;
                     desktop_entries = desktop::scan_desktop_dirs(&desktop_dirs);
                     if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing())
                     {
@@ -21652,6 +21670,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 gpu.as_mut(),
                 Instant::now(),
             )?;
+        }
+
+        if let Some(rx) = desktop_scan_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(entries) => {
+                    desktop_entries = entries;
+                    desktop_scan_rx = None;
+                    if let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing())
+                    {
+                        let ctx = QueryContext {
+                            entries: &desktop_entries,
+                            windows: &tema_ipc.state().windows,
+                            workspaces: &tema_ipc.state().workspaces,
+                            frecency: &frecency,
+                            show_actions: config.launcher.show_actions,
+                            now_unix_secs: unix_now_secs(),
+                        };
+                        launcher.state.refresh(&ctx);
+                        if let Some((w, h)) = launcher.configured {
+                            let active = launcher.view.tick(Instant::now());
+                            present_launcher(
+                                &mut client,
+                                gpu.as_mut(),
+                                launcher,
+                                &config,
+                                &mut launcher_icons,
+                                None,
+                                w,
+                                h,
+                                active,
+                            )?;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    desktop_scan_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         if media_art.drain_wakeup() {
