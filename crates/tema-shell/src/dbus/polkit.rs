@@ -105,15 +105,15 @@ impl PolkitAgent {
             true
         });
 
-        if let Some(session) = spawn_polkit_session(
+        spawn_and_insert_polkit_session(
+            &self.helpers,
             &self.snapshot,
             self.wakeup_write_fd.as_deref(),
             &self.helper_tx,
             &username,
             &cookie,
-        ) {
-            insert_polkit_session(&self.helpers, &cookie, session);
-        }
+            None,
+        );
 
         let result = rx.recv().await.unwrap_or_else(|_| {
             Err(PolkitError::Cancelled("Authentication agent shutting down".to_string()))
@@ -228,39 +228,53 @@ fn set_polkit_error(
     });
 }
 
-fn spawn_polkit_session(
+fn spawn_and_insert_polkit_session(
+    helpers: &ActivePolkitHelpers,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     write_fd: Option<&OwnedFd>,
     helper_tx: &async_channel::Sender<(String, u64, PolkitHelperEvent)>,
     username: &str,
     cookie: &str,
-) -> Option<PolkitHelperSession> {
+    initial_password: Option<&mut String>,
+) {
     let Some(helper) = find_helper_binary() else {
+        let old = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(cookie);
+        if let Some(old) = old {
+            old.cancel();
+        }
         set_polkit_error(snapshot, write_fd, cookie, "polkit-agent-helper-1 not found".to_string());
-        return None;
+        return;
     };
 
-    match PolkitHelperSession::spawn(&helper, username, cookie, helper_tx.clone()) {
-        Ok(session) => Some(session),
-        Err(err) => {
-            log::warn!("failed to start polkit helper: {err}");
-            set_polkit_error(snapshot, write_fd, cookie, err);
-            None
+    let (spawn_res, old) = {
+        let mut guard = helpers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match PolkitHelperSession::spawn(&helper, username, cookie, helper_tx.clone()) {
+            Ok(session) => {
+                if let Some(password) = initial_password {
+                    let _ = session.respond(std::mem::take(password));
+                }
+                let old = guard.insert(cookie.to_string(), session);
+                (Ok(()), old)
+            }
+            Err(err) => {
+                let old = guard.remove(cookie);
+                (Err(err), old)
+            }
         }
-    }
-}
+    };
 
-fn insert_polkit_session(
-    helpers: &ActivePolkitHelpers,
-    cookie: &str,
-    session: PolkitHelperSession,
-) {
-    let old = helpers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(cookie.to_string(), session);
     if let Some(old) = old {
         old.cancel();
+    }
+
+    if let Err(err) = spawn_res {
+        log::warn!("failed to start polkit helper: {err}");
+        set_polkit_error(snapshot, write_fd, cookie, err);
     }
 }
 
@@ -466,12 +480,15 @@ pub(super) fn handle_polkit_command(
                 return;
             }
 
-            if let Some(new_session) =
-                spawn_polkit_session(snapshot, wakeup_write_fd, helper_tx, &username, cookie)
-            {
-                let _ = new_session.respond(std::mem::take(password));
-                insert_polkit_session(helpers, cookie, new_session);
-            }
+            spawn_and_insert_polkit_session(
+                helpers,
+                snapshot,
+                wakeup_write_fd,
+                helper_tx,
+                &username,
+                cookie,
+                Some(password),
+            );
         }
     }
 }
@@ -570,15 +587,15 @@ pub(super) fn handle_polkit_helper_event(
 
             if saw_progress && removed.is_some() {
                 if let Some(username) = active_username {
-                    if let Some(new_session) = spawn_polkit_session(
+                    spawn_and_insert_polkit_session(
+                        helpers,
                         snapshot,
                         wakeup_write_fd,
                         helper_tx,
                         &username,
                         &cookie,
-                    ) {
-                        insert_polkit_session(helpers, &cookie, new_session);
-                    }
+                        None,
+                    );
                 }
             }
         }
