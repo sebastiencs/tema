@@ -54,6 +54,7 @@ pub enum CtlRequest {
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
+    ToggleClipboard,
     ToggleLauncher {
         #[serde(default)]
         mode: LauncherMode,
@@ -125,11 +126,12 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
+        "clipboard" | "toggle-clipboard" => Ok(CtlRequest::ToggleClipboard),
         "toggle-launcher" => Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All }),
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, osd, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)"
         )),
     }
 }
@@ -137,7 +139,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, clipboard, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
         );
     };
 
@@ -1005,5 +1007,28 @@ mod tests {
             let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize osd request");
             assert_eq!(decoded, req);
         }
+    }
+
+    #[test]
+    fn clipboard_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_ctl_cli_arg("clipboard"), Ok(CtlRequest::ToggleClipboard));
+        assert_eq!(parse_ctl_cli_arg("toggle-clipboard"), Ok(CtlRequest::ToggleClipboard));
+        assert_eq!(parse_ctl_cli_args(&to_args(&["clipboard"])), Ok(CtlRequest::ToggleClipboard));
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-clipboard"])),
+            Ok(CtlRequest::ToggleClipboard)
+        );
+        assert!(parse_ctl_cli_args(&to_args(&["clipboard", "extra"])).is_err());
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-clipboard", "extra"])).is_err());
+
+        let json = serde_json::to_string(&CtlRequest::ToggleClipboard)
+            .expect("serialize toggle-clipboard");
+        assert_eq!(json, r#"{"command":"toggle-clipboard"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize toggle-clipboard");
+        assert_eq!(decoded, CtlRequest::ToggleClipboard);
     }
 }

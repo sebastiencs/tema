@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 
 use nix::{
@@ -11,7 +11,8 @@ use nix::{
 use {
     super::{
         proto::{
-            self, ext_foreign_toplevel_handle_v1,
+            self, ext_data_control_device_v1, ext_data_control_manager_v1,
+            ext_data_control_offer_v1, ext_data_control_source_v1, ext_foreign_toplevel_handle_v1,
             ext_foreign_toplevel_image_capture_source_manager_v1, ext_foreign_toplevel_list_v1,
             ext_image_capture_source_v1, ext_image_copy_capture_cursor_session_v1,
             ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
@@ -270,6 +271,14 @@ pub enum CursorSessionEvent {
     Hotspot { cursor_session_id: u32, x: i32, y: i32 },
 }
 
+#[derive(Debug)]
+pub enum DataControlEvent {
+    Selection { offer_id: Option<u32>, mime_types: Vec<String> },
+    SourceSend { source_id: u32, mime_type: String, fd: OwnedFd },
+    SourceCancelled { source_id: u32 },
+    DeviceFinished,
+}
+
 #[derive(Clone, Debug)]
 struct ForeignToplevelEntry {
     info: ForeignToplevelInfo,
@@ -320,6 +329,10 @@ enum ObjectKind {
     XdgSurface { surface_id: u32 },
     XdgToplevel { surface_id: u32, xdg_surface_id: u32 },
     Buffer,
+    DataControlManager,
+    DataControlDevice,
+    DataControlOffer,
+    DataControlSource { destroyed: bool },
 }
 
 pub struct WaylandClient {
@@ -350,6 +363,9 @@ pub struct WaylandClient {
     foreign_toplevel_source_manager_id: Option<u32>,
     output_capture_source_manager_id: Option<u32>,
     image_copy_capture_manager_id: Option<u32>,
+    data_control_manager_id: Option<u32>,
+    pending_offer_mimes: HashMap<u32, Vec<String>>,
+    data_control_events: Vec<DataControlEvent>,
     foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
     toplevel_by_identifier: HashMap<String, u32>,
     pending_capture_constraints: HashMap<u32, CaptureConstraints>,
@@ -399,6 +415,9 @@ impl WaylandClient {
             foreign_toplevel_source_manager_id: None,
             output_capture_source_manager_id: None,
             image_copy_capture_manager_id: None,
+            data_control_manager_id: None,
+            pending_offer_mimes: HashMap::new(),
+            data_control_events: Vec::new(),
             foreign_toplevels: HashMap::new(),
             toplevel_by_identifier: HashMap::new(),
             pending_capture_constraints: HashMap::new(),
@@ -1430,6 +1449,93 @@ impl WaylandClient {
         self.last_pointer_button_serial
     }
 
+    pub fn has_data_control(&self) -> bool {
+        self.data_control_manager_id.is_some() && self.seat_id.is_some()
+    }
+
+    /// Lazily binds `ext_data_control_device_v1` for the active `wl_seat` (so greeter/lock/settings never watch clipboard).
+    pub fn create_data_control_device(&mut self) -> Result<u32, WireError> {
+        let mgr_id = self.data_control_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_data_control_manager_v1".into())
+        })?;
+        let seat_id = self
+            .seat_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_seat".into()))?;
+        let device_id = self.socket.alloc_id();
+        self.objects
+            .insert(device_id, ObjectKind::DataControlDevice);
+        self.socket
+            .send(ext_data_control_manager_v1::get_data_device(mgr_id, device_id, seat_id));
+        Ok(device_id)
+    }
+
+    pub fn data_control_receive(
+        &mut self,
+        offer_id: u32,
+        mime_type: &str,
+        fd: &impl AsFd,
+    ) -> Result<(), WireError> {
+        let msg = ext_data_control_offer_v1::receive(offer_id, mime_type, fd)?;
+        self.socket.send(msg);
+        Ok(())
+    }
+
+    pub fn destroy_data_control_offer(&mut self, offer_id: u32) {
+        self.socket
+            .send(ext_data_control_offer_v1::destroy(offer_id));
+        self.objects.remove(&offer_id);
+        self.pending_offer_mimes.remove(&offer_id);
+    }
+
+    /// Creates a source, offers all `mime_types` BEFORE calling `set_selection`, and returns the `source_id`.
+    pub fn set_data_control_selection(
+        &mut self,
+        device_id: u32,
+        mime_types: &[String],
+    ) -> Result<u32, WireError> {
+        let mgr_id = self.data_control_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_data_control_manager_v1".into())
+        })?;
+        let source_id = self.socket.alloc_id();
+        self.objects
+            .insert(source_id, ObjectKind::DataControlSource { destroyed: false });
+        self.socket
+            .send(ext_data_control_manager_v1::create_data_source(mgr_id, source_id));
+        for mime in mime_types {
+            self.socket
+                .send(ext_data_control_source_v1::offer(source_id, mime));
+        }
+        self.socket
+            .send(ext_data_control_device_v1::set_selection(device_id, Some(source_id)));
+        Ok(source_id)
+    }
+
+    pub fn clear_data_control_selection(&mut self, device_id: u32) {
+        self.socket
+            .send(ext_data_control_device_v1::set_selection(device_id, None));
+    }
+
+    pub fn destroy_data_control_source(&mut self, source_id: u32) {
+        if let Some(ObjectKind::DataControlSource { destroyed }) = self.objects.get_mut(&source_id)
+        {
+            if !*destroyed {
+                *destroyed = true;
+                self.socket
+                    .send(ext_data_control_source_v1::destroy(source_id));
+            }
+        }
+    }
+
+    pub fn destroy_data_control_device(&mut self, device_id: u32) {
+        self.socket
+            .send(ext_data_control_device_v1::destroy(device_id));
+        self.objects.remove(&device_id);
+    }
+
+    pub fn drain_data_control_events(&mut self) -> Vec<DataControlEvent> {
+        std::mem::take(&mut self.data_control_events)
+    }
+
     pub fn dispatch_pending(&mut self) -> Result<Vec<ShellEvent>, WireError> {
         let messages = self.socket.read_messages()?;
         let mut events = Vec::new();
@@ -2074,6 +2180,76 @@ impl WaylandClient {
                         }
                     }
                 }
+                ObjectKind::DataControlDevice => {
+                    if let Some(evt) = ext_data_control_device_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_data_control_device_v1::Event::DataOffer { id } => {
+                                self.objects.insert(id, ObjectKind::DataControlOffer);
+                                self.pending_offer_mimes.insert(id, Vec::new());
+                            }
+                            ext_data_control_device_v1::Event::Selection { id } => {
+                                let mime_types = id
+                                    .and_then(|offer_id| self.pending_offer_mimes.remove(&offer_id))
+                                    .unwrap_or_default();
+                                self.data_control_events
+                                    .push(DataControlEvent::Selection { offer_id: id, mime_types });
+                            }
+                            ext_data_control_device_v1::Event::Finished => {
+                                self.data_control_events
+                                    .push(DataControlEvent::DeviceFinished);
+                            }
+                            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                                if let Some(offer_id) = id {
+                                    self.destroy_data_control_offer(offer_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectKind::DataControlOffer => {
+                    if let Some(evt) = ext_data_control_offer_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_data_control_offer_v1::Event::Offer { mime_type } => {
+                                self.pending_offer_mimes
+                                    .entry(msg.object_id)
+                                    .or_default()
+                                    .push(mime_type);
+                            }
+                        }
+                    }
+                }
+                ObjectKind::DataControlSource { destroyed } => {
+                    if let Some(evt) = ext_data_control_source_v1::decode(
+                        msg.opcode,
+                        &msg.payload,
+                        self.socket.inbound_fds_mut(),
+                    )? {
+                        match evt {
+                            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                                if !destroyed {
+                                    self.data_control_events.push(DataControlEvent::SourceSend {
+                                        source_id: msg.object_id,
+                                        mime_type,
+                                        fd,
+                                    });
+                                } else {
+                                    drop(fd);
+                                }
+                            }
+                            ext_data_control_source_v1::Event::Cancelled => {
+                                if !destroyed {
+                                    self.data_control_events.push(
+                                        DataControlEvent::SourceCancelled {
+                                            source_id: msg.object_id,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 ObjectKind::Compositor
                 | ObjectKind::CursorShapeManager
                 | ObjectKind::CursorShapeDevice
@@ -2087,7 +2263,8 @@ impl WaylandClient {
                 | ObjectKind::ForeignToplevelCaptureSourceManager
                 | ObjectKind::OutputCaptureSourceManager
                 | ObjectKind::ImageCaptureSource
-                | ObjectKind::ImageCopyCaptureManager => {}
+                | ObjectKind::ImageCopyCaptureManager
+                | ObjectKind::DataControlManager => {}
             }
         }
 
@@ -2255,6 +2432,14 @@ impl WaylandClient {
                 self.socket
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.image_copy_capture_manager_id = Some(id);
+            }
+            ext_data_control_manager_v1::INTERFACE if self.data_control_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::DataControlManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.data_control_manager_id = Some(id);
             }
             _ => {}
         }
@@ -4199,6 +4384,273 @@ mod tests {
             m.object_id == inhibitor_id
                 && m.opcode == zwp_idle_inhibitor_v1::req::DESTROY
                 && m.payload.is_empty()
+        }));
+    }
+
+    #[test]
+    fn data_control_collects_offer_mimes_and_emits_selection() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "ext_data_control_manager_v1", 1));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut mgr_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() || mgr_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == wl_seat::INTERFACE {
+                            seat_id = Some(new_id);
+                        } else if iface == ext_data_control_manager_v1::INTERFACE {
+                            mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            send_evt(&mut server, evt_callback_done(sync2_id.unwrap()));
+            (server, seat_id.unwrap(), mgr_id.unwrap())
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, seat_id, mgr_id) = server_thread.join().unwrap();
+
+        assert!(client.has_data_control());
+        // Lazy device creation: no get_data_device sent during startup.
+        assert!(server.read_messages().unwrap().is_empty());
+
+        let dev_id = client.create_data_control_device().unwrap();
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == mgr_id
+                && m.opcode == ext_data_control_manager_v1::req::GET_DATA_DEVICE
+                && {
+                    let mut r = MsgReader::new(&m.payload);
+                    r.u32().unwrap() == dev_id && r.u32().unwrap() == seat_id
+                }
+        }));
+
+        // 1) Server introduces offer 0xff00_0001 with 2 MIMEs and emits Selection.
+        let offer1: u32 = 0xff00_0001;
+        let mut b = MsgBuilder::new();
+        b.u32(offer1);
+        send_evt(&mut server, b.finish(dev_id, ext_data_control_device_v1::evt::DATA_OFFER));
+        let mut b = MsgBuilder::new();
+        b.str("text/plain;charset=utf-8");
+        send_evt(&mut server, b.finish(offer1, ext_data_control_offer_v1::evt::OFFER));
+        let mut b = MsgBuilder::new();
+        b.str("x-kde-passwordManagerHint");
+        send_evt(&mut server, b.finish(offer1, ext_data_control_offer_v1::evt::OFFER));
+        let mut b = MsgBuilder::new();
+        b.u32(offer1);
+        send_evt(&mut server, b.finish(dev_id, ext_data_control_device_v1::evt::SELECTION));
+
+        let shell_events = client.dispatch_pending().unwrap();
+        assert!(shell_events.is_empty());
+        let dc_events = client.drain_data_control_events();
+        assert_eq!(dc_events.len(), 1);
+        match &dc_events[0] {
+            DataControlEvent::Selection { offer_id, mime_types } => {
+                assert_eq!(*offer_id, Some(offer1));
+                assert_eq!(
+                    mime_types,
+                    &vec![
+                        "text/plain;charset=utf-8".to_string(),
+                        "x-kde-passwordManagerHint".to_string()
+                    ]
+                );
+            }
+            other => panic!("unexpected DataControlEvent: {other:?}"),
+        }
+        assert!(!client.pending_offer_mimes.contains_key(&offer1));
+
+        // Receive & destroy offer1 immediately removes server-allocated offer1 from objects.
+        let recv_fd =
+            memfd_create(CStr::from_bytes_with_nul(b"dc-recv\0").unwrap(), MFdFlags::MFD_CLOEXEC)
+                .unwrap();
+        client
+            .data_control_receive(offer1, "text/plain;charset=utf-8", &recv_fd)
+            .unwrap();
+        client.destroy_data_control_offer(offer1);
+        assert!(!client.objects.contains_key(&offer1));
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == offer1
+                && m.opcode == ext_data_control_offer_v1::req::RECEIVE
+                && MsgReader::new(&m.payload).str().unwrap() == "text/plain;charset=utf-8"
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == offer1 && m.opcode == ext_data_control_offer_v1::req::DESTROY
+        }));
+
+        // 2) PrimarySelection offer 0xff00_0002 is ignored, destroyed immediately, and removed.
+        let offer2: u32 = 0xff00_0002;
+        let mut b = MsgBuilder::new();
+        b.u32(offer2);
+        send_evt(&mut server, b.finish(dev_id, ext_data_control_device_v1::evt::DATA_OFFER));
+        let mut b = MsgBuilder::new();
+        b.str("text/plain");
+        send_evt(&mut server, b.finish(offer2, ext_data_control_offer_v1::evt::OFFER));
+        let mut b = MsgBuilder::new();
+        b.u32(offer2);
+        send_evt(&mut server, b.finish(dev_id, ext_data_control_device_v1::evt::PRIMARY_SELECTION));
+
+        let _ = client.dispatch_pending().unwrap();
+        assert!(client.drain_data_control_events().is_empty());
+        assert!(!client.objects.contains_key(&offer2));
+        assert!(!client.pending_offer_mimes.contains_key(&offer2));
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == offer2 && m.opcode == ext_data_control_offer_v1::req::DESTROY
+        }));
+
+        // 3) Selection cleared (NULL offer).
+        let mut b = MsgBuilder::new();
+        b.u32(0);
+        send_evt(&mut server, b.finish(dev_id, ext_data_control_device_v1::evt::SELECTION));
+        let _ = client.dispatch_pending().unwrap();
+        let dc_events = client.drain_data_control_events();
+        assert_eq!(dc_events.len(), 1);
+        assert!(matches!(
+            &dc_events[0],
+            DataControlEvent::Selection { offer_id: None, mime_types } if mime_types.is_empty()
+        ));
+
+        // 4) Source creation offers MIME types BEFORE set_selection, handles Send & SCM_RIGHTS invariant on destroy.
+        let mimes = vec!["text/plain;charset=utf-8".to_string(), "UTF8_STRING".to_string()];
+        let src_id = client.set_data_control_selection(dev_id, &mimes).unwrap();
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(
+            (msgs[0].object_id, msgs[0].opcode),
+            (mgr_id, ext_data_control_manager_v1::req::CREATE_DATA_SOURCE)
+        );
+        assert_eq!(MsgReader::new(&msgs[0].payload).u32().unwrap(), src_id);
+        assert_eq!(
+            (msgs[1].object_id, msgs[1].opcode),
+            (src_id, ext_data_control_source_v1::req::OFFER)
+        );
+        assert_eq!(MsgReader::new(&msgs[1].payload).str().unwrap(), "text/plain;charset=utf-8");
+        assert_eq!(
+            (msgs[2].object_id, msgs[2].opcode),
+            (src_id, ext_data_control_source_v1::req::OFFER)
+        );
+        assert_eq!(MsgReader::new(&msgs[2].payload).str().unwrap(), "UTF8_STRING");
+        assert_eq!(
+            (msgs[3].object_id, msgs[3].opcode),
+            (dev_id, ext_data_control_device_v1::req::SET_SELECTION)
+        );
+        assert_eq!(MsgReader::new(&msgs[3].payload).u32().unwrap(), src_id);
+
+        // Live SourceSend emits DataControlEvent::SourceSend.
+        let send_fd1 =
+            memfd_create(CStr::from_bytes_with_nul(b"dc-send1\0").unwrap(), MFdFlags::MFD_CLOEXEC)
+                .unwrap();
+        let mut b = MsgBuilder::new();
+        b.str("UTF8_STRING");
+        b.fd(&send_fd1).unwrap();
+        send_evt(&mut server, b.finish(src_id, ext_data_control_source_v1::evt::SEND));
+        let _ = client.dispatch_pending().unwrap();
+        let dc_events = client.drain_data_control_events();
+        assert_eq!(dc_events.len(), 1);
+        assert!(matches!(
+            &dc_events[0],
+            DataControlEvent::SourceSend { source_id, mime_type, .. }
+                if *source_id == src_id && mime_type == "UTF8_STRING"
+        ));
+
+        // Destroy source: keeps src_id in objects as destroyed=true until DeleteId!
+        client.destroy_data_control_source(src_id);
+        assert_eq!(
+            client.objects.get(&src_id),
+            Some(&ObjectKind::DataControlSource { destroyed: true })
+        );
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == src_id && m.opcode == ext_data_control_source_v1::req::DESTROY
+        }));
+
+        // In-flight Send on destroyed source still pops fd from inbound_fds without emitting SourceSend.
+        let send_fd2 =
+            memfd_create(CStr::from_bytes_with_nul(b"dc-send2\0").unwrap(), MFdFlags::MFD_CLOEXEC)
+                .unwrap();
+        let mut b = MsgBuilder::new();
+        b.str("text/plain;charset=utf-8");
+        b.fd(&send_fd2).unwrap();
+        send_evt(&mut server, b.finish(src_id, ext_data_control_source_v1::evt::SEND));
+        let _ = client.dispatch_pending().unwrap();
+        assert!(client.drain_data_control_events().is_empty());
+        assert!(client.socket.inbound_fds_mut().is_empty());
+        assert_eq!(
+            client.objects.get(&src_id),
+            Some(&ObjectKind::DataControlSource { destroyed: true })
+        );
+
+        // DeleteId finally removes and recycles src_id.
+        let mut b = MsgBuilder::new();
+        b.u32(src_id);
+        send_evt(&mut server, b.finish(WL_DISPLAY_ID, wl_display::evt::DELETE_ID));
+        let _ = client.dispatch_pending().unwrap();
+        assert!(!client.objects.contains_key(&src_id));
+
+        // 5) Clear selection, DeviceFinished, and destroy device.
+        client.clear_data_control_selection(dev_id);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == dev_id
+                && m.opcode == ext_data_control_device_v1::req::SET_SELECTION
+                && MsgReader::new(&m.payload).u32().unwrap() == 0
+        }));
+
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(dev_id, ext_data_control_device_v1::evt::FINISHED),
+        );
+        let _ = client.dispatch_pending().unwrap();
+        let dc_events = client.drain_data_control_events();
+        assert_eq!(dc_events.len(), 1);
+        assert!(matches!(dc_events[0], DataControlEvent::DeviceFinished));
+
+        client.destroy_data_control_device(dev_id);
+        assert!(!client.objects.contains_key(&dev_id));
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == dev_id && m.opcode == ext_data_control_device_v1::req::DESTROY
         }));
     }
 }

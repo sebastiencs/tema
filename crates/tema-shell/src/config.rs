@@ -529,6 +529,27 @@ impl Default for OsdConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub max_items: usize,
+    pub max_image_mb: usize,
+    pub persist: bool,
+    pub clear_on_lock: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_items: 100,
+            max_image_mb: 32,
+            persist: false,
+            clear_on_lock: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -541,6 +562,7 @@ pub struct ShellConfig {
     pub notifications: NotificationsConfig,
     pub devices: DevicesConfig,
     pub osd: OsdConfig,
+    pub clipboard: ClipboardConfig,
 }
 
 impl ShellConfig {
@@ -667,6 +689,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "notifications" => parse_notifications_node(node, &mut config.notifications)?,
             "devices" => parse_devices_node(node, &mut config.devices)?,
             "osd" => parse_osd_node(node, &mut config.osd)?,
+            "clipboard" => parse_clipboard_node(node, &mut config.clipboard)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -2522,6 +2545,74 @@ fn parse_osd_node(node: &KdlNode, osd: &mut OsdConfig) -> Result<(), ConfigError
     Ok(())
 }
 
+fn parse_bounded_usize(
+    field: &str,
+    value: &KdlValue,
+    min: usize,
+    max: usize,
+) -> Result<usize, ConfigError> {
+    let raw = expect_u64(field, value)?;
+    if !(min as u64..=max as u64).contains(&raw) {
+        return Err(invalid(field, format!("expected integer in {min}..={max}, got {raw}")));
+    }
+    Ok(raw as usize)
+}
+
+fn apply_clipboard_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    clipboard: &mut ClipboardConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "enabled" => clipboard.enabled = expect_bool(field, value)?,
+        "max_items" => clipboard.max_items = parse_bounded_usize(field, value, 1, 1000)?,
+        "max_image_mb" => clipboard.max_image_mb = parse_bounded_usize(field, value, 1, 256)?,
+        "persist" => clipboard.persist = expect_bool(field, value)?,
+        "clear_on_lock" => clipboard.clear_on_lock = expect_bool(field, value)?,
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_clipboard_node(
+    node: &KdlNode,
+    clipboard: &mut ClipboardConfig,
+) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("clipboard", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("clipboard.{key}");
+        apply_clipboard_setting(&key, &field, entry.value(), clipboard, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("clipboard.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_clipboard_setting(&key, &field, first.value(), clipboard, false)?;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3976,5 +4067,85 @@ mod tests {
                 "expected InvalidValue on `{expected_field}` for `{snippet}`"
             );
         }
+    }
+
+    #[test]
+    fn clipboard_defaults_and_kdl_parsing() {
+        let def = ShellConfig::default().clipboard;
+        assert_eq!(
+            def,
+            ClipboardConfig {
+                enabled: true,
+                max_items: 100,
+                max_image_mb: 32,
+                persist: false,
+                clear_on_lock: false,
+            }
+        );
+
+        let block_kdl = r#"
+            shell {
+                clipboard {
+                    enabled #false
+                    max-items 250
+                    max-image-mb 64
+                    persist #true
+                    clear-on-lock #true
+                }
+            }
+        "#;
+        let (block_cfg, saw_shell) = parse_unified_kdl(block_kdl).expect("valid clipboard block");
+        assert!(saw_shell);
+        assert_eq!(
+            block_cfg.clipboard,
+            ClipboardConfig {
+                enabled: false,
+                max_items: 250,
+                max_image_mb: 64,
+                persist: true,
+                clear_on_lock: true,
+            }
+        );
+
+        let inline_kdl = r#"
+            clipboard enabled=#true max-items=10 max-image-mb=128 persist=#true clear-on-lock=#false
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline clipboard");
+        assert_eq!(
+            inline_cfg.clipboard,
+            ClipboardConfig {
+                enabled: true,
+                max_items: 10,
+                max_image_mb: 128,
+                persist: true,
+                clear_on_lock: false,
+            }
+        );
+
+        // Bounds and error checks
+        assert!(matches!(
+            parse_kdl("clipboard { max-items 0 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard.max_items"
+        ));
+        assert!(matches!(
+            parse_kdl("clipboard { max-items 1001 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard.max_items"
+        ));
+        assert!(matches!(
+            parse_kdl("clipboard { max-image-mb 0 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard.max_image_mb"
+        ));
+        assert!(matches!(
+            parse_kdl("clipboard { max-image-mb 257 }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard.max_image_mb"
+        ));
+        assert!(matches!(
+            parse_kdl("clipboard unknown-prop=#true"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard.unknown_prop"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"clipboard "bad""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "clipboard"
+        ));
     }
 }
