@@ -7912,10 +7912,99 @@ fn toggle_control_center(
     screenshot_delay_secs: u8,
     now: Instant,
 ) -> Result<(), String> {
+    toggle_control_center_with_drawer(
+        control_center,
+        audio_popup,
+        monitor_popup,
+        monitor_hover,
+        media_popup,
+        media_hover,
+        preview_popup,
+        preview_texture_cache,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        launcher_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        audio,
+        dbus,
+        dbus_snap,
+        tema,
+        bars,
+        target_output,
+        screenshot_delay_secs,
+        None,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_control_center_with_drawer(
+    control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &Option<LauncherSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    bars: &[BarSurface],
+    target_output: Option<(u32, Option<String>)>,
+    screenshot_delay_secs: u8,
+    initial_drawer: Option<ControlCenterDrawer>,
+    now: Instant,
+) -> Result<(), String> {
     if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
         return Ok(());
     }
     if control_center.as_ref().is_some_and(|cc| !cc.closing) {
+        if let Some(drawer) = initial_drawer {
+            let cc = control_center.as_mut().expect("checked is_some_and");
+            if cc.view.expanded_drawer() != Some(drawer) {
+                cc.view.set_expanded(Some(drawer));
+                if drawer == ControlCenterDrawer::Drives {
+                    dbus.send_storage(StorageCommand::Refresh);
+                }
+                sync_control_center_height(cc, audio, dbus_snap, client);
+                if let Some((w, h)) = cc.configured {
+                    present_control_center(
+                        client,
+                        gpu,
+                        cc,
+                        config,
+                        audio,
+                        dbus_snap,
+                        tema,
+                        None,
+                        w,
+                        h,
+                        cc.view.has_active_animations(),
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         return request_close_control_center(
             control_center,
             backdrop,
@@ -7972,12 +8061,18 @@ fn toggle_control_center(
     if let Some(cc) = control_center.as_mut() {
         cc.closing = false;
         cc.view.set_screenshot_delay(screenshot_delay_secs);
+        if let Some(d) = initial_drawer {
+            cc.view.set_expanded(Some(d));
+        }
+        if initial_drawer == Some(ControlCenterDrawer::Drives) {
+            dbus.send_storage(StorageCommand::Refresh);
+        }
         cc.view.set_open(true, config.animations.style, now);
         sync_control_center_height(cc, audio, dbus_snap, client);
         if let Some((w, h)) = cc.configured {
             present_control_center(
                 client,
-                gpu,
+                gpu.as_deref_mut(),
                 cc,
                 config,
                 audio,
@@ -7995,6 +8090,9 @@ fn toggle_control_center(
     dbus.send_system(SystemCommand::RefreshBrightness);
     dbus.send_network(NetworkCommand::Refresh);
     dbus.send_bluetooth(BluetoothCommand::Refresh);
+    if initial_drawer == Some(ControlCenterDrawer::Drives) {
+        dbus.send_storage(StorageCommand::Refresh);
+    }
 
     let (output_id, output_name) = match target_output {
         Some((id, name)) => (Some(id), name),
@@ -8011,6 +8109,9 @@ fn toggle_control_center(
 
     let mut view = ControlCenterView::new();
     view.set_screenshot_delay(screenshot_delay_secs);
+    if let Some(d) = initial_drawer {
+        view.set_expanded(Some(d));
+    }
     view.set_open(true, config.animations.style, now);
     let initial_h = view.preferred_height(audio, dbus_snap);
 
@@ -9904,6 +10005,52 @@ fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
         })
     {
         log::warn!("failed to spawn tema-open-dir thread: {err}");
+    }
+}
+
+fn open_path_in_terminal(config: &ShellConfig, path: &str) {
+    let configured = config
+        .devices
+        .terminal
+        .as_deref()
+        .or(config.launcher.terminal.as_deref());
+    let mut argv = match desktop::resolve_terminal_argv(configured) {
+        Ok(argv) if !argv.is_empty() => argv,
+        Ok(_) => {
+            log::warn!("failed to launch terminal for {path}: resolved empty command");
+            return;
+        }
+        Err(err) => {
+            log::warn!("failed to launch terminal for {path}: {err}");
+            return;
+        }
+    };
+    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    argv.push(shell);
+    let path = path.to_string();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tema-open-term".into())
+        .spawn(move || {
+            let mut child = match Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    log::warn!("failed to launch terminal {} for {path}: {err}", argv[0]);
+                    return;
+                }
+            };
+            if let Err(err) = child.wait() {
+                log::debug!("failed to wait on terminal {}: {err}", argv[0]);
+            }
+        })
+    {
+        log::warn!("failed to spawn tema-open-term thread: {err}");
     }
 }
 
@@ -15727,6 +15874,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 BluetoothCommand::Refresh,
                                                             );
                                                         }
+                                                        Some(ControlCenterDrawer::Drives) => {
+                                                            dbus.send_storage(
+                                                                StorageCommand::Refresh,
+                                                            );
+                                                        }
                                                         Some(
                                                             ControlCenterDrawer::Audio
                                                             | ControlCenterDrawer::Screenshot,
@@ -16067,6 +16219,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &dbus,
                                                 );
                                                 dbus.send_system(SystemCommand::Power(act));
+                                            }
+                                            ControlCenterAction::RefreshDrives => {
+                                                dbus.send_storage(StorageCommand::Refresh);
+                                            }
+                                            ControlCenterAction::OpenDriveMount(mount_point) => {
+                                                open_path_in_file_manager(&config, &mount_point);
+                                            }
+                                            ControlCenterAction::OpenDriveTerminal(mount_point) => {
+                                                open_path_in_terminal(&config, &mount_point);
+                                            }
+                                            ControlCenterAction::MountDriveVolume(object_path) => {
+                                                dbus.send_storage(StorageCommand::Mount {
+                                                    object_path,
+                                                    open_after: false,
+                                                });
+                                            }
+                                            ControlCenterAction::EjectDrive(drive_path) => {
+                                                dbus.send_storage(StorageCommand::PowerOffDrive {
+                                                    drive_path,
+                                                });
                                             }
                                         }
                                     }
@@ -16650,6 +16822,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut next_sample_at,
                                                     &mut bars,
                                                     &mut bars_dirty,
+                                                    Instant::now(),
+                                                )?;
+                                            }
+                                            BarAction::ToggleDrives => {
+                                                if polkit_modal.is_some()
+                                                    || pinentry_modal.is_some()
+                                                    || anr_modal.is_some()
+                                                {
+                                                    continue;
+                                                }
+                                                let audio_state = audio.state();
+                                                toggle_control_center_with_drawer(
+                                                    &mut control_center,
+                                                    &mut audio_popup,
+                                                    &mut monitor_popup,
+                                                    &mut monitor_hover,
+                                                    &mut media_popup,
+                                                    &mut media_hover,
+                                                    &mut preview_popup,
+                                                    &mut preview_texture_cache,
+                                                    &mut tray_menu_popup,
+                                                    &mut pending_tray_menu_anchor,
+                                                    &launcher_popup,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &mut collector,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &audio_state,
+                                                    &dbus,
+                                                    &dbus_snap,
+                                                    tema_ipc.state(),
+                                                    &bars,
+                                                    Some((output_id, output_name)),
+                                                    screenshot_delay_secs,
+                                                    Some(ControlCenterDrawer::Drives),
                                                     Instant::now(),
                                                 )?;
                                             }
