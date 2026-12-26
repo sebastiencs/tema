@@ -8,8 +8,8 @@ use taffy::{
 use crate::{
     config::{Rgba, ThemeConfig},
     printers::{
-        DiscoveredDevice, JobState, MarkerSupply, PpdEntry, PrintJob, PrinterInfo, PrinterOptions,
-        PrinterState, PrintersServiceStatus, PrintersState,
+        uri_supports_everywhere, DiscoveredDevice, JobState, MarkerSupply, PpdEntry, PrintJob,
+        PrinterInfo, PrinterOptions, PrinterState, PrintersServiceStatus, PrintersState,
     },
     ui::{
         layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
@@ -464,7 +464,7 @@ fn build_printer_card(
         ));
     }
 
-    if printer.state == PrinterState::Stopped {
+    if printer.state == PrinterState::Stopped || !printer.is_accepting_jobs {
         actions.push(pill_button(
             theme,
             "Resume",
@@ -1219,6 +1219,8 @@ pub(super) fn build_add_printer_modal(
     uri: &TextInput,
     name: &TextInput,
     location: &TextInput,
+    ppd_search: &TextInput,
+    selected_ppd: Option<&str>,
     focused: AddPrinterField,
     error: Option<&str>,
     hovered: Option<&HoverTarget>,
@@ -1272,7 +1274,7 @@ pub(super) fn build_add_printer_modal(
                 vec![setting_header(
                     theme,
                     "Add Printer",
-                    Some("Select a discovered printer or enter an IPP Everywhere URI."),
+                    Some("Select a discovered printer or enter a printer URI."),
                     s,
                 )],
                 0.0,
@@ -1336,7 +1338,7 @@ pub(super) fn build_add_printer_modal(
         body_sections.push(build_notice_card(
             theme,
             "Discovery Unavailable",
-            &format!("{err} — you can still enter an IPP URI manually below."),
+            &format!("{err} — you can still enter a printer URI manually below."),
             WARNING_AMBER,
             fade_rgba(WARNING_AMBER, 0.14),
             WARNING_AMBER,
@@ -1382,7 +1384,7 @@ pub(super) fn build_add_printer_modal(
         ));
     }
 
-    body_sections.push(section_header_row(theme, "Manual Setup (IPP Everywhere)", None, s));
+    body_sections.push(section_header_row(theme, "Manual Setup", None, s));
     body_sections.push(build_labeled_text_input(
         theme,
         "Printer URI",
@@ -1419,6 +1421,44 @@ pub(super) fn build_add_printer_modal(
         hovered,
         s,
         border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+
+    let trimmed_uri = uri.text().trim();
+    let supports_everywhere = uri_supports_everywhere(trimmed_uri);
+    body_sections.push(section_header_row(theme, "Driver / PPD", None, s));
+    if supports_everywhere && selected_ppd.is_none() {
+        body_sections.push(text_node(
+            "Using IPP Everywhere (automatic) — or choose a specific driver below",
+            theme,
+            11.5 * s,
+            false,
+            theme.muted,
+        ));
+    } else if !trimmed_uri.is_empty() && !supports_everywhere && selected_ppd.is_none() {
+        body_sections.push(text_node(
+            "Non-IPP URI requires selecting a driver/PPD below",
+            theme,
+            11.5 * s,
+            false,
+            WARNING_AMBER,
+        ));
+    }
+    body_sections.extend(build_ppd_picker_section(
+        theme,
+        state,
+        ppd_search,
+        focused == AddPrinterField::PpdSearch,
+        SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch),
+        selected_ppd,
+        SettingsAction::SelectAddPrinterPpd,
+        "Clear selection",
+        supports_everywhere,
+        hovered,
+        s,
+        border_w,
+        spinner_frame,
         &mut next_body_hit,
         body_hits,
     ));
@@ -1845,93 +1885,88 @@ fn build_discovered_device_row(
         device.uri.as_str()
     };
 
-    if device.supports_everywhere() {
-        let selected = !current_uri.is_empty() && current_uri == device.uri.trim();
-        let action = SettingsAction::SelectDiscoveredPrinter {
-            uri: device.uri.clone(),
-            info: device.info.clone(),
-            location: device.location.clone(),
-        };
-        let is_hovered = is_action_hovered(hovered, &action);
-        let hit_id = alloc_hit(next_hit_id, hits, action);
-
-        let mut sub_parts = Vec::new();
-        if !device.make_and_model.trim().is_empty() && device.make_and_model.trim() != title {
-            sub_parts.push(device.make_and_model.trim());
-        }
-        if !device.location.trim().is_empty() {
-            sub_parts.push(device.location.trim());
-        }
-        if device.uri != title {
-            sub_parts.push(device.uri.as_str());
-        }
-        let subtitle =
-            if sub_parts.is_empty() { device.uri.clone() } else { sub_parts.join(" · ") };
-
-        let badge = if selected {
-            status_pill(
-                theme,
-                "Selected",
-                theme.highlight,
-                fade_rgba(theme.highlight, 0.2),
-                theme.highlight,
-                s,
-                border_w,
-            )
-        } else {
-            status_pill(
-                theme,
-                "IPP",
-                theme.secondary_text,
-                fade_rgba(theme.text, 0.05),
-                fade_rgba(theme.text, 0.12),
-                s,
-                border_w,
-            )
-        };
-
-        let fill = if selected {
-            fade_rgba(theme.highlight, 0.14)
-        } else if is_hovered {
-            fade_rgba(theme.text, 0.06)
-        } else {
-            zero_rgba()
-        };
-
-        let mut row = card_row(
-            vec![
-                growing_column(
-                    vec![
-                        text_node(title, theme, 12.5 * s, selected, theme.text),
-                        text_node(subtitle, theme, 11.0 * s, false, theme.muted),
-                    ],
-                    3.0 * s,
-                ),
-                badge,
-            ],
-            s,
-        );
-        row.background = UiBackground::RoundedRect(rounded_style(fill, 0.0, 0.0, zero_rgba()));
-        row.hit_id = Some(hit_id);
-        row
+    let selected = !current_uri.is_empty() && current_uri == device.uri.trim();
+    let info = if device.info.trim().is_empty() {
+        device.make_and_model.clone()
     } else {
-        card_row(
-            vec![growing_column(
+        device.info.clone()
+    };
+    let action = SettingsAction::SelectDiscoveredPrinter {
+        uri: device.uri.clone(),
+        info,
+        location: device.location.clone(),
+    };
+    let is_hovered = is_action_hovered(hovered, &action);
+    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+    let mut sub_parts = Vec::new();
+    if !device.make_and_model.trim().is_empty() && device.make_and_model.trim() != title {
+        sub_parts.push(device.make_and_model.trim());
+    }
+    if !device.location.trim().is_empty() {
+        sub_parts.push(device.location.trim());
+    }
+    if device.uri != title {
+        sub_parts.push(device.uri.as_str());
+    }
+    let subtitle = if sub_parts.is_empty() { device.uri.clone() } else { sub_parts.join(" · ") };
+
+    let badge = if selected {
+        status_pill(
+            theme,
+            "Selected",
+            theme.highlight,
+            fade_rgba(theme.highlight, 0.2),
+            theme.highlight,
+            s,
+            border_w,
+        )
+    } else if device.supports_everywhere() {
+        status_pill(
+            theme,
+            "IPP Everywhere",
+            theme.secondary_text,
+            fade_rgba(theme.text, 0.05),
+            fade_rgba(theme.text, 0.12),
+            s,
+            border_w,
+        )
+    } else {
+        status_pill(
+            theme,
+            "Requires driver",
+            theme.secondary_text,
+            fade_rgba(theme.text, 0.05),
+            fade_rgba(theme.text, 0.12),
+            s,
+            border_w,
+        )
+    };
+
+    let fill = if selected {
+        fade_rgba(theme.highlight, 0.14)
+    } else if is_hovered {
+        fade_rgba(theme.text, 0.06)
+    } else {
+        zero_rgba()
+    };
+
+    let mut row = card_row(
+        vec![
+            growing_column(
                 vec![
-                    text_node(title, theme, 12.5 * s, false, theme.muted),
-                    text_node(
-                        "Requires PPD driver (coming in M3)",
-                        theme,
-                        11.0 * s,
-                        false,
-                        theme.muted,
-                    ),
+                    text_node(title, theme, 12.5 * s, selected, theme.text),
+                    text_node(subtitle, theme, 11.0 * s, false, theme.muted),
                 ],
                 3.0 * s,
-            )],
-            s,
-        )
-    }
+            ),
+            badge,
+        ],
+        s,
+    );
+    row.background = UiBackground::RoundedRect(rounded_style(fill, 0.0, 0.0, zero_rgba()));
+    row.hit_id = Some(hit_id);
+    row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2360,9 +2395,11 @@ mod tests {
             discovery_error: Some("Polkit cancelled".into()),
             ..Default::default()
         };
-        let uri = TextInput::new(256);
+        let mut uri = TextInput::new(256);
+        uri.set_text("socket://192.168.1.88:9100");
         let name = TextInput::new(64);
         let location = TextInput::new(128);
+        let ppd_search = TextInput::new(128);
         let mut shell_hits = HashMap::new();
         let mut body_hits = HashMap::new();
 
@@ -2372,6 +2409,8 @@ mod tests {
             &uri,
             &name,
             &location,
+            &ppd_search,
+            None,
             AddPrinterField::Uri,
             Some("Invalid URI"),
             None,
@@ -2388,12 +2427,15 @@ mod tests {
         let body_texts = collect_all_texts(&[body]);
         assert!(shell_texts.iter().any(|t| t == "Add Printer"));
         assert!(shell_texts.iter().any(|t| t == "Invalid URI"));
-        assert!(body_texts.iter().any(
-            |t| t.contains("Polkit cancelled — you can still enter an IPP URI manually below.")
-        ));
         assert!(body_texts
             .iter()
-            .any(|t| t == "Requires PPD driver (coming in M3)"));
+            .any(|t| t
+                .contains("Polkit cancelled — you can still enter a printer URI manually below.")));
+        assert!(body_texts.iter().any(|t| t == "IPP Everywhere"));
+        assert!(body_texts.iter().any(|t| t == "Requires driver"));
+        assert!(body_texts
+            .iter()
+            .any(|t| t == "Non-IPP URI requires selecting a driver/PPD below"));
 
         assert!(body_hits.values().any(|a| {
             matches!(
@@ -2402,7 +2444,7 @@ mod tests {
                     if uri == "ipp://192.168.1.50/ipp/print"
             )
         }));
-        assert!(!body_hits.values().any(|a| {
+        assert!(body_hits.values().any(|a| {
             matches!(
                 a,
                 SettingsAction::SelectDiscoveredPrinter { uri, .. }
@@ -2418,6 +2460,12 @@ mod tests {
         assert!(body_hits
             .values()
             .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::Location)));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch)));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::LoadPrinterPpds));
     }
 
     #[test]

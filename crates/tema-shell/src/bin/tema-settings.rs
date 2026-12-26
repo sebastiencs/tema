@@ -1332,14 +1332,9 @@ fn handle_printer_action(
             window.view.focus_add_printer_field(field);
         }
         SettingsAction::SubmitAddPrinter => {
-            if let Ok((name, uri, info, location)) = window.view.take_add_printer_submission() {
-                dbus.send_printer(PrinterCommand::AddPrinter {
-                    name,
-                    uri,
-                    ppd: "everywhere".to_string(),
-                    info,
-                    location,
-                });
+            if let Ok((name, uri, ppd, info, location)) = window.view.take_add_printer_submission()
+            {
+                dbus.send_printer(PrinterCommand::AddPrinter { name, uri, ppd, info, location });
             }
         }
         SettingsAction::RequestRemovePrinter(name) => {

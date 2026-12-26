@@ -163,6 +163,8 @@ pub enum SettingsModal {
         uri: TextInput,
         name: TextInput,
         location: TextInput,
+        ppd_search: TextInput,
+        selected_ppd: Option<String>,
         selected_info: String,
         name_auto_filled: bool,
         focused: AddPrinterField,
@@ -392,6 +394,7 @@ pub enum AddPrinterField {
     Uri,
     Name,
     Location,
+    PpdSearch,
 }
 
 /// Focusable text input fields in the Printer Details modal.
@@ -553,12 +556,14 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
-    /// Open the Add Printer modal with IPP Everywhere discovery and manual URI inputs.
+    /// Open the Add Printer modal with discovery, manual URI inputs, and PPD driver picker.
     pub fn open_add_printer_modal(&mut self) {
         self.modal = Some(SettingsModal::AddPrinter {
             uri: TextInput::new(256),
             name: TextInput::new(64),
             location: TextInput::new(128),
+            ppd_search: TextInput::new(128),
+            selected_ppd: None,
             selected_info: String::new(),
             name_auto_filled: true,
             focused: AddPrinterField::Uri,
@@ -577,19 +582,31 @@ impl SettingsView {
         }
     }
 
-    /// Populate Add Printer inputs from a discovered IPP Everywhere device and focus Queue Name.
+    /// Select or clear the pending PPD driver inside the Add Printer modal.
+    pub fn select_add_printer_ppd(&mut self, ppd: Option<String>) {
+        if let Some(SettingsModal::AddPrinter { selected_ppd, error, .. }) = &mut self.modal {
+            *selected_ppd = ppd;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Populate Add Printer inputs from a discovered device and focus Queue Name.
     pub fn select_discovered_printer(&mut self, uri: &str, info: &str, location: &str) {
         if let Some(SettingsModal::AddPrinter {
             uri: uri_input,
             name: name_input,
             location: location_input,
+            selected_ppd,
             selected_info,
             name_auto_filled,
             focused,
             error,
+            ..
         }) = &mut self.modal
         {
             uri_input.set_text(uri);
+            *selected_ppd = None;
             *selected_info = info.to_string();
             if name_input.text().is_empty() || *name_auto_filled {
                 name_input.set_text(printers::sanitize_queue_name(info));
@@ -602,24 +619,28 @@ impl SettingsView {
         }
     }
 
-    /// Validate and consume the Add Printer modal submission, returning `(name, uri, info, location)`.
+    /// Validate and consume the Add Printer modal submission, returning
+    /// `(name, uri, ppd, info, location)`.
     pub fn take_add_printer_submission(
         &mut self,
-    ) -> Result<(String, String, String, String), String> {
-        let Some(SettingsModal::AddPrinter { uri, name, location, selected_info, error, .. }) =
-            &mut self.modal
+    ) -> Result<(String, String, String, String, String), String> {
+        let Some(SettingsModal::AddPrinter {
+            uri,
+            name,
+            location,
+            selected_ppd,
+            selected_info,
+            error,
+            ..
+        }) = &mut self.modal
         else {
             return Err("Add Printer modal is not open".to_string());
         };
 
         let uri_val = uri.text().trim().to_string();
-        let valid_uri = uri_val.starts_with("ipp://")
-            || uri_val.starts_with("ipps://")
-            || uri_val.starts_with("dnssd://")
-            || uri_val.starts_with("ippusb://");
-        if !valid_uri {
-            let msg = "M2 supports IPP Everywhere URIs (ipp://, ipps://, dnssd://, ippusb://)"
-                .to_string();
+        if !uri_val.contains("://") {
+            let msg =
+                "Enter a valid printer URI (e.g. ipp://, socket://, lpd://, usb://)".to_string();
             *error = Some(msg.clone());
             self.layout_valid = false;
             return Err(msg);
@@ -637,6 +658,17 @@ impl SettingsView {
             return Err(msg);
         }
 
+        let ppd_val = if let Some(ppd) = selected_ppd.as_ref() {
+            ppd.clone()
+        } else if crate::printers::uri_supports_everywhere(&uri_val) {
+            "everywhere".to_string()
+        } else {
+            let msg = "Select a driver/PPD below for non-IPP printers".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        };
+
         let location_val = location.text().trim().to_string();
         let info_val =
             if selected_info.trim().is_empty() { name_val.clone() } else { selected_info.clone() };
@@ -645,7 +677,7 @@ impl SettingsView {
         self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
-        Ok((name_val, uri_val, info_val, location_val))
+        Ok((name_val, uri_val, ppd_val, info_val, location_val))
     }
 
     /// Open the Printing Options modal for `printer_name`.
@@ -1001,6 +1033,7 @@ impl SettingsView {
                 uri,
                 name,
                 location,
+                ppd_search,
                 name_auto_filled,
                 focused,
                 error,
@@ -1020,9 +1053,10 @@ impl SettingsView {
                 let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
                 if is_shift_tab {
                     *focused = match *focused {
-                        AddPrinterField::Uri => AddPrinterField::Location,
+                        AddPrinterField::Uri => AddPrinterField::PpdSearch,
                         AddPrinterField::Name => AddPrinterField::Uri,
                         AddPrinterField::Location => AddPrinterField::Name,
+                        AddPrinterField::PpdSearch => AddPrinterField::Location,
                     };
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -1030,7 +1064,8 @@ impl SettingsView {
                     *focused = match *focused {
                         AddPrinterField::Uri => AddPrinterField::Name,
                         AddPrinterField::Name => AddPrinterField::Location,
-                        AddPrinterField::Location => AddPrinterField::Uri,
+                        AddPrinterField::Location => AddPrinterField::PpdSearch,
+                        AddPrinterField::PpdSearch => AddPrinterField::Uri,
                     };
                     return SettingsKeyOutcome::Redraw;
                 }
@@ -1038,6 +1073,7 @@ impl SettingsView {
                     AddPrinterField::Uri => uri,
                     AddPrinterField::Name => name,
                     AddPrinterField::Location => location,
+                    AddPrinterField::PpdSearch => ppd_search,
                 };
                 if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
@@ -1797,13 +1833,24 @@ impl SettingsView {
                     ),
                     None,
                 ),
-                SettingsModal::AddPrinter { uri, name, location, focused, error, .. } => {
+                SettingsModal::AddPrinter {
+                    uri,
+                    name,
+                    location,
+                    ppd_search,
+                    selected_ppd,
+                    focused,
+                    error,
+                    ..
+                } => {
                     let (shell, body) = printers::build_add_printer_modal(
                         &config.theme,
                         &dbus.printers,
                         uri,
                         name,
                         location,
+                        ppd_search,
+                        selected_ppd.as_deref(),
                         *focused,
                         error.as_deref(),
                         self.hovered.as_ref(),
@@ -5348,6 +5395,13 @@ mod tests {
         assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
         assert!(matches!(
             view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::PpdSearch, .. })
+        ));
+
+        view.handle_key(keysyms::KEY_d, "d", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
             Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
         ));
 
@@ -5358,12 +5412,12 @@ mod tests {
         );
         assert!(matches!(
             view.modal(),
-            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::PpdSearch, .. })
         ));
         assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
         assert!(matches!(
             view.modal(),
-            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Location, .. })
         ));
         assert_eq!(
             view.handle_key(keysyms::KEY_ISO_Left_Tab, "", no_mods),
@@ -5371,14 +5425,27 @@ mod tests {
         );
         assert!(matches!(
             view.modal(),
+            Some(SettingsModal::AddPrinter { focused: AddPrinterField::Name, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
             Some(SettingsModal::AddPrinter { focused: AddPrinterField::Uri, .. })
         ));
 
         match view.modal() {
-            Some(SettingsModal::AddPrinter { uri, name, location, name_auto_filled, .. }) => {
+            Some(SettingsModal::AddPrinter {
+                uri,
+                name,
+                location,
+                ppd_search,
+                name_auto_filled,
+                ..
+            }) => {
                 assert_eq!(uri.text(), "a");
                 assert_eq!(name.text(), "b");
                 assert_eq!(location.text(), "c");
+                assert_eq!(ppd_search.text(), "d");
                 assert!(!*name_auto_filled);
             }
             other => panic!("expected AddPrinter modal, got {other:?}"),
@@ -5414,7 +5481,8 @@ mod tests {
             Some(SettingsModal::AddPrinter { error: Some(e), .. }) if e == "Custom error"
         ));
 
-        // Selecting a discovered printer fills fields, clears error, focuses Name.
+        // Selecting a discovered printer fills fields, clears error and selected_ppd, focuses Name.
+        view.select_add_printer_ppd(Some("drv:///sample.drv/old.ppd".into()));
         view.select_discovered_printer(
             "ipp://192.168.1.50/ipp/print",
             "Brother HL-L2350DW",
@@ -5425,6 +5493,7 @@ mod tests {
                 uri,
                 name,
                 location,
+                selected_ppd,
                 focused,
                 error,
                 name_auto_filled,
@@ -5433,6 +5502,7 @@ mod tests {
                 assert_eq!(uri.text(), "ipp://192.168.1.50/ipp/print");
                 assert_eq!(name.text(), "Brother_HL-L2350DW");
                 assert_eq!(location.text(), "Home Office");
+                assert!(selected_ppd.is_none());
                 assert_eq!(*focused, AddPrinterField::Name);
                 assert!(error.is_none());
                 assert!(*name_auto_filled);
@@ -5449,7 +5519,7 @@ mod tests {
         assert!(!view.layout_valid);
         assert!(view.modal().is_some());
 
-        // Valid queue name succeeds and closes modal.
+        // Valid queue name succeeds with default "everywhere" PPD and closes modal.
         if let Some(SettingsModal::AddPrinter { name, .. }) = &mut view.modal {
             name.set_text("Office_Brother");
         }
@@ -5461,11 +5531,66 @@ mod tests {
             (
                 "Office_Brother".to_string(),
                 "ipp://192.168.1.50/ipp/print".to_string(),
+                "everywhere".to_string(),
                 "Brother HL-L2350DW".to_string(),
                 "Home Office".to_string(),
             )
         );
         assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_non_ipp_requires_ppd_and_accepts_selected_ppd() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        view.select_discovered_printer(
+            "socket://192.168.1.50:9100",
+            "Legacy JetDirect",
+            "Basement",
+        );
+
+        view.layout_valid = true;
+        let err = view
+            .take_add_printer_submission()
+            .expect_err("non-IPP URI without PPD must fail");
+        assert!(err.contains("driver/PPD"));
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::AddPrinter { error: Some(_), .. })));
+
+        view.select_add_printer_ppd(Some("drv:///sample.drv/generic.ppd".into()));
+        let res = view
+            .take_add_printer_submission()
+            .expect("non-IPP URI with selected PPD should succeed");
+        assert_eq!(
+            res,
+            (
+                "Legacy_JetDirect".to_string(),
+                "socket://192.168.1.50:9100".to_string(),
+                "drv:///sample.drv/generic.ppd".to_string(),
+                "Legacy JetDirect".to_string(),
+                "Basement".to_string(),
+            )
+        );
+        assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn add_printer_modal_ipp_defaults_to_everywhere_or_uses_override() {
+        let mut view = SettingsView::new();
+        view.open_add_printer_modal();
+        view.select_discovered_printer("ipp://192.168.1.50/ipp/print", "Office IPP", "Study");
+        let default_res = view
+            .take_add_printer_submission()
+            .expect("IPP URI without explicit PPD defaults to everywhere");
+        assert_eq!(default_res.2, "everywhere");
+
+        view.open_add_printer_modal();
+        view.select_discovered_printer("ipp://192.168.1.50/ipp/print", "Office IPP", "Study");
+        view.select_add_printer_ppd(Some("drv:///sample.drv/custom.ppd".into()));
+        let override_res = view
+            .take_add_printer_submission()
+            .expect("IPP URI with explicit PPD uses override");
+        assert_eq!(override_res.2, "drv:///sample.drv/custom.ppd");
     }
 
     #[test]
@@ -5509,22 +5634,22 @@ mod tests {
         assert!(view.scroll_by(32.0));
         assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
 
-        // Scroll to the bottom so the Manual Setup Uri field moves into the visible clip and is hit-testable.
+        // Scroll to the bottom so the bottom-most PpdSearch field moves into the visible clip and is hit-testable.
         let (_, cy_before) =
-            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
-                .expect("missing Uri field hit rect");
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
+                .expect("missing PpdSearch field hit rect");
         let remaining = view.modal_max_scroll - view.modal_scroll;
         if remaining > 0.0 {
             assert!(view.scroll_by(remaining));
         }
-        let (uri_cx, uri_cy) =
-            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
-                .expect("missing Uri field hit rect after scroll");
-        assert!(uri_cy < cy_before || remaining <= 0.0);
-        assert!(rect_contains(body_clip, uri_cx, uri_cy));
+        let (ppd_cx, ppd_cy) =
+            hit_center(&view, &SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
+                .expect("missing PpdSearch field hit rect after scroll");
+        assert!(ppd_cy < cy_before || remaining <= 0.0);
+        assert!(rect_contains(body_clip, ppd_cx, ppd_cy));
         assert_eq!(
-            view.hit_test(uri_cx, uri_cy),
-            Some(SettingsAction::FocusAddPrinterField(AddPrinterField::Uri))
+            view.hit_test(ppd_cx, ppd_cy),
+            Some(SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
         );
     }
 

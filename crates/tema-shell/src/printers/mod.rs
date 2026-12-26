@@ -110,14 +110,18 @@ pub struct DiscoveredDevice {
     pub location: String,
 }
 
+/// Returns `true` when CUPS's driverless `everywhere` model is expected to work for `uri`.
+pub fn uri_supports_everywhere(uri: &str) -> bool {
+    uri.starts_with("ipp://")
+        || uri.starts_with("ipps://")
+        || uri.starts_with("dnssd://")
+        || uri.starts_with("ippusb://")
+}
+
 impl DiscoveredDevice {
     /// Returns `true` when CUPS's driverless `everywhere` model is expected to work.
     pub fn supports_everywhere(&self) -> bool {
-        let u = self.uri.as_str();
-        u.starts_with("ipp://")
-            || u.starts_with("ipps://")
-            || u.starts_with("dnssd://")
-            || u.starts_with("ippusb://")
+        uri_supports_everywhere(&self.uri)
     }
 }
 
