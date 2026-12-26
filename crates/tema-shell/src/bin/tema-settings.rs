@@ -437,6 +437,54 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { switcher_card_width: Some(card_width), ..Default::default() }
         }
+        SettingsAction::SetDevicesAutoMount(v) => {
+            if config.devices.auto_mount == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_auto_mount: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesAutoOpen(v) => {
+            if config.devices.auto_open == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_auto_open: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesNotifyStorage(v) => {
+            if config.devices.notify_storage == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_notify_storage: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesNotifyMonitors(v) => {
+            if config.devices.notify_monitors == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_notify_monitors: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesNotifyUsbAudio(v) => {
+            if config.devices.notify_usb_audio == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_notify_usb_audio: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesAutoSwitchUsbAudio(v) => {
+            if config.devices.auto_switch_usb_audio == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_auto_switch_usb_audio: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesNotifyMtp(v) => {
+            if config.devices.notify_mtp == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_notify_mtp: Some(v), ..Default::default() }
+        }
+        SettingsAction::SetDevicesNotifyGamepads(v) => {
+            if config.devices.notify_gamepads == v {
+                return false;
+            }
+            ShellSettingsPatch { devices_notify_gamepads: Some(v), ..Default::default() }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -979,7 +1027,15 @@ fn apply_compositor_action(
         | SettingsAction::SelectPrinterDetailsPpd(_)
         | SettingsAction::SubmitPrinterDetails
         | SettingsAction::SelectAddPrinterPpd(_)
-        | SettingsAction::LoadPrinterPpds => return false,
+        | SettingsAction::LoadPrinterPpds
+        | SettingsAction::SetDevicesAutoMount(_)
+        | SettingsAction::SetDevicesAutoOpen(_)
+        | SettingsAction::SetDevicesNotifyStorage(_)
+        | SettingsAction::SetDevicesNotifyMonitors(_)
+        | SettingsAction::SetDevicesNotifyUsbAudio(_)
+        | SettingsAction::SetDevicesAutoSwitchUsbAudio(_)
+        | SettingsAction::SetDevicesNotifyMtp(_)
+        | SettingsAction::SetDevicesNotifyGamepads(_) => return false,
     }
 
     if patch.night_light_enabled.is_some()
@@ -2735,6 +2791,10 @@ mod tests {
         let alias =
             parse_cli_args_from([OsString::from("--page"), OsString::from("monitors")]).unwrap();
         assert_eq!(alias.initial_page, Some(SettingsPage::Displays));
+
+        let devices =
+            parse_cli_args_from([OsString::from("--page"), OsString::from("devices")]).unwrap();
+        assert_eq!(devices.initial_page, Some(SettingsPage::Devices));
 
         assert!(parse_cli_args_from([OsString::from("--page")]).is_err());
         assert!(parse_cli_args_from([OsString::from("--page"), OsString::from("bogus")]).is_err());

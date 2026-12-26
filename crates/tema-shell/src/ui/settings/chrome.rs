@@ -506,6 +506,17 @@ pub(super) fn build_sidebar_nav_tree(
                 &mut next_hit_id,
                 hits,
             ),
+            nav_pill(
+                "\u{f287}",
+                "Devices",
+                SettingsPage::Devices,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
             nav_section_label("DESKTOP", theme, 8.0 * s, s),
             nav_pill(
                 "\u{f009a}",

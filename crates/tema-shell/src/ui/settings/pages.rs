@@ -18,8 +18,9 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, grouped_card, pill_button, row_with_control, section_group, section_header_row,
-        segmented_pills, setting_header, slider_block, text_node, theme_swatch_card, toggle_switch,
+        card_row, grouped_card, kv_row, pill_button, row_with_control, section_group,
+        section_header_row, segmented_pills, setting_header, slider_block, text_node,
+        theme_swatch_card, toggle_switch,
     },
     CompositorUiData, DesktopUiData, HoverTarget, SettingsAction, SettingsPage, SettingsSlider,
     BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX, FIRST_CONTENT_HIT_ID, GAP_MAX,
@@ -668,6 +669,9 @@ pub(super) fn build_page_content_with_options(
             &mut next_hit_id,
             hits,
         ),
+        SettingsPage::Devices => {
+            build_devices_page(config, hovered, s, border_w, &mut next_hit_id, hits)
+        }
         SettingsPage::NotificationsApps => super::desktop::build_notifications_apps_page(
             theme,
             desktop,
@@ -715,4 +719,200 @@ fn padded_column(children: Vec<UiNode>, s: f32) -> UiNode {
         hit_id: None,
         content: UiContent::Container(children),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_toggle_row(
+    config: &ShellConfig,
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+    action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let theme = &config.theme;
+    let toggle = toggle_switch(theme, enabled, action, hovered, s, border_w, next_hit_id, hits);
+    card_row(vec![row_with_control(theme, title, Some(subtitle), toggle, s)], s)
+}
+
+fn build_devices_page(
+    config: &ShellConfig,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
+    let theme = &config.theme;
+    let d = &config.devices;
+
+    let storage_rows = vec![
+        device_toggle_row(
+            config,
+            "Auto-mount removable drives",
+            "Automatically mount newly plugged USB drives and SD cards",
+            d.auto_mount,
+            SettingsAction::SetDevicesAutoMount(!d.auto_mount),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "Auto-open on mount",
+            "Open the file manager when a removable volume mounts",
+            d.auto_open,
+            SettingsAction::SetDevicesAutoOpen(!d.auto_open),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "Storage notifications",
+            "Show toast notifications with mount and eject actions",
+            d.notify_storage,
+            SettingsAction::SetDevicesNotifyStorage(!d.notify_storage),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+    ];
+    let storage_section = section_group(
+        section_header_row(theme, "Removable Storage", None, s),
+        grouped_card(theme, storage_rows, s, border_w),
+        s,
+    );
+
+    let hotplug_rows = vec![
+        device_toggle_row(
+            config,
+            "External displays",
+            "Notify when external monitors are connected or disconnected",
+            d.notify_monitors,
+            SettingsAction::SetDevicesNotifyMonitors(!d.notify_monitors),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "USB audio devices",
+            "Notify when USB headsets, DACs, or speakers are plugged in",
+            d.notify_usb_audio,
+            SettingsAction::SetDevicesNotifyUsbAudio(!d.notify_usb_audio),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "Auto-switch to USB audio",
+            "Automatically route audio output to newly plugged USB audio",
+            d.auto_switch_usb_audio,
+            SettingsAction::SetDevicesAutoSwitchUsbAudio(!d.auto_switch_usb_audio),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "Phones & cameras (MTP/PTP)",
+            "Notify when Android phones or PTP cameras are connected",
+            d.notify_mtp,
+            SettingsAction::SetDevicesNotifyMtp(!d.notify_mtp),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+        device_toggle_row(
+            config,
+            "Game controllers",
+            "Notify when USB or Bluetooth gamepads connect",
+            d.notify_gamepads,
+            SettingsAction::SetDevicesNotifyGamepads(!d.notify_gamepads),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ),
+    ];
+    let hotplug_section = section_group(
+        section_header_row(theme, "Hotplug Notifications", None, s),
+        grouped_card(theme, hotplug_rows, s, border_w),
+        s,
+    );
+
+    let count_label = match d.rules.len() {
+        0 => "No rules configured".to_string(),
+        1 => "1 rule".to_string(),
+        n => format!("{n} rules"),
+    };
+    let rule_rows = if d.rules.is_empty() {
+        vec![card_row(
+            vec![text_node(
+                "Edit shell { devices { rule { ... } } } in config.kdl",
+                theme,
+                12.0 * s,
+                false,
+                theme.muted,
+            )],
+            s,
+        )]
+    } else {
+        d.rules
+            .iter()
+            .map(|rule| {
+                let mut match_parts = Vec::new();
+                if let Some(cat) = rule.category {
+                    match_parts.push(cat.as_str().to_string());
+                }
+                if let Some(vp) = &rule.vid_pid {
+                    match_parts.push(format!("vid-pid:{vp}"));
+                }
+                if let Some(lbl) = &rule.label {
+                    match_parts.push(format!("label:{lbl}"));
+                }
+                if let Some(uuid) = &rule.uuid {
+                    match_parts.push(format!("uuid:{uuid}"));
+                }
+                let matcher =
+                    if match_parts.is_empty() { "any".to_string() } else { match_parts.join(" ") };
+                let key = format!("{} · {}", rule.on.as_str(), matcher);
+                let val = rule.run.join(" ");
+                kv_row(theme, &key, &val, true, s)
+            })
+            .collect()
+    };
+    let rules_section = section_group(
+        section_header_row(
+            theme,
+            "Custom Device Rules",
+            Some(text_node(count_label, theme, 11.0 * s, false, theme.muted)),
+            s,
+        ),
+        grouped_card(theme, rule_rows, s, border_w),
+        s,
+    );
+
+    vec![storage_section, hotplug_section, rules_section]
 }

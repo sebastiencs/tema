@@ -111,6 +111,7 @@ pub enum SettingsPage {
     MouseTouchpad,
     Keyboard,
     Printers,
+    Devices,
     NotificationsApps,
     DateTime,
     UsersAbout,
@@ -134,6 +135,7 @@ impl SettingsPage {
             "mouse" | "mouse_touchpad" => Some(Self::MouseTouchpad),
             "keyboard" => Some(Self::Keyboard),
             "printers" => Some(Self::Printers),
+            "devices" => Some(Self::Devices),
             "notifications" | "notifications_apps" => Some(Self::NotificationsApps),
             "datetime" | "date_time" => Some(Self::DateTime),
             "about" | "users_about" => Some(Self::UsersAbout),
@@ -156,6 +158,7 @@ impl SettingsPage {
             Self::MouseTouchpad => "Mouse & Touchpad",
             Self::Keyboard => "Keyboard & Shortcuts",
             Self::Printers => "Printers",
+            Self::Devices => "Devices",
             Self::NotificationsApps => "Notifications & Apps",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
@@ -409,6 +412,14 @@ pub enum SettingsAction {
     SubmitPrinterDetails,
     SelectAddPrinterPpd(Option<String>),
     LoadPrinterPpds,
+    SetDevicesAutoMount(bool),
+    SetDevicesAutoOpen(bool),
+    SetDevicesNotifyStorage(bool),
+    SetDevicesNotifyMonitors(bool),
+    SetDevicesNotifyUsbAudio(bool),
+    SetDevicesAutoSwitchUsbAudio(bool),
+    SetDevicesNotifyMtp(bool),
+    SetDevicesNotifyGamepads(bool),
 }
 
 /// Focusable text input fields in the Add Printer modal.
@@ -3097,6 +3108,7 @@ mod tests {
             "missing Keyboard & Shortcuts nav pill: {labels:?}"
         );
         assert!(labels.iter().any(|t| t == "Printers"), "missing Printers nav pill: {labels:?}");
+        assert!(labels.iter().any(|t| t == "Devices"), "missing Devices nav pill: {labels:?}");
         assert!(
             labels.iter().any(|t| t == "Notifications & Apps"),
             "missing Notifications & Apps nav pill: {labels:?}"
@@ -3122,6 +3134,7 @@ mod tests {
             SettingsPage::MouseTouchpad,
             SettingsPage::Keyboard,
             SettingsPage::Printers,
+            SettingsPage::Devices,
             SettingsPage::NotificationsApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
@@ -5939,5 +5952,134 @@ mod tests {
         view.open_printer_details_modal(&printer);
         assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
         assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn devices_page_renders_toggles_and_rules_summary() {
+        use crate::config::{DeviceRule, DeviceRuleCategory, DeviceRuleEvent};
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Devices);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        config.devices.rules.push(DeviceRule {
+            on: DeviceRuleEvent::Mount,
+            category: Some(DeviceRuleCategory::Storage),
+            vid_pid: None,
+            label: Some("BACKUP_*".to_string()),
+            uuid: None,
+            run: vec!["/usr/local/bin/backup.sh".to_string(), "--fast".to_string()],
+            allow_when_locked: false,
+            cooldown_ms: 1500,
+        });
+
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let mut hits = HashMap::new();
+        let nodes = pages::build_page_content(
+            SettingsPage::Devices,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+
+        assert!(
+            labels.iter().any(|t| t == "Removable Storage"),
+            "missing Removable Storage section: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Hotplug Notifications"),
+            "missing Hotplug Notifications section: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Custom Device Rules"),
+            "missing Custom Device Rules section: {labels:?}"
+        );
+        assert!(labels.iter().any(|t| t == "1 rule"), "missing rule count label: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "mount · storage label:BACKUP_*"),
+            "missing rule matcher summary: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|t| t == "/usr/local/bin/backup.sh --fast"),
+            "missing rule command summary: {labels:?}"
+        );
+
+        let (cx, cy) = hit_center(&view, &SettingsAction::SetDevicesAutoMount(true))
+            .expect("missing SetDevicesAutoMount toggle hit rect");
+        assert_eq!(view.hit_test(cx, cy), Some(SettingsAction::SetDevicesAutoMount(true)));
+
+        for expected in [
+            SettingsAction::SetDevicesAutoMount(true),
+            SettingsAction::SetDevicesAutoOpen(true),
+            SettingsAction::SetDevicesNotifyStorage(false),
+            SettingsAction::SetDevicesNotifyMonitors(false),
+            SettingsAction::SetDevicesNotifyUsbAudio(false),
+            SettingsAction::SetDevicesAutoSwitchUsbAudio(true),
+            SettingsAction::SetDevicesNotifyMtp(false),
+            SettingsAction::SetDevicesNotifyGamepads(false),
+        ] {
+            assert!(
+                hits.values().any(|a| *a == expected),
+                "missing expected toggle action {expected:?}"
+            );
+        }
+
+        // Empty rules state displays hint row.
+        let empty_config = ShellConfig::default();
+        let mut empty_hits = HashMap::new();
+        let empty_nodes = pages::build_page_content(
+            SettingsPage::Devices,
+            &empty_config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            None,
+            1.0,
+            1.0,
+            &mut empty_hits,
+        );
+        let mut empty_labels = Vec::new();
+        for node in &empty_nodes {
+            collect_texts(node, &mut empty_labels);
+        }
+        assert!(
+            empty_labels
+                .iter()
+                .any(|t| t == "Edit shell { devices { rule { ... } } } in config.kdl"),
+            "missing empty-state hint: {empty_labels:?}"
+        );
     }
 }
