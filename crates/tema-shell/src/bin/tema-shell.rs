@@ -52,8 +52,9 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
         badge_placement_for_anr, fade_rgba, launcher_logical_size, layout::HitId,
-        switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView, BarAction,
-        BarView, BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
+        switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
+        AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
+        BentoMonitorView, ConfigErrorBannerView, ControlCenterAction, ControlCenterDrawer,
         ControlCenterSlider, ControlCenterView, LauncherIconCache, LauncherUiAction, LauncherView,
         MediaPopupAction, MediaPopupView, MonitorAction, NotificationStackView, PasswordEvent,
         PasswordInput, PinentryKeyOutcome, PinentryModalAction, PinentryModalState,
@@ -63,9 +64,9 @@ use tema_shell::{
         TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
-        ANR_LOGICAL_H, ANR_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
-        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, MEDIA_LOGICAL_W,
-        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+        ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+        CC_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
+        MEDIA_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{CaptureConstraints, KeyModifiers, LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -88,6 +89,7 @@ const MAX_PREVIEW_TEXTURE_CACHE: usize = 24;
 const NOTIF_MARGIN_GAP: i32 = 12;
 const POPUP_BAR_GAP: i32 = 8;
 const BRIGHTNESS_DRAG_THROTTLE: Duration = Duration::from_millis(30);
+const BTN_MIDDLE: u32 = 0x112;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -683,6 +685,28 @@ struct ControlCenterSurface {
     dirty: bool,
     brightness_last_sent: Option<Instant>,
     brightness_pending_pct: Option<u8>,
+}
+
+struct AudioPopupSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_pos: BarPosition,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_h: u32,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    // Keep `targets` before `swapchain` so EGL targets drop before DMABUF backing buffers.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: AudioPopupView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    dirty: bool,
+    closing: bool,
 }
 
 struct LauncherSurface {
@@ -2917,6 +2941,7 @@ fn close_backdrop_if_unused(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
 ) {
     if polkit_modal.is_none()
@@ -2925,6 +2950,7 @@ fn close_backdrop_if_unused(
         && control_center.is_none()
         && tray_menu_popup.is_none()
         && launcher_popup.is_none()
+        && audio_popup.is_none()
     {
         backdrop.close(client);
     }
@@ -3003,6 +3029,7 @@ fn close_tray_menu_popup(
     anr_modal: &Option<AnrModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_anchor: &mut Option<TrayMenuAnchor>,
@@ -3019,6 +3046,7 @@ fn close_tray_menu_popup(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
         true
@@ -3039,6 +3067,7 @@ fn request_close_tray_menu(
     anr_modal: &Option<AnrModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3063,6 +3092,7 @@ fn request_close_tray_menu(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
             pending_anchor,
@@ -3090,6 +3120,7 @@ fn request_close_tray_menu(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
             pending_anchor,
@@ -3229,6 +3260,7 @@ fn close_polkit_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = polkit_modal.take() {
@@ -3241,6 +3273,7 @@ fn close_polkit_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3255,6 +3288,7 @@ fn request_close_polkit_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3285,6 +3319,7 @@ fn request_close_polkit_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3310,6 +3345,7 @@ fn finish_pinentry_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = pinentry_modal.take() {
@@ -3322,6 +3358,7 @@ fn finish_pinentry_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
         if let Some(reply) = reply {
@@ -3342,6 +3379,7 @@ fn request_close_pinentry_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3378,6 +3416,7 @@ fn request_close_pinentry_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3402,6 +3441,7 @@ fn close_anr_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = anr_modal.take() {
@@ -3414,6 +3454,7 @@ fn close_anr_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3428,6 +3469,7 @@ fn request_close_anr_modal(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3458,6 +3500,7 @@ fn request_close_anr_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3476,6 +3519,7 @@ fn dismiss_anr_wait(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3492,6 +3536,7 @@ fn dismiss_anr_wait(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         gpu,
         config,
@@ -3511,6 +3556,7 @@ fn dismiss_anr_force_quit(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3527,6 +3573,7 @@ fn dismiss_anr_force_quit(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         gpu,
         config,
@@ -3581,6 +3628,7 @@ fn close_control_center(
     anr_modal: &Option<AnrModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
 ) {
@@ -3595,6 +3643,7 @@ fn close_control_center(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3609,6 +3658,7 @@ fn request_close_control_center(
     anr_modal: &Option<AnrModalSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3630,6 +3680,7 @@ fn request_close_control_center(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
         );
@@ -3650,6 +3701,7 @@ fn request_close_control_center(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
         );
@@ -3668,6 +3720,111 @@ fn request_close_control_center(
         h,
         cc.view.has_active_animations(),
     )
+}
+
+fn cleanup_audio_popup(ap: &mut AudioPopupSurface, client: &mut WaylandClient) {
+    ap.targets.clear();
+    ap.swapchain.clear(client);
+    for buf in ap.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&ap.ids);
+}
+
+fn audio_popup_slider_node_id(
+    audio: &tema_shell::audio::AudioState,
+    slider: AudioPopupSlider,
+) -> Option<u32> {
+    match slider {
+        AudioPopupSlider::Output => audio.default_sink().map(|d| d.id),
+        AudioPopupSlider::Input => audio.default_source().map(|d| d.id),
+        AudioPopupSlider::Stream(id) => Some(id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_audio_popup(
+    audio_popup: &mut Option<AudioPopupSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut ap) = audio_popup.take() {
+        let _ = ap.view.end_slider_drag(Instant::now());
+        cleanup_audio_popup(&mut ap, client);
+        close_backdrop_if_unused(
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            audio_popup,
+            client,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_audio_popup(
+    audio_popup: &mut Option<AudioPopupSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    launcher_popup: &Option<LauncherSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(ap) = audio_popup.as_mut() else {
+        return Ok(());
+    };
+    let Some((w, h)) = ap.configured else {
+        close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
+        return Ok(());
+    };
+    if ap.closing {
+        return Ok(());
+    }
+    let _ = ap.view.end_slider_drag(now);
+    ap.closing = true;
+    ap.view.set_open(false, config.animations.style, now);
+    if ap.view.is_fully_closed() {
+        close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
+        return Ok(());
+    }
+    present_audio_popup(client, gpu, ap, config, audio, None, w, h, ap.view.has_active_animations())
 }
 
 fn cleanup_launcher(launcher: &mut LauncherSurface, client: &mut WaylandClient) {
@@ -3689,6 +3846,7 @@ fn close_launcher(
     anr_modal: &Option<AnrModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
 ) {
     key_repeat.clear();
@@ -3702,6 +3860,7 @@ fn close_launcher(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -3804,6 +3963,7 @@ fn request_close_launcher(
     anr_modal: &Option<AnrModalSurface>,
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -3824,6 +3984,7 @@ fn request_close_launcher(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
             client,
         );
         return Ok(());
@@ -3843,6 +4004,7 @@ fn request_close_launcher(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
             client,
         );
         return Ok(());
@@ -3855,6 +4017,7 @@ fn close_backdrop_popups(
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -3873,6 +4036,7 @@ fn close_backdrop_popups(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
         );
@@ -3886,6 +4050,7 @@ fn close_backdrop_popups(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -3902,6 +4067,20 @@ fn close_backdrop_popups(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
+            client,
+        );
+    }
+    if audio_popup.is_some() {
+        close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
             client,
         );
     }
@@ -3915,6 +4094,7 @@ fn request_close_backdrop_popups(
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     launcher_popup: &mut Option<LauncherSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     key_repeat: &mut KeyRepeatState,
     backdrop: &mut PopupBackdrop,
     polkit_modal: &Option<PolkitModalSurface>,
@@ -3940,6 +4120,7 @@ fn request_close_backdrop_popups(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -3959,6 +4140,7 @@ fn request_close_backdrop_popups(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             gpu.as_deref_mut(),
             config,
@@ -3978,10 +4160,28 @@ fn request_close_backdrop_popups(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
+            client,
+            gpu.as_deref_mut(),
+            config,
+            launcher_icons,
+            now,
+        )?;
+    }
+    if audio_popup.is_some() {
+        request_close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
             client,
             gpu,
             config,
-            launcher_icons,
+            audio,
             now,
         )?;
     }
@@ -3993,6 +4193,7 @@ fn request_close_backdrop_popups(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
     );
     Ok(())
@@ -4754,6 +4955,105 @@ fn sync_control_center_height(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_audio_popup(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    ap: &mut AudioPopupSurface,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&ap.ids, ap.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            ap.ids.surface_id,
+            &mut ap.swapchain,
+            &mut ap.swapchain_generation,
+            &mut ap.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            ap.dirty = true;
+            return Ok(());
+        };
+
+        let target = ap.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        ap.view.render(
+            config,
+            audio,
+            ap.bar_pos,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !ap.frame_pending {
+            client.request_frame(ap.ids.surface_id);
+            ap.frame_pending = true;
+        }
+
+        let wl_buffer_id = ap.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&ap.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        if request_frame && !ap.frame_pending {
+            client.request_frame(ap.ids.surface_id);
+            ap.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &ap.ids,
+                serial,
+                logical_w,
+                logical_h,
+                ap.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid audio popup: {e}"))?;
+        ap.shm_buffers.push(buf);
+    }
+
+    ap.dirty = false;
+    Ok(())
+}
+
+fn resize_audio_popup(
+    ap: &mut AudioPopupSurface,
+    audio: &tema_shell::audio::AudioState,
+    client: &mut WaylandClient,
+) -> bool {
+    let new_h = ap.view.preferred_logical_height(audio);
+    if new_h != ap.logical_h {
+        ap.logical_h = new_h;
+        client.set_layer_size(ap.ids.layer_surface_id, AUDIO_POPUP_LOGICAL_W, new_h);
+        if let Some((w, _)) = ap.configured {
+            ap.configured = Some((w, new_h));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn present_notifications(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -5145,6 +5445,7 @@ fn sync_anr_modal(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -5170,6 +5471,7 @@ fn sync_anr_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
         return Ok(());
@@ -5186,6 +5488,7 @@ fn sync_anr_modal(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
                 gpu,
                 config,
@@ -5228,6 +5531,7 @@ fn sync_anr_modal(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
     );
 
@@ -5241,8 +5545,20 @@ fn sync_anr_modal(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     close_media_popup(media_popup, media_hover, client);
@@ -5254,6 +5570,7 @@ fn sync_anr_modal(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -5268,6 +5585,7 @@ fn sync_anr_modal(
         anr_modal,
         control_center,
         tray_menu_popup,
+        audio_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -5301,6 +5619,7 @@ fn sync_anr_modal(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
             );
             return Err(format!("create_layer_surface anr: {err}"));
@@ -5348,6 +5667,7 @@ fn open_pinentry_modal(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -5373,6 +5693,7 @@ fn open_pinentry_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
     }
@@ -5389,6 +5710,7 @@ fn open_pinentry_modal(
         control_center,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -5401,8 +5723,20 @@ fn open_pinentry_modal(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     close_media_popup(media_popup, media_hover, client);
@@ -5414,6 +5748,7 @@ fn open_pinentry_modal(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -5428,6 +5763,7 @@ fn open_pinentry_modal(
         anr_modal,
         control_center,
         tray_menu_popup,
+        audio_popup,
         client,
     );
     if screenshot_overlay.is_some() {
@@ -5507,6 +5843,7 @@ fn handle_pinentry_submit(
     control_center: &Option<ControlCenterSurface>,
     tray_menu_popup: &Option<TrayMenuSurface>,
     launcher_popup: &Option<LauncherSurface>,
+    audio_popup: &Option<AudioPopupSurface>,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -5528,6 +5865,7 @@ fn handle_pinentry_submit(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
                 gpu,
                 config,
@@ -5731,6 +6069,7 @@ fn sync_polkit_modal(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     switcher_popup: &mut Option<WindowSwitcherSurface>,
@@ -5756,6 +6095,7 @@ fn sync_polkit_modal(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
                 gpu,
                 config,
@@ -5783,6 +6123,7 @@ fn sync_polkit_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
         if pinentry_modal.is_some() {
@@ -5795,6 +6136,7 @@ fn sync_polkit_modal(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
             );
         }
@@ -5806,6 +6148,7 @@ fn sync_polkit_modal(
             control_center,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
         );
         close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -5818,8 +6161,20 @@ fn sync_polkit_modal(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
+        );
+        close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
         );
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
         close_media_popup(media_popup, media_hover, client);
@@ -5831,6 +6186,7 @@ fn sync_polkit_modal(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -5845,6 +6201,7 @@ fn sync_polkit_modal(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
             client,
         );
 
@@ -6254,6 +6611,7 @@ fn sync_window_switcher(
     launcher_popup: &mut Option<LauncherSurface>,
     key_repeat: &mut KeyRepeatState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -6345,6 +6703,7 @@ fn sync_window_switcher(
         anr_modal,
         control_center,
         tray_menu_popup,
+        audio_popup,
         client,
     );
     close_preview_popup(preview_popup, preview_texture_cache, client);
@@ -6362,8 +6721,20 @@ fn sync_window_switcher(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_tray_menu_popup(
         tray_menu_popup,
@@ -6373,6 +6744,7 @@ fn sync_window_switcher(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -6652,6 +7024,7 @@ fn handle_bar_monitor_hover(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -6680,6 +7053,7 @@ fn handle_bar_monitor_hover(
                 media_popup,
                 media_hover,
                 control_center,
+                audio_popup,
                 preview_popup,
                 preview_texture_cache,
                 tray_menu_popup,
@@ -6764,6 +7138,52 @@ fn media_popup_horizontal_alignment(
     )
 }
 
+fn audio_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    audio_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+) -> (Anchor, i32, i32) {
+    popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        audio_center_phys,
+        scale,
+        output_logical_w,
+        AUDIO_POPUP_LOGICAL_W,
+    )
+}
+
+fn audio_popup_anchor_and_margins(
+    config: &ShellConfig,
+    output_id: Option<u32>,
+    output_name: Option<&str>,
+    bars: &[BarSurface],
+) -> (BarPosition, i32, i32, Anchor, i32, i32) {
+    let (bar_pos, default_anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name);
+    let target_bar = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .or_else(|| bars.first());
+    let (audio_center_phys, bar_scale, output_logical_w) = match target_bar {
+        Some(bar) => (
+            bar.view.audio_pill_center_x(),
+            effective_scale(&bar.ids, bar.scale_120),
+            bar.configured.map(|(w, _)| w),
+        ),
+        None => (None, 1.0, None),
+    };
+    let (anchor, right_margin, left_margin) = audio_popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        audio_center_phys,
+        bar_scale,
+        output_logical_w,
+    );
+    (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
@@ -6771,6 +7191,7 @@ fn open_monitor_popup(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -6817,8 +7238,20 @@ fn open_monitor_popup(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_tray_menu_popup(
         tray_menu_popup,
@@ -6828,6 +7261,7 @@ fn open_monitor_popup(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -6971,6 +7405,7 @@ fn toggle_monitor_popup(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -7028,6 +7463,7 @@ fn toggle_monitor_popup(
         media_popup,
         media_hover,
         control_center,
+        audio_popup,
         preview_popup,
         preview_texture_cache,
         tray_menu_popup,
@@ -7064,6 +7500,7 @@ fn handle_bar_media_hover(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -7092,6 +7529,7 @@ fn handle_bar_media_hover(
                 monitor_popup,
                 monitor_hover,
                 control_center,
+                audio_popup,
                 preview_popup,
                 preview_texture_cache,
                 tray_menu_popup,
@@ -7127,6 +7565,7 @@ fn open_media_popup(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -7178,8 +7617,20 @@ fn open_media_popup(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_tray_menu_popup(
         tray_menu_popup,
@@ -7189,6 +7640,7 @@ fn open_media_popup(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -7325,6 +7777,7 @@ fn toggle_media_popup(
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -7385,6 +7838,7 @@ fn toggle_media_popup(
         monitor_popup,
         monitor_hover,
         control_center,
+        audio_popup,
         preview_popup,
         preview_texture_cache,
         tray_menu_popup,
@@ -7411,6 +7865,7 @@ fn toggle_media_popup(
 #[allow(clippy::too_many_arguments)]
 fn toggle_control_center(
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     monitor_popup: &mut Option<MonitorSurface>,
     monitor_hover: &mut MonitorHoverState,
     media_popup: &mut Option<MediaSurface>,
@@ -7449,6 +7904,7 @@ fn toggle_control_center(
             anr_modal,
             tray_menu_popup,
             launcher_popup,
+            audio_popup,
             client,
             gpu,
             config,
@@ -7467,6 +7923,17 @@ fn toggle_control_center(
     if media_popup.is_some() {
         close_media_popup(media_popup, media_hover, client);
     }
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
+    );
     close_tray_menu_popup(
         tray_menu_popup,
         backdrop,
@@ -7475,6 +7942,7 @@ fn toggle_control_center(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -7546,6 +8014,7 @@ fn toggle_control_center(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
             );
             return Err(format!("create_layer_surface control center: {err}"));
@@ -7592,6 +8061,291 @@ fn toggle_control_center(
     );
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_audio_popup(
+    audio_popup: &mut Option<AudioPopupSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    bars: &[BarSurface],
+    target_output: Option<(u32, Option<String>)>,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+        return Ok(());
+    }
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    if audio_popup
+        .as_ref()
+        .is_some_and(|ap| ap.output_id != output_id)
+    {
+        close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+        );
+    }
+
+    if let Some(ap) = audio_popup.as_mut() {
+        ap.closing = false;
+        ap.view.set_open(true, config.animations.style, now);
+        resize_audio_popup(ap, audio, client);
+        if let Some((w, h)) = ap.configured {
+            present_audio_popup(
+                client,
+                gpu,
+                ap,
+                config,
+                audio,
+                None,
+                w,
+                h,
+                ap.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Dismiss non-modal popups before opening the backdrop so close_backdrop_if_unused
+    // never tears down the newly opened backdrop.
+    close_preview_popup(preview_popup, preview_texture_cache, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    if media_popup.is_some() {
+        close_media_popup(media_popup, media_hover, client);
+    }
+    close_control_center(
+        control_center,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        tray_menu_popup,
+        launcher_popup,
+        audio_popup,
+        client,
+        dbus,
+    );
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        launcher_popup,
+        audio_popup,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+    close_launcher(
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        audio_popup,
+        client,
+    );
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open audio popup backdrop: {e}"))?;
+
+    let (bar_pos, top_margin, bottom_margin, anchor, right_margin, left_margin) =
+        audio_popup_anchor_and_margins(config, output_id, output_name.as_deref(), bars);
+
+    let mut view = AudioPopupView::new();
+    view.set_active_tab(AudioPopupTab::Output);
+    view.set_open(true, config.animations.style, now);
+    let initial_h = view.preferred_logical_height(audio);
+
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-audio",
+        AUDIO_POPUP_LOGICAL_W,
+        initial_h,
+        anchor,
+        0,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                pinentry_modal,
+                anr_modal,
+                control_center,
+                tray_menu_popup,
+                launcher_popup,
+                audio_popup,
+                client,
+            );
+            return Err(format!("create_layer_surface audio popup: {err}"));
+        }
+    };
+
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        top_margin,
+        right_margin,
+        bottom_margin,
+        left_margin,
+    );
+
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *audio_popup = Some(AudioPopupSurface {
+        output_id,
+        output_name: output_name.clone(),
+        bar_pos,
+        ids,
+        configured: None,
+        logical_h: initial_h,
+        scale_120: initial_scale_120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        dirty: false,
+        closing: false,
+    });
+
+    log::info!(
+        "opened Audio Popup on output={:?} ({:?}) {}x{}",
+        output_id,
+        output_name,
+        AUDIO_POPUP_LOGICAL_W,
+        initial_h
+    );
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_audio_popup(
+    audio_popup: &mut Option<AudioPopupSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    media_popup: &mut Option<MediaSurface>,
+    media_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    launcher_popup: &mut Option<LauncherSurface>,
+    key_repeat: &mut KeyRepeatState,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    pinentry_modal: &Option<PinentryModalSurface>,
+    anr_modal: &Option<AnrModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    bars: &[BarSurface],
+    target_output: Option<(u32, Option<String>)>,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+        return Ok(());
+    }
+    if audio_popup.as_ref().is_some_and(|ap| !ap.closing) {
+        return request_close_audio_popup(
+            audio_popup,
+            backdrop,
+            polkit_modal,
+            pinentry_modal,
+            anr_modal,
+            control_center,
+            tray_menu_popup,
+            launcher_popup,
+            client,
+            gpu,
+            config,
+            audio,
+            now,
+        );
+    }
+
+    open_audio_popup(
+        audio_popup,
+        monitor_popup,
+        monitor_hover,
+        media_popup,
+        media_hover,
+        control_center,
+        preview_popup,
+        preview_texture_cache,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        launcher_popup,
+        key_repeat,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        audio,
+        dbus,
+        bars,
+        target_output,
+        now,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7724,6 +8478,7 @@ fn sync_open_tray_menu(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     launcher_popup: &Option<LauncherSurface>,
@@ -7748,6 +8503,7 @@ fn sync_open_tray_menu(
             anr_modal,
             control_center,
             launcher_popup,
+            audio_popup,
             client,
             gpu,
             config,
@@ -7796,6 +8552,7 @@ fn sync_open_tray_menu(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         &mut None,
@@ -7810,8 +8567,20 @@ fn sync_open_tray_menu(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     if monitor_popup.is_some() {
         close_monitor_popup(monitor_popup, monitor_hover, collector, client);
@@ -7876,6 +8645,7 @@ fn sync_open_tray_menu(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
             );
             return Err(format!("create_layer_surface tray menu: {err}"));
@@ -7935,6 +8705,7 @@ fn reload_config(
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     launcher_popup: &mut Option<LauncherSurface>,
@@ -8049,6 +8820,7 @@ fn reload_config(
                         anr_modal,
                         control_center,
                         launcher_popup,
+                        audio_popup,
                         client,
                         dbus,
                         pending_tray_menu_anchor,
@@ -8130,6 +8902,7 @@ fn reload_config(
                         anr_modal,
                         tray_menu_popup,
                         launcher_popup,
+                        audio_popup,
                         client,
                         dbus,
                     );
@@ -8155,6 +8928,53 @@ fn reload_config(
                             w,
                             h,
                             cc.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(ap) = audio_popup.as_mut() {
+                let (bar_pos, top_margin, bottom_margin, _anchor, right_margin, left_margin) =
+                    audio_popup_anchor_and_margins(
+                        config,
+                        ap.output_id,
+                        ap.output_name.as_deref(),
+                        bars,
+                    );
+                if bar_pos != ap.bar_pos {
+                    close_audio_popup(
+                        audio_popup,
+                        backdrop,
+                        polkit_modal,
+                        pinentry_modal,
+                        anr_modal,
+                        control_center,
+                        tray_menu_popup,
+                        launcher_popup,
+                        client,
+                    );
+                } else {
+                    client.set_layer_margins(
+                        ap.ids.layer_surface_id,
+                        top_margin,
+                        right_margin,
+                        bottom_margin,
+                        left_margin,
+                    );
+                    let audio_state = audio.state();
+                    if !ap.closing {
+                        resize_audio_popup(ap, &audio_state, client);
+                    }
+                    if let Some((w, h)) = ap.configured {
+                        present_audio_popup(
+                            client,
+                            gpu.as_deref_mut(),
+                            ap,
+                            config,
+                            &audio_state,
+                            None,
+                            w,
+                            h,
+                            ap.view.has_active_animations(),
                         )?;
                     }
                 }
@@ -8262,6 +9082,7 @@ fn open_launcher(
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -8297,6 +9118,7 @@ fn open_launcher(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
             client,
         );
     }
@@ -8324,8 +9146,20 @@ fn open_launcher(
         anr_modal,
         tray_menu_popup,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
+    );
+    close_audio_popup(
+        audio_popup,
+        backdrop,
+        polkit_modal,
+        pinentry_modal,
+        anr_modal,
+        control_center,
+        tray_menu_popup,
+        launcher_popup,
+        client,
     );
     close_tray_menu_popup(
         tray_menu_popup,
@@ -8335,6 +9169,7 @@ fn open_launcher(
         anr_modal,
         control_center,
         launcher_popup,
+        audio_popup,
         client,
         dbus,
         pending_tray_menu_anchor,
@@ -8381,6 +9216,7 @@ fn open_launcher(
                 control_center,
                 tray_menu_popup,
                 launcher_popup,
+                audio_popup,
                 client,
             );
             return Err(format!("create_layer_surface launcher: {err}"));
@@ -8441,6 +9277,7 @@ fn apply_reload_config(
     preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     media_popup: &mut Option<MediaSurface>,
     media_hover: &mut MonitorHoverState,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -8476,6 +9313,7 @@ fn apply_reload_config(
         preview_texture_cache,
         tray_menu_popup,
         control_center,
+        audio_popup,
         media_popup,
         media_hover,
         launcher_popup,
@@ -8572,6 +9410,7 @@ fn execute_launcher_activation(
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -8622,6 +9461,7 @@ fn execute_launcher_activation(
         anr_modal,
         control_center,
         tray_menu_popup,
+        audio_popup,
         client,
     );
     let _ = client.flush();
@@ -8741,6 +9581,7 @@ fn execute_launcher_activation(
                 let audio_state = audio.state();
                 toggle_control_center(
                     control_center,
+                    audio_popup,
                     monitor_popup,
                     monitor_hover,
                     media_popup,
@@ -8775,6 +9616,7 @@ fn execute_launcher_activation(
                     media_popup,
                     media_hover,
                     control_center,
+                    audio_popup,
                     preview_popup,
                     preview_texture_cache,
                     tray_menu_popup,
@@ -8808,6 +9650,7 @@ fn execute_launcher_activation(
                     preview_texture_cache,
                     tray_menu_popup,
                     control_center,
+                    audio_popup,
                     media_popup,
                     media_hover,
                     monitor_popup,
@@ -8851,6 +9694,7 @@ fn handle_launcher_key_dispatch(
     pinentry_modal: &mut Option<PinentryModalSurface>,
     anr_modal: &mut Option<AnrModalSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    audio_popup: &mut Option<AudioPopupSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -8930,6 +9774,7 @@ fn handle_launcher_key_dispatch(
             anr_modal,
             control_center,
             tray_menu_popup,
+            audio_popup,
             client,
             gpu,
             config,
@@ -8946,6 +9791,7 @@ fn handle_launcher_key_dispatch(
             pinentry_modal,
             anr_modal,
             control_center,
+            audio_popup,
             tray_menu_popup,
             pending_tray_menu_anchor,
             monitor_popup,
@@ -9056,6 +9902,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut media_hover = MonitorHoverState::default();
     let mut media_art_tex = MediaArtTextureCache::default();
     let mut control_center: Option<ControlCenterSurface> = None;
+    let mut audio_popup: Option<AudioPopupSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut switcher_popup: Option<WindowSwitcherSurface> = None;
     let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
@@ -9283,6 +10130,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
+        if let Some(deadline) = audio_popup
+            .as_ref()
+            .and_then(|ap| ap.view.slider_override_deadline())
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         if launcher_popup
             .as_ref()
             .is_some_and(|l| !l.view.is_closing())
@@ -9366,6 +10219,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &control_center,
                 &tray_menu_popup,
                 &launcher_popup,
+                &audio_popup,
                 &mut client,
                 gpu.as_mut(),
                 &config,
@@ -9386,6 +10240,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut media_popup,
                         &mut media_hover,
                         &mut control_center,
+                        &mut audio_popup,
                         &mut preview_popup,
                         &mut preview_texture_cache,
                         &mut switcher_popup,
@@ -9427,6 +10282,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut launcher_popup,
                 &mut key_repeat,
                 &mut control_center,
+                &mut audio_popup,
                 &mut monitor_popup,
                 &mut monitor_hover,
                 &mut media_popup,
@@ -9463,6 +10319,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_popup,
                 &mut media_hover,
                 &mut control_center,
+                &mut audio_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -9591,6 +10448,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut pinentry_modal,
                     &mut anr_modal,
                     &mut control_center,
+                    &mut audio_popup,
                     &mut tray_menu_popup,
                     &mut pending_tray_menu_anchor,
                     &mut monitor_popup,
@@ -9834,8 +10692,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &tray_menu_popup,
                             &launcher_popup,
+                            &audio_popup,
                             &mut client,
                             &dbus,
+                        );
+                    }
+                    if audio_popup
+                        .as_ref()
+                        .is_some_and(|ap| ap.output_id == Some(wl_output_id))
+                    {
+                        close_audio_popup(
+                            &mut audio_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &mut client,
                         );
                     }
                     if preview_popup
@@ -9866,6 +10741,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &launcher_popup,
+                            &audio_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -9885,6 +10761,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &tray_menu_popup,
+                            &audio_popup,
                             &mut client,
                         );
                     }
@@ -10051,6 +10928,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 &dbus,
                             );
@@ -10070,6 +10948,40 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 cc.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { AUDIO_POPUP_LOGICAL_W } else { width };
+                        let h = if height == 0 { ap.logical_h } else { height };
+                        ap.configured = Some((w, h));
+                        ap.view.step_animations(Instant::now());
+                        if ap.view.is_fully_closed() {
+                            close_audio_popup(
+                                &mut audio_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let audio_state = audio.state();
+                            present_audio_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                ap,
+                                &config,
+                                &audio_state,
+                                Some(serial),
+                                w,
+                                h,
+                                ap.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -10087,6 +10999,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &control_center,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -10273,6 +11186,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &control_center,
                                 &tray_menu_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         } else {
@@ -10440,6 +11354,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                             continue;
@@ -10457,6 +11372,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &control_center,
                             &tray_menu_popup,
                             &launcher_popup,
+                            &audio_popup,
                             &mut client,
                         );
                         continue;
@@ -10480,6 +11396,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                             continue;
@@ -10490,6 +11407,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut launcher_popup,
+                            &mut audio_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -10532,8 +11450,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &tray_menu_popup,
                             &launcher_popup,
+                            &audio_popup,
                             &mut client,
                             &dbus,
+                        );
+                        continue;
+                    }
+                    if audio_popup
+                        .as_ref()
+                        .is_some_and(|ap| ap.ids.surface_id == surface_id)
+                    {
+                        close_audio_popup(
+                            &mut audio_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &pinentry_modal,
+                            &anr_modal,
+                            &control_center,
+                            &tray_menu_popup,
+                            &launcher_popup,
+                            &mut client,
                         );
                         continue;
                     }
@@ -10549,6 +11485,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &launcher_popup,
+                            &audio_popup,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -10569,6 +11506,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &tray_menu_popup,
+                            &audio_popup,
                             &mut client,
                         );
                         continue;
@@ -10746,6 +11684,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 w,
                                 h,
                                 cc.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        ap.scale_120 = scale_120;
+                        if let Some((w, h)) = ap.configured {
+                            let audio_state = audio.state();
+                            present_audio_popup(
+                                &mut client,
+                                gpu.as_mut(),
+                                ap,
+                                &config,
+                                &audio_state,
+                                None,
+                                w,
+                                h,
+                                ap.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(menu) = tray_menu_popup
@@ -11041,6 +11998,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_monitor = false;
                     let mut released_media = false;
                     let mut released_cc = false;
+                    let mut released_audio = false;
                     let mut released_menu = false;
                     let mut released_preview = false;
                     let mut released_switcher = false;
@@ -11091,6 +12049,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if cc.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_cc = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(ap) = audio_popup.as_mut() {
+                                if ap.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_audio = true;
                                 }
                             }
                         }
@@ -11274,6 +12240,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 client.destroy_buffer(buffer_id);
                                 handled = true;
                                 released_cc = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(ap) = audio_popup.as_mut() {
+                            if let Some(pos) = ap
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                ap.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_audio = true;
                             }
                         }
                     }
@@ -11524,6 +12504,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &anr_modal,
                                         &tray_menu_popup,
                                         &launcher_popup,
+                                        &audio_popup,
                                         &mut client,
                                         &dbus,
                                     );
@@ -11551,6 +12532,46 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_audio {
+                        if let Some(ap) = audio_popup.as_mut() {
+                            if (ap.view.has_active_animations() || ap.closing || ap.dirty)
+                                && !ap.frame_pending
+                            {
+                                let changed = ap.view.step_animations(Instant::now());
+                                if ap.view.is_fully_closed() {
+                                    close_audio_popup(
+                                        &mut audio_popup,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &pinentry_modal,
+                                        &anr_modal,
+                                        &control_center,
+                                        &tray_menu_popup,
+                                        &launcher_popup,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = ap.view.has_active_animations();
+                                    if changed || active || ap.dirty {
+                                        if let Some((w, h)) = ap.configured {
+                                            let audio_state = audio.state();
+                                            present_audio_popup(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                ap,
+                                                &config,
+                                                &audio_state,
+                                                None,
+                                                w,
+                                                h,
+                                                active || ap.view.dragging_slider().is_some(),
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if released_menu {
                         if let Some(menu) = tray_menu_popup.as_mut() {
                             if (menu.view.has_active_animations() || menu.closing)
@@ -11566,6 +12587,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &anr_modal,
                                         &control_center,
                                         &launcher_popup,
+                                        &audio_popup,
                                         &mut client,
                                         &dbus,
                                         &mut pending_tray_menu_anchor,
@@ -11732,6 +12754,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         }
@@ -11783,6 +12806,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         }
@@ -11802,6 +12826,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &anr_modal,
                                         &control_center,
                                         &tray_menu_popup,
+                                        &audio_popup,
                                         &mut client,
                                     );
                                 } else if active {
@@ -12002,6 +13027,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut media_popup,
                             &mut media_hover,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -12029,6 +13055,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_popup,
                             &mut monitor_hover,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -12135,6 +13162,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         cc.last_cursor_shape = Some(shape);
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        ap.pointer_enter_serial = Some(serial);
+                        ap.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&ap.ids, ap.scale_120);
+                        let hit = ap.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() || ap.view.dragging_slider().is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        ap.last_cursor_shape = Some(shape);
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -12528,6 +13570,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         cc.pointer_enter_serial = None;
                         cc.last_cursor_shape = None;
                         cc.pointer_pos = None;
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        ap.pointer_enter_serial = None;
+                        ap.last_cursor_shape = None;
+                        if ap.view.dragging_slider().is_none() {
+                            ap.pointer_pos = None;
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -12775,6 +13826,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut media_popup,
                             &mut media_hover,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -12802,6 +13854,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut monitor_popup,
                             &mut monitor_hover,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut preview_popup,
                             &mut preview_texture_cache,
                             &mut tray_menu_popup,
@@ -12928,6 +13981,61 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if cc.last_cursor_shape != Some(shape) {
                                     client.set_cursor_shape(serial, shape);
                                     cc.last_cursor_shape = Some(shape);
+                                }
+                            }
+                        }
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        ap.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&ap.ids, ap.scale_120);
+                        if !ap.closing && ap.view.dragging_slider().is_some() {
+                            if let Some(serial) = ap.pointer_enter_serial {
+                                let shape = wp_cursor_shape_device_v1::SHAPE_POINTER;
+                                if ap.last_cursor_shape != Some(shape) {
+                                    client.set_cursor_shape(serial, shape);
+                                    ap.last_cursor_shape = Some(shape);
+                                }
+                            }
+                            if let Some((slider, pct)) =
+                                ap.view.update_slider_drag((x as f32) * scale)
+                            {
+                                let audio_state = audio.state();
+                                if let Some(node_id) =
+                                    audio_popup_slider_node_id(&audio_state, slider)
+                                {
+                                    audio
+                                        .send(AudioCommand::SetVolume { node_id, volume_pct: pct });
+                                }
+                                ap.dirty = true;
+                                if !ap.frame_pending {
+                                    if let Some((w, h)) = ap.configured {
+                                        present_audio_popup(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            ap,
+                                            &config,
+                                            &audio_state,
+                                            None,
+                                            w,
+                                            h,
+                                            true,
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else {
+                            let hit = ap.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                            if let Some(serial) = ap.pointer_enter_serial {
+                                let shape = if hit.is_some() {
+                                    wp_cursor_shape_device_v1::SHAPE_POINTER
+                                } else {
+                                    wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                                };
+                                if ap.last_cursor_shape != Some(shape) {
+                                    client.set_cursor_shape(serial, shape);
+                                    ap.last_cursor_shape = Some(shape);
                                 }
                             }
                         }
@@ -13261,8 +14369,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
                     if !pressed && button == wl_pointer::BTN_LEFT {
+                        let release_now = Instant::now();
                         if let Some(cc) = control_center.as_mut() {
-                            finish_control_center_slider_drag(cc, &dbus, Instant::now());
+                            finish_control_center_slider_drag(cc, &dbus, release_now);
+                        }
+                        if let Some(ap) = audio_popup.as_mut() {
+                            if let Some((slider, pct)) = ap.view.end_slider_drag(release_now) {
+                                let audio_state = audio.state();
+                                if let Some(node_id) =
+                                    audio_popup_slider_node_id(&audio_state, slider)
+                                {
+                                    audio
+                                        .send(AudioCommand::SetVolume { node_id, volume_pct: pct });
+                                }
+                                ap.dirty = true;
+                                if !ap.frame_pending {
+                                    if let Some((w, h)) = ap.configured {
+                                        present_audio_popup(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            ap,
+                                            &config,
+                                            &audio_state,
+                                            None,
+                                            w,
+                                            h,
+                                            ap.view.has_active_animations(),
+                                        )?;
+                                    }
+                                }
+                            }
+                            if ap.pointer_enter_serial.is_none() {
+                                ap.pointer_pos = None;
+                            }
                         }
                     }
                     if window_inspector
@@ -13678,6 +14817,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut control_center,
                                 &mut tray_menu_popup,
                                 &mut launcher_popup,
+                                &mut audio_popup,
                                 &mut key_repeat,
                                 &mut backdrop,
                                 &polkit_modal,
@@ -13737,6 +14877,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &control_center,
                                                 &tray_menu_popup,
                                                 &launcher_popup,
+                                                &audio_popup,
                                                 &mut client,
                                                 gpu.as_mut(),
                                                 &config,
@@ -13794,6 +14935,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -13810,6 +14952,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -13879,6 +15022,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -13910,6 +15054,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -13927,6 +15072,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &control_center,
                                             &tray_menu_popup,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -13997,6 +15143,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut pinentry_modal,
                                                 &mut anr_modal,
                                                 &mut control_center,
+                                                &mut audio_popup,
                                                 &mut tray_menu_popup,
                                                 &mut pending_tray_menu_anchor,
                                                 &mut monitor_popup,
@@ -14468,6 +15615,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     gpu.as_mut(),
                                                     &config,
@@ -14519,6 +15667,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -14546,6 +15695,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -14560,6 +15710,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
@@ -14574,10 +15725,151 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
                                                 );
                                                 dbus.send_system(SystemCommand::Power(act));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ap) = audio_popup
+                            .as_ref()
+                            .filter(|a| a.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !ap.closing {
+                                if let Some((x, y)) = ap.pointer_pos {
+                                    let scale = effective_scale(&ap.ids, ap.scale_120);
+                                    if let Some(action) =
+                                        ap.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        match action {
+                                            AudioPopupAction::SelectTab(tab) => {
+                                                if let Some(ap) = audio_popup.as_mut() {
+                                                    ap.view.set_active_tab(tab);
+                                                    let audio_state = audio.state();
+                                                    resize_audio_popup(
+                                                        ap,
+                                                        &audio_state,
+                                                        &mut client,
+                                                    );
+                                                    ap.dirty = true;
+                                                    if !ap.frame_pending {
+                                                        if let Some((w, h)) = ap.configured {
+                                                            present_audio_popup(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                ap,
+                                                                &config,
+                                                                &audio_state,
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                ap.view.has_active_animations(),
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            AudioPopupAction::ToggleDefaultSinkMute => {
+                                                audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                            }
+                                            AudioPopupAction::ToggleDefaultSourceMute => {
+                                                if let Some(src) = audio.state().default_source() {
+                                                    audio.send(AudioCommand::SetMute {
+                                                        node_id: src.id,
+                                                        muted: !src.muted,
+                                                    });
+                                                }
+                                            }
+                                            AudioPopupAction::SetSinkVolume(pct)
+                                            | AudioPopupAction::SetSourceVolume(pct)
+                                            | AudioPopupAction::SetStreamVolume {
+                                                volume_pct: pct,
+                                                ..
+                                            } => {
+                                                let (slider, node_id) = match action {
+                                                    AudioPopupAction::SetSinkVolume(_) => (
+                                                        AudioPopupSlider::Output,
+                                                        audio.state().default_sink().map(|d| d.id),
+                                                    ),
+                                                    AudioPopupAction::SetSourceVolume(_) => (
+                                                        AudioPopupSlider::Input,
+                                                        audio
+                                                            .state()
+                                                            .default_source()
+                                                            .map(|d| d.id),
+                                                    ),
+                                                    AudioPopupAction::SetStreamVolume {
+                                                        node_id,
+                                                        ..
+                                                    } => (
+                                                        AudioPopupSlider::Stream(node_id),
+                                                        Some(node_id),
+                                                    ),
+                                                    _ => unreachable!(),
+                                                };
+                                                if let Some(node_id) = node_id {
+                                                    audio.send(AudioCommand::SetVolume {
+                                                        node_id,
+                                                        volume_pct: pct,
+                                                    });
+                                                }
+                                                if let Some(ap) = audio_popup.as_mut() {
+                                                    ap.view.begin_slider_drag(slider, pct);
+                                                    ap.dirty = true;
+                                                    if !ap.frame_pending {
+                                                        if let Some((w, h)) = ap.configured {
+                                                            let audio_state = audio.state();
+                                                            present_audio_popup(
+                                                                &mut client,
+                                                                gpu.as_mut(),
+                                                                ap,
+                                                                &config,
+                                                                &audio_state,
+                                                                None,
+                                                                w,
+                                                                h,
+                                                                true,
+                                                            )?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            AudioPopupAction::SelectSink(name) => {
+                                                audio.send(AudioCommand::SetDefaultSink { name });
+                                            }
+                                            AudioPopupAction::SelectSource(name) => {
+                                                audio.send(AudioCommand::SetDefaultSource { name });
+                                            }
+                                            AudioPopupAction::ToggleStreamMute(node_id) => {
+                                                if let Some(stream) = audio
+                                                    .state()
+                                                    .streams
+                                                    .iter()
+                                                    .find(|s| s.id == node_id)
+                                                {
+                                                    audio.send(AudioCommand::SetMute {
+                                                        node_id,
+                                                        muted: !stream.muted,
+                                                    });
+                                                }
+                                            }
+                                            AudioPopupAction::OpenSoundSettings => {
+                                                close_audio_popup(
+                                                    &mut audio_popup,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &control_center,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &mut client,
+                                                );
+                                                spawn_settings();
                                             }
                                         }
                                     }
@@ -14606,6 +15898,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &anr_modal,
                                             &control_center,
                                             &launcher_popup,
+                                            &audio_popup,
                                             &mut client,
                                             gpu.as_mut(),
                                             &config,
@@ -14763,6 +16056,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut monitor_popup,
                                                 &mut monitor_hover,
                                                 &mut control_center,
+                                                &mut audio_popup,
                                                 &mut preview_popup,
                                                 &mut preview_texture_cache,
                                                 &mut tray_menu_popup,
@@ -14821,8 +16115,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &tray_menu_popup,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
+                                                );
+                                                close_audio_popup(
+                                                    &mut audio_popup,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &control_center,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &mut client,
                                                 );
                                                 if monitor_popup.is_some() {
                                                     close_monitor_popup(
@@ -14847,6 +16153,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &control_center,
                                                     &launcher_popup,
+                                                    &audio_popup,
                                                     &mut client,
                                                     &dbus,
                                                     &mut pending_tray_menu_anchor,
@@ -14870,10 +16177,51 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         }
                                         _ => {}
                                     }
+                                } else if is_audio {
+                                    match button {
+                                        wl_pointer::BTN_LEFT => {
+                                            if polkit_modal.is_some()
+                                                || pinentry_modal.is_some()
+                                                || anr_modal.is_some()
+                                            {
+                                                continue;
+                                            }
+                                            let audio_state = audio.state();
+                                            toggle_audio_popup(
+                                                &mut audio_popup,
+                                                &mut monitor_popup,
+                                                &mut monitor_hover,
+                                                &mut media_popup,
+                                                &mut media_hover,
+                                                &mut control_center,
+                                                &mut preview_popup,
+                                                &mut preview_texture_cache,
+                                                &mut tray_menu_popup,
+                                                &mut pending_tray_menu_anchor,
+                                                &mut launcher_popup,
+                                                &mut key_repeat,
+                                                &mut backdrop,
+                                                &polkit_modal,
+                                                &pinentry_modal,
+                                                &anr_modal,
+                                                &mut collector,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                &audio_state,
+                                                &dbus,
+                                                &bars,
+                                                Some((output_id, output_name)),
+                                                Instant::now(),
+                                            )?;
+                                        }
+                                        BTN_MIDDLE => {
+                                            audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                        }
+                                        _ => {}
+                                    }
                                 } else if button == wl_pointer::BTN_LEFT {
-                                    if is_audio {
-                                        audio.send(AudioCommand::ToggleDefaultSinkMute);
-                                    } else if let Some(action) = action {
+                                    if let Some(action) = action {
                                         match action {
                                             BarAction::SwitchWorkspace(idx) => {
                                                 if let Err(e) = tema_ipc.switch_workspace(idx) {
@@ -14895,6 +16243,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut media_popup,
                                                     &mut media_hover,
                                                     &mut control_center,
+                                                    &mut audio_popup,
                                                     &mut preview_popup,
                                                     &mut preview_texture_cache,
                                                     &mut tray_menu_popup,
@@ -14926,6 +16275,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 let audio_state = audio.state();
                                                 toggle_control_center(
                                                     &mut control_center,
+                                                    &mut audio_popup,
                                                     &mut monitor_popup,
                                                     &mut monitor_hover,
                                                     &mut media_popup,
@@ -15043,6 +16393,59 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None => {}
                                 }
                             }
+                        } else if let Some(ap) = audio_popup.as_mut().filter(|a| {
+                            a.ids.surface_id == surface_id
+                                && !a.closing
+                                && a.view.dragging_slider().is_none()
+                        }) {
+                            if let Some((x, y)) = ap.pointer_pos {
+                                let scale = effective_scale(&ap.ids, ap.scale_120);
+                                let delta: i8 = if value < 0.0 { 5 } else { -5 };
+                                if let Some(slider) =
+                                    ap.view.slider_at((x as f32) * scale, (y as f32) * scale)
+                                {
+                                    let audio_state = audio.state();
+                                    let target = match slider {
+                                        AudioPopupSlider::Output => {
+                                            audio_state.default_sink().map(|d| (d.id, d.volume_pct))
+                                        }
+                                        AudioPopupSlider::Input => audio_state
+                                            .default_source()
+                                            .map(|d| (d.id, d.volume_pct)),
+                                        AudioPopupSlider::Stream(id) => audio_state
+                                            .streams
+                                            .iter()
+                                            .find(|s| s.id == id)
+                                            .map(|s| (s.id, s.volume_pct)),
+                                    };
+                                    if let Some((node_id, actual_pct)) = target {
+                                        let scroll_now = Instant::now();
+                                        let cur = ap.view.displayed_slider_pct(slider, actual_pct);
+                                        let next_pct = step_clamped_pct(cur, delta);
+                                        ap.view.set_slider_optimistic(slider, next_pct, scroll_now);
+                                        audio.send(AudioCommand::SetVolume {
+                                            node_id,
+                                            volume_pct: next_pct,
+                                        });
+                                        ap.dirty = true;
+                                        if !ap.frame_pending {
+                                            if let Some((w, h)) = ap.configured {
+                                                present_audio_popup(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    ap,
+                                                    &config,
+                                                    &audio_state,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    ap.view.has_active_animations(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -15063,6 +16466,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -15126,6 +16530,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &control_center,
                                     &tray_menu_popup,
                                     &launcher_popup,
+                                    &audio_popup,
                                     &mut client,
                                     gpu.as_mut(),
                                     &config,
@@ -15141,6 +16546,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &control_center,
                                     &tray_menu_popup,
                                     &launcher_popup,
+                                    &audio_popup,
                                     &mut client,
                                     gpu.as_mut(),
                                     &config,
@@ -15195,6 +16601,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -15227,6 +16634,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut pinentry_modal,
                             &mut anr_modal,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut tray_menu_popup,
                             &mut pending_tray_menu_anchor,
                             &mut monitor_popup,
@@ -15280,6 +16688,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut launcher_popup,
+                            &mut audio_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -15430,6 +16839,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 &dbus,
                             );
@@ -15454,6 +16864,44 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(ap) = audio_popup
+                        .as_mut()
+                        .filter(|a| a.ids.surface_id == surface_id)
+                    {
+                        ap.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = ap.view.step_animations(frame_now);
+                        if ap.view.is_fully_closed() {
+                            close_audio_popup(
+                                &mut audio_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &pinentry_modal,
+                                &anr_modal,
+                                &control_center,
+                                &tray_menu_popup,
+                                &launcher_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let active = ap.view.has_active_animations();
+                            if changed || active || ap.dirty {
+                                if let Some((w, h)) = ap.configured {
+                                    let audio_state = audio.state();
+                                    present_audio_popup(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        ap,
+                                        &config,
+                                        &audio_state,
+                                        None,
+                                        w,
+                                        h,
+                                        active || ap.view.dragging_slider().is_some(),
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -15470,6 +16918,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &control_center,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                                 &dbus,
                                 &mut pending_tray_menu_anchor,
@@ -15605,6 +17054,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         } else {
@@ -15660,6 +17110,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         } else {
@@ -15708,6 +17159,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &control_center,
                                 &tray_menu_popup,
                                 &launcher_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         } else if let Some((w, h)) = modal.configured {
@@ -15739,6 +17191,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &control_center,
                                 &tray_menu_popup,
+                                &audio_popup,
                                 &mut client,
                             );
                         } else if active {
@@ -16618,6 +18071,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
 
+        if let Some(ap) = audio_popup.as_mut() {
+            let audio_state = audio.state();
+            if ap.view.reconcile_slider_overrides(&audio_state, grace_now) {
+                ap.dirty = true;
+                if !ap.frame_pending {
+                    if let Some((w, h)) = ap.configured {
+                        present_audio_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            ap,
+                            &config,
+                            &audio_state,
+                            None,
+                            w,
+                            h,
+                            ap.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+        }
+
         if audio.drain_wakeup() {
             let state = audio.state();
             for bar in &mut bars {
@@ -16654,6 +18129,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         h,
                         cc.view.has_active_animations(),
                     )?;
+                }
+            }
+            if let Some(ap) = audio_popup.as_mut() {
+                ap.view.reconcile_slider_overrides(&state, Instant::now());
+                if !ap.closing {
+                    resize_audio_popup(ap, &state, &mut client);
+                }
+                ap.dirty = true;
+                if !ap.frame_pending {
+                    if let Some((w, h)) = ap.configured {
+                        present_audio_popup(
+                            &mut client,
+                            gpu.as_mut(),
+                            ap,
+                            &config,
+                            &state,
+                            None,
+                            w,
+                            h,
+                            ap.view.has_active_animations(),
+                        )?;
+                    }
                 }
             }
         }
@@ -16720,6 +18217,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_popup,
                 &mut media_hover,
                 &mut control_center,
+                &mut audio_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -16755,6 +18253,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_popup,
                 &mut media_hover,
                 &mut control_center,
+                &mut audio_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &launcher_popup,
@@ -16883,6 +18382,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut preview_texture_cache,
                 &mut tray_menu_popup,
                 &mut control_center,
+                &mut audio_popup,
                 &mut media_popup,
                 &mut media_hover,
                 &mut monitor_popup,
@@ -16918,6 +18418,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut launcher_popup,
                     &mut key_repeat,
                     &mut control_center,
+                    &mut audio_popup,
                     &mut monitor_popup,
                     &mut monitor_hover,
                     &mut media_popup,
@@ -16960,6 +18461,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut preview_texture_cache,
                         &mut tray_menu_popup,
                         &mut control_center,
+                        &mut audio_popup,
                         &mut media_popup,
                         &mut media_hover,
                         &mut monitor_popup,
@@ -16995,6 +18497,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut launcher_popup,
                             &mut key_repeat,
                             &mut control_center,
+                            &mut audio_popup,
                             &mut monitor_popup,
                             &mut monitor_hover,
                             &mut media_popup,
@@ -17028,6 +18531,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &tray_menu_popup,
+                            &audio_popup,
                             &mut client,
                         );
                     }
@@ -17046,6 +18550,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut media_popup,
                         &mut media_hover,
                         &mut control_center,
+                        &mut audio_popup,
                         &mut preview_popup,
                         &mut preview_texture_cache,
                         &mut tray_menu_popup,
@@ -17092,6 +18597,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &anr_modal,
                                 &control_center,
                                 &tray_menu_popup,
+                                &audio_popup,
                                 &mut client,
                                 gpu.as_mut(),
                                 &config,
@@ -17136,6 +18642,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &mut media_popup,
                                 &mut media_hover,
                                 &mut control_center,
+                                &mut audio_popup,
                                 &mut preview_popup,
                                 &mut preview_texture_cache,
                                 &mut tray_menu_popup,
@@ -17160,6 +18667,60 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                 }
+                CtlRequest::ToggleAudio => {
+                    if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-audio while modal is open");
+                        continue;
+                    }
+                    let focused_output = tema_ipc
+                        .state()
+                        .focused_window
+                        .as_ref()
+                        .and_then(|w| w.output.as_deref())
+                        .and_then(|name| {
+                            client
+                                .outputs()
+                                .iter()
+                                .find(|o| o.name.as_deref() == Some(name))
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    let target_output = focused_output
+                        .or_else(|| bars.first().map(|b| (b.output_id, b.output_name.clone())))
+                        .or_else(|| {
+                            client
+                                .outputs()
+                                .first()
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    let audio_state = audio.state();
+                    toggle_audio_popup(
+                        &mut audio_popup,
+                        &mut monitor_popup,
+                        &mut monitor_hover,
+                        &mut media_popup,
+                        &mut media_hover,
+                        &mut control_center,
+                        &mut preview_popup,
+                        &mut preview_texture_cache,
+                        &mut tray_menu_popup,
+                        &mut pending_tray_menu_anchor,
+                        &mut launcher_popup,
+                        &mut key_repeat,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &mut collector,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &audio_state,
+                        &dbus,
+                        &bars,
+                        target_output,
+                        Instant::now(),
+                    )?;
+                }
                 CtlRequest::ToggleControlCenter => {
                     if polkit_modal.is_some() || pinentry_modal.is_some() || anr_modal.is_some() {
                         log::debug!("ignoring ctl toggle-control-center while modal is open");
@@ -17175,6 +18736,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &control_center,
                             &tray_menu_popup,
+                            &audio_popup,
                             &mut client,
                         );
                     }
@@ -17190,6 +18752,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let audio_state = audio.state();
                     toggle_control_center(
                         &mut control_center,
+                        &mut audio_popup,
                         &mut monitor_popup,
                         &mut monitor_hover,
                         &mut media_popup,
@@ -17224,6 +18787,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     let ctl_now = Instant::now();
                     let had_open_popup = control_center.is_some()
+                        || audio_popup.is_some()
                         || tray_menu_popup.is_some()
                         || pending_tray_menu_anchor.is_some()
                         || monitor_popup.is_some()
@@ -17240,6 +18804,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut launcher_popup,
+                            &mut audio_popup,
                             &mut key_repeat,
                             &mut backdrop,
                             &polkit_modal,
@@ -17362,8 +18927,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &anr_modal,
                         &tray_menu_popup,
                         &launcher_popup,
+                        &audio_popup,
                         &mut client,
                         &dbus,
+                    );
+                    close_audio_popup(
+                        &mut audio_popup,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &pinentry_modal,
+                        &anr_modal,
+                        &control_center,
+                        &tray_menu_popup,
+                        &launcher_popup,
+                        &mut client,
                     );
                     if monitor_popup.is_some() {
                         close_monitor_popup(
@@ -17384,6 +18961,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &anr_modal,
                         &control_center,
                         &launcher_popup,
+                        &audio_popup,
                         &mut client,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -17398,6 +18976,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &anr_modal,
                         &control_center,
                         &tray_menu_popup,
+                        &audio_popup,
                         &mut client,
                     );
                     if screenshot_overlay.is_some() {
@@ -17454,6 +19033,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut media_popup,
                 &mut media_hover,
                 &mut control_center,
+                &mut audio_popup,
                 &mut preview_popup,
                 &mut preview_texture_cache,
                 &mut switcher_popup,
@@ -17527,6 +19107,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
+        &audio_popup,
         &mut client,
     );
     finish_pinentry_modal(
@@ -17538,6 +19119,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
+        &audio_popup,
         &mut client,
     );
     close_anr_modal(
@@ -17548,6 +19130,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &control_center,
         &tray_menu_popup,
         &launcher_popup,
+        &audio_popup,
         &mut client,
     );
     close_launcher(
@@ -17559,6 +19142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &anr_modal,
         &control_center,
         &tray_menu_popup,
+        &audio_popup,
         &mut client,
     );
     close_preview_popup(&mut preview_popup, &mut preview_texture_cache, &mut client);
@@ -17571,8 +19155,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &anr_modal,
         &tray_menu_popup,
         &launcher_popup,
+        &audio_popup,
         &mut client,
         &dbus,
+    );
+    close_audio_popup(
+        &mut audio_popup,
+        &mut backdrop,
+        &polkit_modal,
+        &pinentry_modal,
+        &anr_modal,
+        &control_center,
+        &tray_menu_popup,
+        &launcher_popup,
+        &mut client,
     );
     close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
     close_media_popup(&mut media_popup, &mut media_hover, &mut client);
@@ -17584,6 +19180,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &anr_modal,
         &control_center,
         &launcher_popup,
+        &audio_popup,
         &mut client,
         &dbus,
         &mut pending_tray_menu_anchor,
@@ -17627,6 +19224,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(preview_popup);
     drop(switcher_popup);
     drop(control_center);
+    drop(audio_popup);
     drop(monitor_popup);
     drop(media_popup);
     drop(notif_surface);
@@ -18189,6 +19787,43 @@ mod tests {
             ),
             (Anchor::BOTTOM | Anchor::RIGHT, 12, 0)
         );
+    }
+
+    #[test]
+    fn audio_popup_horizontal_alignment_centers_on_pill_and_clamps_to_edges() {
+        assert_eq!(AudioPopupTab::default(), AudioPopupTab::Output);
+        let (anchor, right_m, left_m) = audio_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            Some(1920.0),
+            2.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 960 - (AUDIO_POPUP_LOGICAL_W as i32 / 2));
+
+        let (anchor, right_m, left_m) = audio_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(40.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 12);
+
+        let (anchor, right_m, left_m) = audio_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(1880.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1920 - AUDIO_POPUP_LOGICAL_W as i32 - 12);
     }
 
     #[test]
