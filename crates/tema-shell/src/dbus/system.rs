@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use zbus::{
@@ -15,11 +18,11 @@ use {
     crate::{
         battery::{apply_upower_properties, UPOWER_DEST, UPOWER_DEVICE_IFACE, UPOWER_DISPLAY_PATH},
         system::{
-            apply_upower_root_properties, read_system_backlight, DateTimeState, PowerProfileState,
-            SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE, LOGIN1_MANAGER_PATH,
-            LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE, PPD_HADESS_DEST, PPD_HADESS_IFACE,
-            PPD_HADESS_PATH, PPD_UPOWER_DEST, PPD_UPOWER_IFACE, PPD_UPOWER_PATH, TIMEDATE1_DEST,
-            TIMEDATE1_IFACE, TIMEDATE1_PATH,
+            apply_upower_root_properties, read_system_backlight, DateTimeState, PowerAction,
+            PowerCapabilities, PowerProfileState, SystemCommand, LOGIN1_DEST, LOGIN1_MANAGER_IFACE,
+            LOGIN1_MANAGER_PATH, LOGIN1_SESSION_AUTO_PATH, LOGIN1_SESSION_IFACE, PPD_HADESS_DEST,
+            PPD_HADESS_IFACE, PPD_HADESS_PATH, PPD_UPOWER_DEST, PPD_UPOWER_IFACE, PPD_UPOWER_PATH,
+            SD_LOGIND_SKIP_INHIBITORS, TIMEDATE1_DEST, TIMEDATE1_IFACE, TIMEDATE1_PATH,
         },
     },
 };
@@ -118,6 +121,52 @@ pub(super) async fn setup_upower_root(
             None
         }
     }
+}
+
+static POWER_ERROR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_power_error_seq() -> u64 {
+    POWER_ERROR_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+async fn query_login1_can(conn: &Connection, method: &str) -> bool {
+    let Ok(reply) = conn
+        .call_method(
+            Some(LOGIN1_DEST),
+            LOGIN1_MANAGER_PATH,
+            Some(LOGIN1_MANAGER_IFACE),
+            method,
+            &(),
+        )
+        .await
+    else {
+        return false;
+    };
+    let Ok(res) = reply.body().deserialize::<String>() else {
+        return false;
+    };
+    matches!(res.as_str(), "yes" | "challenge")
+}
+
+pub async fn query_power_capabilities(conn: &zbus::Connection) -> PowerCapabilities {
+    PowerCapabilities {
+        can_suspend: query_login1_can(conn, "CanSuspend").await,
+        can_hibernate: query_login1_can(conn, "CanHibernate").await,
+        can_hybrid_sleep: query_login1_can(conn, "CanHybridSleep").await,
+    }
+}
+
+fn record_power_error(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    action: PowerAction,
+    message: String,
+) {
+    let seq = next_power_error_seq();
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        snap.last_power_error = Some((seq, action, message));
+        true
+    });
 }
 
 pub(super) async fn acquire_lid_inhibitor(conn: &Connection) -> Option<zbus::OwnedFd> {
@@ -586,6 +635,67 @@ pub(super) async fn handle_system_command(
                 .await
             {
                 log::warn!("login1 Manager.{method}(false) failed: {err}");
+            }
+        }
+        SystemCommand::PowerWithFlags { action, skip_inhibitors } => {
+            let Some(method) = action.login1_method() else {
+                return;
+            };
+            let Some(conn) = system_conn else {
+                log::warn!("login1 {method} skipped: system D-Bus unavailable");
+                record_power_error(
+                    snapshot,
+                    wakeup_write_fd,
+                    action,
+                    "system D-Bus unavailable".to_string(),
+                );
+                return;
+            };
+            if skip_inhibitors {
+                if let Some(wf_method) = action.login1_with_flags_method() {
+                    match conn
+                        .call_method(
+                            Some(LOGIN1_DEST),
+                            LOGIN1_MANAGER_PATH,
+                            Some(LOGIN1_MANAGER_IFACE),
+                            wf_method,
+                            &(SD_LOGIND_SKIP_INHIBITORS,),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                                snap.last_power_error.take().is_some()
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "login1 Manager.{wf_method}({SD_LOGIND_SKIP_INHIBITORS:#x}) failed, falling back to {method}(false): {err}"
+                            );
+                        }
+                    }
+                }
+            }
+            match conn
+                .call_method(
+                    Some(LOGIN1_DEST),
+                    LOGIN1_MANAGER_PATH,
+                    Some(LOGIN1_MANAGER_IFACE),
+                    method,
+                    &(false,),
+                )
+                .await
+            {
+                Ok(_) => {
+                    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                        snap.last_power_error.take().is_some()
+                    });
+                }
+                Err(err) => {
+                    log::warn!("login1 Manager.{method}(false) failed: {err}");
+                    record_power_error(snapshot, wakeup_write_fd, action, err.to_string());
+                }
             }
         }
         SystemCommand::SetLidInhibit(enable) => {

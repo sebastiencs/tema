@@ -29,8 +29,8 @@ use crate::{
     printers::{PrinterCommand, PrintersState},
     storage::{StorageCommand, StorageOpFeedback, StorageState},
     system::{
-        apply_upower_root_properties, BrightnessState, DateTimeState, PowerProfileState,
-        SystemCommand,
+        apply_upower_root_properties, BrightnessState, DateTimeState, PowerAction,
+        PowerProfileState, SystemCommand,
     },
     tray::{TrayCommand, TrayState},
     vpn::{VpnCommand, VpnServicesState},
@@ -49,7 +49,7 @@ mod tray;
 mod vpn;
 
 pub use {
-    crate::system::UpowerRootState,
+    crate::system::{PowerCapabilities, UpowerRootState, SD_LOGIND_SKIP_INHIBITORS},
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
@@ -81,6 +81,8 @@ impl DbusWakeupHandle {
 pub struct DbusSnapshot {
     pub battery: BatteryState,
     pub upower_root: UpowerRootState,
+    pub power_capabilities: PowerCapabilities,
+    pub last_power_error: Option<(u64, PowerAction, String)>,
     pub media: MediaState,
     pub tray: TrayState,
     pub notifications: NotificationState,
@@ -535,16 +537,21 @@ async fn run_dbus_loop(
         Some(conn) => system::setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
         None => None,
     };
-    let mut upower_root_stream = if daemon {
-        match system_conn.as_ref() {
-            Some(conn) => {
-                system::setup_upower_root(conn, &snapshot, wakeup_write_fd.as_deref()).await
-            }
-            None => None,
-        }
-    } else {
-        None
+    let mut upower_root_stream = match system_conn.as_ref() {
+        Some(conn) => system::setup_upower_root(conn, &snapshot, wakeup_write_fd.as_deref()).await,
+        None => None,
     };
+    if let Some(conn) = system_conn.as_ref() {
+        let caps = system::query_power_capabilities(conn).await;
+        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            if snap.power_capabilities != caps {
+                snap.power_capabilities = caps;
+                true
+            } else {
+                false
+            }
+        });
+    }
     let mut lid_inhibitor: Option<zbus::OwnedFd> = None;
     let mut nm_stream = match system_conn.as_ref() {
         Some(conn) => network::setup_network_stream(conn).await,
@@ -1504,6 +1511,8 @@ mod tests {
         assert_eq!(snap.battery.status, BatteryStatus::Unknown);
         assert_eq!(snap.upower_root, UpowerRootState::default());
         assert!(!snap.upower_root.synced);
+        assert_eq!(snap.power_capabilities, PowerCapabilities::default());
+        assert_eq!(snap.last_power_error, None);
         assert_eq!(snap.media.player_name, None);
         assert_eq!(snap.media.status, PlaybackStatus::Stopped);
         assert!(snap.media.title.is_empty());

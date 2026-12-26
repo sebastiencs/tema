@@ -144,11 +144,25 @@ where
     *state != before
 }
 
+/// systemd-logind `SuspendWithFlags` / `HibernateWithFlags` / `HybridSleepWithFlags` flag:
+/// bypasses active `"block"` / `"block-weak"` inhibitors when Polkit allows.
+pub const SD_LOGIND_SKIP_INHIBITORS: u64 = 0x10;
+
+/// Supported `org.freedesktop.login1.Manager` sleep capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PowerCapabilities {
+    pub can_suspend: bool,
+    pub can_hibernate: bool,
+    pub can_hybrid_sleep: bool,
+}
+
 /// Power action triggered from the Control Center or greeter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerAction {
     Lock,
     Suspend,
+    Hibernate,
+    HybridSleep,
     Reboot,
     PowerOff,
 }
@@ -159,8 +173,22 @@ impl PowerAction {
         match self {
             Self::Lock => None,
             Self::Suspend => Some("Suspend"),
+            Self::Hibernate => Some("Hibernate"),
+            Self::HybridSleep => Some("HybridSleep"),
             Self::Reboot => Some("Reboot"),
             Self::PowerOff => Some("PowerOff"),
+        }
+    }
+
+    /// Corresponding `org.freedesktop.login1.Manager` `*WithFlags` method name, or `None` for `Lock`.
+    pub fn login1_with_flags_method(self) -> Option<&'static str> {
+        match self {
+            Self::Lock => None,
+            Self::Suspend => Some("SuspendWithFlags"),
+            Self::Hibernate => Some("HibernateWithFlags"),
+            Self::HybridSleep => Some("HybridSleepWithFlags"),
+            Self::Reboot => Some("RebootWithFlags"),
+            Self::PowerOff => Some("PowerOffWithFlags"),
         }
     }
 }
@@ -176,6 +204,7 @@ pub enum SystemCommand {
     SetNtp(bool),
     SetTimezone(String),
     Power(PowerAction),
+    PowerWithFlags { action: PowerAction, skip_inhibitors: bool },
     SetLidInhibit(bool),
 }
 
@@ -395,5 +424,35 @@ mod tests {
         let v_now_closed = zbus::Variant::from(true);
         assert!(apply_upower_root_properties(&mut state, [("LidIsClosed", &v_now_closed)]));
         assert!(state.lid_is_closed);
+    }
+
+    #[test]
+    fn power_action_login1_methods_include_hibernate_and_with_flags() {
+        assert_eq!(SD_LOGIND_SKIP_INHIBITORS, 0x10);
+        assert_eq!(
+            PowerCapabilities::default(),
+            PowerCapabilities {
+                can_suspend: false,
+                can_hibernate: false,
+                can_hybrid_sleep: false,
+            }
+        );
+
+        assert_eq!(PowerAction::Lock.login1_method(), None);
+        assert_eq!(PowerAction::Suspend.login1_method(), Some("Suspend"));
+        assert_eq!(PowerAction::Hibernate.login1_method(), Some("Hibernate"));
+        assert_eq!(PowerAction::HybridSleep.login1_method(), Some("HybridSleep"));
+        assert_eq!(PowerAction::Reboot.login1_method(), Some("Reboot"));
+        assert_eq!(PowerAction::PowerOff.login1_method(), Some("PowerOff"));
+
+        assert_eq!(PowerAction::Lock.login1_with_flags_method(), None);
+        assert_eq!(PowerAction::Suspend.login1_with_flags_method(), Some("SuspendWithFlags"));
+        assert_eq!(PowerAction::Hibernate.login1_with_flags_method(), Some("HibernateWithFlags"));
+        assert_eq!(
+            PowerAction::HybridSleep.login1_with_flags_method(),
+            Some("HybridSleepWithFlags")
+        );
+        assert_eq!(PowerAction::Reboot.login1_with_flags_method(), Some("RebootWithFlags"));
+        assert_eq!(PowerAction::PowerOff.login1_with_flags_method(), Some("PowerOffWithFlags"));
     }
 }

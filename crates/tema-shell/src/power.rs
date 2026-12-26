@@ -380,6 +380,7 @@ mod tests {
             lid_close_battery: LidCloseAction::Ignore,
             ignore_lid_when_docked: false,
             lock_before_suspend: true,
+            ..PowerConfig::default()
         };
         assert_eq!(
             engine.set_config(all_ignore, with_lid),

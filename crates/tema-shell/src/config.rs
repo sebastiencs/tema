@@ -572,12 +572,51 @@ pub enum LidCloseAction {
     HybridSleep,
 }
 
+impl LidCloseAction {
+    pub fn as_kdl_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Lock => "lock",
+            Self::PowerOffOutputs => "power-off-outputs",
+            Self::Suspend => "suspend",
+            Self::Hibernate => "hibernate",
+            Self::HybridSleep => "hybrid-sleep",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CriticalBatteryAction {
+    Ignore,
+    #[default]
+    Suspend,
+    Hibernate,
+    HybridSleep,
+    PowerOff,
+}
+
+impl CriticalBatteryAction {
+    pub fn as_kdl_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Suspend => "suspend",
+            Self::Hibernate => "hibernate",
+            Self::HybridSleep => "hybrid-sleep",
+            Self::PowerOff => "poweroff",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PowerConfig {
     pub lid_close_ac: LidCloseAction,
     pub lid_close_battery: LidCloseAction,
     pub ignore_lid_when_docked: bool,
     pub lock_before_suspend: bool,
+    pub low_battery_percent: u8,
+    pub critical_battery_percent: u8,
+    pub critical_action_percent: u8,
+    pub critical_battery_action: CriticalBatteryAction,
 }
 
 impl Default for PowerConfig {
@@ -587,6 +626,10 @@ impl Default for PowerConfig {
             lid_close_battery: LidCloseAction::Suspend,
             ignore_lid_when_docked: true,
             lock_before_suspend: true,
+            low_battery_percent: 20,
+            critical_battery_percent: 10,
+            critical_action_percent: 5,
+            critical_battery_action: CriticalBatteryAction::Suspend,
         }
     }
 }
@@ -2554,6 +2597,26 @@ fn parse_lid_close_action(
     }
 }
 
+fn parse_critical_battery_action(
+    field: &str,
+    value: &KdlValue,
+) -> Result<CriticalBatteryAction, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "ignore" => Ok(CriticalBatteryAction::Ignore),
+        "suspend" => Ok(CriticalBatteryAction::Suspend),
+        "hibernate" => Ok(CriticalBatteryAction::Hibernate),
+        "hybrid-sleep" => Ok(CriticalBatteryAction::HybridSleep),
+        "poweroff" | "power-off" => Ok(CriticalBatteryAction::PowerOff),
+        _ => Err(invalid(
+            field,
+            format!(
+                "expected \"ignore\", \"suspend\", \"hibernate\", \"hybrid-sleep\", or \"poweroff\", got `{s}`"
+            ),
+        )),
+    }
+}
+
 fn apply_power_setting(
     key: &str,
     field: &str,
@@ -2568,6 +2631,18 @@ fn apply_power_setting(
         }
         "ignore_lid_when_docked" => power.ignore_lid_when_docked = expect_bool(field, value)?,
         "lock_before_suspend" => power.lock_before_suspend = expect_bool(field, value)?,
+        "low_battery_percent" => {
+            power.low_battery_percent = parse_bounded_u32(field, value, 5, 50)? as u8;
+        }
+        "critical_battery_percent" => {
+            power.critical_battery_percent = parse_bounded_u32(field, value, 3, 40)? as u8;
+        }
+        "critical_action_percent" => {
+            power.critical_action_percent = parse_bounded_u32(field, value, 2, 30)? as u8;
+        }
+        "critical_battery_action" => {
+            power.critical_battery_action = parse_critical_battery_action(field, value)?;
+        }
         other => {
             let kind = if is_property { "property" } else { "child node" };
             return Err(invalid(field, format!("unknown {kind} `{other}`")));
@@ -2602,6 +2677,20 @@ fn parse_power_node(node: &KdlNode, power: &mut PowerConfig) -> Result<(), Confi
             }
             apply_power_setting(&key, &field, first.value(), power, false)?;
         }
+    }
+
+    if !(power.low_battery_percent > power.critical_battery_percent
+        && power.critical_battery_percent > power.critical_action_percent)
+    {
+        return Err(invalid(
+            "power",
+            format!(
+                "battery thresholds must satisfy low ({}) > critical ({}) > action ({})",
+                power.low_battery_percent,
+                power.critical_battery_percent,
+                power.critical_action_percent,
+            ),
+        ));
     }
 
     Ok(())
@@ -4364,6 +4453,10 @@ mod tests {
                 lid_close_battery: LidCloseAction::Suspend,
                 ignore_lid_when_docked: true,
                 lock_before_suspend: true,
+                low_battery_percent: 20,
+                critical_battery_percent: 10,
+                critical_action_percent: 5,
+                critical_battery_action: CriticalBatteryAction::Suspend,
             }
         );
 
@@ -4378,6 +4471,7 @@ mod tests {
                 lid_close_battery: LidCloseAction::Hibernate,
                 ignore_lid_when_docked: false,
                 lock_before_suspend: false,
+                ..PowerConfig::default()
             }
         );
 
@@ -4399,6 +4493,7 @@ mod tests {
                 lid_close_battery: LidCloseAction::HybridSleep,
                 ignore_lid_when_docked: false,
                 lock_before_suspend: true,
+                ..PowerConfig::default()
             }
         );
 
@@ -4423,6 +4518,7 @@ mod tests {
                 lid_close_battery: LidCloseAction::PowerOffOutputs,
                 ignore_lid_when_docked: true,
                 lock_before_suspend: false,
+                ..PowerConfig::default()
             }
         );
 
@@ -4439,6 +4535,64 @@ mod tests {
             (r#"power { lid-close-ac }"#, "power.lid_close_ac"),
             (r#"power { lid-close-ac "lock" "extra" }"#, "power.lid_close_ac"),
             (r#"power { lid-close-ac { nested #true } }"#, "power.lid_close_ac"),
+        ] {
+            assert!(
+                matches!(
+                    parse_kdl(snippet),
+                    Err(ConfigError::InvalidValue { ref field, .. }) if field == expected_field
+                ),
+                "expected InvalidValue on `{expected_field}` for `{snippet}`"
+            );
+        }
+    }
+
+    #[test]
+    fn power_battery_kdl_parsing_and_threshold_ordering() {
+        let (cfg, saw_shell) = parse_unified_kdl(
+            r#"
+            shell {
+                power {
+                    low-battery-percent 25
+                    critical-battery-percent 12
+                    critical-action-percent 7
+                    critical-battery-action "hibernate"
+                }
+            }
+            "#,
+        )
+        .expect("valid battery policy");
+        assert!(saw_shell);
+        assert_eq!(cfg.power.low_battery_percent, 25);
+        assert_eq!(cfg.power.critical_battery_percent, 12);
+        assert_eq!(cfg.power.critical_action_percent, 7);
+        assert_eq!(cfg.power.critical_battery_action, CriticalBatteryAction::Hibernate);
+
+        for (raw, expected) in [
+            ("ignore", CriticalBatteryAction::Ignore),
+            ("suspend", CriticalBatteryAction::Suspend),
+            ("hibernate", CriticalBatteryAction::Hibernate),
+            ("hybrid-sleep", CriticalBatteryAction::HybridSleep),
+            ("poweroff", CriticalBatteryAction::PowerOff),
+        ] {
+            let parsed = parse_kdl(&format!(r#"power critical-battery-action="{raw}""#))
+                .expect("valid critical-battery-action");
+            assert_eq!(parsed.power.critical_battery_action, expected);
+            assert_eq!(expected.as_kdl_str(), raw);
+        }
+
+        for (snippet, expected_field) in [
+            (r#"power low-battery-percent=4"#, "power.low_battery_percent"),
+            (r#"power low-battery-percent=51"#, "power.low_battery_percent"),
+            (r#"power critical-battery-percent=2"#, "power.critical_battery_percent"),
+            (r#"power critical-battery-percent=41"#, "power.critical_battery_percent"),
+            (r#"power critical-action-percent=1"#, "power.critical_action_percent"),
+            (r#"power critical-action-percent=31"#, "power.critical_action_percent"),
+            (r#"power critical-battery-action="lock""#, "power.critical_battery_action"),
+            // Ordering violations: low > critical > action
+            (r#"power low-battery-percent=10 critical-battery-percent=10"#, "power"),
+            (r#"power low-battery-percent=12 critical-battery-percent=15"#, "power"),
+            (r#"power critical-battery-percent=5 critical-action-percent=5"#, "power"),
+            (r#"power critical-battery-percent=5 critical-action-percent=8"#, "power"),
         ] {
             assert!(
                 matches!(

@@ -3,9 +3,9 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode, NotificationAppMode,
-    NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
-    SwitcherAnimation, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, CriticalBatteryAction, LauncherLayout, LidCloseAction,
+    LockScreenNotificationMode, NotificationAppMode, NotificationAppRule, NotificationMonitor,
+    NotificationPosition, NotificationSoundPreset, SwitcherAnimation, SwitcherStyle, ThemePreset,
 };
 
 use super::{
@@ -64,6 +64,14 @@ pub struct ShellSettingsPatch {
     pub notifications_sound_volume: Option<u32>,
     pub notifications_app_rule_upsert: Option<NotificationAppRule>,
     pub notifications_app_rule_remove: Option<String>,
+    pub power_lid_close_ac: Option<LidCloseAction>,
+    pub power_lid_close_battery: Option<LidCloseAction>,
+    pub power_ignore_lid_when_docked: Option<bool>,
+    pub power_lock_before_suspend: Option<bool>,
+    pub power_low_battery_percent: Option<u8>,
+    pub power_critical_battery_percent: Option<u8>,
+    pub power_critical_action_percent: Option<u8>,
+    pub power_critical_battery_action: Option<CriticalBatteryAction>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -254,6 +262,28 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             });
         }
     }
+    if let Some(action) = patch.power_lid_close_ac {
+        if matches!(action, LidCloseAction::Hibernate | LidCloseAction::HybridSleep) {
+            return Err(SettingsEditError::InvalidValue {
+                field: "power.lid-close-ac".into(),
+                message: format!("lid-close-ac does not support \"{}\"", action.as_kdl_str()),
+            });
+        }
+    }
+    for (val, field, min, max) in [
+        (patch.power_low_battery_percent, "power.low-battery-percent", 5u8, 50u8),
+        (patch.power_critical_battery_percent, "power.critical-battery-percent", 3u8, 40u8),
+        (patch.power_critical_action_percent, "power.critical-action-percent", 2u8, 30u8),
+    ] {
+        if let Some(v) = val {
+            if !(min..=max).contains(&v) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: field.into(),
+                    message: format!("expected integer in {min}..={max}, got {v}"),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -279,6 +309,17 @@ fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
         || patch.notifications_app_rule_upsert.is_some()
 }
 
+fn shell_patch_has_power(patch: &ShellSettingsPatch) -> bool {
+    patch.power_lid_close_ac.is_some()
+        || patch.power_lid_close_battery.is_some()
+        || patch.power_ignore_lid_when_docked.is_some()
+        || patch.power_lock_before_suspend.is_some()
+        || patch.power_low_battery_percent.is_some()
+        || patch.power_critical_battery_percent.is_some()
+        || patch.power_critical_action_percent.is_some()
+        || patch.power_critical_battery_action.is_some()
+}
+
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
     patch.theme_preset.is_some()
         || patch.bar_position.is_some()
@@ -302,6 +343,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.devices_notify_mtp.is_some()
         || patch.devices_notify_gamepads.is_some()
         || shell_patch_has_notifications(patch)
+        || shell_patch_has_power(patch)
 }
 
 fn build_plain_node(name: &str, indent: &str) -> KdlNode {
@@ -729,6 +771,67 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             }
         }
     }
+
+    if shell_patch_has_power(patch) {
+        let power_entries: [(&str, Option<KdlValue>); 8] = [
+            (
+                "lid-close-ac",
+                patch
+                    .power_lid_close_ac
+                    .map(|a| KdlValue::String(a.as_kdl_str().into())),
+            ),
+            (
+                "lid-close-battery",
+                patch
+                    .power_lid_close_battery
+                    .map(|a| KdlValue::String(a.as_kdl_str().into())),
+            ),
+            ("ignore-lid-when-docked", patch.power_ignore_lid_when_docked.map(KdlValue::Bool)),
+            ("lock-before-suspend", patch.power_lock_before_suspend.map(KdlValue::Bool)),
+            (
+                "low-battery-percent",
+                patch
+                    .power_low_battery_percent
+                    .map(|v| KdlValue::Integer(i128::from(v))),
+            ),
+            (
+                "critical-battery-percent",
+                patch
+                    .power_critical_battery_percent
+                    .map(|v| KdlValue::Integer(i128::from(v))),
+            ),
+            (
+                "critical-action-percent",
+                patch
+                    .power_critical_action_percent
+                    .map(|v| KdlValue::Integer(i128::from(v))),
+            ),
+            (
+                "critical-battery-action",
+                patch
+                    .power_critical_battery_action
+                    .map(|a| KdlValue::String(a.as_kdl_str().into())),
+            ),
+        ];
+
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "power" {
+                for (key, val) in &power_entries {
+                    if val.is_some() {
+                        remove_property(node, key);
+                    }
+                }
+            }
+        }
+
+        let power_block = ensure_nested_block(doc, "power", indent);
+        let child_indent = format!("{indent}    ");
+        for (key, val) in power_entries {
+            if let Some(val) = val {
+                upsert_child_scalar(power_block, key, val, &child_indent);
+            }
+        }
+    }
 }
 
 pub fn apply_shell_patch_to_str(
@@ -807,4 +910,67 @@ pub fn edit_unified_shell_config_file(
     let updated = apply_unified_shell_patch_to_str(&existing, patch)?;
     write_atomic_preserving_symlink(path, &updated)?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::config::{parse_unified_kdl, CriticalBatteryAction, LidCloseAction},
+    };
+
+    #[test]
+    fn power_patch_roundtrips_and_clears_inline_properties() {
+        let source = r#"
+// Keep compositor settings intact
+shell {
+    // Keep inline comment on power
+    power lid-close-ac="lock" lock-before-suspend=#false
+}
+"#;
+        let patch = ShellSettingsPatch {
+            power_lid_close_ac: Some(LidCloseAction::PowerOffOutputs),
+            power_lid_close_battery: Some(LidCloseAction::Hibernate),
+            power_ignore_lid_when_docked: Some(false),
+            power_low_battery_percent: Some(25),
+            power_critical_battery_percent: Some(12),
+            power_critical_action_percent: Some(7),
+            power_critical_battery_action: Some(CriticalBatteryAction::Hibernate),
+            ..Default::default()
+        };
+
+        let updated = apply_unified_shell_patch_to_str(source, &patch).expect("valid patch");
+        assert!(updated.contains("// Keep compositor settings intact"));
+        assert!(updated.contains("// Keep inline comment on power"));
+        assert!(!updated.contains("lid-close-ac=\"lock\""));
+        assert!(updated.contains("lock-before-suspend=#false"));
+
+        let (cfg, saw_shell) = parse_unified_kdl(&updated).expect("roundtrip unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.power.lid_close_ac, LidCloseAction::PowerOffOutputs);
+        assert_eq!(cfg.power.lid_close_battery, LidCloseAction::Hibernate);
+        assert!(!cfg.power.ignore_lid_when_docked);
+        assert!(!cfg.power.lock_before_suspend);
+        assert_eq!(cfg.power.low_battery_percent, 25);
+        assert_eq!(cfg.power.critical_battery_percent, 12);
+        assert_eq!(cfg.power.critical_action_percent, 7);
+        assert_eq!(cfg.power.critical_battery_action, CriticalBatteryAction::Hibernate);
+
+        let invalid_ac = ShellSettingsPatch {
+            power_lid_close_ac: Some(LidCloseAction::Hibernate),
+            ..Default::default()
+        };
+        assert!(matches!(
+            apply_unified_shell_patch_to_str("", &invalid_ac),
+            Err(SettingsEditError::InvalidValue { ref field, .. }) if field == "power.lid-close-ac"
+        ));
+
+        let invalid_pct =
+            ShellSettingsPatch { power_low_battery_percent: Some(4), ..Default::default() };
+        assert!(matches!(
+            apply_unified_shell_patch_to_str("", &invalid_pct),
+            Err(SettingsEditError::InvalidValue { ref field, .. })
+                if field == "power.low-battery-percent"
+        ));
+    }
 }
