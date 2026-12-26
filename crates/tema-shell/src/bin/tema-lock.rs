@@ -23,7 +23,9 @@ use {
 };
 
 use tema_shell::{
-    config::{self, LockScreenNotificationMode, Rgba, ShellConfig, WallpaperMode},
+    config::{
+        self, LockScreenNotificationMode, Rgba, ShellConfig, TextRenderingMode, WallpaperMode,
+    },
     ctl::{
         default_ctl_socket_path, send_ctl_request_with_timeout, CtlReply, CtlRequest,
         LockNotificationItem,
@@ -422,7 +424,11 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<GpuState> {
+fn init_gpu(
+    client: &WaylandClient,
+    wallpaper_mode: &WallpaperMode,
+    text_rendering: TextRenderingMode,
+) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -457,11 +463,14 @@ fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<Gp
             return None;
         }
     };
+    renderer.set_text_rendering(text_rendering);
 
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+    let mut text = TextEngine::new();
+    text.set_text_rendering(text_rendering);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { _gbm: gbm, wallpaper, renderer, text: TextEngine::new() })
+    Some(GpuState { _gbm: gbm, wallpaper, renderer, text })
 }
 
 struct LockSurface {
@@ -1237,7 +1246,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         .lock_session()
         .map_err(|e| format!("ext-session-lock-v1 lock_session: {e}"))?;
 
-    let mut gpu = init_gpu(&client, &config.wallpaper);
+    let mut gpu = init_gpu(&client, &config.wallpaper, config.theme.text_rendering);
     let mut surfaces: Vec<LockSurface> = Vec::new();
 
     let initial_outputs = client.outputs().to_vec();
