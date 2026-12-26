@@ -9,6 +9,7 @@ pub mod config;
 pub mod ctl;
 pub mod dbus;
 pub mod device_rules;
+pub mod fprintd;
 pub mod greetd;
 pub mod hotplug_udev;
 pub mod icons;
