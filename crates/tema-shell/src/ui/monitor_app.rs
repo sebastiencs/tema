@@ -11,10 +11,10 @@ use {
 use crate::{
     config::{Rgba, ThemeConfig},
     process_ctl::{ProcessSignal, ProcessTarget},
-    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    render::{scene::rect_intersects, GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     telemetry::{
-        build_process_tree, format_bytes_mb_gb, format_rate_bps, CpuPctMode, MonitorProcessEntry,
-        MonitorSnapshot, ProcessDetails,
+        build_process_tree, format_bytes_mb_gb, format_rate_bps, format_uptime, CpuPctMode,
+        DiskDeviceMetrics, MonitorProcessEntry, MonitorSnapshot, NetIfaceMetrics, ProcessDetails,
     },
     ui::{
         layout::{
@@ -29,11 +29,25 @@ use crate::{
 const UI_FONT_FAMILY: &str = "sans-serif";
 
 const HIT_TABLE_SLOT: HitId = HitId(1);
+const HIT_RESOURCES_SLOT: HitId = HitId(2);
+const HIT_RESOURCES_CONTENT: HitId = HitId(3);
 const HIT_MODAL_BACKDROP: HitId = HitId(90);
 const HIT_MODAL_CARD: HitId = HitId(91);
 const FIRST_CHROME_HIT_ID: u64 = 100;
 const FIRST_TABLE_HIT_ID: u64 = 10_000;
 const FIRST_MODAL_HIT_ID: u64 = 20_000;
+const FIRST_RESOURCE_GRAPH_HIT_ID: u64 = 30_000;
+const SERIES_AMBER: Rgba = Rgba::rgb(0xF5, 0xA6, 0x23);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceGraphKind {
+    CpuOverall,
+    CpuCore(usize),
+    MemoryMulti,
+    GpuUtil,
+    DiskDevice(usize),
+    NetIface(usize),
+}
 
 const ROW_HEIGHT_LOGICAL: f32 = 30.0;
 const HEADER_HEIGHT_LOGICAL: f32 = 48.0;
@@ -201,13 +215,17 @@ pub struct MonitorAppView {
     max_scroll_y: f32,
     last_scale: f32,
     table_rect: RectF,
+    resources_rect: RectF,
     hovered_action: Option<MonitorAppAction>,
     chrome_layout: LayoutOutput,
     table_layout: LayoutOutput,
+    resources_layout: LayoutOutput,
     modal_layout: LayoutOutput,
     chrome_hits: HashMap<HitId, MonitorAppAction>,
     table_hits: HashMap<HitId, MonitorAppAction>,
     modal_hits: HashMap<HitId, MonitorAppAction>,
+    resource_graphs: Vec<(RectF, ResourceGraphKind)>,
+    resources_content_height: f32,
     virtualized_row_count: usize,
 }
 
@@ -240,13 +258,17 @@ impl MonitorAppView {
             max_scroll_y: 0.0,
             last_scale: 1.0,
             table_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            resources_rect: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             hovered_action: None,
             chrome_layout: LayoutOutput::default(),
             table_layout: LayoutOutput::default(),
+            resources_layout: LayoutOutput::default(),
             modal_layout: LayoutOutput::default(),
             chrome_hits: HashMap::new(),
             table_hits: HashMap::new(),
             modal_hits: HashMap::new(),
+            resource_graphs: Vec::new(),
+            resources_content_height: 0.0,
             virtualized_row_count: 0,
         }
     }
@@ -554,8 +576,12 @@ impl MonitorAppView {
         self.table_hits.clear();
         self.modal_hits.clear();
         self.table_layout = LayoutOutput::default();
+        self.resources_layout = LayoutOutput::default();
         self.modal_layout = LayoutOutput::default();
         self.table_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        self.resources_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        self.resource_graphs.clear();
+        self.resources_content_height = 0.0;
         self.virtualized_row_count = 0;
 
         let rows = if self.tab == MonitorTab::Processes {
@@ -589,6 +615,14 @@ impl MonitorAppView {
             .position(|hr| hr.id == HIT_TABLE_SLOT)
         {
             self.table_rect = self.chrome_layout.hit_rects.remove(pos).rect;
+        }
+        if let Some(pos) = self
+            .chrome_layout
+            .hit_rects
+            .iter()
+            .position(|hr| hr.id == HIT_RESOURCES_SLOT)
+        {
+            self.resources_rect = self.chrome_layout.hit_rects.remove(pos).rect;
         }
 
         // Pass 2: Viewport-virtualized Processes rows.
@@ -682,6 +716,42 @@ impl MonitorAppView {
                 );
                 self.table_layout = table_layout;
             }
+        } else if self.tab == MonitorTab::Resources
+            && self.resources_rect.width > 1.0
+            && self.resources_rect.height > 1.0
+        {
+            let mut graph_kinds = HashMap::new();
+            let body_root = build_resources_body(snapshot, theme, s, border_w, &mut graph_kinds);
+            let content_w = (self.resources_rect.width - 10.0 * s).max(200.0 * s);
+            let mut resources_layout = compute_layout(&body_root, content_w, 16_384.0 * s, text);
+
+            if let Some(pos) = resources_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_RESOURCES_CONTENT)
+            {
+                self.resources_content_height = resources_layout.hit_rects.remove(pos).rect.height;
+            }
+
+            self.max_scroll_y =
+                (self.resources_content_height - self.resources_rect.height).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+            offset_layout(
+                &mut resources_layout,
+                self.resources_rect.x,
+                self.resources_rect.y - self.scroll_y,
+            );
+
+            resources_layout.hit_rects.retain(|hr| {
+                if let Some(&kind) = graph_kinds.get(&hr.id) {
+                    self.resource_graphs.push((hr.rect, kind));
+                    false
+                } else {
+                    true
+                }
+            });
+            self.resources_layout = resources_layout;
         } else {
             self.max_scroll_y = 0.0;
             self.scroll_y = 0.0;
@@ -707,13 +777,14 @@ impl MonitorAppView {
         scale: f32,
     ) {
         self.layout(text, snapshot, theme, phys_w, phys_h, scale);
-        self.paint_laid_out(renderer, text, theme);
+        self.paint_laid_out(renderer, text, snapshot, theme);
     }
 
     fn paint_laid_out(
         &self,
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
+        snapshot: &MonitorSnapshot,
         theme: &ThemeConfig,
     ) {
         self.chrome_layout.paint(renderer, text);
@@ -724,29 +795,123 @@ impl MonitorAppView {
         {
             renderer.set_clip(Some(self.table_rect));
             self.table_layout.paint(renderer, text);
-
-            if self.max_scroll_y > 0.0 {
-                let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
-                let pad = 4.0 * s;
-                let track_h = (self.table_rect.height - 2.0 * pad).max(16.0 * s);
-                let total_h = (self.table_rect.height + self.max_scroll_y).max(1.0);
-                let visible_frac = (self.table_rect.height / total_h).clamp(0.0, 1.0);
-                let thumb_h = (track_h * visible_frac).clamp((24.0 * s).min(track_h), track_h);
-                let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
-                let thumb_y = self.table_rect.y + pad + (track_h - thumb_h) * frac;
-                let thumb_w = 4.0 * s;
-                let thumb_x = self.table_rect.x + self.table_rect.width - thumb_w - 3.0 * s;
-                renderer.draw_rounded_rect(
-                    RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h },
-                    rounded_style(fade_rgba(theme.muted, 0.55), thumb_w * 0.5, 0.0, zero_rgba()),
-                );
-            }
-
+            draw_scrollbar_thumb(
+                renderer,
+                self.table_rect,
+                self.scroll_y,
+                self.max_scroll_y,
+                self.last_scale,
+                theme,
+            );
+            renderer.set_clip(None);
+        } else if self.tab == MonitorTab::Resources
+            && self.resources_rect.width > 1.0
+            && self.resources_rect.height > 1.0
+        {
+            renderer.set_clip(Some(self.resources_rect));
+            self.resources_layout.paint(renderer, text);
+            self.paint_resource_graphs(renderer, snapshot, theme);
+            draw_scrollbar_thumb(
+                renderer,
+                self.resources_rect,
+                self.scroll_y,
+                self.max_scroll_y,
+                self.last_scale,
+                theme,
+            );
             renderer.set_clip(None);
         }
 
         if self.modal.is_some() {
             self.modal_layout.paint(renderer, text);
+        }
+    }
+
+    fn paint_resource_graphs(
+        &self,
+        renderer: &mut GlesRenderer,
+        snapshot: &MonitorSnapshot,
+        theme: &ThemeConfig,
+    ) {
+        let grid_style = rounded_style(fade_rgba(theme.accent, 0.35), 0.0, 0.0, zero_rgba());
+        for &(rect, kind) in &self.resource_graphs {
+            if !rect_intersects(rect, self.resources_rect) {
+                continue;
+            }
+            if rect.width > 0.0 && rect.height > 4.0 {
+                for frac in [0.25_f32, 0.50, 0.75] {
+                    let y = rect.y + rect.height * frac;
+                    renderer.draw_rounded_rect(
+                        RectF { x: rect.x, y, width: rect.width, height: 1.0 },
+                        grid_style,
+                    );
+                }
+            }
+            match kind {
+                ResourceGraphKind::CpuOverall => {
+                    renderer.draw_sparkline(
+                        rect,
+                        &snapshot.base.cpu_history,
+                        100.0,
+                        theme.highlight,
+                        fade_rgba(theme.highlight, 0.25),
+                        fade_rgba(theme.highlight, 0.02),
+                    );
+                }
+                ResourceGraphKind::CpuCore(i) => {
+                    if let Some(hist) = snapshot.per_core_history.get(i) {
+                        renderer.draw_sparkline(
+                            rect,
+                            hist,
+                            100.0,
+                            theme.highlight,
+                            fade_rgba(theme.highlight, 0.20),
+                            fade_rgba(theme.highlight, 0.02),
+                        );
+                    }
+                }
+                ResourceGraphKind::MemoryMulti => {
+                    renderer.draw_sparkline(
+                        rect,
+                        &snapshot.base.ram_history,
+                        100.0,
+                        theme.highlight,
+                        fade_rgba(theme.highlight, 0.25),
+                        fade_rgba(theme.highlight, 0.02),
+                    );
+                    renderer.draw_polyline(
+                        rect,
+                        &snapshot.ram_cache_history,
+                        100.0,
+                        theme.secondary_text,
+                    );
+                    renderer.draw_polyline(rect, &snapshot.swap_history, 100.0, SERIES_AMBER);
+                }
+                ResourceGraphKind::GpuUtil => {
+                    renderer.draw_sparkline(
+                        rect,
+                        &snapshot.base.gpu_history,
+                        100.0,
+                        theme.success,
+                        fade_rgba(theme.success, 0.25),
+                        fade_rgba(theme.success, 0.02),
+                    );
+                }
+                ResourceGraphKind::DiskDevice(i) => {
+                    if let Some(d) = snapshot.disk_devices.get(i) {
+                        let max_v = series_auto_max(&d.read_history, &d.write_history, 1.0);
+                        renderer.draw_polyline(rect, &d.read_history, max_v, theme.highlight);
+                        renderer.draw_polyline(rect, &d.write_history, max_v, SERIES_AMBER);
+                    }
+                }
+                ResourceGraphKind::NetIface(i) => {
+                    if let Some(n) = snapshot.net_ifaces.get(i) {
+                        let max_v = series_auto_max(&n.rx_history, &n.tx_history, 1024.0);
+                        renderer.draw_polyline(rect, &n.rx_history, max_v, theme.success);
+                        renderer.draw_polyline(rect, &n.tx_history, max_v, theme.highlight);
+                    }
+                }
+            }
         }
     }
 
@@ -989,6 +1154,23 @@ impl MonitorAppView {
                         &mut next_hit_id,
                     ));
                 }
+            }
+            MonitorTab::Resources => {
+                body_children.push(UiNode {
+                    style: Style {
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(0.0),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(0.0),
+                            height: LengthPercentageAuto::length(60.0 * s),
+                        },
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: Some(HIT_RESOURCES_SLOT),
+                    content: UiContent::Container(Vec::new()),
+                });
             }
             other_tab => {
                 body_children.push(self.build_placeholder_tab(other_tab, theme, s, border_w));
@@ -2537,6 +2719,729 @@ fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
     }
 }
 
+fn series_auto_max(series_a: &[f32], series_b: &[f32], floor: f32) -> f32 {
+    let base_floor = if floor.is_finite() && floor > 0.0 { floor } else { 1.0 };
+    let peak = series_a
+        .iter()
+        .chain(series_b.iter())
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(base_floor, f32::max);
+    peak * 1.1
+}
+
+fn draw_scrollbar_thumb(
+    renderer: &mut GlesRenderer,
+    viewport: RectF,
+    scroll_y: f32,
+    max_scroll_y: f32,
+    scale: f32,
+    theme: &ThemeConfig,
+) {
+    if max_scroll_y <= 0.0 {
+        return;
+    }
+    let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
+    let pad = 4.0 * s;
+    let track_h = (viewport.height - 2.0 * pad).max(16.0 * s);
+    let total_h = (viewport.height + max_scroll_y).max(1.0);
+    let visible_frac = (viewport.height / total_h).clamp(0.0, 1.0);
+    let thumb_h = (track_h * visible_frac).clamp((24.0 * s).min(track_h), track_h);
+    let frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+    let thumb_y = viewport.y + pad + (track_h - thumb_h) * frac;
+    let thumb_w = 4.0 * s;
+    let thumb_x = viewport.x + viewport.width - thumb_w - 3.0 * s;
+    renderer.draw_rounded_rect(
+        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h },
+        rounded_style(fade_rgba(theme.muted, 0.55), thumb_w * 0.5, 0.0, zero_rgba()),
+    );
+}
+
+fn alloc_graph_hit(
+    next_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+    kind: ResourceGraphKind,
+) -> HitId {
+    let id = HitId(*next_id);
+    *next_id += 1;
+    graph_kinds.insert(id, kind);
+    id
+}
+
+fn resource_card(
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    gap_y: f32,
+    children: Vec<UiNode>,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: uniform_padding(12.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(gap_y),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            10.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn resource_plot_slot(
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    height_px: f32,
+    hit_id: HitId,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(height_px),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(theme.background, 0.55),
+            6.0 * s,
+            border_w,
+            fade_rgba(theme.accent, 0.5),
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(Vec::new()),
+    }
+}
+
+fn legend_pill(theme: &ThemeConfig, s: f32, dot_color: Rgba, label: String) -> UiNode {
+    let swatch = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(8.0 * s),
+                height: Dimension::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(dot_color, 4.0 * s, 0.0, zero_rgba())),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_shrink: 0.0,
+            gap: Size {
+                width: LengthPercentage::length(5.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            swatch,
+            text_node(label, 11.5 * s, false, theme.secondary_text),
+        ]),
+    }
+}
+
+fn space_between_wrap_row(s: f32, children: Vec<UiNode>) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn empty_resource_card(theme: &ThemeConfig, s: f32, border_w: f32, message: &str) -> UiNode {
+    resource_card(
+        theme,
+        s,
+        border_w,
+        4.0 * s,
+        vec![text_node(message, 12.0 * s, false, theme.muted)],
+    )
+}
+
+fn build_cpu_resource_card(
+    snapshot: &MonitorSnapshot,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_graph_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let mut title_items = vec![text_node("CPU", 14.0 * s, true, theme.text)];
+    if !snapshot.base.cpu_model.is_empty() {
+        title_items.push(bounded_text_node(
+            snapshot.base.cpu_model.clone(),
+            12.0 * s,
+            false,
+            theme.secondary_text,
+            420.0 * s,
+        ));
+    }
+    let title_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(title_items),
+    };
+    let header = space_between_wrap_row(
+        s,
+        vec![
+            title_group,
+            mono_text_node(
+                format!("{:.1}%", snapshot.base.cpu_pct),
+                theme,
+                15.0 * s,
+                true,
+                theme.highlight,
+            ),
+        ],
+    );
+
+    let mut meta_items = Vec::new();
+    if let Some(freq) = snapshot.base.cpu_freq_ghz {
+        meta_items.push(mono_text_node(
+            format!("{freq:.2} GHz"),
+            theme,
+            11.5 * s,
+            false,
+            theme.secondary_text,
+        ));
+    }
+    if let Some(temp) = snapshot.base.temp_c {
+        meta_items.push(mono_text_node(
+            format!("{temp:.0}°C"),
+            theme,
+            11.5 * s,
+            false,
+            theme.secondary_text,
+        ));
+    }
+    meta_items.push(mono_text_node(
+        format!(
+            "Load {:.2} {:.2} {:.2}",
+            snapshot.base.load_avg[0], snapshot.base.load_avg[1], snapshot.base.load_avg[2]
+        ),
+        theme,
+        11.5 * s,
+        false,
+        theme.muted,
+    ));
+    meta_items.push(mono_text_node(
+        format!("Up {}", format_uptime(snapshot.base.uptime_secs)),
+        theme,
+        11.5 * s,
+        false,
+        theme.muted,
+    ));
+    let meta_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(meta_items),
+    };
+
+    let hero_hit = alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::CpuOverall);
+    let hero_chart = resource_plot_slot(theme, s, border_w, 110.0 * s, hero_hit);
+
+    let mut card_children = vec![header, meta_row, hero_chart];
+
+    if !snapshot.per_core_history.is_empty() {
+        let core_cards: Vec<UiNode> = snapshot
+            .per_core_history
+            .iter()
+            .enumerate()
+            .map(|(i, hist)| {
+                let pct = snapshot
+                    .base
+                    .per_core_pct
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| hist.last().copied().unwrap_or(0.0));
+                let core_header = space_between_wrap_row(
+                    s,
+                    vec![
+                        text_node(format!("Core {i}"), 11.0 * s, false, theme.secondary_text),
+                        mono_text_node(format!("{pct:.0}%"), theme, 11.0 * s, true, theme.text),
+                    ],
+                );
+                let core_hit =
+                    alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::CpuCore(i));
+                let core_plot = resource_plot_slot(theme, s, border_w, 44.0 * s, core_hit);
+                UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(130.0 * s),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(120.0 * s),
+                            height: LengthPercentageAuto::auto(),
+                        },
+                        box_sizing: BoxSizing::BorderBox,
+                        padding: uniform_padding(8.0 * s),
+                        border: uniform_padding(border_w),
+                        gap: Size {
+                            width: LengthPercentage::ZERO,
+                            height: LengthPercentage::length(4.0 * s),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(rounded_style(
+                        fade_rgba(theme.background, 0.45),
+                        8.0 * s,
+                        border_w,
+                        fade_rgba(theme.accent, 0.6),
+                    )),
+                    hit_id: None,
+                    content: UiContent::Container(vec![core_header, core_plot]),
+                }
+            })
+            .collect();
+
+        card_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::length(8.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(core_cards),
+        });
+    }
+
+    resource_card(theme, s, border_w, 8.0 * s, card_children)
+}
+
+fn build_memory_resource_card(
+    snapshot: &MonitorSnapshot,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_graph_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let header = space_between_wrap_row(
+        s,
+        vec![
+            text_node("Memory & Swap", 14.0 * s, true, theme.text),
+            mono_text_node(
+                format!(
+                    "{:.1} / {:.1} GiB ({:.0}%)",
+                    snapshot.base.ram_used_gb, snapshot.base.ram_total_gb, snapshot.base.ram_pct
+                ),
+                theme,
+                13.0 * s,
+                true,
+                theme.highlight,
+            ),
+        ],
+    );
+
+    let mut legend_items = vec![
+        legend_pill(theme, s, theme.highlight, "Used".to_string()),
+        legend_pill(
+            theme,
+            s,
+            theme.secondary_text,
+            format!("Cache {:.1} GiB", snapshot.base.ram_cache_gb),
+        ),
+        legend_pill(theme, s, SERIES_AMBER, format!("Swap {:.0}%", snapshot.base.swap_pct)),
+    ];
+    if snapshot.base.zram_total_gb > 0.0 {
+        legend_items.push(text_node(
+            format!(
+                "zram {:.1}/{:.1} GiB",
+                snapshot.base.zram_used_gb, snapshot.base.zram_total_gb
+            ),
+            11.5 * s,
+            false,
+            theme.muted,
+        ));
+    }
+    let legend_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(legend_items),
+    };
+
+    let chart_hit = alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::MemoryMulti);
+    let chart = resource_plot_slot(theme, s, border_w, 110.0 * s, chart_hit);
+
+    resource_card(theme, s, border_w, 8.0 * s, vec![header, legend_row, chart])
+}
+
+fn build_gpu_resource_card(
+    snapshot: &MonitorSnapshot,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_graph_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let Some(gpu) = &snapshot.base.gpu else {
+        return resource_card(
+            theme,
+            s,
+            border_w,
+            6.0 * s,
+            vec![
+                text_node("GPU", 14.0 * s, true, theme.text),
+                text_node("No GPU telemetry detected", 12.0 * s, false, theme.muted),
+            ],
+        );
+    };
+
+    let title_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("GPU", 14.0 * s, true, theme.text),
+            bounded_text_node(gpu.name.clone(), 12.0 * s, false, theme.secondary_text, 420.0 * s),
+        ]),
+    };
+
+    let busy_text = gpu
+        .busy_pct
+        .map_or_else(|| "—".to_string(), |v| format!("{v:.0}%"));
+    let mut stats_items = vec![mono_text_node(busy_text, theme, 14.0 * s, true, theme.success)];
+    if let Some(temp) = gpu.temp_c {
+        stats_items.push(mono_text_node(
+            format!("{temp:.0}°C"),
+            theme,
+            12.0 * s,
+            false,
+            theme.secondary_text,
+        ));
+    }
+    let stats_group = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(10.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(stats_items),
+    };
+
+    let header = space_between_wrap_row(s, vec![title_group, stats_group]);
+    let mut children = vec![header];
+
+    if let (Some(used), Some(total)) = (gpu.vram_used_mb, gpu.vram_total_mb) {
+        if total > 0 {
+            let ratio = (used as f32 / total as f32).clamp(0.0, 1.0);
+            children.push(space_between_wrap_row(
+                s,
+                vec![
+                    text_node("VRAM", 11.5 * s, false, theme.secondary_text),
+                    mono_text_node(
+                        format!("{used} / {total} MiB"),
+                        theme,
+                        11.5 * s,
+                        false,
+                        theme.text,
+                    ),
+                ],
+            ));
+            let fill_bar = UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::percent(ratio),
+                        height: Dimension::percent(1.0),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.success,
+                    3.0 * s,
+                    0.0,
+                    zero_rgba(),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            };
+            children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(6.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    fade_rgba(theme.background, 0.7),
+                    3.0 * s,
+                    0.0,
+                    zero_rgba(),
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![fill_bar]),
+            });
+        }
+    }
+
+    let chart_hit = alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::GpuUtil);
+    children.push(resource_plot_slot(theme, s, border_w, 96.0 * s, chart_hit));
+
+    resource_card(theme, s, border_w, 8.0 * s, children)
+}
+
+fn build_disk_device_card(
+    idx: usize,
+    dev: &DiskDeviceMetrics,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_graph_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let legend = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            legend_pill(
+                theme,
+                s,
+                theme.highlight,
+                format!("Read {}", format_rate_bps(dev.read_bps)),
+            ),
+            legend_pill(
+                theme,
+                s,
+                SERIES_AMBER,
+                format!("Write {}", format_rate_bps(dev.write_bps)),
+            ),
+        ]),
+    };
+    let header = space_between_wrap_row(
+        s,
+        vec![mono_text_node(dev.name.clone(), theme, 12.5 * s, true, theme.text), legend],
+    );
+    let chart_hit = alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::DiskDevice(idx));
+    let chart = resource_plot_slot(theme, s, border_w, 80.0 * s, chart_hit);
+    resource_card(theme, s, border_w, 8.0 * s, vec![header, chart])
+}
+
+fn build_net_iface_card(
+    orig_idx: usize,
+    iface: &NetIfaceMetrics,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    next_graph_id: &mut u64,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let legend = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(12.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            legend_pill(theme, s, theme.success, format!("RX {}", format_rate_bps(iface.rx_bps))),
+            legend_pill(theme, s, theme.highlight, format!("TX {}", format_rate_bps(iface.tx_bps))),
+        ]),
+    };
+    let header = space_between_wrap_row(
+        s,
+        vec![mono_text_node(iface.name.clone(), theme, 12.5 * s, true, theme.text), legend],
+    );
+    let chart_hit =
+        alloc_graph_hit(next_graph_id, graph_kinds, ResourceGraphKind::NetIface(orig_idx));
+    let chart = resource_plot_slot(theme, s, border_w, 80.0 * s, chart_hit);
+    resource_card(theme, s, border_w, 8.0 * s, vec![header, chart])
+}
+
+fn build_resources_body(
+    snapshot: &MonitorSnapshot,
+    theme: &ThemeConfig,
+    s: f32,
+    border_w: f32,
+    graph_kinds: &mut HashMap<HitId, ResourceGraphKind>,
+) -> UiNode {
+    let mut next_graph_id = FIRST_RESOURCE_GRAPH_HIT_ID;
+    let mut children = vec![
+        build_cpu_resource_card(snapshot, theme, s, border_w, &mut next_graph_id, graph_kinds),
+        build_memory_resource_card(snapshot, theme, s, border_w, &mut next_graph_id, graph_kinds),
+        build_gpu_resource_card(snapshot, theme, s, border_w, &mut next_graph_id, graph_kinds),
+        text_node("Disk I/O", 13.0 * s, true, theme.text),
+    ];
+
+    if snapshot.disk_devices.is_empty() {
+        children.push(empty_resource_card(theme, s, border_w, "No disk I/O devices detected"));
+    } else {
+        for (i, dev) in snapshot.disk_devices.iter().enumerate() {
+            children.push(build_disk_device_card(
+                i,
+                dev,
+                theme,
+                s,
+                border_w,
+                &mut next_graph_id,
+                graph_kinds,
+            ));
+        }
+    }
+
+    children.push(text_node("Network", 13.0 * s, true, theme.text));
+    let has_non_loopback = snapshot.net_ifaces.iter().any(|n| !n.is_loopback);
+    let net_indices: Vec<usize> = snapshot
+        .net_ifaces
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !has_non_loopback || !n.is_loopback)
+        .map(|(idx, _)| idx)
+        .collect();
+    if net_indices.is_empty() {
+        children.push(empty_resource_card(theme, s, border_w, "No network interfaces detected"));
+    } else {
+        for orig_idx in net_indices {
+            children.push(build_net_iface_card(
+                orig_idx,
+                &snapshot.net_ifaces[orig_idx],
+                theme,
+                s,
+                border_w,
+                &mut next_graph_id,
+                graph_kinds,
+            ));
+        }
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            padding: uniform_padding(12.0 * s),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(HIT_RESOURCES_CONTENT),
+        content: UiContent::Container(children),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::config::ThemePreset};
@@ -2870,5 +3775,201 @@ mod tests {
         assert_eq!(RefreshRate::Slow2S.next(), RefreshRate::Slow5S);
         assert_eq!(RefreshRate::Slow5S.next(), RefreshRate::Fast500Ms);
         assert_eq!(RefreshRate::Paused.next(), RefreshRate::Normal1S);
+    }
+
+    fn rich_resources_snapshot(cores: usize, disks: usize, non_lo_nets: usize) -> MonitorSnapshot {
+        use crate::telemetry::GpuMetrics;
+
+        let mut snap = MonitorSnapshot::default();
+        snap.base.cpu_model = "AMD Ryzen 9 7950X".to_string();
+        snap.base.cpu_pct = 37.5;
+        snap.base.cpu_freq_ghz = Some(4.65);
+        snap.base.temp_c = Some(61.0);
+        snap.base.load_avg = [1.42, 1.15, 0.98];
+        snap.base.uptime_secs = 7384;
+        snap.base.cpu_history = vec![10.0, 25.0, 37.5];
+        snap.base.per_core_pct = (0..cores).map(|i| 10.0 + (i as f32 * 5.0) % 80.0).collect();
+        snap.per_core_history = (0..cores).map(|i| vec![5.0, 10.0 + i as f32]).collect();
+
+        snap.base.ram_used_gb = 12.4;
+        snap.base.ram_total_gb = 32.0;
+        snap.base.ram_pct = 38.75;
+        snap.base.ram_cache_gb = 6.2;
+        snap.base.swap_pct = 4.0;
+        snap.base.zram_used_gb = 0.5;
+        snap.base.zram_total_gb = 4.0;
+        snap.base.ram_history = vec![35.0, 38.75];
+        snap.ram_cache_history = vec![18.0, 19.4];
+        snap.swap_history = vec![3.5, 4.0];
+
+        snap.base.gpu = Some(GpuMetrics {
+            name: "Radeon RX 7900".to_string(),
+            busy_pct: Some(48.0),
+            temp_c: Some(54.0),
+            vram_used_mb: Some(2048),
+            vram_total_mb: Some(8192),
+        });
+        snap.base.gpu_history = vec![20.0, 48.0];
+
+        snap.disk_devices = (0..disks)
+            .map(|i| DiskDeviceMetrics {
+                name: format!("nvme{i}n1"),
+                read_bps: 12_000_000,
+                write_bps: 4_500_000,
+                read_history: vec![1.0, 11.4],
+                write_history: vec![0.5, 4.3],
+            })
+            .collect();
+
+        snap.net_ifaces.push(NetIfaceMetrics {
+            name: "lo".to_string(),
+            is_loopback: true,
+            rx_bps: 512,
+            tx_bps: 512,
+            rx_history: vec![128.0, 512.0],
+            tx_history: vec![128.0, 512.0],
+        });
+        for i in 0..non_lo_nets {
+            snap.net_ifaces.push(NetIfaceMetrics {
+                name: format!("eth{i}"),
+                is_loopback: false,
+                rx_bps: 1_250_000,
+                tx_bps: 320_000,
+                rx_history: vec![100_000.0, 1_250_000.0],
+                tx_history: vec![50_000.0, 320_000.0],
+            });
+        }
+
+        snap
+    }
+
+    #[test]
+    fn resources_tab_lays_out_all_sections_and_collects_graph_rects() {
+        let mut view = MonitorAppView::new();
+        let mut text = TextEngine::new();
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        let snap = rich_resources_snapshot(4, 1, 1);
+
+        view.set_tab(MonitorTab::Resources);
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+
+        assert!(view.resources_rect.width > 100.0);
+        assert!(view.resources_rect.height > 100.0);
+        assert!(view.resources_content_height > 0.0);
+        assert!(
+            view.resources_layout.hit_rects.is_empty(),
+            "graph and content sentinel hit rects must be stripped"
+        );
+
+        let kinds: Vec<ResourceGraphKind> = view.resource_graphs.iter().map(|(_, k)| *k).collect();
+        assert!(kinds.contains(&ResourceGraphKind::CpuOverall));
+        for i in 0..4 {
+            assert!(kinds.contains(&ResourceGraphKind::CpuCore(i)));
+        }
+        assert!(kinds.contains(&ResourceGraphKind::MemoryMulti));
+        assert!(kinds.contains(&ResourceGraphKind::GpuUtil));
+        assert!(kinds.contains(&ResourceGraphKind::DiskDevice(0)));
+        // Loopback at index 0 is filtered out when eth0 (index 1) is present.
+        assert!(!kinds.contains(&ResourceGraphKind::NetIface(0)));
+        assert!(kinds.contains(&ResourceGraphKind::NetIface(1)));
+
+        for (rect, _) in &view.resource_graphs {
+            assert!(rect.width > 0.0 && rect.height > 0.0);
+        }
+
+        // Loopback-only snapshot falls back to displaying loopback interface.
+        let mut lo_only = rich_resources_snapshot(0, 0, 0);
+        lo_only.net_ifaces = vec![NetIfaceMetrics {
+            name: "lo".to_string(),
+            is_loopback: true,
+            rx_bps: 1024,
+            tx_bps: 1024,
+            rx_history: vec![512.0, 1024.0],
+            tx_history: vec![512.0, 1024.0],
+        }];
+        view.layout(&mut text, &lo_only, &theme, 980, 680, 1.0);
+        assert!(view
+            .resource_graphs
+            .iter()
+            .any(|(_, k)| *k == ResourceGraphKind::NetIface(0)));
+    }
+
+    #[test]
+    fn resources_tab_scroll_bounds_and_offscreen_culling() {
+        let mut view = MonitorAppView::new();
+        let mut text = TextEngine::new();
+        let theme = ThemeConfig::from_preset(ThemePreset::TokyoNight);
+        let snap = rich_resources_snapshot(16, 4, 3);
+
+        view.set_tab(MonitorTab::Resources);
+        view.layout(&mut text, &snap, &theme, 980, 500, 1.0);
+
+        assert!(view.max_scroll_y > 0.0);
+        assert!(view.resources_content_height > view.resources_rect.height);
+
+        // Negative scroll clamps to 0.0.
+        view.scroll_by(-200.0);
+        assert_eq!(view.scroll_y, 0.0);
+
+        // At scroll_y = 0, CpuOverall is visible while the last NetIface is off-screen below.
+        let cpu_rect_top = view
+            .resource_graphs
+            .iter()
+            .find_map(|(r, k)| (*k == ResourceGraphKind::CpuOverall).then_some(*r))
+            .expect("CpuOverall rect");
+        let last_net_top = view
+            .resource_graphs
+            .iter()
+            .find_map(|(r, k)| (*k == ResourceGraphKind::NetIface(3)).then_some(*r))
+            .expect("NetIface(3) rect");
+        assert!(rect_intersects(cpu_rect_top, view.resources_rect));
+        assert!(!rect_intersects(last_net_top, view.resources_rect));
+
+        // Overscrolling clamps to max_scroll_y and shifts visibility to the bottom section.
+        view.scroll_by(1_000_000.0);
+        assert_eq!(view.scroll_y, view.max_scroll_y);
+        view.layout(&mut text, &snap, &theme, 980, 500, 1.0);
+
+        let cpu_rect_bottom = view
+            .resource_graphs
+            .iter()
+            .find_map(|(r, k)| (*k == ResourceGraphKind::CpuOverall).then_some(*r))
+            .expect("CpuOverall rect after scroll");
+        let last_net_bottom = view
+            .resource_graphs
+            .iter()
+            .find_map(|(r, k)| (*k == ResourceGraphKind::NetIface(3)).then_some(*r))
+            .expect("NetIface(3) rect after scroll");
+        assert!(!rect_intersects(cpu_rect_bottom, view.resources_rect));
+        assert!(rect_intersects(last_net_bottom, view.resources_rect));
+
+        // Switching tabs resets scroll_y.
+        view.apply_action(&MonitorAppAction::SwitchTab(MonitorTab::Processes));
+        assert_eq!(view.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn resources_tab_handles_missing_gpu_disk_and_net_gracefully() {
+        let mut view = MonitorAppView::new();
+        let mut text = TextEngine::new();
+        let theme = ThemeConfig::from_preset(ThemePreset::GraphiteIce);
+        let snap = MonitorSnapshot::default();
+
+        view.set_tab(MonitorTab::Resources);
+        view.layout(&mut text, &snap, &theme, 980, 680, 1.0);
+
+        assert!(view.resources_layout.hit_rects.is_empty());
+        let kinds: Vec<ResourceGraphKind> = view.resource_graphs.iter().map(|(_, k)| *k).collect();
+        assert_eq!(kinds, vec![ResourceGraphKind::CpuOverall, ResourceGraphKind::MemoryMulti]);
+    }
+
+    #[test]
+    fn series_auto_max_enforces_floor_and_headroom() {
+        assert!((series_auto_max(&[], &[], 1024.0) - 1024.0 * 1.1).abs() < 1e-3);
+        assert!((series_auto_max(&[0.0, 0.0], &[0.0], 1.0) - 1.1).abs() < 1e-4);
+        assert!(
+            (series_auto_max(&[f32::NAN, 10.0], &[f32::INFINITY, 100.0], 1.0) - 110.0).abs() < 1e-3
+        );
+        assert!((series_auto_max(&[5.0], &[2.0], 50.0) - 55.0).abs() < 1e-3);
     }
 }

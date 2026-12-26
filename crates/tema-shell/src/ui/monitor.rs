@@ -30,6 +30,7 @@ pub enum MonitorAction {
     SortCpu,
     SortRam,
     TogglePin,
+    OpenSystemMonitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +46,7 @@ pub const BENTO_LOGICAL_H: u32 = 450;
 const HIT_SORT_CPU: HitId = HitId(1);
 const HIT_SORT_RAM: HitId = HitId(2);
 const HIT_PIN: HitId = HitId(3);
+const HIT_OPEN_MONITOR: HitId = HitId(4);
 const HIT_SPARKLINE_CPU: HitId = HitId(u64::MAX - 1);
 const HIT_SPARKLINE_GPU: HitId = HitId(u64::MAX - 2);
 const HIT_SPARKLINE_NET: HitId = HitId(u64::MAX - 3);
@@ -413,6 +415,7 @@ impl BentoMonitorView {
             Some(HIT_SORT_CPU) => Some(MonitorAction::SortCpu),
             Some(HIT_SORT_RAM) => Some(MonitorAction::SortRam),
             Some(HIT_PIN) => Some(MonitorAction::TogglePin),
+            Some(HIT_OPEN_MONITOR) => Some(MonitorAction::OpenSystemMonitor),
             _ => None,
         }
     }
@@ -540,11 +543,17 @@ fn load_color(theme: &ThemeConfig, pct: f32) -> Rgba {
     }
 }
 
-fn build_pin_button(theme: &ThemeConfig, pinned: bool, s: f32, border_w: f32) -> UiNode {
-    let label = if pinned { "Pinned" } else { "Pin" };
-    let fill = if pinned { with_alpha(theme.highlight, 45) } else { theme.surface };
-    let border = if pinned { theme.highlight } else { theme.accent };
-    let text_color = if pinned { theme.highlight } else { theme.secondary_text };
+fn build_header_pill_button(
+    theme: &ThemeConfig,
+    label: &str,
+    active: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let fill = if active { with_alpha(theme.highlight, 45) } else { theme.surface };
+    let border = if active { theme.highlight } else { theme.accent };
+    let text_color = if active { theme.highlight } else { theme.secondary_text };
 
     UiNode {
         style: Style {
@@ -563,9 +572,18 @@ fn build_pin_button(theme: &ThemeConfig, pinned: bool, s: f32, border_w: f32) ->
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 999.0 * s, border_w, border)),
-        hit_id: Some(HIT_PIN),
-        content: UiContent::Container(vec![text_node(label, theme, 10.0 * s, pinned, text_color)]),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(label, theme, 10.0 * s, active, text_color)]),
     }
+}
+
+fn build_pin_button(theme: &ThemeConfig, pinned: bool, s: f32, border_w: f32) -> UiNode {
+    let label = if pinned { "Pinned" } else { "Pin" };
+    build_header_pill_button(theme, label, pinned, HIT_PIN, s, border_w)
+}
+
+fn build_open_monitor_button(theme: &ThemeConfig, s: f32, border_w: f32) -> UiNode {
+    build_header_pill_button(theme, "Open", false, HIT_OPEN_MONITOR, s, border_w)
 }
 
 fn build_header(
@@ -611,6 +629,7 @@ fn build_header(
             dot,
             text_node("System Monitor", theme, 13.0 * s, true, theme.text),
             build_pin_button(theme, pinned, s, border_w),
+            build_open_monitor_button(theme, s, border_w),
         ]),
     };
 
@@ -1644,12 +1663,16 @@ mod tests {
             assert_eq!(view.hit_test(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5), None);
         }
 
-        // Pin pill and CPU/RAM sort buttons remain hit-testable rects.
-        assert_eq!(hit_rects.len(), 3);
+        // Pin pill, Open pill, and CPU/RAM sort buttons remain hit-testable rects.
+        assert_eq!(hit_rects.len(), 4);
         let pin_btn = hit_rects
             .iter()
             .find(|hr| hr.id == HIT_PIN)
             .expect("Pin rect");
+        let open_btn = hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_OPEN_MONITOR)
+            .expect("Open monitor rect");
         let cpu_btn = hit_rects
             .iter()
             .find(|hr| hr.id == HIT_SORT_CPU)
@@ -1659,12 +1682,20 @@ mod tests {
             .find(|hr| hr.id == HIT_SORT_RAM)
             .expect("RAM sort rect");
         assert!(pin_btn.rect.x < phys_w * 0.5);
+        assert!(open_btn.rect.x > pin_btn.rect.x);
         assert_eq!(
             view.hit_test(
                 pin_btn.rect.x + pin_btn.rect.width * 0.5,
                 pin_btn.rect.y + pin_btn.rect.height * 0.5
             ),
             Some(MonitorAction::TogglePin)
+        );
+        assert_eq!(
+            view.hit_test(
+                open_btn.rect.x + open_btn.rect.width * 0.5,
+                open_btn.rect.y + open_btn.rect.height * 0.5
+            ),
+            Some(MonitorAction::OpenSystemMonitor)
         );
         assert_eq!(
             view.hit_test(
@@ -1945,5 +1976,41 @@ mod tests {
         view.set_pinned(true);
         view.layout(&config, &snap, ProcessSort::Memory, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 4);
+    }
+
+    #[test]
+    fn bento_header_open_monitor_button_emits_action() {
+        let config = ShellConfig::default();
+        let snap = sample_snapshot();
+        let mut text = TextEngine::new();
+        let mut view = BentoMonitorView::new();
+
+        let phys_w = BENTO_LOGICAL_W as f32;
+        let phys_h = BENTO_LOGICAL_H as f32;
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+
+        let open_btn = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_OPEN_MONITOR)
+            .expect("Open monitor button rect");
+        let pin_btn = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_PIN)
+            .expect("Pin button rect");
+
+        assert!(open_btn.rect.width > 0.0 && open_btn.rect.height > 0.0);
+        assert!(open_btn.rect.x >= pin_btn.rect.x + pin_btn.rect.width);
+        assert!(open_btn.rect.x + open_btn.rect.width <= phys_w);
+        assert_eq!(
+            view.hit_test(
+                open_btn.rect.x + open_btn.rect.width * 0.5,
+                open_btn.rect.y + open_btn.rect.height * 0.5,
+            ),
+            Some(MonitorAction::OpenSystemMonitor)
+        );
     }
 }

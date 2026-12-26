@@ -5952,6 +5952,30 @@ fn spawn_settings(page: Option<&str>) {
     }
 }
 
+fn find_monitor_window_id(windows: &[tema_ipc::Window]) -> Option<u64> {
+    windows
+        .iter()
+        .find(|w| w.app_id == "tema-monitor")
+        .map(|w| w.id)
+}
+
+fn spawn_monitor() -> std::io::Result<()> {
+    let monitor_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tema-monitor")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("tema-monitor"));
+    let mut child = Command::new(&monitor_bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn map_bar_for_output(
     client: &mut WaylandClient,
     config: &ShellConfig,
@@ -20044,7 +20068,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 let sort = match action {
                                                     MonitorAction::SortCpu => ProcessSort::Cpu,
                                                     MonitorAction::SortRam => ProcessSort::Memory,
-                                                    MonitorAction::TogglePin => unreachable!(),
+                                                    _ => unreachable!(),
                                                 };
                                                 let now = Instant::now();
                                                 collector.set_process_sort(sort);
@@ -20099,6 +20123,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         gpu.as_mut(),
                                                         &config,
                                                         click_now,
+                                                    )?;
+                                                }
+                                            }
+                                            MonitorAction::OpenSystemMonitor => {
+                                                let need_spawn = match find_monitor_window_id(
+                                                    &tema_ipc.state().windows,
+                                                ) {
+                                                    Some(id) => {
+                                                        if let Err(err) = tema_ipc.focus_window(id)
+                                                        {
+                                                            log::warn!(
+                                                                "focus_window({id}) failed: {err}"
+                                                            );
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    None => true,
+                                                };
+                                                if need_spawn {
+                                                    if let Err(err) = spawn_monitor() {
+                                                        log::warn!(
+                                                            "failed to spawn tema-monitor: {err}"
+                                                        );
+                                                    }
+                                                }
+                                                if !monitor_hover.pinned {
+                                                    request_close_monitor(
+                                                        &mut monitor_popup,
+                                                        &mut monitor_hover,
+                                                        &mut collector,
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        &config,
+                                                        Instant::now(),
                                                     )?;
                                                 }
                                             }
@@ -27106,6 +27166,44 @@ mod tests {
                 progress: Some(100),
             }),
             OsdPayload::Custom { label: "Caps Lock".to_string(), progress: Some(100) }
+        );
+    }
+
+    #[test]
+    fn find_monitor_window_id_matches_tema_monitor_app_id() {
+        let make_win = |id: u64, app_id: &str| tema_ipc::Window {
+            id,
+            title: format!("Title {id}"),
+            app_id: app_id.to_string(),
+            workspace: None,
+            output: None,
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: None,
+            foreign_toplevel_id: None,
+            rect: None,
+            xwayland: false,
+        };
+
+        assert_eq!(find_monitor_window_id(&[]), None);
+        assert_eq!(
+            find_monitor_window_id(&[make_win(1, "foot"), make_win(2, "tema-settings")]),
+            None
+        );
+        assert_eq!(
+            find_monitor_window_id(&[
+                make_win(1, "foot"),
+                make_win(42, "tema-monitor"),
+                make_win(99, "tema-monitor"),
+            ]),
+            Some(42)
         );
     }
 }
