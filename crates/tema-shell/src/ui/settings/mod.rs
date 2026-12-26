@@ -7141,6 +7141,7 @@ mod tests {
                 account_name: Some("alice@example.com".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut view = SettingsView::new();
         view.set_active_page(SettingsPage::Wifi);
@@ -7213,6 +7214,7 @@ mod tests {
                 ),
                 ..Default::default()
             },
+            ..Default::default()
         };
         view.layout(
             &mut text,
@@ -7274,6 +7276,7 @@ mod tests {
                 last_error: Some("control plane timeout".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut no_url_hits = HashMap::new();
         let mut next_hit_id = 1;
