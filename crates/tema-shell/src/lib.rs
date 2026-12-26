@@ -37,4 +37,5 @@ pub mod tray;
 pub mod ui;
 pub mod vpn;
 pub mod wayland;
+pub mod weather;
 pub use tema_ipc;

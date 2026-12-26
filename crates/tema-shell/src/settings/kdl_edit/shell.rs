@@ -3,9 +3,10 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode, NotificationAppMode,
-    NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
-    SwitcherAnimation, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, GeoCoord, LauncherLayout, LockScreenNotificationMode,
+    NotificationAppMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
+    NotificationSoundPreset, SwitcherAnimation, SwitcherStyle, TemperatureUnit, ThemePreset,
+    WindSpeedUnit,
 };
 
 use super::{
@@ -64,6 +65,13 @@ pub struct ShellSettingsPatch {
     pub notifications_sound_volume: Option<u32>,
     pub notifications_app_rule_upsert: Option<NotificationAppRule>,
     pub notifications_app_rule_remove: Option<String>,
+    pub weather_enabled: Option<bool>,
+    pub weather_location: Option<Option<GeoCoord>>,
+    pub weather_location_name: Option<Option<String>>,
+    pub weather_auto_location: Option<bool>,
+    pub weather_temperature_unit: Option<TemperatureUnit>,
+    pub weather_wind_unit: Option<WindSpeedUnit>,
+    pub weather_show_in_bar: Option<bool>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -154,6 +162,20 @@ fn lock_screen_mode_str(mode: LockScreenNotificationMode) -> &'static str {
         LockScreenNotificationMode::Off => "off",
         LockScreenNotificationMode::Private => "private",
         LockScreenNotificationMode::Full => "full",
+    }
+}
+
+fn temperature_unit_str(unit: TemperatureUnit) -> &'static str {
+    match unit {
+        TemperatureUnit::Celsius => "celsius",
+        TemperatureUnit::Fahrenheit => "fahrenheit",
+    }
+}
+
+fn wind_unit_str(unit: WindSpeedUnit) -> &'static str {
+    match unit {
+        WindSpeedUnit::Kmh => "kmh",
+        WindSpeedUnit::Mph => "mph",
     }
 }
 
@@ -254,6 +276,14 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             });
         }
     }
+    if let Some(Some(name)) = &patch.weather_location_name {
+        if name.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "weather.location-name".into(),
+                message: "location name must not be empty".into(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -279,6 +309,16 @@ fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
         || patch.notifications_app_rule_upsert.is_some()
 }
 
+fn shell_patch_has_weather(patch: &ShellSettingsPatch) -> bool {
+    patch.weather_enabled.is_some()
+        || matches!(patch.weather_location, Some(Some(_)))
+        || matches!(patch.weather_location_name, Some(Some(_)))
+        || patch.weather_auto_location.is_some()
+        || patch.weather_temperature_unit.is_some()
+        || patch.weather_wind_unit.is_some()
+        || patch.weather_show_in_bar.is_some()
+}
+
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
     patch.theme_preset.is_some()
         || patch.bar_position.is_some()
@@ -302,6 +342,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.devices_notify_mtp.is_some()
         || patch.devices_notify_gamepads.is_some()
         || shell_patch_has_notifications(patch)
+        || shell_patch_has_weather(patch)
 }
 
 fn build_plain_node(name: &str, indent: &str) -> KdlNode {
@@ -729,6 +770,123 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             }
         }
     }
+
+    if shell_patch_has_weather(patch) {
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "weather" {
+                if patch.weather_enabled.is_some() {
+                    remove_property(node, "enabled");
+                }
+                if matches!(patch.weather_location, Some(Some(_))) {
+                    remove_property(node, "latitude");
+                    remove_property(node, "longitude");
+                }
+                if matches!(patch.weather_location_name, Some(Some(_))) {
+                    remove_property(node, "location-name");
+                }
+                if patch.weather_auto_location.is_some() {
+                    remove_property(node, "auto-location");
+                }
+                if patch.weather_temperature_unit.is_some() {
+                    remove_property(node, "temperature-unit");
+                }
+                if patch.weather_wind_unit.is_some() {
+                    remove_property(node, "wind-unit");
+                }
+                if patch.weather_show_in_bar.is_some() {
+                    remove_property(node, "show-in-bar");
+                }
+            }
+        }
+
+        let weather_block = ensure_nested_block(doc, "weather", indent);
+        let child_indent = format!("{indent}    ");
+        if let Some(enabled) = patch.weather_enabled {
+            upsert_child_scalar(weather_block, "enabled", KdlValue::Bool(enabled), &child_indent);
+        }
+        if let Some(Some(coord)) = patch.weather_location {
+            upsert_child_scalar(
+                weather_block,
+                "latitude",
+                KdlValue::Float(coord.lat_deg()),
+                &child_indent,
+            );
+            upsert_child_scalar(
+                weather_block,
+                "longitude",
+                KdlValue::Float(coord.lon_deg()),
+                &child_indent,
+            );
+        }
+        if let Some(Some(name)) = &patch.weather_location_name {
+            upsert_child_scalar(
+                weather_block,
+                "location-name",
+                KdlValue::String(name.trim().to_string()),
+                &child_indent,
+            );
+        }
+        if let Some(auto_loc) = patch.weather_auto_location {
+            upsert_child_scalar(
+                weather_block,
+                "auto-location",
+                KdlValue::Bool(auto_loc),
+                &child_indent,
+            );
+        }
+        if let Some(unit) = patch.weather_temperature_unit {
+            upsert_child_scalar(
+                weather_block,
+                "temperature-unit",
+                KdlValue::String(temperature_unit_str(unit).into()),
+                &child_indent,
+            );
+        }
+        if let Some(unit) = patch.weather_wind_unit {
+            upsert_child_scalar(
+                weather_block,
+                "wind-unit",
+                KdlValue::String(wind_unit_str(unit).into()),
+                &child_indent,
+            );
+        }
+        if let Some(show_in_bar) = patch.weather_show_in_bar {
+            upsert_child_scalar(
+                weather_block,
+                "show-in-bar",
+                KdlValue::Bool(show_in_bar),
+                &child_indent,
+            );
+        }
+    }
+
+    if matches!(patch.weather_location, Some(None)) {
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "weather" {
+                remove_property(node, "latitude");
+                remove_property(node, "longitude");
+                if let Some(children) = node.children_mut() {
+                    children.nodes_mut().retain(|child| {
+                        let key = normalize_shell_key(child.name().value());
+                        key != "latitude" && key != "longitude"
+                    });
+                }
+            }
+        }
+    }
+
+    if matches!(patch.weather_location_name, Some(None)) {
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "weather" {
+                remove_property(node, "location-name");
+                if let Some(children) = node.children_mut() {
+                    children.nodes_mut().retain(|child| {
+                        normalize_shell_key(child.name().value()) != "location_name"
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn apply_shell_patch_to_str(
@@ -777,6 +935,8 @@ pub fn apply_unified_shell_patch_to_str(
     } else if matches!(patch.launcher_terminal, Some(None))
         || matches!(patch.notifications_sound_file, Some(None))
         || patch.notifications_app_rule_remove.is_some()
+        || matches!(patch.weather_location, Some(None))
+        || matches!(patch.weather_location_name, Some(None))
     {
         for node in doc.nodes_mut() {
             if node.name().value() == "shell" {
@@ -807,4 +967,65 @@ pub fn edit_unified_shell_config_file(
     let updated = apply_unified_shell_patch_to_str(&existing, patch)?;
     write_atomic_preserving_symlink(path, &updated)?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::config::{parse_kdl, parse_unified_kdl},
+    };
+
+    #[test]
+    fn weather_patch_roundtrips_cleanly() {
+        let source = r#"// User config
+theme preset="clear_navy"
+
+weather enabled=#false latitude=0.0 longitude=0.0 location-name="Old"
+"#;
+        let coord = GeoCoord::from_degrees(48.8566, 2.3522).expect("valid coord");
+        let patch = ShellSettingsPatch {
+            weather_enabled: Some(true),
+            weather_location: Some(Some(coord)),
+            weather_location_name: Some(Some("Paris, France".to_string())),
+            weather_auto_location: Some(false),
+            weather_temperature_unit: Some(TemperatureUnit::Fahrenheit),
+            weather_wind_unit: Some(WindSpeedUnit::Mph),
+            weather_show_in_bar: Some(true),
+            ..Default::default()
+        };
+
+        let updated = apply_shell_patch_to_str(source, &patch).expect("apply weather patch");
+        assert!(updated.contains("// User config"));
+        let parsed = parse_kdl(&updated).expect("reparse updated kdl");
+        assert!(parsed.weather.enabled);
+        assert_eq!(parsed.weather.location, Some(coord));
+        assert_eq!(parsed.weather.location_name.as_deref(), Some("Paris, France"));
+        assert!(!parsed.weather.auto_location);
+        assert_eq!(parsed.weather.temperature_unit, TemperatureUnit::Fahrenheit);
+        assert_eq!(parsed.weather.wind_unit, WindSpeedUnit::Mph);
+        assert!(parsed.weather.show_in_bar);
+
+        // Unified config without an existing `shell { ... }` block creates one.
+        let unified_src = "output \"eDP-1\" {\n    scale 1.0\n}\n";
+        let unified_updated =
+            apply_unified_shell_patch_to_str(unified_src, &patch).expect("apply unified patch");
+        let (unified_cfg, saw_shell) =
+            parse_unified_kdl(&unified_updated).expect("reparse unified");
+        assert!(saw_shell);
+        assert_eq!(unified_cfg.weather, parsed.weather);
+
+        // Some(None) strips location and location-name cleanly without leaving half-coords.
+        let clear_patch = ShellSettingsPatch {
+            weather_location: Some(None),
+            weather_location_name: Some(None),
+            ..Default::default()
+        };
+        let cleared =
+            apply_unified_shell_patch_to_str(&unified_updated, &clear_patch).expect("clear loc");
+        let (cleared_cfg, _) = parse_unified_kdl(&cleared).expect("reparse cleared");
+        assert_eq!(cleared_cfg.weather.location, None);
+        assert_eq!(cleared_cfg.weather.location_name, None);
+        assert!(cleared_cfg.weather.enabled);
+    }
 }
