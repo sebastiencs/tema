@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, Display, FlexDirection, LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -13,10 +12,10 @@ use crate::{
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, keycaps_badge, mono_text_node,
-        pill_button, row_with_control, section_group, section_header_row, segmented_pills,
+        row_with_control, section_group, section_header_row, segmented_pills, select_row,
         text_node,
     },
-    CompositorUiData, HoverTarget, SettingsAction,
+    CompositorUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
 };
 
 const LAYOUT_PRESETS: [&str; 8] = ["us", "fr", "gb", "de", "es", "it", "ch", "ca"];
@@ -84,57 +83,60 @@ pub(super) fn build_keyboard_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let settings = &compositor.settings;
 
-    let mut layout_pills: Vec<UiNode> = LAYOUT_PRESETS
+    let mut layout_options: Vec<DropdownOption> = LAYOUT_PRESETS
         .iter()
-        .map(|&layout| {
-            pill_button(
-                theme,
-                layout,
-                settings.keyboard_layout == layout,
-                Some(SettingsAction::SetKeyboardLayout(layout.to_string())),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            )
+        .map(|&layout| DropdownOption {
+            label: layout.to_string(),
+            subtitle: None,
+            selected: settings.keyboard_layout == layout,
+            action: SettingsAction::SetKeyboardLayout(layout.to_string()),
         })
         .collect();
     if !settings.keyboard_layout.is_empty()
         && !LAYOUT_PRESETS.contains(&settings.keyboard_layout.as_str())
     {
-        layout_pills.push(pill_button(
-            theme,
-            &settings.keyboard_layout,
-            true,
-            Some(SettingsAction::SetKeyboardLayout(settings.keyboard_layout.clone())),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ));
+        layout_options.push(DropdownOption {
+            label: settings.keyboard_layout.clone(),
+            subtitle: None,
+            selected: true,
+            action: SettingsAction::SetKeyboardLayout(settings.keyboard_layout.clone()),
+        });
     }
+    let current_layout = if settings.keyboard_layout.is_empty() {
+        "Not set"
+    } else {
+        settings.keyboard_layout.as_str()
+    };
+    let layout_row = select_row(
+        "Layout",
+        None,
+        current_layout,
+        DropdownId::KeyboardLayout,
+        layout_options,
+        open_dropdown,
+        hovered,
+        theme,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+        dropdowns,
+    );
 
-    let mut variant_pills: Vec<UiNode> = VARIANT_PRESETS
+    let mut variant_options: Vec<DropdownOption> = VARIANT_PRESETS
         .iter()
-        .map(|&(label, variant)| {
-            pill_button(
-                theme,
-                label,
-                settings.keyboard_variant == variant,
-                Some(SettingsAction::SetKeyboardVariant(variant.to_string())),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-            )
+        .map(|&(label, variant)| DropdownOption {
+            label: label.to_string(),
+            subtitle: None,
+            selected: settings.keyboard_variant == variant,
+            action: SettingsAction::SetKeyboardVariant(variant.to_string()),
         })
         .collect();
     if !settings.keyboard_variant.is_empty()
@@ -142,39 +144,33 @@ pub(super) fn build_keyboard_page(
             .iter()
             .any(|&(_, variant)| variant == settings.keyboard_variant)
     {
-        variant_pills.push(pill_button(
-            theme,
-            &settings.keyboard_variant,
-            true,
-            Some(SettingsAction::SetKeyboardVariant(settings.keyboard_variant.clone())),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        ));
+        variant_options.push(DropdownOption {
+            label: settings.keyboard_variant.clone(),
+            subtitle: None,
+            selected: true,
+            action: SettingsAction::SetKeyboardVariant(settings.keyboard_variant.clone()),
+        });
     }
+    let current_variant = VARIANT_PRESETS
+        .iter()
+        .find_map(|&(label, variant)| (settings.keyboard_variant == variant).then_some(label))
+        .unwrap_or(settings.keyboard_variant.as_str());
+    let variant_row = select_row(
+        "Variant",
+        None,
+        current_variant,
+        DropdownId::KeyboardVariant,
+        variant_options,
+        open_dropdown,
+        hovered,
+        theme,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+        dropdowns,
+    );
 
-    let layout_row = card_row(
-        vec![growing_column(
-            vec![
-                text_node("Layout", theme, 13.0 * s, true, theme.text),
-                wrap_pill_group(layout_pills, s),
-            ],
-            8.0 * s,
-        )],
-        s,
-    );
-    let variant_row = card_row(
-        vec![growing_column(
-            vec![
-                text_node("Variant", theme, 13.0 * s, true, theme.text),
-                wrap_pill_group(variant_pills, s),
-            ],
-            8.0 * s,
-        )],
-        s,
-    );
     let layout_section = section_group(
         section_header_row(
             theme,
@@ -191,37 +187,24 @@ pub(super) fn build_keyboard_page(
             .iter()
             .any(|&(_, opt)| opt == settings.keyboard_options))
     .then(|| format!("Custom: {}", settings.keyboard_options));
-    let options_pills: Vec<UiNode> = OPTIONS_PRESETS
+    let caps_options: Vec<(&str, bool, SettingsAction)> = OPTIONS_PRESETS
         .iter()
         .map(|&(label, opt)| {
-            pill_button(
-                theme,
+            (
                 label,
                 settings.keyboard_options == opt,
-                Some(SettingsAction::SetKeyboardOptions(opt.to_string())),
-                hovered,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
+                SettingsAction::SetKeyboardOptions(opt.to_string()),
             )
         })
         .collect();
+    let caps_pills = segmented_pills(theme, &caps_options, hovered, s, border_w, next_hit_id, hits);
+    let caps_row = card_row(
+        vec![row_with_control(theme, "Caps Lock", custom_options.as_deref(), caps_pills, s)],
+        s,
+    );
     let caps_section = section_group(
-        section_header_row(
-            theme,
-            "Caps Lock Behavior",
-            custom_options
-                .as_deref()
-                .map(|sub| text_node(sub, theme, 11.0 * s, false, theme.muted)),
-            s,
-        ),
-        grouped_card(
-            theme,
-            vec![card_row(vec![growing_column(vec![wrap_pill_group(options_pills, s)], 0.0)], s)],
-            s,
-            border_w,
-        ),
+        section_header_row(theme, "Caps Lock Behavior", None, s),
+        grouped_card(theme, vec![caps_row], s, border_w),
         s,
     );
 
@@ -359,25 +342,6 @@ pub(super) fn build_keyboard_page(
     );
 
     vec![layout_section, caps_section, repeat_section, shortcuts_section]
-}
-
-fn wrap_pill_group(pills: Vec<UiNode>, s: f32) -> UiNode {
-    UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-            gap: Size {
-                width: LengthPercentage::length(8.0 * s),
-                height: LengthPercentage::length(8.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(pills),
-    }
 }
 
 #[cfg(test)]

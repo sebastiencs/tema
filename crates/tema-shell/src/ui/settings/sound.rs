@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
-    LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, Display, FlexDirection, LengthPercentage, Size, Style,
 };
 
 use crate::{
@@ -14,10 +13,10 @@ use crate::{
 use super::{
     widgets::{
         card_row, grouped_card, growing_column, icon_badge, icon_leading, mono_text_node,
-        pill_button, row_with_control, section_group, section_header_row, setting_header,
-        slider_block, text_node, toggle_switch,
+        pill_button, row_with_control, section_group, section_header_row, select_row,
+        setting_header, slider_block, text_node, toggle_switch,
     },
-    HoverTarget, SettingsAction, SettingsSlider,
+    DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, SettingsSlider,
 };
 
 const MAX_VOLUME_PCT: u8 = 150;
@@ -29,6 +28,8 @@ pub(super) fn build_sound_page(
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
@@ -55,15 +56,19 @@ pub(super) fn build_sound_page(
     let output_section = build_device_section(
         theme,
         "Output",
+        "Output Device",
         "\u{f057e}",
         &audio.sinks,
         audio.default_sink(),
         "No output devices found",
+        DropdownId::SoundOutput,
         SettingsAction::SetDefaultAudioSink,
         SettingsSlider::OutputVolume,
         hovered,
         s,
         border_w,
+        open_dropdown,
+        dropdowns,
         next_hit_id,
         hits,
     );
@@ -71,15 +76,19 @@ pub(super) fn build_sound_page(
     let input_section = build_device_section(
         theme,
         "Input",
+        "Input Device",
         "\u{f036c}",
         &audio.sources,
         audio.default_source(),
         "No input devices found",
+        DropdownId::SoundInput,
         SettingsAction::SetDefaultAudioSource,
         SettingsSlider::InputVolume,
         hovered,
         s,
         border_w,
+        open_dropdown,
+        dropdowns,
         next_hit_id,
         hits,
     );
@@ -114,70 +123,63 @@ pub(super) fn build_sound_page(
 fn build_device_section(
     theme: &ThemeConfig,
     title: &str,
+    row_title: &str,
     icon_glyph: &str,
     devices: &[AudioDevice],
     active_device: Option<&AudioDevice>,
     empty_label: &str,
+    dropdown_id: DropdownId,
     select_action: fn(String) -> SettingsAction,
     slider: SettingsSlider,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
+    open_dropdown: Option<DropdownId>,
+    dropdowns: &mut DropdownRegistry,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
     let mut rows = Vec::new();
 
-    let selector_body = if devices.is_empty() {
-        text_node(empty_label, theme, 12.0 * s, false, theme.muted)
+    if devices.is_empty() {
+        rows.push(card_row(
+            vec![icon_leading(
+                icon_badge(icon_glyph, theme, false, s, border_w),
+                text_node(empty_label, theme, 12.0 * s, false, theme.muted),
+                s,
+            )],
+            s,
+        ));
     } else {
-        let pills: Vec<UiNode> = devices
+        let current_device_label = active_device
+            .map(|d| d.description.as_str())
+            .or_else(|| devices.first().map(|d| d.description.as_str()))
+            .unwrap_or(empty_label);
+        let options: Vec<DropdownOption> = devices
             .iter()
-            .map(|dev| {
-                let is_active = active_device.is_some_and(|d| d.id == dev.id);
-                pill_button(
-                    theme,
-                    &dev.description,
-                    is_active,
-                    Some(select_action(dev.name.clone())),
-                    hovered,
-                    s,
-                    border_w,
-                    next_hit_id,
-                    hits,
-                )
+            .map(|dev| DropdownOption {
+                label: dev.description.clone(),
+                subtitle: None,
+                selected: active_device.is_some_and(|d| d.id == dev.id),
+                action: select_action(dev.name.clone()),
             })
             .collect();
-        UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                flex_grow: 1.0,
-                flex_basis: Dimension::length(0.0),
-                min_size: Size {
-                    width: LengthPercentageAuto::length(0.0),
-                    height: LengthPercentageAuto::auto(),
-                },
-                gap: Size {
-                    width: LengthPercentage::length(8.0 * s),
-                    height: LengthPercentage::length(8.0 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(pills),
-        }
-    };
-    rows.push(card_row(
-        vec![icon_leading(
-            icon_badge(icon_glyph, theme, active_device.is_some(), s, border_w),
-            selector_body,
+        rows.push(select_row(
+            row_title,
+            None,
+            current_device_label,
+            dropdown_id,
+            options,
+            open_dropdown,
+            hovered,
+            theme,
             s,
-        )],
-        s,
-    ));
+            border_w,
+            next_hit_id,
+            hits,
+            dropdowns,
+        ));
+    }
 
     if let Some(dev) = active_device {
         let ratio =

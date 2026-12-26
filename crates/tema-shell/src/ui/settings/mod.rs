@@ -3064,7 +3064,7 @@ mod tests {
             SettingsAction::SetLauncherLayout(LauncherLayout::Bento),
             SettingsAction::SetLauncherLayout(LauncherLayout::Minimal),
             SettingsAction::SetLauncherShowActions(!config.launcher.show_actions),
-            SettingsAction::SetLauncherTerminal(None),
+            SettingsAction::ToggleDropdown(DropdownId::LauncherTerminal),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
@@ -3072,6 +3072,66 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+
+        for terminal in [
+            None,
+            Some("alacritty -e".to_string()),
+            Some("kitty".to_string()),
+            Some("foot".to_string()),
+            Some("wezterm start --".to_string()),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &audio,
+                &DesktopUiData::default(),
+                &status,
+                920,
+                640,
+                DropdownId::LauncherTerminal,
+                &SettingsAction::SetLauncherTerminal(terminal),
+            );
+        }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
+
+        let mut custom_config = config.clone();
+        custom_config.launcher.terminal = Some("ghostty -e".to_string());
+        view.layout(
+            &mut text,
+            &custom_config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        open_dropdown_and_hit_option(
+            &mut view,
+            &mut text,
+            &custom_config,
+            &compositor,
+            &dbus,
+            &audio,
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            DropdownId::LauncherTerminal,
+            &SettingsAction::SetLauncherTerminal(Some("ghostty -e".to_string())),
+        );
+        assert!(view.close_dropdown());
     }
 
     #[test]
@@ -4322,9 +4382,8 @@ mod tests {
         );
 
         for target in [
-            SettingsAction::SetDefaultAudioSink("alsa_output.speakers".to_string()),
-            SettingsAction::SetDefaultAudioSink("alsa_output.hdmi".to_string()),
-            SettingsAction::SetDefaultAudioSource("alsa_input.mic".to_string()),
+            SettingsAction::ToggleDropdown(DropdownId::SoundOutput),
+            SettingsAction::ToggleDropdown(DropdownId::SoundInput),
             SettingsAction::SetAudioNodeMute { node_id: 10, muted: true },
             SettingsAction::SetAudioNodeMute { node_id: 20, muted: false },
         ] {
@@ -4334,6 +4393,50 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+
+        for (dropdown_id, target) in [
+            (
+                DropdownId::SoundOutput,
+                SettingsAction::SetDefaultAudioSink("alsa_output.speakers".to_string()),
+            ),
+            (
+                DropdownId::SoundOutput,
+                SettingsAction::SetDefaultAudioSink("alsa_output.hdmi".to_string()),
+            ),
+            (
+                DropdownId::SoundInput,
+                SettingsAction::SetDefaultAudioSource("alsa_input.mic".to_string()),
+            ),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &dbus,
+                &audio,
+                &DesktopUiData::default(),
+                &status,
+                920,
+                640,
+                dropdown_id,
+                &target,
+            );
+        }
+        assert!(view.close_dropdown());
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
 
         let out_rect = view
             .slider_rects
@@ -5614,19 +5717,8 @@ mod tests {
         );
 
         for target in [
-            SettingsAction::SetKeyboardLayout("us".to_string()),
-            SettingsAction::SetKeyboardLayout("fr".to_string()),
-            SettingsAction::SetKeyboardLayout("gb".to_string()),
-            SettingsAction::SetKeyboardLayout("de".to_string()),
-            SettingsAction::SetKeyboardLayout("es".to_string()),
-            SettingsAction::SetKeyboardLayout("it".to_string()),
-            SettingsAction::SetKeyboardLayout("ch".to_string()),
-            SettingsAction::SetKeyboardLayout("ca".to_string()),
-            SettingsAction::SetKeyboardVariant(String::new()),
-            SettingsAction::SetKeyboardVariant("intl".to_string()),
-            SettingsAction::SetKeyboardVariant("nodeadkeys".to_string()),
-            SettingsAction::SetKeyboardVariant("dvorak".to_string()),
-            SettingsAction::SetKeyboardVariant("colemak".to_string()),
+            SettingsAction::ToggleDropdown(DropdownId::KeyboardLayout),
+            SettingsAction::ToggleDropdown(DropdownId::KeyboardVariant),
             SettingsAction::SetKeyboardOptions(String::new()),
             SettingsAction::SetKeyboardOptions("ctrl:nocaps".to_string()),
             SettingsAction::SetKeyboardOptions("caps:escape".to_string()),
@@ -5647,7 +5739,45 @@ mod tests {
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
 
-        // Custom layout, variant, options, and repeat values render custom pills/subtitles.
+        for (dropdown_id, target) in [
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("us".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("fr".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("gb".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("de".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("es".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("it".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("ch".to_string())),
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("ca".to_string())),
+            (DropdownId::KeyboardVariant, SettingsAction::SetKeyboardVariant(String::new())),
+            (DropdownId::KeyboardVariant, SettingsAction::SetKeyboardVariant("intl".to_string())),
+            (
+                DropdownId::KeyboardVariant,
+                SettingsAction::SetKeyboardVariant("nodeadkeys".to_string()),
+            ),
+            (DropdownId::KeyboardVariant, SettingsAction::SetKeyboardVariant("dvorak".to_string())),
+            (
+                DropdownId::KeyboardVariant,
+                SettingsAction::SetKeyboardVariant("colemak".to_string()),
+            ),
+        ] {
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &DbusSnapshot::default(),
+                &AudioState::default(),
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1200,
+                dropdown_id,
+                &target,
+            );
+        }
+        assert!(view.close_dropdown());
+
+        // Custom layout, variant, options, and repeat values render custom options/subtitles.
         compositor.settings.keyboard_layout = "jp".to_string();
         compositor.settings.keyboard_variant = "kana".to_string();
         compositor.settings.keyboard_options = "compose:ralt".to_string();
@@ -5667,14 +5797,31 @@ mod tests {
             1.0,
         );
 
-        for target in [
-            SettingsAction::SetKeyboardLayout("jp".to_string()),
-            SettingsAction::SetKeyboardVariant("kana".to_string()),
+        for (dropdown_id, target) in [
+            (DropdownId::KeyboardLayout, SettingsAction::SetKeyboardLayout("jp".to_string())),
+            (DropdownId::KeyboardVariant, SettingsAction::SetKeyboardVariant("kana".to_string())),
         ] {
-            let (cx, cy) = hit_center(&view, &target)
-                .unwrap_or_else(|| panic!("missing custom hit rect for {target:?}"));
-            assert_eq!(view.hit_test(cx, cy), Some(target));
+            open_dropdown_and_hit_option(
+                &mut view,
+                &mut text,
+                &config,
+                &compositor,
+                &DbusSnapshot::default(),
+                &AudioState::default(),
+                &DesktopUiData::default(),
+                &status,
+                920,
+                1200,
+                dropdown_id,
+                &target,
+            );
         }
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CloseDropdown));
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Escape, "", KeyModifiers::default()),
+            SettingsKeyOutcome::Redraw
+        );
+        assert_eq!(view.open_dropdown_id(), None);
 
         let mut custom_hits = HashMap::new();
         let custom_nodes = pages::build_page_content(

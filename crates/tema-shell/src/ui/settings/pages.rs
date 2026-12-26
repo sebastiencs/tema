@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    LengthPercentage, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
+    Size, Style,
 };
 
 use crate::{
@@ -18,12 +18,12 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, grouped_card, kv_row, pill_button, row_with_control, section_group,
-        section_header_row, segmented_pills, setting_header, slider_block, text_node,
-        theme_swatch_card, toggle_switch,
+        card_row, grouped_card, kv_row, row_with_control, section_group, section_header_row,
+        segmented_pills, select_row, setting_header, slider_block, text_node, theme_swatch_card,
+        toggle_switch,
     },
-    CompositorUiData, DesktopUiData, DropdownId, DropdownRegistry, HoverTarget, SettingsAction,
-    SettingsPage, SettingsSlider, BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX,
+    CompositorUiData, DesktopUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget,
+    SettingsAction, SettingsPage, SettingsSlider, BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX,
     FIRST_CONTENT_HIT_ID, GAP_MAX, LAUNCHER_MAX_RESULTS_MAX, LAUNCHER_MAX_RESULTS_MIN,
     SWITCHER_CARD_WIDTH_MAX, SWITCHER_CARD_WIDTH_MIN, TERMINAL_PRESETS,
 };
@@ -114,6 +114,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),
@@ -386,70 +388,37 @@ pub(super) fn build_page_content_with_options(
                 hits,
             );
 
-            let mut terminal_options: Vec<(&str, bool, SettingsAction)> = vec![(
-                "Auto-Detect",
-                config.launcher.terminal.is_none(),
-                SettingsAction::SetLauncherTerminal(None),
-            )];
+            let mut terminal_options = vec![DropdownOption {
+                label: "Auto-Detect".to_string(),
+                subtitle: None,
+                selected: config.launcher.terminal.is_none(),
+                action: SettingsAction::SetLauncherTerminal(None),
+            }];
             for &preset in &TERMINAL_PRESETS {
-                terminal_options.push((
-                    preset,
-                    config.launcher.terminal.as_deref() == Some(preset),
-                    SettingsAction::SetLauncherTerminal(Some(preset.to_string())),
-                ));
+                terminal_options.push(DropdownOption {
+                    label: preset.to_string(),
+                    subtitle: None,
+                    selected: config.launcher.terminal.as_deref() == Some(preset),
+                    action: SettingsAction::SetLauncherTerminal(Some(preset.to_string())),
+                });
             }
-
-            let mut terminal_pill_nodes: Vec<UiNode> = terminal_options
-                .into_iter()
-                .map(|(label, active, action)| {
-                    pill_button(
-                        theme,
-                        label,
-                        active,
-                        Some(action),
-                        hovered,
-                        s,
-                        border_w,
-                        &mut next_hit_id,
-                        hits,
-                    )
-                })
-                .collect();
-
             if let Some(custom) = config
                 .launcher
                 .terminal
                 .as_deref()
                 .filter(|cmd| !TERMINAL_PRESETS.contains(cmd))
             {
-                terminal_pill_nodes.push(pill_button(
-                    theme,
-                    &format!("Custom: {custom}"),
-                    true,
-                    None,
-                    hovered,
-                    s,
-                    border_w,
-                    &mut next_hit_id,
-                    hits,
-                ));
+                terminal_options.push(DropdownOption {
+                    label: format!("Custom: {custom}"),
+                    subtitle: None,
+                    selected: true,
+                    action: SettingsAction::SetLauncherTerminal(Some(custom.to_string())),
+                });
             }
-
-            let terminal_group = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                    gap: Size {
-                        width: LengthPercentage::length(8.0 * s),
-                        height: LengthPercentage::length(8.0 * s),
-                    },
-                    ..Default::default()
-                },
-                background: UiBackground::None,
-                hit_id: None,
-                content: UiContent::Container(terminal_pill_nodes),
+            let current_terminal_label = match config.launcher.terminal.as_deref() {
+                None => "Auto-Detect".to_string(),
+                Some(cmd) if TERMINAL_PRESETS.contains(&cmd) => cmd.to_string(),
+                Some(custom) => format!("Custom: {custom}"),
             };
 
             let padded_layout_row = padded_column(
@@ -471,17 +440,20 @@ pub(super) fn build_page_content_with_options(
                 toggle,
                 s,
             );
-            let padded_terminal_row = padded_column(
-                vec![
-                    setting_header(
-                        theme,
-                        "Terminal",
-                        Some("Command prefix used when launching terminal desktop entries"),
-                        s,
-                    ),
-                    terminal_group,
-                ],
+            let terminal_row = select_row(
+                "Terminal",
+                Some("Command used for terminal entries"),
+                &current_terminal_label,
+                DropdownId::LauncherTerminal,
+                terminal_options,
+                open_dropdown,
+                hovered,
+                theme,
                 s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+                dropdowns,
             );
 
             vec![section_group(
@@ -492,7 +464,7 @@ pub(super) fn build_page_content_with_options(
                         padded_layout_row,
                         card_row(vec![max_results_slider], s),
                         card_row(vec![system_actions_row], s),
-                        padded_terminal_row,
+                        terminal_row,
                     ],
                     s,
                     border_w,
@@ -674,6 +646,8 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            open_dropdown,
+            dropdowns,
             &mut next_hit_id,
             hits,
         ),
