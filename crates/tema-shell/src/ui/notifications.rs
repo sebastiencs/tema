@@ -4,13 +4,13 @@ use std::{
 };
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
     config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
-    notifications::{Notification, Urgency, MAX_VISIBLE_TOASTS},
+    notifications::{Notification, NotificationAction, Urgency, MAX_VISIBLE_TOASTS},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
@@ -33,6 +33,11 @@ const ICON_SIZE_LOGICAL: f32 = 32.0;
 const ICON_GAP_LOGICAL: f32 = 10.0;
 const PROGRESS_H_LOGICAL: f32 = 3.0;
 const ICON_SENTINEL_BASE: u64 = u64::MAX - 100;
+const ACTION_LABEL_MAX_CHARS: usize = 20;
+const ACTION_BTN_HEIGHT_LOGICAL: u32 = 26;
+const ACTION_BTN_GAP_LOGICAL: u32 = 6;
+const ACTION_BTN_PAD_X_LOGICAL: u32 = 10;
+const ACTION_ROW_TOP_MARGIN_LOGICAL: u32 = 8;
 
 /// Interactive action produced when clicking inside [`NotificationStackView`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -274,13 +279,40 @@ impl NotificationStackView {
     }
 }
 
+fn estimate_action_rows(actions: &[NotificationAction], max_row_width: u32) -> u32 {
+    let mut rows = 0_u32;
+    let mut row_w = 0_u32;
+    for action in actions.iter().take(4) {
+        let label = sanitize_and_truncate(&action.label, ACTION_LABEL_MAX_CHARS);
+        let btn_w = (label.chars().count() as u32) * 7 + ACTION_BTN_PAD_X_LOGICAL * 2 + 2;
+        if rows == 0 {
+            rows = 1;
+            row_w = btn_w;
+        } else if row_w + ACTION_BTN_GAP_LOGICAL + btn_w <= max_row_width {
+            row_w += ACTION_BTN_GAP_LOGICAL + btn_w;
+        } else {
+            rows += 1;
+            row_w = btn_w;
+        }
+    }
+    rows
+}
+
 fn toast_logical_height(notif: &Notification) -> u32 {
     let mut inner_h = 34_u32;
     if !notif.body.trim().is_empty() {
         inner_h += 34;
     }
-    if !notif.actions.is_empty() {
-        inner_h += 34;
+    let action_row_w = TOAST_LOGICAL_W
+        - CARD_BORDER_LOGICAL * 2
+        - (CARD_PAD_X_LOGICAL as u32) * 2
+        - (STRIPE_W_LOGICAL as u32)
+        - (STRIPE_GAP_LOGICAL as u32);
+    let action_rows = estimate_action_rows(&notif.actions, action_row_w);
+    if action_rows > 0 {
+        inner_h += ACTION_ROW_TOP_MARGIN_LOGICAL
+            + action_rows * ACTION_BTN_HEIGHT_LOGICAL
+            + (action_rows - 1) * ACTION_BTN_GAP_LOGICAL;
     }
     if notif.expires_at.is_some() {
         inner_h += 10;
@@ -470,7 +502,7 @@ fn build_toast_card(
         let btn_nodes = action_hits
             .iter()
             .map(|(hit_id, action)| {
-                let label = sanitize_and_truncate(&action.label, 14);
+                let label = sanitize_and_truncate(&action.label, ACTION_LABEL_MAX_CHARS);
                 UiNode {
                     style: Style {
                         display: Display::Flex,
@@ -480,11 +512,11 @@ fn build_toast_card(
                         box_sizing: BoxSizing::BorderBox,
                         size: Size {
                             width: Dimension::auto(),
-                            height: Dimension::length(26.0 * s),
+                            height: Dimension::length(ACTION_BTN_HEIGHT_LOGICAL as f32 * s),
                         },
                         padding: taffy::Rect {
-                            left: LengthPercentage::length(10.0 * s),
-                            right: LengthPercentage::length(10.0 * s),
+                            left: LengthPercentage::length(ACTION_BTN_PAD_X_LOGICAL as f32 * s),
+                            right: LengthPercentage::length(ACTION_BTN_PAD_X_LOGICAL as f32 * s),
                             top: LengthPercentage::ZERO,
                             bottom: LengthPercentage::ZERO,
                         },
@@ -519,9 +551,10 @@ fn build_toast_card(
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
                 gap: Size {
-                    width: LengthPercentage::length(6.0 * s),
-                    height: LengthPercentage::ZERO,
+                    width: LengthPercentage::length(ACTION_BTN_GAP_LOGICAL as f32 * s),
+                    height: LengthPercentage::length(ACTION_BTN_GAP_LOGICAL as f32 * s),
                 },
                 ..Default::default()
             },
@@ -667,7 +700,7 @@ fn build_toast_card(
 mod tests {
     use std::time::Duration;
 
-    use crate::{notifications::NotificationAction, ui::layout::DrawOp};
+    use crate::ui::layout::DrawOp;
 
     use super::*;
 
@@ -925,5 +958,139 @@ mod tests {
             }
         }
         assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
+    }
+
+    #[test]
+    fn action_buttons_preserve_20_char_labels_and_wrap_four_buttons_within_width() {
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+
+        let single_row_notif = Notification {
+            id: 1,
+            app_name: "Monitor".to_string(),
+            summary: "External display connected".to_string(),
+            body: "Choose display mode".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![
+                NotificationAction { key: "extend".to_string(), label: "Extend".to_string() },
+                NotificationAction { key: "mirror".to_string(), label: "Mirror".to_string() },
+            ],
+            icon_rgba: None,
+            internal: true,
+            created_at: t0,
+            expires_at: None,
+        };
+        let four_action_notif = Notification {
+            actions: vec![
+                NotificationAction { key: "extend".to_string(), label: "Extend".to_string() },
+                NotificationAction { key: "mirror".to_string(), label: "Mirror".to_string() },
+                NotificationAction {
+                    key: "external".to_string(),
+                    label: "External Only".to_string(),
+                },
+                NotificationAction {
+                    key: "settings".to_string(),
+                    label: "Display Settings".to_string(),
+                },
+            ],
+            ..single_row_notif.clone()
+        };
+
+        let one_row_h = NotificationStackView::preferred_height(&[single_row_notif]);
+        let two_row_h =
+            NotificationStackView::preferred_height(std::slice::from_ref(&four_action_notif));
+        assert!(two_row_h > one_row_h);
+
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+        let phys_w = TOAST_LOGICAL_W as f32;
+        let phys_h = two_row_h as f32;
+        view.layout(&config, &[four_action_notif.clone()], t0, phys_w, phys_h, 1.0, &mut text);
+
+        // 1 card hit rect + 4 action button hit rects.
+        assert_eq!(view.last_layout().hit_rects.len(), 5);
+        let btn_rects = &view.last_layout().hit_rects[1..];
+        let expected_keys = ["extend", "mirror", "external", "settings"];
+        for (hr, expected_key) in btn_rects.iter().zip(expected_keys) {
+            assert!(hr.rect.x >= 0.0);
+            assert!(hr.rect.y >= 0.0);
+            assert!(hr.rect.x + hr.rect.width <= phys_w);
+            assert!(hr.rect.y + hr.rect.height <= phys_h);
+            assert_eq!(
+                view.hit_test(hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5),
+                Some(ToastAction::Invoke { id: 1, key: expected_key.to_string() }),
+            );
+        }
+        assert!(
+            btn_rects
+                .iter()
+                .any(|hr| hr.rect.y > btn_rects[0].rect.y + 1.0),
+            "expected fourth action button to wrap onto a second row"
+        );
+
+        // Verify 20-char cap preserves "Display Settings" without truncation in build_toast_card.
+        assert_eq!(
+            sanitize_and_truncate("Display Settings", ACTION_LABEL_MAX_CHARS),
+            "Display Settings"
+        );
+        let action_hits: Vec<_> = four_action_notif
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (HitId(i as u64 + 10), a))
+            .collect();
+        let card = build_toast_card(
+            &config.theme,
+            &four_action_notif,
+            t0,
+            HitId(1),
+            None,
+            &action_hits,
+            1.0,
+            1.0,
+        );
+        fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
+            match &node.content {
+                UiContent::Container(children) => {
+                    for child in children {
+                        collect_texts(child, out);
+                    }
+                }
+                UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+            }
+        }
+        let mut rendered_texts = Vec::new();
+        collect_texts(&card, &mut rendered_texts);
+        assert!(rendered_texts.iter().any(|t| t == "Display Settings"));
+    }
+
+    #[test]
+    fn single_row_action_toast_height_unchanged() {
+        let t0 = Instant::now();
+        let no_actions = Notification {
+            id: 1,
+            app_name: "System".to_string(),
+            summary: "Update ready".to_string(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: None,
+            internal: false,
+            created_at: t0,
+            expires_at: None,
+        };
+        let two_short_actions = Notification {
+            actions: vec![
+                NotificationAction { key: "reply".to_string(), label: "Reply".to_string() },
+                NotificationAction { key: "mute".to_string(), label: "Mute".to_string() },
+            ],
+            ..no_actions.clone()
+        };
+
+        let base_h = NotificationStackView::preferred_height(&[no_actions]);
+        let with_actions_h = NotificationStackView::preferred_height(&[two_short_actions]);
+        assert_eq!(with_actions_h - base_h, 34);
     }
 }
