@@ -111,6 +111,7 @@ fn init_logger() {
 struct CliOptions {
     config_path: PathBuf,
     tema_config_path: PathBuf,
+    initial_page: Option<SettingsPage>,
     show_help: bool,
 }
 
@@ -120,6 +121,7 @@ where
 {
     let mut config_path = None;
     let mut tema_config_path = None;
+    let mut initial_page = None;
     let mut show_help = false;
 
     let mut iter = args.into_iter();
@@ -134,6 +136,14 @@ where
                 .next()
                 .ok_or_else(|| "missing path after --tema-config".to_string())?;
             tema_config_path = Some(PathBuf::from(path));
+        } else if arg == "--page" {
+            let raw = iter
+                .next()
+                .ok_or_else(|| "missing page name after --page".to_string())?;
+            let name = raw.to_string_lossy();
+            let page = SettingsPage::from_cli_name(&name)
+                .ok_or_else(|| format!("unknown settings page: {name}"))?;
+            initial_page = Some(page);
         } else if arg == "--help" || arg == "-h" {
             show_help = true;
         } else {
@@ -144,17 +154,19 @@ where
     Ok(CliOptions {
         config_path: config_path.unwrap_or_else(config::default_config_path),
         tema_config_path: tema_config_path.unwrap_or_else(default_tema_config_path),
+        initial_page,
         show_help,
     })
 }
 
 fn print_usage() {
     println!(
-        "Usage: tema-settings [--config <path>] [--tema-config <path>] [-h|--help]\n\
+        "Usage: tema-settings [--config <path>] [--tema-config <path>] [--page <NAME>] [-h|--help]\n\
          \n\
          Options:\n\
                --config <path>       Path to tema-shell KDL config file\n\
                --tema-config <path>  Path to tema compositor KDL config file\n\
+               --page <NAME>         Initial settings page (e.g. displays, wifi, sound)\n\
            -h, --help                Show this help message"
     );
 }
@@ -1496,6 +1508,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     // Declare `gpu` before `window` so local reverse drop order drops `window` before `gpu`.
     let mut gpu = init_gpu(&client);
     let mut window = WindowState::new();
+    if let Some(page) = opts.initial_page {
+        window.view.set_active_page(page);
+    }
 
     let dbus = DbusRuntime::start_settings_client();
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
@@ -2450,7 +2465,27 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.tema_config_path, PathBuf::from("/tmp/tema.kdl"));
         assert_eq!(parsed.config_path, config::default_config_path());
+        assert_eq!(parsed.initial_page, None);
         assert!(!parsed.show_help);
+    }
+
+    #[test]
+    fn cli_parses_page_flag_and_rejects_unknown_page() {
+        let displays =
+            parse_cli_args_from([OsString::from("--page"), OsString::from("displays")]).unwrap();
+        assert_eq!(displays.initial_page, Some(SettingsPage::Displays));
+
+        let normalized =
+            parse_cli_args_from([OsString::from("--page"), OsString::from("Window-Switcher")])
+                .unwrap();
+        assert_eq!(normalized.initial_page, Some(SettingsPage::WindowSwitcher));
+
+        let alias =
+            parse_cli_args_from([OsString::from("--page"), OsString::from("monitors")]).unwrap();
+        assert_eq!(alias.initial_page, Some(SettingsPage::Displays));
+
+        assert!(parse_cli_args_from([OsString::from("--page")]).is_err());
+        assert!(parse_cli_args_from([OsString::from("--page"), OsString::from("bogus")]).is_err());
     }
 
     #[test]

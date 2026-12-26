@@ -279,6 +279,7 @@ pub struct DevicesConfig {
     pub file_manager: Option<String>,
     pub terminal: Option<String>,
     pub notify_storage: bool,
+    pub notify_monitors: bool,
 }
 
 impl Default for DevicesConfig {
@@ -289,6 +290,7 @@ impl Default for DevicesConfig {
             file_manager: None,
             terminal: None,
             notify_storage: true,
+            notify_monitors: true,
         }
     }
 }
@@ -1666,6 +1668,7 @@ enum DevicesField {
     FileManager,
     Terminal,
     NotifyStorage,
+    NotifyMonitors,
 }
 
 fn parse_devices_field(key: &str) -> Option<DevicesField> {
@@ -1675,6 +1678,7 @@ fn parse_devices_field(key: &str) -> Option<DevicesField> {
         "file_manager" => Some(DevicesField::FileManager),
         "terminal" => Some(DevicesField::Terminal),
         "notify_storage" => Some(DevicesField::NotifyStorage),
+        "notify_monitors" => Some(DevicesField::NotifyMonitors),
         _ => None,
     }
 }
@@ -1709,6 +1713,9 @@ fn apply_devices_setting(
         }
         DevicesField::NotifyStorage => {
             devices.notify_storage = expect_bool(field, value)?;
+        }
+        DevicesField::NotifyMonitors => {
+            devices.notify_monitors = expect_bool(field, value)?;
         }
     }
     Ok(())
@@ -2463,6 +2470,7 @@ mod tests {
                 file_manager: None,
                 terminal: None,
                 notify_storage: true,
+                notify_monitors: true,
             }
         );
 
@@ -2477,6 +2485,7 @@ mod tests {
                     file-manager "thunar"
                     terminal "alacritty"
                     notify-storage #false
+                    notify-monitors #false
                 }
             }
         "#;
@@ -2490,6 +2499,7 @@ mod tests {
                 file_manager: Some("thunar".to_string()),
                 terminal: Some("alacritty".to_string()),
                 notify_storage: false,
+                notify_monitors: false,
             }
         );
 
@@ -2509,11 +2519,12 @@ mod tests {
                 file_manager: Some("nautilus".to_string()),
                 terminal: None,
                 notify_storage: false,
+                notify_monitors: true,
             }
         );
 
         let legacy_props = r#"
-            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false
+            devices auto-mount=#true auto-open=#true file-manager="dolphin" terminal="kitty" notify-storage=#false notify-monitors=#false
         "#;
         let props_cfg = parse_kdl(legacy_props).expect("valid devices properties");
         assert_eq!(
@@ -2524,6 +2535,7 @@ mod tests {
                 file_manager: Some("dolphin".to_string()),
                 terminal: Some("kitty".to_string()),
                 notify_storage: false,
+                notify_monitors: false,
             }
         );
     }
