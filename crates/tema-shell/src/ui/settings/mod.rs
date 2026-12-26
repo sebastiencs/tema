@@ -494,6 +494,7 @@ enum HoverTarget {
     Slider(SettingsSlider),
     Scrollbar,
     WifiListScrollbar,
+    ModalBodyScrollbar,
 }
 
 /// Sidebar Studio settings view laid out with `taffy` and painted via [`GlesRenderer`].
@@ -530,6 +531,7 @@ pub struct SettingsView {
     modal_layout: LayoutOutput,
     modal_hits: HashMap<HitId, SettingsAction>,
     modal_body_rect: Option<RectF>,
+    modal_body_drag_grab_y: Option<f32>,
     modal_body_layout: LayoutOutput,
     modal_body_hits: HashMap<HitId, SettingsAction>,
     modal_scroll: f32,
@@ -585,6 +587,7 @@ impl SettingsView {
             modal_layout: LayoutOutput::default(),
             modal_hits: HashMap::new(),
             modal_body_rect: None,
+            modal_body_drag_grab_y: None,
             modal_body_layout: LayoutOutput::default(),
             modal_body_hits: HashMap::new(),
             modal_scroll: 0.0,
@@ -947,6 +950,7 @@ impl SettingsView {
     pub fn close_modal(&mut self) {
         self.modal = None;
         self.modal_scroll = 0.0;
+        self.modal_body_drag_grab_y = None;
         self.hovered = None;
         self.layout_valid = false;
     }
@@ -1526,12 +1530,52 @@ impl SettingsView {
         Some((hit_rect, thumb_rect, pad, track_h))
     }
 
-    /// Begin dragging either the inner Wi-Fi list scrollbar or the main content scrollbar
-    /// if `(phys_x, phys_y)` hits its right-edge track strip.
+    fn modal_body_scrollbar_geometry(&self) -> Option<(RectF, RectF, f32, f32)> {
+        if self.modal.is_none() || self.modal_max_scroll <= 0.0 {
+            return None;
+        }
+        let clip = self.modal_body_rect?;
+        let s = if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
+        let pad = 4.0 * s;
+        let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
+        let total_h = (clip.height + self.modal_max_scroll).max(1.0);
+        let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
+        let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
+        let frac = (self.modal_scroll / self.modal_max_scroll).clamp(0.0, 1.0);
+        let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
+        let active = self.modal_body_drag_grab_y.is_some()
+            || matches!(self.hovered, Some(HoverTarget::ModalBodyScrollbar));
+        let thumb_w = if active { 6.5 * s } else { 4.0 * s };
+        let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
+        let hit_w = 12.0 * s;
+        let hit_rect = RectF {
+            x: clip.x + clip.width - hit_w,
+            y: clip.y,
+            width: hit_w,
+            height: clip.height,
+        };
+        let thumb_rect = RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+        Some((hit_rect, thumb_rect, pad, track_h))
+    }
+
+    /// Begin dragging the modal body scrollbar, inner Wi-Fi list scrollbar, or main content
+    /// scrollbar if `(phys_x, phys_y)` hits its right-edge track strip.
     /// Clicking the thumb preserves the grab offset; clicking the track jumps the thumb there.
     pub fn begin_scrollbar_drag(&mut self, phys_x: f32, phys_y: f32) -> bool {
         if self.modal.is_some() {
-            return false;
+            let Some((hit_rect, thumb_rect, _, _)) = self.modal_body_scrollbar_geometry() else {
+                return false;
+            };
+            if !rect_contains(hit_rect, phys_x, phys_y) {
+                return false;
+            }
+            if phys_y >= thumb_rect.y && phys_y <= thumb_rect.y + thumb_rect.height {
+                self.modal_body_drag_grab_y = Some(phys_y - thumb_rect.y);
+            } else {
+                self.modal_body_drag_grab_y = Some(thumb_rect.height * 0.5);
+                self.drag_scrollbar_to(phys_y);
+            }
+            return true;
         }
         if let (Some(clip), Some((hit_rect, thumb_rect, _, _))) =
             (self.wifi_list_visible_clip(), self.wifi_list_scrollbar_geometry())
@@ -1564,6 +1608,24 @@ impl SettingsView {
 
     /// Update scroll position while dragging an active scrollbar thumb.
     pub fn drag_scrollbar_to(&mut self, phys_y: f32) -> bool {
+        if let Some(grab_y) = self.modal_body_drag_grab_y {
+            let Some((_, thumb_rect, pad, track_h)) = self.modal_body_scrollbar_geometry() else {
+                return false;
+            };
+            let Some(clip) = self.modal_body_rect else {
+                return false;
+            };
+            let travel = (track_h - thumb_rect.height).max(1.0);
+            let track_top = clip.y + pad;
+            let frac = ((phys_y - grab_y - track_top) / travel).clamp(0.0, 1.0);
+            let next = frac * self.modal_max_scroll;
+            let changed = (next - self.modal_scroll).abs() >= 1e-3;
+            self.modal_scroll = next;
+            if changed && self.layout_valid {
+                self.sync_cached_scroll_offsets();
+            }
+            return changed;
+        }
         if let Some(grab_y) = self.wifi_list_drag_grab_y {
             let Some((_, thumb_rect, pad, track_h)) = self.wifi_list_scrollbar_geometry() else {
                 return false;
@@ -1605,12 +1667,15 @@ impl SettingsView {
     pub fn end_scrollbar_drag(&mut self) -> bool {
         let outer = self.scrollbar_drag_grab_y.take().is_some();
         let inner = self.wifi_list_drag_grab_y.take().is_some();
-        outer || inner
+        let modal = self.modal_body_drag_grab_y.take().is_some();
+        outer || inner || modal
     }
 
     /// Return `true` while the user is actively dragging a scrollbar thumb.
     pub fn is_dragging_scrollbar(&self) -> bool {
-        self.scrollbar_drag_grab_y.is_some() || self.wifi_list_drag_grab_y.is_some()
+        self.scrollbar_drag_grab_y.is_some()
+            || self.wifi_list_drag_grab_y.is_some()
+            || self.modal_body_drag_grab_y.is_some()
     }
 
     /// Update the hovered control from physical coordinates `(phys_x, phys_y)`,
@@ -2254,24 +2319,18 @@ impl SettingsView {
             if let Some(clip) = self.modal_body_rect {
                 renderer.set_clip(Some(clip));
                 self.modal_body_layout.paint(renderer, text);
-                if self.modal_max_scroll > 0.0 {
-                    let s =
-                        if self.last_scale.is_finite() { self.last_scale.max(0.5) } else { 1.0 };
-                    let pad = 4.0 * s;
-                    let track_h = (clip.height - 2.0 * pad).max(12.0 * s);
-                    let total_h = (clip.height + self.modal_max_scroll).max(1.0);
-                    let visible_frac = (clip.height / total_h).clamp(0.0, 1.0);
-                    let thumb_h = (track_h * visible_frac).clamp((20.0 * s).min(track_h), track_h);
-                    let frac = (self.modal_scroll / self.modal_max_scroll).clamp(0.0, 1.0);
-                    let thumb_y = clip.y + pad + (track_h - thumb_h) * frac;
-                    let thumb_w = 4.0 * s;
-                    let thumb_x = clip.x + clip.width - thumb_w - 3.0 * s;
-                    let thumb_rect =
-                        RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h };
+                if let Some((_, thumb_rect, _, _)) = self.modal_body_scrollbar_geometry() {
+                    let thumb_color = if self.modal_body_drag_grab_y.is_some() {
+                        fade_rgba(config.theme.highlight, 0.85)
+                    } else if matches!(self.hovered, Some(HoverTarget::ModalBodyScrollbar)) {
+                        fade_rgba(config.theme.secondary_text, 0.78)
+                    } else {
+                        fade_rgba(config.theme.muted, 0.55)
+                    };
                     renderer.draw_rounded_rect(
                         thumb_rect,
                         rounded_style(
-                            fade_rgba(config.theme.muted, 0.55),
+                            thumb_color,
                             thumb_rect.width * 0.5,
                             0.0,
                             Rgba::new(0, 0, 0, 0),
@@ -2287,6 +2346,11 @@ impl SettingsView {
         if self.modal.is_some() {
             if let Some(clip) = self.modal_body_rect {
                 if rect_contains(clip, phys_x, phys_y) {
+                    if let Some((hit_rect, _, _, _)) = self.modal_body_scrollbar_geometry() {
+                        if rect_contains(hit_rect, phys_x, phys_y) {
+                            return Some(HoverTarget::ModalBodyScrollbar);
+                        }
+                    }
                     if let Some(id) = self.modal_body_layout.hit_test(phys_x, phys_y) {
                         return self
                             .modal_body_hits
@@ -6354,6 +6418,18 @@ mod tests {
             view.hit_test(ppd_cx, ppd_cy),
             Some(SettingsAction::FocusAddPrinterField(AddPrinterField::PpdSearch))
         );
+
+        // Modal body scrollbar is draggable back to the top and back to the bottom.
+        let (hit_rect, thumb_rect, _, _) = view
+            .modal_body_scrollbar_geometry()
+            .expect("modal body scrollbar geometry present");
+        let sb_x = hit_rect.x + hit_rect.width * 0.5;
+        assert!(view.begin_scrollbar_drag(sb_x, thumb_rect.y + 4.0));
+        assert!(view.is_dragging_scrollbar());
+        assert!(view.drag_scrollbar_to(body_clip.y));
+        assert!(view.modal_scroll < 1.0);
+        assert!(view.end_scrollbar_drag());
+        assert!(!view.is_dragging_scrollbar());
     }
 
     #[test]
