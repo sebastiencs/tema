@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::OsString,
     io::Write,
@@ -22,6 +23,11 @@ use {
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
             inhibit::{self, build_state_changed_map, InhibitMonitorStore, InhibitPortal},
+            input_capture::{
+                self, build_activated_options, build_deactivated_options, InputCaptureEvent,
+                InputCapturePortal, InputCaptureStore,
+            },
+            remote_desktop::RemoteDesktopPortal,
             request::PortalRegistry,
             screencast::{ScreenCastPortal, ScreenCastSessionStore},
             screenshot::ScreenshotPortal,
@@ -32,7 +38,8 @@ use {
     },
     zbus::{
         fdo::{DBusProxy, NameOwnerChanged, RequestNameFlags, RequestNameReply},
-        Connection,
+        object_server::SignalEmitter,
+        Connection, ObjectPath,
     },
 };
 
@@ -282,6 +289,8 @@ enum DaemonEvent {
     NameOwnerChanged(NameOwnerChanged),
     SessionClosed(zbus::OwnedObjectPath),
     SessionLockChanged(bool),
+    InputCaptureEvent(InputCaptureEvent),
+    OutputsChanged(Vec<tema_ipc::Output>),
 }
 
 struct PortalServices {
@@ -289,6 +298,24 @@ struct PortalServices {
     inhibit: InhibitPortal,
     screenshot: Option<ScreenshotPortal>,
     screencast: Option<ScreenCastPortal>,
+    remote_desktop: RemoteDesktopPortal,
+    input_capture: InputCapturePortal,
+}
+
+struct DaemonChannels {
+    config_rx: async_channel::Receiver<ShellConfig>,
+    lock_rx: async_channel::Receiver<bool>,
+    ic_event_rx: async_channel::Receiver<InputCaptureEvent>,
+    outputs_rx: async_channel::Receiver<Vec<tema_ipc::Output>>,
+    shutdown_rx: async_channel::Receiver<()>,
+}
+
+async fn emit_zones_changed(emitter: &SignalEmitter<'_>, session_handle: ObjectPath<'_>) {
+    if let Err(err) =
+        InputCapturePortal::zones_changed(emitter, session_handle.clone(), HashMap::new()).await
+    {
+        log::warn!("failed to emit InputCapture.ZonesChanged for {session_handle}: {err}");
+    }
 }
 
 async fn run_dbus_daemon(
@@ -296,11 +323,10 @@ async fn run_dbus_daemon(
     portals: PortalServices,
     wayland_handle: Option<&PortalWaylandHandle>,
     registry: PortalRegistry,
-    config_rx: async_channel::Receiver<ShellConfig>,
-    lock_rx: async_channel::Receiver<bool>,
-    shutdown_rx: async_channel::Receiver<()>,
+    channels: DaemonChannels,
 ) -> Result<(), String> {
     let monitor_store = portals.inhibit.monitor_store().clone();
+    let ic_store = portals.input_capture.store().clone();
     let conn = Connection::session()
         .await
         .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
@@ -329,6 +355,16 @@ async fn run_dbus_daemon(
             .map_err(|e| format!("failed to export ScreenCast at {PORTAL_OBJECT_PATH}: {e}"))?;
     }
 
+    conn.object_server()
+        .at(PORTAL_OBJECT_PATH, portals.remote_desktop)
+        .await
+        .map_err(|e| format!("failed to export RemoteDesktop at {PORTAL_OBJECT_PATH}: {e}"))?;
+
+    conn.object_server()
+        .at(PORTAL_OBJECT_PATH, portals.input_capture)
+        .await
+        .map_err(|e| format!("failed to export InputCapture at {PORTAL_OBJECT_PATH}: {e}"))?;
+
     let iface_ref = conn
         .object_server()
         .interface::<_, SettingsPortal>(PORTAL_OBJECT_PATH)
@@ -340,6 +376,12 @@ async fn run_dbus_daemon(
         .interface::<_, InhibitPortal>(PORTAL_OBJECT_PATH)
         .await
         .map_err(|e| format!("failed to look up exported Inhibit interface: {e}"))?;
+
+    let ic_iface_ref = conn
+        .object_server()
+        .interface::<_, InputCapturePortal>(PORTAL_OBJECT_PATH)
+        .await
+        .map_err(|e| format!("failed to look up exported InputCapture interface: {e}"))?;
 
     let dbus_proxy = DBusProxy::new(&conn)
         .await
@@ -373,12 +415,12 @@ async fn run_dbus_daemon(
     loop {
         let event = future::or(
             async {
-                let _ = shutdown_rx.recv().await;
+                let _ = channels.shutdown_rx.recv().await;
                 DaemonEvent::Shutdown
             },
             future::or(
                 async {
-                    match config_rx.recv().await {
+                    match channels.config_rx.recv().await {
                         Ok(cfg) => DaemonEvent::ConfigReloaded(Box::new(cfg)),
                         Err(_) => DaemonEvent::ConfigClosed,
                     }
@@ -400,12 +442,28 @@ async fn run_dbus_daemon(
                                 None => future::pending().await,
                             }
                         },
-                        async {
-                            match lock_rx.recv().await {
-                                Ok(locked) => DaemonEvent::SessionLockChanged(locked),
-                                Err(_) => future::pending().await,
-                            }
-                        },
+                        future::or(
+                            async {
+                                match channels.lock_rx.recv().await {
+                                    Ok(locked) => DaemonEvent::SessionLockChanged(locked),
+                                    Err(_) => future::pending().await,
+                                }
+                            },
+                            future::or(
+                                async {
+                                    match channels.ic_event_rx.recv().await {
+                                        Ok(ev) => DaemonEvent::InputCaptureEvent(ev),
+                                        Err(_) => future::pending().await,
+                                    }
+                                },
+                                async {
+                                    match channels.outputs_rx.recv().await {
+                                        Ok(outputs) => DaemonEvent::OutputsChanged(outputs),
+                                        Err(_) => future::pending().await,
+                                    }
+                                },
+                            ),
+                        ),
                     ),
                 ),
             ),
@@ -466,6 +524,61 @@ async fn run_dbus_daemon(
                             log::warn!("failed to emit Inhibit.StateChanged for {session}: {err}");
                         }
                     }
+                }
+            }
+            DaemonEvent::InputCaptureEvent(ev) => match ev {
+                InputCaptureEvent::Activated {
+                    session_handle,
+                    activation_id,
+                    barrier_id,
+                    cursor_pos,
+                } => {
+                    if let Err(err) = InputCapturePortal::activated(
+                        ic_iface_ref.signal_emitter(),
+                        session_handle.as_ref(),
+                        build_activated_options(activation_id, barrier_id, cursor_pos),
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "failed to emit InputCapture.Activated for {session_handle}: {err}"
+                        );
+                    }
+                }
+                InputCaptureEvent::Deactivated { session_handle, activation_id, cursor_pos } => {
+                    if let Err(err) = InputCapturePortal::deactivated(
+                        ic_iface_ref.signal_emitter(),
+                        session_handle.as_ref(),
+                        build_deactivated_options(activation_id, cursor_pos),
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "failed to emit InputCapture.Deactivated for {session_handle}: {err}"
+                        );
+                    }
+                }
+                InputCaptureEvent::Disabled { session_handle } => {
+                    if let Err(err) = InputCapturePortal::disabled(
+                        ic_iface_ref.signal_emitter(),
+                        session_handle.as_ref(),
+                        HashMap::new(),
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "failed to emit InputCapture.Disabled for {session_handle}: {err}"
+                        );
+                    }
+                }
+                InputCaptureEvent::ZonesChanged { session_handle } => {
+                    emit_zones_changed(ic_iface_ref.signal_emitter(), session_handle.as_ref())
+                        .await;
+                }
+            },
+            DaemonEvent::OutputsChanged(outputs) => {
+                for session in ic_store.update_zones(&outputs) {
+                    emit_zones_changed(ic_iface_ref.signal_emitter(), session.as_ref()).await;
                 }
             }
             DaemonEvent::ConfigReloaded(next_config) => {
@@ -547,11 +660,27 @@ fn run() -> Result<(), String> {
     let screencast_portal = wayland_handle.as_ref().map(|handle| {
         ScreenCastPortal::new(
             registry.clone(),
-            screencast_store,
+            screencast_store.clone(),
             handle.screencast_tx.clone(),
             Arc::clone(&handle.wakeup_fd),
         )
     });
+    let screencast_target = wayland_handle
+        .as_ref()
+        .map(|handle| (handle.screencast_tx.clone(), Arc::clone(&handle.wakeup_fd)));
+    let consent_target = wayland_handle
+        .as_ref()
+        .map(|handle| (handle.consent_tx.clone(), Arc::clone(&handle.wakeup_fd)));
+    let remote_desktop_portal = RemoteDesktopPortal::new(
+        registry.clone(),
+        screencast_store,
+        screencast_target,
+        consent_target.clone(),
+    );
+    let ic_store = InputCaptureStore::new();
+    let (ic_event_tx, ic_event_rx) = async_channel::unbounded();
+    let input_capture_portal =
+        InputCapturePortal::new(registry.clone(), ic_store, consent_target, ic_event_tx);
 
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
     install_signal_handlers(sig_write_fd.as_fd())?;
@@ -565,6 +694,9 @@ fn run() -> Result<(), String> {
     let lock_stop_flag = Arc::new(AtomicBool::new(false));
     let lock_watcher_handle =
         inhibit::spawn_session_lock_watcher(lock_tx, Arc::clone(&lock_stop_flag));
+    let (outputs_tx, outputs_rx) = async_channel::unbounded();
+    let outputs_watcher_handle =
+        input_capture::spawn_outputs_watcher(outputs_tx, Arc::clone(&lock_stop_flag));
 
     let result = zbus::block_on(run_dbus_daemon(
         &opts,
@@ -573,12 +705,12 @@ fn run() -> Result<(), String> {
             inhibit: inhibit_portal,
             screenshot: screenshot_portal,
             screencast: screencast_portal,
+            remote_desktop: remote_desktop_portal,
+            input_capture: input_capture_portal,
         },
         wayland_handle.as_ref(),
         registry,
-        config_rx,
-        lock_rx,
-        shutdown_rx,
+        DaemonChannels { config_rx, lock_rx, ic_event_rx, outputs_rx, shutdown_rx },
     ));
 
     lock_stop_flag.store(true, Ordering::Release);
@@ -586,6 +718,7 @@ fn run() -> Result<(), String> {
     write_wakeup_byte(&sig_write_fd);
     let _ = watcher_handle.join();
     let _ = lock_watcher_handle.join();
+    let _ = outputs_watcher_handle.join();
     if let Some(handle) = wayland_handle.as_mut() {
         handle.shutdown();
     }
