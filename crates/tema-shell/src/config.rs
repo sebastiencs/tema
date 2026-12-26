@@ -529,6 +529,19 @@ impl Default for OsdConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WeekStart {
+    #[default]
+    Monday,
+    Sunday,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CalendarConfig {
+    pub week_start: WeekStart,
+    pub show_week_numbers: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClipboardConfig {
     pub enabled: bool,
@@ -574,6 +587,7 @@ pub struct ShellConfig {
     pub devices: DevicesConfig,
     pub osd: OsdConfig,
     pub clipboard: ClipboardConfig,
+    pub calendar: CalendarConfig,
     pub autostart: AutostartConfig,
 }
 
@@ -702,6 +716,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "devices" => parse_devices_node(node, &mut config.devices)?,
             "osd" => parse_osd_node(node, &mut config.osd)?,
             "clipboard" => parse_clipboard_node(node, &mut config.clipboard)?,
+            "calendar" => parse_calendar_node(node, &mut config.calendar)?,
             "autostart" => parse_autostart_node(node, &mut config.autostart)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
@@ -2626,6 +2641,64 @@ fn parse_clipboard_node(
     Ok(())
 }
 
+fn parse_week_start(field: &str, value: &KdlValue) -> Result<WeekStart, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "monday" => Ok(WeekStart::Monday),
+        "sunday" => Ok(WeekStart::Sunday),
+        _ => Err(invalid(field, format!("expected \"monday\" or \"sunday\", got `{s}`"))),
+    }
+}
+
+fn apply_calendar_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    calendar: &mut CalendarConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "week_start" => calendar.week_start = parse_week_start(field, value)?,
+        "show_week_numbers" => calendar.show_week_numbers = expect_bool(field, value)?,
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_calendar_node(node: &KdlNode, calendar: &mut CalendarConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("calendar", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("calendar.{key}");
+        apply_calendar_setting(&key, &field, entry.value(), calendar, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("calendar.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_calendar_setting(&key, &field, first.value(), calendar, false)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_autostart_node(
     node: &KdlNode,
     autostart: &mut AutostartConfig,
@@ -4238,6 +4311,65 @@ mod tests {
         assert!(matches!(
             parse_kdl("autostart { enabled \"yes\" }"),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "autostart.enabled"
+        ));
+    }
+
+    #[test]
+    fn calendar_defaults_and_kdl_parsing() {
+        let def = ShellConfig::default().calendar;
+        assert_eq!(def, CalendarConfig { week_start: WeekStart::Monday, show_week_numbers: false });
+
+        let block_kdl = r#"
+            shell {
+                calendar {
+                    week-start "sunday"
+                    show-week-numbers #true
+                }
+            }
+        "#;
+        let (block_cfg, saw_shell) = parse_unified_kdl(block_kdl).expect("valid calendar block");
+        assert!(saw_shell);
+        assert_eq!(
+            block_cfg.calendar,
+            CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true }
+        );
+
+        let inline_kdl = r#"
+            calendar week-start="sunday" show-week-numbers=#true
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline calendar");
+        assert_eq!(
+            inline_cfg.calendar,
+            CalendarConfig { week_start: WeekStart::Sunday, show_week_numbers: true }
+        );
+
+        let reset_kdl = r#"
+            calendar {
+                week-start "monday"
+                show-week-numbers #false
+            }
+        "#;
+        let reset_cfg = parse_kdl(reset_kdl).expect("valid monday block");
+        assert_eq!(
+            reset_cfg.calendar,
+            CalendarConfig { week_start: WeekStart::Monday, show_week_numbers: false }
+        );
+
+        assert!(matches!(
+            parse_kdl(r#"calendar { week-start "tuesday" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.week_start"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar { show-week-numbers "yes" }"#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.show_week_numbers"
+        ));
+        assert!(matches!(
+            parse_kdl("calendar unknown-prop=#true"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar.unknown_prop"
+        ));
+        assert!(matches!(
+            parse_kdl(r#"calendar "bad""#),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "calendar"
         ));
     }
 }

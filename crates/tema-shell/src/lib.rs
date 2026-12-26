@@ -3,6 +3,7 @@ pub mod audio;
 pub mod autostart;
 pub mod battery;
 pub mod bluetooth;
+pub mod calendar;
 pub mod clipboard;
 pub mod clock;
 pub mod config;
