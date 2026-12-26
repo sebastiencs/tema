@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod bluetooth;
+pub mod firewall;
 pub mod locale;
 mod mpris;
 mod network;
@@ -46,6 +47,10 @@ mod tray;
 mod vpn;
 
 pub use {
+    firewall::{
+        validate_firewall_port, FirewallCommand, FirewallPort, FirewallProtocol, FirewallState,
+        FirewallZoneInfo, COMMON_FIREWALL_SERVICES,
+    },
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
@@ -90,6 +95,7 @@ pub struct DbusSnapshot {
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
     pub locale: LocaleState,
+    pub firewall: FirewallState,
 }
 
 enum RuntimeCommand {
@@ -104,6 +110,7 @@ enum RuntimeCommand {
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
+    Firewall(FirewallCommand),
     Shutdown,
 }
 
@@ -154,6 +161,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy locale & IME backend (`SettingsClient` only).
     pub fn supports_locale(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy `firewalld` backend (`SettingsClient` only).
+    pub fn supports_firewall(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -381,6 +393,11 @@ impl DbusRuntime {
     /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
     pub fn send_locale(&self, cmd: LocaleCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
+    }
+
+    /// Queue a lazy `firewalld` command (handled in `SettingsClient` mode).
+    pub fn send_firewall(&self, cmd: FirewallCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Firewall(cmd));
     }
 }
 
@@ -791,6 +808,15 @@ async fn run_dbus_loop(
                         locale_cmd,
                     );
                 }
+                RuntimeCommand::Firewall(firewall_cmd) => {
+                    dispatch_firewall_command(
+                        mode,
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_ref(),
+                        firewall_cmd,
+                    );
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -1032,6 +1058,15 @@ async fn run_dbus_loop(
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     locale_cmd,
+                );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Firewall(firewall_cmd))) => {
+                dispatch_firewall_command(
+                    mode,
+                    system_conn.as_ref(),
+                    &snapshot,
+                    wakeup_write_fd.as_ref(),
+                    firewall_cmd,
                 );
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
@@ -1390,6 +1425,25 @@ fn dispatch_locale_command(
         log::debug!("ignoring locale command in daemon mode");
     } else {
         locale::spawn_locale_command(
+            system_conn.cloned(),
+            Arc::clone(snapshot),
+            wakeup_write_fd.cloned(),
+            cmd,
+        );
+    }
+}
+
+fn dispatch_firewall_command(
+    mode: DbusMode,
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    cmd: FirewallCommand,
+) {
+    if !mode.supports_firewall() {
+        log::debug!("ignoring firewall command in daemon mode");
+    } else {
+        firewall::spawn_firewall_command(
             system_conn.cloned(),
             Arc::clone(snapshot),
             wakeup_write_fd.cloned(),
@@ -1963,6 +2017,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_locale());
         assert!(!DbusMode::Daemon.supports_locale());
         assert_eq!(DbusSnapshot::default().locale, LocaleState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_firewall_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_firewall());
+        assert!(!DbusMode::Daemon.supports_firewall());
+        assert_eq!(DbusSnapshot::default().firewall, FirewallState::default());
     }
 
     #[test]
