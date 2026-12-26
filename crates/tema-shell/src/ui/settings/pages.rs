@@ -43,7 +43,8 @@ pub(super) fn build_page_content(
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     build_page_content_with_options(
-        page, config, compositor, dbus, audio, about, desktop, hovered, s, border_w, None, 0, hits,
+        page, config, compositor, dbus, audio, about, desktop, hovered, s, border_w, None, 0, None,
+        hits,
     )
 }
 
@@ -61,6 +62,7 @@ pub(super) fn build_page_content_with_options(
     border_w: f32,
     wifi_list_height_px: Option<f32>,
     spinner_frame: u8,
+    confirming_remove_printer: Option<&str>,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
     let theme = &config.theme;
@@ -652,6 +654,17 @@ pub(super) fn build_page_content_with_options(
             hovered,
             s,
             border_w,
+            &mut next_hit_id,
+            hits,
+        ),
+        SettingsPage::Printers => super::printers::build_printers_page(
+            theme,
+            &dbus.printers,
+            confirming_remove_printer,
+            hovered,
+            s,
+            border_w,
+            spinner_frame,
             &mut next_hit_id,
             hits,
         ),
