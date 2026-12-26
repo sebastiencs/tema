@@ -32,7 +32,7 @@ use crate::{
         OpeningIntroduction, RetainedClosingSnapshot, UnitValue, WindowGeometryAnimation,
         WindowGeometryMotion, WindowLifecycleAnim, WindowLifecycleAnimation, WindowVisualBase,
         WorkspaceGroupTransition, WorkspaceMotion, WorkspaceTransitionAdvance,
-        WorkspaceTransitionDirection,
+        WorkspaceTransitionDirection, WORKSPACE_DIVIDER_LOGICAL_PX,
     },
     wayland_objects::{
         wl_surface::WlSurface,
@@ -2605,16 +2605,60 @@ impl State {
             .output_bounds(output_id)
             .map(|bounds| bounds.width)
             .unwrap_or(0);
-        let mut motion = transition.motion_for(workspace_id, width);
         let side_anim =
             transition_side_animation(&self.config.animations, transition, workspace_id);
+        let uses_slide = side_anim.slides() || transition.from_swipe();
+        let divider_px = if uses_slide && !transition.is_rubberband() {
+            WORKSPACE_DIVIDER_LOGICAL_PX
+        } else {
+            0
+        };
+        let mut motion = transition.motion_for_with_divider(workspace_id, width, divider_px);
         if !side_anim.fades() {
             motion.alpha = u8::MAX;
         }
-        if !side_anim.slides() && !transition.from_swipe() {
+        if !uses_slide {
             motion.translation_x = 0;
         }
         motion
+    }
+
+    /// Global logical rect for the 16 px matte-black inter-workspace divider on `output_id`,
+    /// clipped to `output_bounds`, or `None` when no sliding transition between two distinct
+    /// workspaces is active.
+    pub(crate) fn workspace_divider_rect_for_output(
+        &self,
+        output_id: OutputId,
+        output_bounds: crate::region::RectI,
+    ) -> Option<crate::region::RectI> {
+        let group_id = self.workspace_group_for_output(output_id)?;
+        let transition = self.workspace_groups.try_get(group_id)?.transition?;
+        if transition.is_rubberband() || transition.from_workspace() == transition.to_workspace() {
+            return None;
+        }
+        let from_slides = transition_side_animation(
+            &self.config.animations,
+            transition,
+            transition.from_workspace(),
+        )
+        .slides();
+        let to_slides = transition_side_animation(
+            &self.config.animations,
+            transition,
+            transition.to_workspace(),
+        )
+        .slides();
+        if !from_slides && !to_slides && !transition.from_swipe() {
+            return None;
+        }
+        let local_x = transition.divider_x(output_bounds.width, WORKSPACE_DIVIDER_LOGICAL_PX)?;
+        crate::region::RectI::new(
+            output_bounds.x.saturating_add(local_x),
+            output_bounds.y,
+            WORKSPACE_DIVIDER_LOGICAL_PX,
+            output_bounds.height,
+        )?
+        .intersection(output_bounds)
     }
 
     pub(crate) fn output_has_live_workspace_transition(&self, output_id: OutputId) -> bool {
@@ -10811,5 +10855,148 @@ mod tests {
                 .transition
                 .is_none());
         }
+    }
+
+    #[test]
+    fn workspace_divider_rect_present_during_slide_and_absent_for_fade_only_or_rubberband() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        let mut output = crate::test_support::test_output_drm0_wh(800, 600);
+        output.x = 100;
+        output.y = 50;
+        let output_id = state.insert_output(output);
+        let output_bounds = state.output_bounds(output_id).unwrap();
+        let workspaces = group_workspaces(&state, output_id);
+
+        assert_eq!(state.workspace_divider_rect_for_output(output_id, output_bounds), None);
+
+        // Fade-only keyboard transition must not emit a divider.
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::Fade);
+        assert!(state.activate_workspace(workspaces[1]));
+        let now = Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+        assert_eq!(state.workspace_divider_rect_for_output(output_id, output_bounds), None);
+        state.advance_visual_animations(now + Duration::from_millis(200));
+
+        // Slide keyboard transition emits the 16px divider at global output coordinates.
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        assert!(state.activate_workspace(workspaces[0]));
+        let t1 = now + Duration::from_millis(200);
+        state.advance_visual_animations(t1);
+        state.advance_visual_animations(t1 + Duration::from_millis(100));
+        let divider = state
+            .workspace_divider_rect_for_output(output_id, output_bounds)
+            .expect("sliding transition should produce a divider rect");
+        let incoming_motion = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
+        assert_eq!(divider.width, WORKSPACE_DIVIDER_LOGICAL_PX);
+        assert_eq!(divider.height, output_bounds.height);
+        assert_eq!(divider.y, output_bounds.y);
+        assert_eq!(
+            divider.x,
+            output_bounds.x + incoming_motion.translation_x + output_bounds.width
+        );
+        assert_eq!(divider.intersection(output_bounds), Some(divider));
+        state.advance_visual_animations(t1 + Duration::from_millis(200));
+
+        // Touchpad swipe still shows the divider even when workspace style is Fade.
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::Fade);
+        let swipe = state
+            .begin_workspace_swipe(SeatId::SEAT0, WorkspaceTransitionDirection::Next)
+            .unwrap();
+        state.set_workspace_swipe_progress(
+            swipe,
+            crate::visual_animation::UnitValue::saturating_from_ratio(1, 2),
+        );
+        let swipe_divider = state
+            .workspace_divider_rect_for_output(output_id, output_bounds)
+            .expect("tracked swipe should produce a divider rect");
+        let outgoing_motion = state.workspace_motion_for_output(output_id, Some(swipe.from));
+        assert_eq!(
+            swipe_divider.x,
+            output_bounds.x + outgoing_motion.translation_x + output_bounds.width
+        );
+        state.settle_workspace_swipe(swipe, false);
+        let t2 = t1 + Duration::from_millis(200);
+        state.advance_visual_animations(t2);
+        state.advance_visual_animations(t2 + Duration::from_millis(200));
+
+        // Rubberband at the first workspace must never emit a divider.
+        let rubberband = state
+            .begin_workspace_swipe(SeatId::SEAT0, WorkspaceTransitionDirection::Previous)
+            .unwrap();
+        assert!(rubberband.rubberband);
+        assert_eq!(state.set_workspace_swipe_target(rubberband, 0.4, 0.5), Some(true));
+        let t3 = t2 + Duration::from_millis(200);
+        state.advance_visual_animations(t3);
+        state.advance_visual_animations(t3 + Duration::from_millis(16));
+        assert_eq!(state.workspace_divider_rect_for_output(output_id, output_bounds), None);
+    }
+
+    #[test]
+    fn workspace_motion_uses_divider_stride_when_sliding() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1000, 600));
+        let workspaces = group_workspaces(&state, output_id);
+
+        // Slide transition uses output_width + 16 stride (1016 px -> ±508 px at 50%).
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::Slide { edge: None });
+        assert!(state.activate_workspace(workspaces[1]));
+        let now = Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+        let outgoing = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
+        let incoming = state.workspace_motion_for_output(output_id, Some(workspaces[1]));
+        assert_eq!(outgoing.translation_x, -508);
+        assert_eq!(incoming.translation_x, 508);
+        assert_eq!(
+            incoming.translation_x - (outgoing.translation_x + 1000),
+            WORKSPACE_DIVIDER_LOGICAL_PX
+        );
+        state.advance_visual_animations(now + Duration::from_millis(200));
+
+        // Rubberband keeps output_width stride (1000 px) without adding divider_px.
+        assert!(state.activate_workspace(workspaces[0]));
+        let t1 = now + Duration::from_millis(200);
+        state.advance_visual_animations(t1);
+        state.advance_visual_animations(t1 + Duration::from_millis(200));
+        let rubberband = state
+            .begin_workspace_swipe(SeatId::SEAT0, WorkspaceTransitionDirection::Previous)
+            .unwrap();
+        state.set_workspace_swipe_progress(
+            rubberband,
+            crate::visual_animation::UnitValue::saturating_from_ratio(1, 2),
+        );
+        let rb_motion = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
+        assert_eq!(rb_motion.translation_x, 500);
     }
 }
