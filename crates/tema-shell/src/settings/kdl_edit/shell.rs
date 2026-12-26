@@ -31,6 +31,14 @@ pub struct ShellSettingsPatch {
     pub switcher_style: Option<SwitcherStyle>,
     pub switcher_card_width: Option<u32>,
     pub switcher_animation: Option<SwitcherAnimation>,
+    pub devices_auto_mount: Option<bool>,
+    pub devices_auto_open: Option<bool>,
+    pub devices_notify_storage: Option<bool>,
+    pub devices_notify_monitors: Option<bool>,
+    pub devices_notify_usb_audio: Option<bool>,
+    pub devices_auto_switch_usb_audio: Option<bool>,
+    pub devices_notify_mtp: Option<bool>,
+    pub devices_notify_gamepads: Option<bool>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -146,6 +154,14 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.switcher_style.is_some()
         || patch.switcher_card_width.is_some()
         || patch.switcher_animation.is_some()
+        || patch.devices_auto_mount.is_some()
+        || patch.devices_auto_open.is_some()
+        || patch.devices_notify_storage.is_some()
+        || patch.devices_notify_monitors.is_some()
+        || patch.devices_notify_usb_audio.is_some()
+        || patch.devices_auto_switch_usb_audio.is_some()
+        || patch.devices_notify_mtp.is_some()
+        || patch.devices_notify_gamepads.is_some()
 }
 
 fn build_plain_node(name: &str, indent: &str) -> KdlNode {
@@ -408,6 +424,32 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
                 "animation",
                 KdlValue::String(switcher_animation_str(animation).into()),
             );
+        }
+    }
+
+    let devices_toggles = [
+        ("auto-mount", patch.devices_auto_mount),
+        ("auto-open", patch.devices_auto_open),
+        ("notify-storage", patch.devices_notify_storage),
+        ("notify-monitors", patch.devices_notify_monitors),
+        ("notify-usb-audio", patch.devices_notify_usb_audio),
+        ("auto-switch-usb-audio", patch.devices_auto_switch_usb_audio),
+        ("notify-mtp", patch.devices_notify_mtp),
+        ("notify-gamepads", patch.devices_notify_gamepads),
+    ];
+    if devices_toggles.iter().any(|(_, val)| val.is_some()) {
+        let node = find_or_append_top_node(doc, "devices", indent);
+        for (key, val) in devices_toggles {
+            let Some(val) = val else {
+                continue;
+            };
+            let target_key = normalize_shell_key(key);
+            if let Some(children) = node.children_mut() {
+                children
+                    .nodes_mut()
+                    .retain(|child| normalize_shell_key(child.name().value()) != target_key);
+            }
+            upsert_property(node, key, KdlValue::Bool(val));
         }
     }
 }

@@ -1540,4 +1540,89 @@ binds {
             );
         }
     }
+
+    #[test]
+    fn shell_patch_updates_devices_toggles_preserving_existing_children() {
+        // 1. Standalone `devices { ... }`: override a pre-existing child-node toggle
+        //    (`auto-mount #false`) and underscore property (`notify_mtp=#false`), while
+        //    preserving a non-patched child node (`file-manager "thunar"`).
+        let standalone_src = r#"// Devices config
+devices notify_mtp=#false {
+    auto-mount #false
+    file-manager "thunar"
+}
+"#;
+        let patch = ShellSettingsPatch {
+            devices_auto_mount: Some(true),
+            devices_auto_open: Some(true),
+            devices_notify_storage: Some(false),
+            devices_notify_monitors: Some(false),
+            devices_notify_usb_audio: Some(false),
+            devices_auto_switch_usb_audio: Some(true),
+            devices_notify_mtp: Some(true),
+            devices_notify_gamepads: Some(false),
+            ..Default::default()
+        };
+        let standalone_out =
+            apply_shell_patch_to_str(standalone_src, &patch).expect("apply standalone devices");
+        assert!(standalone_out.contains("// Devices config"));
+        assert!(standalone_out.contains(r#"file-manager "thunar""#));
+        assert!(!standalone_out.contains("auto-mount #false"));
+
+        let standalone_cfg = parse_kdl(&standalone_out).expect("parse standalone devices");
+        assert!(standalone_cfg.devices.auto_mount);
+        assert!(standalone_cfg.devices.auto_open);
+        assert!(!standalone_cfg.devices.notify_storage);
+        assert!(!standalone_cfg.devices.notify_monitors);
+        assert!(!standalone_cfg.devices.notify_usb_audio);
+        assert!(standalone_cfg.devices.auto_switch_usb_audio);
+        assert!(standalone_cfg.devices.notify_mtp);
+        assert!(!standalone_cfg.devices.notify_gamepads);
+        assert_eq!(standalone_cfg.devices.file_manager.as_deref(), Some("thunar"));
+
+        // 2. Unified `shell { devices { ... } }`: overrides child-node toggle, preserves
+        //    unrelated child (`file-manager "thunar"`), and creates missing toggles cleanly.
+        let unified_src = r#"general {
+    outer-gap 8
+}
+
+shell {
+    devices {
+        auto-mount #false
+        auto_switch_usb_audio #false
+        file-manager "thunar"
+    }
+}
+"#;
+        let unified_out =
+            apply_unified_shell_patch_to_str(unified_src, &patch).expect("apply unified devices");
+        assert!(unified_out.contains("general {\n    outer-gap 8\n}"));
+        assert!(unified_out.contains(r#"file-manager "thunar""#));
+        assert!(!unified_out.contains("auto-mount #false"));
+        assert!(!unified_out.contains("auto_switch_usb_audio #false"));
+
+        let (unified_cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&unified_out).expect("parse unified devices");
+        assert!(saw_shell);
+        assert!(unified_cfg.devices.auto_mount);
+        assert!(unified_cfg.devices.auto_open);
+        assert!(!unified_cfg.devices.notify_storage);
+        assert!(!unified_cfg.devices.notify_monitors);
+        assert!(!unified_cfg.devices.notify_usb_audio);
+        assert!(unified_cfg.devices.auto_switch_usb_audio);
+        assert!(unified_cfg.devices.notify_mtp);
+        assert!(!unified_cfg.devices.notify_gamepads);
+        assert_eq!(unified_cfg.devices.file_manager.as_deref(), Some("thunar"));
+
+        // 3. Unified config without a `shell` block creates `shell { devices ... }`.
+        let created_out = apply_unified_shell_patch_to_str(
+            "general {\n    outer-gap 4\n}\n",
+            &ShellSettingsPatch { devices_auto_mount: Some(true), ..Default::default() },
+        )
+        .expect("create shell.devices in unified");
+        let (created_cfg, created_saw_shell) =
+            crate::config::parse_unified_kdl(&created_out).expect("parse created unified");
+        assert!(created_saw_shell);
+        assert!(created_cfg.devices.auto_mount);
+    }
 }
