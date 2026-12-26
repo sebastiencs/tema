@@ -1,6 +1,7 @@
 pub mod request;
 pub mod screenshot;
 pub mod settings;
+pub mod wayland_worker;
 
 use {std::collections::HashMap, zbus::OwnedVariant};
 

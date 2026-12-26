@@ -5,7 +5,10 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::PathBuf,
     process::ExitCode,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc,
+    },
     thread,
 };
 
@@ -19,7 +22,9 @@ use {
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
             request::PortalRegistry,
+            screenshot::ScreenshotPortal,
             settings::{AppearanceSettings, SettingsPortal, APPEARANCE_NAMESPACE},
+            wayland_worker::PortalWaylandHandle,
             FRONTEND_BUS_NAME, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH,
         },
     },
@@ -278,6 +283,8 @@ enum DaemonEvent {
 async fn run_dbus_daemon(
     opts: &CliOptions,
     settings_portal: SettingsPortal,
+    screenshot_portal: Option<ScreenshotPortal>,
+    wayland_handle: Option<&PortalWaylandHandle>,
     registry: PortalRegistry,
     config_rx: async_channel::Receiver<ShellConfig>,
     shutdown_rx: async_channel::Receiver<()>,
@@ -290,6 +297,13 @@ async fn run_dbus_daemon(
         .at(PORTAL_OBJECT_PATH, settings_portal)
         .await
         .map_err(|e| format!("failed to export Settings at {PORTAL_OBJECT_PATH}: {e}"))?;
+
+    if let Some(screenshot_portal) = screenshot_portal {
+        conn.object_server()
+            .at(PORTAL_OBJECT_PATH, screenshot_portal)
+            .await
+            .map_err(|e| format!("failed to export Screenshot at {PORTAL_OBJECT_PATH}: {e}"))?;
+    }
 
     let iface_ref = conn
         .object_server()
@@ -387,6 +401,9 @@ async fn run_dbus_daemon(
                 }
             }
             DaemonEvent::ConfigReloaded(next_config) => {
+                if let Some(handle) = wayland_handle {
+                    handle.update_config((*next_config).clone());
+                }
                 let changed = iface_ref
                     .get()
                     .await
@@ -434,6 +451,23 @@ fn run() -> Result<(), String> {
         SettingsPortal::new(AppearanceSettings::from_shell_config(&initial_config));
     let registry = PortalRegistry::new();
 
+    let mut wayland_handle = match PortalWaylandHandle::spawn(initial_config.clone()) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            log::warn!(
+                "Wayland unavailable ({err}); serving Settings portal without Screenshot/PickColor"
+            );
+            None
+        }
+    };
+    let screenshot_portal = wayland_handle.as_ref().map(|handle| {
+        ScreenshotPortal::new(
+            registry.clone(),
+            handle.work_tx.clone(),
+            Arc::clone(&handle.wakeup_fd),
+        )
+    });
+
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
     install_signal_handlers(sig_write_fd.as_fd())?;
 
@@ -442,12 +476,22 @@ fn run() -> Result<(), String> {
     let watcher_handle =
         spawn_watcher_thread(opts.config_path.clone(), sig_read_fd, config_tx, shutdown_tx)?;
 
-    let result =
-        zbus::block_on(run_dbus_daemon(&opts, settings_portal, registry, config_rx, shutdown_rx));
+    let result = zbus::block_on(run_dbus_daemon(
+        &opts,
+        settings_portal,
+        screenshot_portal,
+        wayland_handle.as_ref(),
+        registry,
+        config_rx,
+        shutdown_rx,
+    ));
 
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
     write_wakeup_byte(&sig_write_fd);
     let _ = watcher_handle.join();
+    if let Some(handle) = wayland_handle.as_mut() {
+        handle.shutdown();
+    }
 
     result
 }
