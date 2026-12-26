@@ -1,6 +1,7 @@
 use std::{
     ffi::CStr,
     fs::OpenOptions,
+    mem::size_of,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::OpenOptionsExt,
@@ -11,20 +12,28 @@ use std::{
 };
 
 use crate::{
-    recorder::vaapi_ffi::{
-        drm_to_va_format, VaConfigId, VaDisplay, VaDrmFormatModifierList,
-        VaDrmPrimeSurfaceDescriptor, VaEntrypoint, VaGenericValue, VaGenericValueUnion, VaProfile,
-        VaSurfaceAttrib, VaSurfaceId, VaapiLib, VA_ENTRYPOINT_ENC_SLICE,
-        VA_ENTRYPOINT_ENC_SLICE_LP, VA_ENTRYPOINT_VIDEO_PROC, VA_FOURCC_NV12,
-        VA_GENERIC_VALUE_TYPE_INTEGER, VA_GENERIC_VALUE_TYPE_POINTER, VA_INVALID_ID,
-        VA_INVALID_SURFACE, VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH,
-        VA_PROFILE_H264_MAIN, VA_PROFILE_NONE, VA_RT_FORMAT_YUV420, VA_STATUS_SUCCESS,
-        VA_SURFACE_ATTRIB_DRM_FORMAT_MODIFIERS, VA_SURFACE_ATTRIB_EXTERNAL_BUFFER_DESCRIPTOR,
-        VA_SURFACE_ATTRIB_GETTABLE, VA_SURFACE_ATTRIB_MEMORY_TYPE,
-        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_SURFACE_ATTRIB_PIXEL_FORMAT,
-        VA_SURFACE_ATTRIB_SETTABLE,
+    recorder::{
+        pipeline::resolve_even_crop,
+        vaapi_ffi::{
+            drm_to_va_format, VaBufferId, VaConfigId, VaContextId, VaDisplay,
+            VaDrmFormatModifierList, VaDrmPrimeSurfaceDescriptor, VaEntrypoint, VaGenericValue,
+            VaGenericValueUnion, VaImage, VaImageFormat, VaImageId, VaProcColorProperties,
+            VaProcPipelineParameterBuffer, VaProfile, VaRectangle, VaSurfaceAttrib, VaSurfaceId,
+            VaapiLib, VA_BUFFER_TYPE_PROC_PIPELINE_PARAMETER, VA_ENTRYPOINT_ENC_SLICE,
+            VA_ENTRYPOINT_ENC_SLICE_LP, VA_ENTRYPOINT_VIDEO_PROC, VA_FILTER_SCALING_DEFAULT,
+            VA_FOURCC_NV12, VA_FRAME_PICTURE, VA_GENERIC_VALUE_TYPE_INTEGER,
+            VA_GENERIC_VALUE_TYPE_POINTER, VA_INVALID_ID, VA_INVALID_SURFACE,
+            VA_PROC_COLOR_STANDARD_BT709, VA_PROC_COLOR_STANDARD_SRGB,
+            VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN,
+            VA_PROFILE_NONE, VA_PROGRESSIVE, VA_RT_FORMAT_YUV420, VA_SOURCE_RANGE_FULL,
+            VA_SOURCE_RANGE_REDUCED, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_DRM_FORMAT_MODIFIERS,
+            VA_SURFACE_ATTRIB_EXTERNAL_BUFFER_DESCRIPTOR, VA_SURFACE_ATTRIB_GETTABLE,
+            VA_SURFACE_ATTRIB_MEMORY_TYPE, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+            VA_SURFACE_ATTRIB_PIXEL_FORMAT, VA_SURFACE_ATTRIB_SETTABLE,
+        },
     },
     render::gbm::{resolve_drm_node_path, GbmBo},
+    screenshot::CropRect,
     wayland::{client::CaptureConstraints, proto::DRM_FORMAT_MOD_INVALID},
 };
 
@@ -129,6 +138,12 @@ struct ConfigGuard<'a> {
     id: VaConfigId,
 }
 
+impl ConfigGuard<'_> {
+    fn take(&mut self) -> VaConfigId {
+        std::mem::replace(&mut self.id, VA_INVALID_ID)
+    }
+}
+
 impl Drop for ConfigGuard<'_> {
     fn drop(&mut self) {
         if self.id != VA_INVALID_ID {
@@ -136,6 +151,54 @@ impl Drop for ConfigGuard<'_> {
                 (self.inner.lib.va_destroy_config)(self.inner.display, self.id);
             }
             self.id = VA_INVALID_ID;
+        }
+    }
+}
+
+struct BufferGuard<'a> {
+    inner: &'a VaapiDisplayInner,
+    id: VaBufferId,
+}
+
+impl Drop for BufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.id != VA_INVALID_ID {
+            unsafe {
+                (self.inner.lib.va_destroy_buffer)(self.inner.display, self.id);
+            }
+            self.id = VA_INVALID_ID;
+        }
+    }
+}
+
+struct ImageGuard<'a> {
+    inner: &'a VaapiDisplayInner,
+    id: VaImageId,
+}
+
+impl Drop for ImageGuard<'_> {
+    fn drop(&mut self) {
+        if self.id != VA_INVALID_ID {
+            unsafe {
+                (self.inner.lib.va_destroy_image)(self.inner.display, self.id);
+            }
+            self.id = VA_INVALID_ID;
+        }
+    }
+}
+
+struct MappedBufferGuard<'a> {
+    inner: &'a VaapiDisplayInner,
+    buf_id: VaBufferId,
+}
+
+impl Drop for MappedBufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.buf_id != VA_INVALID_ID {
+            unsafe {
+                (self.inner.lib.va_unmap_buffer)(self.inner.display, self.buf_id);
+            }
+            self.buf_id = VA_INVALID_ID;
         }
     }
 }
@@ -560,6 +623,400 @@ pub fn build_drm_prime_descriptor(
     Ok((descriptor, va_rt_format))
 }
 
+pub struct VaapiVpp {
+    inner: Arc<VaapiDisplayInner>,
+    config_id: VaConfigId,
+    context_id: VaContextId,
+    out_width: u32,
+    out_height: u32,
+}
+
+impl VaapiVpp {
+    /// Creates a VA-API Video Processing (`VA_PROFILE_NONE` + `VA_ENTRYPOINT_VIDEO_PROC`) context
+    /// targeting `(out_width, out_height)` (must be even, `2..=u16::MAX - 1`).
+    pub fn new(ctx: &VaapiContext, out_width: u32, out_height: u32) -> Result<Self, String> {
+        if !ctx.capabilities().has_vpp {
+            return Err("VA-API device does not support VAEntrypointVideoProc (VPP)".to_string());
+        }
+        let max_even_dim = (u16::MAX & !1) as u32;
+        if out_width < 2
+            || out_height < 2
+            || out_width > max_even_dim
+            || out_height > max_even_dim
+            || out_width % 2 != 0
+            || out_height % 2 != 0
+        {
+            return Err(format!(
+                "VPP output dimensions must be even and in 2..={max_even_dim}, got {out_width}x{out_height}"
+            ));
+        }
+
+        let lib = ctx.lib();
+        let display = ctx.display();
+        let mut config_id: VaConfigId = VA_INVALID_ID;
+        let status = unsafe {
+            (lib.va_create_config)(
+                display,
+                VA_PROFILE_NONE,
+                VA_ENTRYPOINT_VIDEO_PROC,
+                ptr::null_mut(),
+                0,
+                &mut config_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaCreateConfig(VPP)", status));
+        }
+        if config_id == VA_INVALID_ID {
+            return Err("vaCreateConfig(VPP) returned VA_INVALID_ID".to_string());
+        }
+        let mut config_guard = ConfigGuard { inner: &ctx.inner, id: config_id };
+
+        let mut context_id: VaContextId = VA_INVALID_ID;
+        let status = unsafe {
+            (lib.va_create_context)(
+                display,
+                config_guard.id,
+                out_width as libc::c_int,
+                out_height as libc::c_int,
+                VA_PROGRESSIVE as libc::c_int,
+                ptr::null_mut(),
+                0,
+                &mut context_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaCreateContext(VPP)", status));
+        }
+        if context_id == VA_INVALID_ID {
+            return Err("vaCreateContext(VPP) returned VA_INVALID_ID".to_string());
+        }
+
+        Ok(Self {
+            inner: Arc::clone(&ctx.inner),
+            config_id: config_guard.take(),
+            context_id,
+            out_width,
+            out_height,
+        })
+    }
+
+    /// Converts and optionally crops `src` (8-bit or 10-bit RGB `VaapiSurface`) into `dst` (NV12 `VaapiSurface`)
+    /// entirely on the GPU, then calls `vaSyncSurface(dst)` when `sync` is true.
+    pub fn convert_to_nv12(
+        &self,
+        src: &VaapiSurface,
+        dst: &VaapiSurface,
+        src_crop: Option<CropRect>,
+        sync: bool,
+    ) -> Result<(), String> {
+        if !Arc::ptr_eq(&src.inner, &self.inner) {
+            return Err("VPP source surface belongs to a different VaapiContext".to_string());
+        }
+        if !Arc::ptr_eq(&dst.inner, &self.inner) {
+            return Err("VPP destination surface belongs to a different VaapiContext".to_string());
+        }
+        if dst.va_fourcc() != VA_FOURCC_NV12 {
+            return Err(format!(
+                "VPP destination surface must be NV12, got fourcc 0x{:08x}",
+                dst.va_fourcc()
+            ));
+        }
+        if dst.width() != self.out_width || dst.height() != self.out_height {
+            return Err(format!(
+                "VPP destination dimensions {}x{} do not match pipeline output {}x{}",
+                dst.width(),
+                dst.height(),
+                self.out_width,
+                self.out_height
+            ));
+        }
+
+        let src_rect = build_vpp_source_rect(src.width(), src.height(), src_crop)?;
+        let dst_rect = VaRectangle {
+            x: 0,
+            y: 0,
+            width: self.out_width as u16,
+            height: self.out_height as u16,
+        };
+
+        let mut param = VaProcPipelineParameterBuffer {
+            surface: src.id(),
+            surface_region: &src_rect,
+            surface_color_standard: VA_PROC_COLOR_STANDARD_SRGB,
+            output_region: &dst_rect,
+            output_color_standard: VA_PROC_COLOR_STANDARD_BT709,
+            pipeline_flags: 0,
+            filter_flags: VA_FILTER_SCALING_DEFAULT,
+            input_surface_flag: VA_FRAME_PICTURE,
+            output_surface_flag: VA_FRAME_PICTURE,
+            input_color_properties: VaProcColorProperties {
+                color_range: VA_SOURCE_RANGE_FULL,
+                ..Default::default()
+            },
+            output_color_properties: VaProcColorProperties {
+                color_range: VA_SOURCE_RANGE_REDUCED,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let lib = self.inner.lib;
+        let display = self.inner.display;
+        let mut buf_id: VaBufferId = VA_INVALID_ID;
+        let status = unsafe {
+            (lib.va_create_buffer)(
+                display,
+                self.context_id,
+                VA_BUFFER_TYPE_PROC_PIPELINE_PARAMETER,
+                size_of::<VaProcPipelineParameterBuffer>() as libc::c_uint,
+                1,
+                (&mut param as *mut VaProcPipelineParameterBuffer).cast(),
+                &mut buf_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaCreateBuffer(VPP)", status));
+        }
+        if buf_id == VA_INVALID_ID {
+            return Err("vaCreateBuffer(VPP) returned VA_INVALID_ID".to_string());
+        }
+        let buf_guard = BufferGuard { inner: &self.inner, id: buf_id };
+
+        let status = unsafe { (lib.va_begin_picture)(display, self.context_id, dst.id()) };
+        if status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaBeginPicture(VPP)", status));
+        }
+
+        let mut render_buf = buf_guard.id;
+        let render_status =
+            unsafe { (lib.va_render_picture)(display, self.context_id, &mut render_buf, 1) };
+        let end_status = unsafe { (lib.va_end_picture)(display, self.context_id) };
+        if render_status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaRenderPicture(VPP)", render_status));
+        }
+        if end_status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaEndPicture(VPP)", end_status));
+        }
+
+        if sync {
+            let sync_status = unsafe { (lib.va_sync_surface)(display, dst.id()) };
+            if sync_status != VA_STATUS_SUCCESS {
+                return Err(lib.status_err("vaSyncSurface(VPP)", sync_status));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for VaapiVpp {
+    fn drop(&mut self) {
+        let lib = self.inner.lib;
+        let display = self.inner.display;
+        if self.context_id != VA_INVALID_ID {
+            unsafe {
+                (lib.va_destroy_context)(display, self.context_id);
+            }
+            self.context_id = VA_INVALID_ID;
+        }
+        if self.config_id != VA_INVALID_ID {
+            unsafe {
+                (lib.va_destroy_config)(display, self.config_id);
+            }
+            self.config_id = VA_INVALID_ID;
+        }
+    }
+}
+
+/// Pure helper constructing a `VaRectangle` from `src_w`, `src_h`, and optional `CropRect`
+/// (using `resolve_even_crop`; returns `Err` if `x`/`y > i16::MAX` or `width`/`height > u16::MAX - 1`).
+pub fn build_vpp_source_rect(
+    src_w: u32,
+    src_h: u32,
+    crop: Option<CropRect>,
+) -> Result<VaRectangle, String> {
+    let rect = resolve_even_crop(src_w, src_h, crop)?;
+    let max_even_dim = (u16::MAX & !1) as u32;
+    if rect.x > i16::MAX as u32
+        || rect.y > i16::MAX as u32
+        || rect.width > max_even_dim
+        || rect.height > max_even_dim
+    {
+        return Err(format!(
+            "VPP source rectangle ({}, {}, {}x{}) exceeds VA-API 16-bit limits",
+            rect.x, rect.y, rect.width, rect.height
+        ));
+    }
+    Ok(VaRectangle {
+        x: rect.x as i16,
+        y: rect.y as i16,
+        width: rect.width as u16,
+        height: rect.height as u16,
+    })
+}
+
+/// Reads back an NV12 `VaapiSurface` into tightly-packed `(y_plane, uv_plane)` bytes
+/// (syncs surface first, tries `vaDeriveImage` if it returns valid NV12, else falls back to
+/// `vaCreateImage` + `vaGetImage`, bounds-checking pitches/offsets against `image.data_size`).
+/// Used by offscreen verification tests (not called during zero-copy recording!).
+pub fn readback_nv12_surface(
+    ctx: &VaapiContext,
+    surface: &VaapiSurface,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if !Arc::ptr_eq(&ctx.inner, &surface.inner) {
+        return Err("NV12 surface belongs to a different VaapiContext".to_string());
+    }
+    if surface.va_fourcc() != VA_FOURCC_NV12 {
+        return Err(format!(
+            "readback_nv12_surface requires NV12 surface, got fourcc 0x{:08x}",
+            surface.va_fourcc()
+        ));
+    }
+    let w = surface.width();
+    let h = surface.height();
+    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+        return Err(format!("NV12 surface dimensions must be even and >= 2x2, got {w}x{h}"));
+    }
+
+    let lib = ctx.lib();
+    let display = ctx.display();
+    let sync_status = unsafe { (lib.va_sync_surface)(display, surface.id()) };
+    if sync_status != VA_STATUS_SUCCESS {
+        return Err(lib.status_err("vaSyncSurface(NV12)", sync_status));
+    }
+
+    let mut image = VaImage::default();
+    let derive_status = unsafe { (lib.va_derive_image)(display, surface.id(), &mut image) };
+    let derived_ok = derive_status == VA_STATUS_SUCCESS
+        && image.image_id != VA_INVALID_ID
+        && image.format.fourcc == VA_FOURCC_NV12
+        && image.num_planes >= 2
+        && image.width as u32 >= w
+        && image.height as u32 >= h;
+    if derive_status == VA_STATUS_SUCCESS && !derived_ok && image.image_id != VA_INVALID_ID {
+        unsafe {
+            (lib.va_destroy_image)(display, image.image_id);
+        }
+    }
+
+    if !derived_ok {
+        let w_i32 = libc::c_int::try_from(w)
+            .map_err(|_| format!("NV12 surface width {w} exceeds c_int::MAX"))?;
+        let h_i32 = libc::c_int::try_from(h)
+            .map_err(|_| format!("NV12 surface height {h} exceeds c_int::MAX"))?;
+        let max_formats = unsafe { (lib.va_max_num_image_formats)(display) };
+        if max_formats <= 0 {
+            return Err("vaMaxNumImageFormats returned non-positive count".to_string());
+        }
+        let mut formats = vec![VaImageFormat::default(); max_formats as usize];
+        let mut num_formats: libc::c_int = 0;
+        let fmt_status = unsafe {
+            (lib.va_query_image_formats)(display, formats.as_mut_ptr(), &mut num_formats)
+        };
+        if fmt_status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaQueryImageFormats", fmt_status));
+        }
+        let count = (num_formats.max(0) as usize).min(formats.len());
+        let mut nv12_fmt = formats[..count]
+            .iter()
+            .copied()
+            .find(|f| f.fourcc == VA_FOURCC_NV12)
+            .ok_or_else(|| "VA-API driver does not advertise NV12 image format".to_string())?;
+
+        image = VaImage::default();
+        let create_status =
+            unsafe { (lib.va_create_image)(display, &mut nv12_fmt, w_i32, h_i32, &mut image) };
+        if create_status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaCreateImage(NV12)", create_status));
+        }
+        if image.image_id == VA_INVALID_ID {
+            return Err("vaCreateImage(NV12) returned VA_INVALID_ID".to_string());
+        }
+    }
+
+    let _image_guard = ImageGuard { inner: &ctx.inner, id: image.image_id };
+
+    if !derived_ok {
+        let get_status =
+            unsafe { (lib.va_get_image)(display, surface.id(), 0, 0, w, h, image.image_id) };
+        if get_status != VA_STATUS_SUCCESS {
+            return Err(lib.status_err("vaGetImage(NV12)", get_status));
+        }
+        if image.format.fourcc != VA_FOURCC_NV12
+            || image.num_planes < 2
+            || (image.width as u32) < w
+            || (image.height as u32) < h
+        {
+            return Err("vaCreateImage/vaGetImage returned invalid NV12 image metadata".to_string());
+        }
+    }
+
+    if image.buf == VA_INVALID_ID {
+        return Err("NV12 VAImage has VA_INVALID_ID buffer".to_string());
+    }
+    if image.pitches[0] < w || image.pitches[1] < w {
+        return Err(format!(
+            "NV12 VAImage pitches ({}, {}) smaller than surface width {w}",
+            image.pitches[0], image.pitches[1]
+        ));
+    }
+
+    let data_size = image.data_size as u64;
+    let w64 = w as u64;
+    let h64 = h as u64;
+    let y_end = (image.offsets[0] as u64)
+        .checked_add((h64 - 1) * (image.pitches[0] as u64))
+        .and_then(|v| v.checked_add(w64));
+    let uv_end = (image.offsets[1] as u64)
+        .checked_add((h64 / 2 - 1) * (image.pitches[1] as u64))
+        .and_then(|v| v.checked_add(w64));
+    match (y_end, uv_end) {
+        (Some(ye), Some(uve)) if ye <= data_size && uve <= data_size => {}
+        _ => {
+            return Err(format!(
+                "NV12 VAImage bounds exceed data_size ({}): y_end={y_end:?}, uv_end={uv_end:?}",
+                image.data_size
+            ));
+        }
+    }
+
+    let mut mapped_ptr: *mut libc::c_void = ptr::null_mut();
+    let map_status = unsafe { (lib.va_map_buffer)(display, image.buf, &mut mapped_ptr) };
+    if map_status != VA_STATUS_SUCCESS {
+        return Err(lib.status_err("vaMapBuffer(NV12)", map_status));
+    }
+    let _mapped_guard = MappedBufferGuard { inner: &ctx.inner, buf_id: image.buf };
+    if mapped_ptr.is_null() {
+        return Err("vaMapBuffer(NV12) returned null pointer".to_string());
+    }
+
+    // SAFETY: `vaMapBuffer` succeeded with non-null `mapped_ptr` covering `image.data_size` bytes,
+    // and both Y and UV plane byte ranges were verified against `image.data_size`.
+    let src_bytes =
+        unsafe { std::slice::from_raw_parts(mapped_ptr as *const u8, image.data_size as usize) };
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let y_offset = image.offsets[0] as usize;
+    let y_pitch = image.pitches[0] as usize;
+    let mut y_plane = Vec::with_capacity(w_usize * h_usize);
+    for row in 0..h_usize {
+        let start = y_offset + row * y_pitch;
+        y_plane.extend_from_slice(&src_bytes[start..start + w_usize]);
+    }
+
+    let uv_offset = image.offsets[1] as usize;
+    let uv_pitch = image.pitches[1] as usize;
+    let uv_rows = h_usize / 2;
+    let mut uv_plane = Vec::with_capacity(w_usize * uv_rows);
+    for row in 0..uv_rows {
+        let start = uv_offset + row * uv_pitch;
+        uv_plane.extend_from_slice(&src_bytes[start..start + w_usize]);
+    }
+
+    Ok((y_plane, uv_plane))
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -685,5 +1142,136 @@ mod tests {
 
         let caps_disjoint = VaapiCapabilities { supported_modifiers: vec![0x99], ..caps_with_mods };
         assert_eq!(caps_disjoint.negotiate_capture_format(&constraints), None);
+    }
+
+    #[test]
+    fn build_vpp_source_rect_clamps_to_even_dimensions() {
+        assert_eq!(
+            build_vpp_source_rect(1921, 1081, None),
+            Ok(VaRectangle { x: 0, y: 0, width: 1920, height: 1080 })
+        );
+        assert_eq!(
+            build_vpp_source_rect(
+                1920,
+                1080,
+                Some(CropRect { x: 5, y: 3, width: 101, height: 51 }),
+            ),
+            Ok(VaRectangle { x: 5, y: 3, width: 100, height: 50 })
+        );
+        assert_eq!(
+            build_vpp_source_rect(
+                1920,
+                1080,
+                Some(CropRect { x: 1900, y: 1060, width: 100, height: 100 }),
+            ),
+            Ok(VaRectangle { x: 1900, y: 1060, width: 20, height: 20 })
+        );
+        assert_eq!(
+            build_vpp_source_rect(
+                i16::MAX as u32 + 4,
+                100,
+                Some(CropRect { x: i16::MAX as u32, y: 0, width: 4, height: 10 }),
+            ),
+            Ok(VaRectangle { x: i16::MAX, y: 0, width: 4, height: 10 })
+        );
+        assert_eq!(
+            build_vpp_source_rect((u16::MAX & !1) as u32, 100, None),
+            Ok(VaRectangle { x: 0, y: 0, width: u16::MAX & !1, height: 100 })
+        );
+
+        assert!(build_vpp_source_rect(1, 100, None).is_err());
+        assert!(build_vpp_source_rect(
+            100,
+            100,
+            Some(CropRect { x: 99, y: 0, width: 10, height: 10 }),
+        )
+        .is_err());
+        assert!(build_vpp_source_rect(
+            i16::MAX as u32 + 10,
+            100,
+            Some(CropRect { x: i16::MAX as u32 + 1, y: 0, width: 4, height: 10 }),
+        )
+        .is_err());
+        assert!(build_vpp_source_rect(
+            100,
+            i16::MAX as u32 + 10,
+            Some(CropRect { x: 0, y: i16::MAX as u32 + 1, width: 10, height: 4 }),
+        )
+        .is_err());
+        assert!(build_vpp_source_rect(u16::MAX as u32 + 1, 100, None).is_err());
+        assert!(build_vpp_source_rect(100, u16::MAX as u32 + 1, None).is_err());
+    }
+
+    #[test]
+    fn vpp_converts_bgra_surface_to_nv12_when_vaapi_available() {
+        use crate::recorder::vaapi_ffi::{VA_FOURCC_BGRA, VA_RT_FORMAT_RGB32};
+
+        let render_node = Path::new("/dev/dri/renderD128");
+        let ctx = match VaapiContext::open_render_node(render_node) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                eprintln!("skipping vpp_converts_bgra_surface_to_nv12_when_vaapi_available: {err}");
+                return;
+            }
+        };
+        if !ctx.capabilities().has_vpp {
+            eprintln!(
+                "skipping vpp_converts_bgra_surface_to_nv12_when_vaapi_available: driver lacks VPP"
+            );
+            return;
+        }
+
+        let src_w = 64u32;
+        let src_h = 64u32;
+        let out_w = 32u32;
+        let out_h = 32u32;
+
+        let mut attrib = VaSurfaceAttrib {
+            type_: VA_SURFACE_ATTRIB_PIXEL_FORMAT,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VaGenericValue {
+                type_: VA_GENERIC_VALUE_TYPE_INTEGER,
+                value: VaGenericValueUnion { i: VA_FOURCC_BGRA as i32 },
+            },
+        };
+        let mut src_id: VaSurfaceId = VA_INVALID_SURFACE;
+        let status = unsafe {
+            (ctx.lib().va_create_surfaces)(
+                ctx.display(),
+                VA_RT_FORMAT_RGB32,
+                src_w,
+                src_h,
+                &mut src_id,
+                1,
+                &mut attrib,
+                1,
+            )
+        };
+        assert_eq!(status, VA_STATUS_SUCCESS, "vaCreateSurfaces(BGRA) failed");
+        assert_ne!(src_id, VA_INVALID_SURFACE);
+        let src_surface = VaapiSurface {
+            inner: Arc::clone(&ctx.inner),
+            id: src_id,
+            width: src_w,
+            height: src_h,
+            va_fourcc: VA_FOURCC_BGRA,
+        };
+
+        let dst_surface = ctx
+            .create_nv12_surface(out_w, out_h)
+            .expect("create NV12 target surface");
+        let vpp = VaapiVpp::new(&ctx, out_w, out_h).expect("create VaapiVpp");
+        vpp.convert_to_nv12(
+            &src_surface,
+            &dst_surface,
+            Some(CropRect { x: 4, y: 2, width: out_w, height: out_h }),
+            true,
+        )
+        .expect("VPP BGRA->NV12 crop conversion");
+
+        let (y_plane, uv_plane) =
+            readback_nv12_surface(&ctx, &dst_surface).expect("readback NV12 surface");
+        assert_eq!(y_plane.len(), (out_w * out_h) as usize);
+        assert_eq!(uv_plane.len(), (out_w * out_h / 2) as usize);
     }
 }

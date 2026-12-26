@@ -19,4 +19,8 @@ pub use {
         FfmpegFallbackEncoder, RecorderSession, RecordingConfig, RecordingContainer,
         RecordingState,
     },
+    vaapi_vpp::{
+        build_drm_prime_descriptor, build_vpp_source_rect, VaapiCapabilities, VaapiContext,
+        VaapiSurface, VaapiVpp,
+    },
 };
