@@ -22356,6 +22356,7 @@ mod tests {
             }),
             last_error: Some("stale error".to_string()),
             error_seq: 7,
+            ..Default::default()
         };
 
         // Initializing last_error_seq from snapshot prevents spurious shake on open.

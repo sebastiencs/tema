@@ -2,9 +2,12 @@ use std::{
     fmt,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     ptr,
-    sync::atomic::{compiler_fence, Ordering},
+    sync::{
+        atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const HELPER_PATHS: &[&str] = &[
@@ -23,10 +26,21 @@ pub struct PolkitRequest {
     pub username: String,
 }
 
+/// Prompt metadata emitted by a streaming Polkit helper.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PolkitPrompt {
+    pub message: String,
+    pub echo_visible: bool,
+    pub allow_empty_submit: bool,
+}
+
 /// Snapshot of the current Polkit authentication state shared with the shell UI.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PolkitState {
     pub active: Option<PolkitRequest>,
+    pub prompt: Option<PolkitPrompt>,
+    pub info_message: Option<String>,
+    pub prompt_seq: u64,
     pub last_error: Option<String>,
     pub error_seq: u64,
 }
@@ -175,6 +189,335 @@ pub fn parse_helper_line(line: &str) -> HelperLine {
     } else {
         HelperLine::Unknown(trimmed.to_string())
     }
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Streaming event emitted by a running `polkit-agent-helper-1` process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PolkitHelperEvent {
+    Prompt {
+        message: String,
+        echo_visible: bool,
+    },
+    Info(String),
+    Error(String),
+    /// `Err(None)` means the error message was already delivered via `Error(msg)` (do not double-shake);
+    /// `Err(Some(msg))` delivers a terminal error when no `Error(msg)` preceded `FAILURE`/EOF.
+    Finished(Result<(), Option<String>>),
+}
+
+/// Active streaming `polkit-agent-helper-1` child session.
+pub struct PolkitHelperSession {
+    session_id: u64,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child_reaper: Arc<Mutex<ChildReaper>>,
+    cancelled: Arc<AtomicBool>,
+    saw_progress: Arc<AtomicBool>,
+}
+
+impl PolkitHelperSession {
+    /// Spawn `helper <username>`, write `cookie\n`, and stream parsed protocol events to `event_tx`.
+    pub fn spawn(
+        helper: &Path,
+        username: &str,
+        cookie: &str,
+        event_tx: async_channel::Sender<(String, u64, PolkitHelperEvent)>,
+    ) -> Result<Self, String> {
+        let child = Command::new(helper)
+            .arg(username)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", helper.display()))?;
+
+        let mut reaper = ChildReaper::new(child);
+
+        let Some(mut stdin) = reaper.child.stdin.take() else {
+            reaper.kill_and_reap();
+            return Err("polkit helper stdin unavailable".to_string());
+        };
+        let Some(stdout) = reaper.child.stdout.take() else {
+            drop(stdin);
+            reaper.kill_and_reap();
+            return Err("polkit helper stdout unavailable".to_string());
+        };
+
+        if let Err(e) = stdin
+            .write_all(cookie.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+        {
+            drop(stdin);
+            reaper.kill_and_reap();
+            return Err(format!("failed writing polkit cookie: {e}"));
+        }
+
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let child_reaper = Arc::new(Mutex::new(reaper));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let saw_progress = Arc::new(AtomicBool::new(false));
+
+        let cookie_owned = cookie.to_string();
+        let stdin_thread = Arc::clone(&stdin);
+        let reaper_thread = Arc::clone(&child_reaper);
+        let cancelled_thread = Arc::clone(&cancelled);
+        let saw_progress_thread = Arc::clone(&saw_progress);
+
+        if let Err(e) = std::thread::Builder::new()
+            .name("tema-polkit-stream".to_string())
+            .spawn(move || {
+                stream_helper_stdout(
+                    stdout,
+                    cookie_owned,
+                    session_id,
+                    event_tx,
+                    stdin_thread,
+                    reaper_thread,
+                    cancelled_thread,
+                    saw_progress_thread,
+                );
+            })
+        {
+            drop(stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+            child_reaper
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kill_and_reap();
+            return Err(format!("failed to spawn polkit stream thread: {e}"));
+        }
+
+        Ok(Self { session_id, stdin, child_reaper, cancelled, saw_progress })
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn saw_progress(&self) -> bool {
+        self.saw_progress.load(Ordering::Acquire)
+    }
+
+    /// Write a zeroized response line to the helper's stdin.
+    pub fn respond(&self, password: String) -> bool {
+        let pw = ZeroizePassword(password);
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut stdin_guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stdin) = stdin_guard.as_mut() else {
+            return false;
+        };
+        if stdin.write_all(pw.0.as_bytes()).is_err()
+            || stdin.write_all(b"\n").is_err()
+            || stdin.flush().is_err()
+        {
+            stdin_guard.take();
+            return false;
+        }
+        self.saw_progress.store(true, Ordering::Release);
+        true
+    }
+
+    /// Strictly NON-BLOCKING (safe to call on the single-threaded D-Bus runtime even for setuid-root helpers):
+    /// sets `cancelled = true`, drops `stdin`, and issues a best-effort non-blocking `child.kill()` (ignoring `EPERM`)
+    /// without calling `wait()`. The reader thread performs `wait_reap()` when stdout closes / child exits.
+    pub fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        drop(self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let mut reaper = self.child_reaper.lock().unwrap_or_else(|e| e.into_inner());
+        if !reaper.reaped {
+            let _ = reaper.child.kill();
+        }
+    }
+}
+
+impl Drop for PolkitHelperSession {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn finish_error_msg(
+    emitted_error: bool,
+    last_error: &mut Option<String>,
+    fallback: &str,
+) -> Option<String> {
+    if emitted_error {
+        None
+    } else {
+        Some(last_error.take().unwrap_or_else(|| fallback.to_string()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_helper_stdout(
+    stdout: ChildStdout,
+    cookie: String,
+    session_id: u64,
+    event_tx: async_channel::Sender<(String, u64, PolkitHelperEvent)>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child_reaper: Arc<Mutex<ChildReaper>>,
+    cancelled: Arc<AtomicBool>,
+    saw_progress: Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut last_error: Option<String> = None;
+    let mut emitted_error = false;
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => {
+                child_reaper
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wait_reap();
+                if !cancelled.load(Ordering::Acquire) {
+                    let msg = finish_error_msg(
+                        emitted_error,
+                        &mut last_error,
+                        &format!("failed reading polkit helper output: {e}"),
+                    );
+                    let _ = event_tx.send_blocking((
+                        cookie,
+                        session_id,
+                        PolkitHelperEvent::Finished(Err(msg)),
+                    ));
+                }
+                break;
+            }
+        };
+
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+
+        if n == 0 {
+            child_reaper
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wait_reap();
+            if !cancelled.load(Ordering::Acquire) {
+                let msg = finish_error_msg(emitted_error, &mut last_error, "Authentication failed");
+                let _ = event_tx.send_blocking((
+                    cookie,
+                    session_id,
+                    PolkitHelperEvent::Finished(Err(msg)),
+                ));
+            }
+            break;
+        }
+
+        match parse_helper_line(&line) {
+            line @ (HelperLine::PromptEchoOff(_) | HelperLine::PromptEchoOn(_)) => {
+                let (message, echo_visible) = match line {
+                    HelperLine::PromptEchoOff(m) => (m, false),
+                    HelperLine::PromptEchoOn(m) => (m, true),
+                    _ => unreachable!(),
+                };
+                saw_progress.store(true, Ordering::Release);
+                emitted_error = false;
+                last_error = None;
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                if event_tx
+                    .send_blocking((
+                        cookie.clone(),
+                        session_id,
+                        PolkitHelperEvent::Prompt { message, echo_visible },
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            HelperLine::TextInfo(msg) => {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if event_tx
+                        .send_blocking((
+                            cookie.clone(),
+                            session_id,
+                            PolkitHelperEvent::Info(trimmed.to_string()),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            HelperLine::ErrorMsg(msg) => {
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    let trimmed = trimmed.to_string();
+                    last_error = Some(trimmed.clone());
+                    emitted_error = true;
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if event_tx
+                        .send_blocking((
+                            cookie.clone(),
+                            session_id,
+                            PolkitHelperEvent::Error(trimmed),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            HelperLine::Unknown(_) => {}
+            HelperLine::Success => {
+                child_reaper
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wait_reap();
+                if !cancelled.load(Ordering::Acquire) {
+                    let _ = event_tx.send_blocking((
+                        cookie,
+                        session_id,
+                        PolkitHelperEvent::Finished(Ok(())),
+                    ));
+                }
+                break;
+            }
+            HelperLine::Failure => {
+                child_reaper
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wait_reap();
+                if !cancelled.load(Ordering::Acquire) {
+                    let msg =
+                        finish_error_msg(emitted_error, &mut last_error, "Authentication failed");
+                    let _ = event_tx.send_blocking((
+                        cookie,
+                        session_id,
+                        PolkitHelperEvent::Finished(Err(msg)),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    drop(stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+    child_reaper
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wait_reap();
+    drop(event_tx);
 }
 
 /// Drive `polkit-agent-helper-1 <username>` for `cookie`, zeroizing `password` before return.
@@ -370,6 +713,130 @@ fi
 
         let err = run_helper_auth(&script_path, "alice", "good-cookie", "wrong-pw".to_string());
         assert_eq!(err, Err("Authentication failure".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polkit_helper_session_streams_info_visible_and_secret_prompts_to_success() {
+        let dir =
+            std::env::temp_dir().join(format!("tema-polkit-stream-success-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-stream-helper.sh");
+        let script = r#"#!/bin/sh
+IFS= read -r cookie
+if [ "$cookie" != "stream-cookie" ]; then
+    printf 'PAM_ERROR_MSG Bad cookie\nFAILURE\n'
+    exit 1
+fi
+printf 'PAM_TEXT_INFO Touch security key\n'
+printf 'PAM_PROMPT_ECHO_ON Verification code: \n'
+IFS= read -r code
+printf 'PAM_PROMPT_ECHO_OFF Password: \n'
+IFS= read -r pw
+if [ "$code" = "123456" ] && [ "$pw" = "correct-pw" ]; then
+    printf 'SUCCESS\n'
+    exit 0
+fi
+printf 'PAM_ERROR_MSG Denied\nFAILURE\n'
+exit 1
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let session =
+            PolkitHelperSession::spawn(&script_path, "alice", "stream-cookie", tx).unwrap();
+        let sid = session.session_id();
+        assert!(sid > 0);
+
+        assert_eq!(
+            rx.recv_blocking().unwrap(),
+            (
+                "stream-cookie".to_string(),
+                sid,
+                PolkitHelperEvent::Info("Touch security key".to_string()),
+            )
+        );
+        assert_eq!(
+            rx.recv_blocking().unwrap(),
+            (
+                "stream-cookie".to_string(),
+                sid,
+                PolkitHelperEvent::Prompt {
+                    message: "Verification code: ".to_string(),
+                    echo_visible: true,
+                },
+            )
+        );
+        assert!(session.saw_progress());
+        assert!(session.respond("123456".to_string()));
+
+        assert_eq!(
+            rx.recv_blocking().unwrap(),
+            (
+                "stream-cookie".to_string(),
+                sid,
+                PolkitHelperEvent::Prompt {
+                    message: "Password: ".to_string(),
+                    echo_visible: false,
+                },
+            )
+        );
+        assert!(session.respond("correct-pw".to_string()));
+
+        assert_eq!(
+            rx.recv_blocking().unwrap(),
+            ("stream-cookie".to_string(), sid, PolkitHelperEvent::Finished(Ok(())))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polkit_helper_session_cancel_kills_and_reaps_waiting_helper() {
+        let dir =
+            std::env::temp_dir().join(format!("tema-polkit-stream-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-wait-helper.sh");
+        let script = r#"#!/bin/sh
+IFS= read -r _cookie
+printf 'PAM_PROMPT_ECHO_OFF Password: \n'
+IFS= read -r _pw
+printf 'FAILURE\n'
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let session =
+            PolkitHelperSession::spawn(&script_path, "alice", "cancel-cookie", tx).unwrap();
+        let sid = session.session_id();
+
+        assert_eq!(
+            rx.recv_blocking().unwrap(),
+            (
+                "cancel-cookie".to_string(),
+                sid,
+                PolkitHelperEvent::Prompt {
+                    message: "Password: ".to_string(),
+                    echo_visible: false,
+                },
+            )
+        );
+
+        session.cancel();
+        // Calling cancel a second time is idempotent.
+        session.cancel();
+
+        // Reader thread exits without emitting Finished once cancelled, and reaps before dropping tx.
+        assert!(rx.recv_blocking().is_err());
+        assert!(!session.respond("too-late".to_string()));
+        assert!(session.child_reaper.lock().unwrap().reaped);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
