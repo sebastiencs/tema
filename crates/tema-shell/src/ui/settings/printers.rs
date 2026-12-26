@@ -8,7 +8,7 @@ use taffy::{
 use crate::{
     config::{Rgba, ThemeConfig},
     printers::{
-        DiscoveredDevice, JobState, MarkerSupply, PrintJob, PrinterInfo, PrinterOptions,
+        DiscoveredDevice, JobState, MarkerSupply, PpdEntry, PrintJob, PrinterInfo, PrinterOptions,
         PrinterState, PrintersServiceStatus, PrintersState,
     },
     ui::{
@@ -20,12 +20,15 @@ use crate::{
 use super::{
     widgets::{
         alloc_hit, card_row, grouped_card, growing_column, icon_badge, icon_leading,
-        is_action_hovered, pill_button, rounded_style, section_group, section_header_row,
-        setting_header, status_pill, text_node, uniform_padding, zero_rgba,
+        is_action_hovered, pill_button, rounded_style, row_with_control, section_group,
+        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        zero_rgba,
     },
-    AddPrinterField, HoverTarget, SettingsAction, FIRST_MODAL_BODY_HIT_ID, FIRST_MODAL_HIT_ID,
-    HIT_MODAL_BACKDROP, HIT_MODAL_BODY_SLOT, HIT_MODAL_CARD,
+    AddPrinterField, HoverTarget, PrinterDetailsField, SettingsAction, FIRST_MODAL_BODY_HIT_ID,
+    FIRST_MODAL_HIT_ID, HIT_MODAL_BACKDROP, HIT_MODAL_BODY_SLOT, HIT_MODAL_CARD,
 };
+
+pub const MAX_VISIBLE_PPD_ROWS: usize = 40;
 
 const WARNING_AMBER: Rgba = Rgba::rgb(0xE8, 0xB8, 0x4B);
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1385,8 +1388,8 @@ pub(super) fn build_add_printer_modal(
         "Printer URI",
         "ipp://192.168.1.50/ipp/print",
         uri,
-        AddPrinterField::Uri,
-        focused,
+        focused == AddPrinterField::Uri,
+        SettingsAction::FocusAddPrinterField(AddPrinterField::Uri),
         hovered,
         s,
         border_w,
@@ -1398,8 +1401,8 @@ pub(super) fn build_add_printer_modal(
         "Queue Name",
         "Office_Printer",
         name,
-        AddPrinterField::Name,
-        focused,
+        focused == AddPrinterField::Name,
+        SettingsAction::FocusAddPrinterField(AddPrinterField::Name),
         hovered,
         s,
         border_w,
@@ -1411,11 +1414,411 @@ pub(super) fn build_add_printer_modal(
         "Location (optional)",
         "Desk / Home Office",
         location,
-        AddPrinterField::Location,
-        focused,
+        focused == AddPrinterField::Location,
+        SettingsAction::FocusAddPrinterField(AddPrinterField::Location),
         hovered,
         s,
         border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+
+    (modal_shell, build_modal_body(body_sections, s))
+}
+
+/// Filter `entries` by case-insensitive whitespace-separated terms matching
+/// `make_and_model` or `name`, returning `(visible_slice_refs, total_match_count)`.
+pub fn filter_ppds<'a>(
+    entries: &'a [PpdEntry],
+    query: &str,
+    max_results: usize,
+) -> (Vec<&'a PpdEntry>, usize) {
+    let terms: Vec<String> = query
+        .split_ascii_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let mut visible = Vec::new();
+    let mut total = 0;
+
+    for entry in entries {
+        let matches = if terms.is_empty() {
+            true
+        } else {
+            let model_lower = entry.make_and_model.to_lowercase();
+            let name_lower = entry.name.to_lowercase();
+            terms
+                .iter()
+                .all(|term| model_lower.contains(term) || name_lower.contains(term))
+        };
+        if matches {
+            total += 1;
+            if visible.len() < max_results {
+                visible.push(entry);
+            }
+        }
+    }
+
+    (visible, total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ppd_picker_section(
+    theme: &ThemeConfig,
+    state: &PrintersState,
+    ppd_search: &TextInput,
+    is_search_focused: bool,
+    focus_search_action: SettingsAction,
+    selected_ppd: Option<&str>,
+    select_ppd_action: fn(Option<String>) -> SettingsAction,
+    clear_label: &str,
+    show_everywhere_shortcut: bool,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    spinner_frame: u8,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> Vec<UiNode> {
+    let mut nodes = Vec::new();
+
+    nodes.push(build_labeled_text_input(
+        theme,
+        "Driver / PPD Search",
+        "Search drivers...",
+        ppd_search,
+        is_search_focused,
+        focus_search_action,
+        hovered,
+        s,
+        border_w,
+        next_hit_id,
+        hits,
+    ));
+
+    let mut action_pills = Vec::new();
+    if state.ppds.entries.is_empty() && !state.ppds_loading {
+        action_pills.push(pill_button(
+            theme,
+            "Load Drivers",
+            false,
+            Some(SettingsAction::LoadPrinterPpds),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ));
+    }
+    if show_everywhere_shortcut {
+        action_pills.push(pill_button(
+            theme,
+            "IPP Everywhere (driverless)",
+            selected_ppd == Some("everywhere"),
+            Some(select_ppd_action(Some("everywhere".to_string()))),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ));
+    }
+    if selected_ppd.is_some() {
+        action_pills.push(pill_button(
+            theme,
+            clear_label,
+            false,
+            Some(select_ppd_action(None)),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ));
+    }
+
+    if !action_pills.is_empty() {
+        nodes.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::CENTER,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::length(8.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(action_pills),
+        });
+    }
+
+    if let Some(ppd) = selected_ppd {
+        nodes.push(text_node(
+            format!("Selected driver: {ppd}"),
+            theme,
+            11.5 * s,
+            false,
+            theme.highlight,
+        ));
+    }
+
+    if state.ppds_loading {
+        let glyph = SPINNER_FRAMES[(spinner_frame as usize) % SPINNER_FRAMES.len()];
+        nodes.push(grouped_card(
+            theme,
+            vec![card_row(
+                vec![text_node(
+                    format!("{glyph} Loading printer drivers..."),
+                    theme,
+                    12.0 * s,
+                    false,
+                    theme.muted,
+                )],
+                s,
+            )],
+            s,
+            border_w,
+        ));
+    }
+
+    if let Some(err) = state.ppds_error.as_deref().filter(|e| !e.trim().is_empty()) {
+        nodes.push(build_notice_card(
+            theme,
+            "Driver List Unavailable",
+            err,
+            WARNING_AMBER,
+            fade_rgba(WARNING_AMBER, 0.14),
+            WARNING_AMBER,
+            s,
+            border_w,
+        ));
+    }
+
+    if !state.ppds.entries.is_empty() {
+        let (visible, total) =
+            filter_ppds(&state.ppds.entries, ppd_search.text(), MAX_VISIBLE_PPD_ROWS);
+        if total == 0 {
+            nodes.push(grouped_card(
+                theme,
+                vec![card_row(
+                    vec![text_node(
+                        "No matching drivers found.",
+                        theme,
+                        12.0 * s,
+                        false,
+                        theme.muted,
+                    )],
+                    s,
+                )],
+                s,
+                border_w,
+            ));
+        } else {
+            let shown = visible.len();
+            let rows: Vec<UiNode> = visible
+                .into_iter()
+                .map(|ppd| {
+                    let is_selected = selected_ppd == Some(ppd.name.as_str());
+                    let action = select_ppd_action(Some(ppd.name.clone()));
+                    let is_hovered = is_action_hovered(hovered, &action);
+                    let hit_id = alloc_hit(next_hit_id, hits, action);
+
+                    let title = if ppd.make_and_model.trim().is_empty() {
+                        ppd.name.as_str()
+                    } else {
+                        ppd.make_and_model.trim()
+                    };
+
+                    let fill = if is_selected {
+                        fade_rgba(theme.highlight, 0.14)
+                    } else if is_hovered {
+                        fade_rgba(theme.text, 0.06)
+                    } else {
+                        zero_rgba()
+                    };
+
+                    let mut row_children = vec![growing_column(
+                        vec![
+                            text_node(title, theme, 12.0 * s, is_selected, theme.text),
+                            text_node(&ppd.name, theme, 10.5 * s, false, theme.muted),
+                        ],
+                        2.0 * s,
+                    )];
+                    if is_selected {
+                        row_children.push(status_pill(
+                            theme,
+                            "Selected",
+                            theme.highlight,
+                            fade_rgba(theme.highlight, 0.2),
+                            theme.highlight,
+                            s,
+                            border_w,
+                        ));
+                    }
+
+                    let mut row = card_row(row_children, s);
+                    row.background =
+                        UiBackground::RoundedRect(rounded_style(fill, 0.0, 0.0, zero_rgba()));
+                    row.hit_id = Some(hit_id);
+                    row
+                })
+                .collect();
+
+            nodes.push(grouped_card(theme, rows, s, border_w));
+            if total > shown {
+                nodes.push(text_node(
+                    format!("Showing first {shown} of {total} matching drivers — type to refine"),
+                    theme,
+                    11.0 * s,
+                    false,
+                    theme.muted,
+                ));
+            }
+        }
+    }
+
+    nodes
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_printer_details_modal(
+    theme: &ThemeConfig,
+    state: &PrintersState,
+    printer_name: &str,
+    info: &TextInput,
+    location: &TextInput,
+    device_uri: &TextInput,
+    shared: bool,
+    ppd_search: &TextInput,
+    selected_ppd: Option<&str>,
+    focused: PrinterDetailsField,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    spinner_frame: u8,
+    shell_hits: &mut HashMap<HitId, SettingsAction>,
+    body_hits: &mut HashMap<HitId, SettingsAction>,
+) -> (UiNode, UiNode) {
+    shell_hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_shell_hit = FIRST_MODAL_HIT_ID;
+    let mut next_body_hit = FIRST_MODAL_BODY_HIT_ID;
+
+    let header_row = setting_header(theme, "Printer Details", Some(printer_name), s);
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        shell_hits,
+    );
+    let save_btn = pill_button(
+        theme,
+        "Save Details",
+        true,
+        Some(SettingsAction::SubmitPrinterDetails),
+        hovered,
+        s,
+        border_w,
+        &mut next_shell_hit,
+        shell_hits,
+    );
+    let footer_row = build_modal_footer(vec![cancel_btn, save_btn], s);
+    let modal_shell =
+        build_modal_shell(theme, header_row, footer_row, error, 520.0, 540.0, w, h, s, border_w);
+
+    let mut body_sections = Vec::new();
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Description",
+        "Printer description",
+        info,
+        focused == PrinterDetailsField::Info,
+        SettingsAction::FocusPrinterDetailsField(PrinterDetailsField::Info),
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Location",
+        "Desk / Room",
+        location,
+        focused == PrinterDetailsField::Location,
+        SettingsAction::FocusPrinterDetailsField(PrinterDetailsField::Location),
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+    body_sections.push(build_labeled_text_input(
+        theme,
+        "Device URI",
+        "ipp://192.168.1.50/ipp/print",
+        device_uri,
+        focused == PrinterDetailsField::DeviceUri,
+        SettingsAction::FocusPrinterDetailsField(PrinterDetailsField::DeviceUri),
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    ));
+
+    let share_toggle = toggle_switch(
+        theme,
+        shared,
+        SettingsAction::TogglePrinterDetailsShared,
+        hovered,
+        s,
+        border_w,
+        &mut next_body_hit,
+        body_hits,
+    );
+    body_sections.push(grouped_card(
+        theme,
+        vec![card_row(
+            vec![row_with_control(
+                theme,
+                "Share on local network",
+                Some("Allow other devices on the network to print to this printer."),
+                share_toggle,
+                s,
+            )],
+            s,
+        )],
+        s,
+        border_w,
+    ));
+
+    body_sections.push(section_header_row(theme, "Driver / PPD", None, s));
+    body_sections.extend(build_ppd_picker_section(
+        theme,
+        state,
+        ppd_search,
+        focused == PrinterDetailsField::PpdSearch,
+        SettingsAction::FocusPrinterDetailsField(PrinterDetailsField::PpdSearch),
+        selected_ppd,
+        SettingsAction::SelectPrinterDetailsPpd,
+        "Keep current driver",
+        true,
+        hovered,
+        s,
+        border_w,
+        spinner_frame,
         &mut next_body_hit,
         body_hits,
     ));
@@ -1537,18 +1940,16 @@ fn build_labeled_text_input(
     label: &str,
     placeholder: &str,
     input: &TextInput,
-    field: AddPrinterField,
-    focused: AddPrinterField,
+    is_focused: bool,
+    focus_action: SettingsAction,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let is_focused = focused == field;
-    let action = SettingsAction::FocusAddPrinterField(field);
-    let is_hovered = is_action_hovered(hovered, &action);
-    let hit_id = alloc_hit(next_hit_id, hits, action);
+    let is_hovered = is_action_hovered(hovered, &focus_action);
+    let hit_id = alloc_hit(next_hit_id, hits, focus_action);
 
     let border_color = if is_focused {
         theme.highlight
@@ -2162,5 +2563,174 @@ mod tests {
                 value: "na_letter_8.5x11in".into(),
             }
         }));
+    }
+
+    #[test]
+    fn filter_ppds_matches_multi_term_case_insensitive_and_caps_results() {
+        let entries: Vec<PpdEntry> = (0..55)
+            .map(|i| PpdEntry {
+                name: format!("drv:///sample.drv/brother_hl_{i:02}.ppd"),
+                make_and_model: if i < 45 {
+                    format!("Brother HL-L2350DW Series #{i:02}")
+                } else {
+                    format!("HP LaserJet Pro #{i:02}")
+                },
+                ..Default::default()
+            })
+            .collect();
+
+        // Multi-term case-insensitive match across make_and_model and name, capped to 40.
+        let (visible, total) = filter_ppds(&entries, "brother   HL_1", MAX_VISIBLE_PPD_ROWS);
+        assert_eq!(total, 10);
+        assert_eq!(visible.len(), 10);
+        assert!(visible.iter().all(|e| e.name.contains("brother_hl_1")));
+
+        // Empty query returns all 55 in total count, capped at MAX_VISIBLE_PPD_ROWS.
+        let (all_visible, all_total) = filter_ppds(&entries, "   ", MAX_VISIBLE_PPD_ROWS);
+        assert_eq!(all_total, 55);
+        assert_eq!(all_visible.len(), MAX_VISIBLE_PPD_ROWS);
+
+        // No match returns empty + 0.
+        let (none_visible, none_total) =
+            filter_ppds(&entries, "epson stylus", MAX_VISIBLE_PPD_ROWS);
+        assert!(none_visible.is_empty());
+        assert_eq!(none_total, 0);
+    }
+
+    #[test]
+    fn printer_details_modal_renders_fields_toggle_and_ppd_picker() {
+        use std::sync::Arc;
+
+        let theme = ThemeConfig::default();
+        let mut info = TextInput::new(128);
+        info.set_text("Front Desk Laser");
+        let mut location = TextInput::new(128);
+        location.set_text("Reception");
+        let mut device_uri = TextInput::new(256);
+        device_uri.set_text("ipp://192.168.1.50/ipp/print");
+        let mut ppd_search = TextInput::new(128);
+
+        // 1. Empty PPD catalog exposes Load Drivers button.
+        let empty_state = PrintersState::default();
+        let mut shell_hits = HashMap::new();
+        let mut body_hits = HashMap::new();
+        let (shell, body) = build_printer_details_modal(
+            &theme,
+            &empty_state,
+            "Office_Laser",
+            &info,
+            &location,
+            &device_uri,
+            true,
+            &ppd_search,
+            None,
+            PrinterDetailsField::Info,
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut shell_hits,
+            &mut body_hits,
+        );
+        let shell_texts = collect_all_texts(&[shell]);
+        let body_texts = collect_all_texts(&[body]);
+        assert!(shell_texts.iter().any(|t| t == "Printer Details"));
+        assert!(shell_texts.iter().any(|t| t == "Save Details"));
+        assert!(body_texts.iter().any(|t| t == "Load Drivers"));
+        assert!(body_texts
+            .iter()
+            .any(|t| t == "IPP Everywhere (driverless)"));
+        assert!(body_texts.iter().any(|t| t == "Share on local network"));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::LoadPrinterPpds));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::TogglePrinterDetailsShared));
+        assert!(body_hits.values().any(|a| {
+            *a == SettingsAction::SelectPrinterDetailsPpd(Some("everywhere".to_string()))
+        }));
+        assert!(shell_hits
+            .values()
+            .any(|a| *a == SettingsAction::SubmitPrinterDetails));
+
+        // 2. Populated >40 PPDs caps visible rows and shows cap notice + Keep current driver.
+        let ppds: Vec<PpdEntry> = (0..50)
+            .map(|i| PpdEntry {
+                name: format!("drv:///sample.drv/model_{i:02}.ppd"),
+                make_and_model: format!("Sample Model {i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        let populated_state = PrintersState {
+            ppds: crate::printers::PpdCatalog { generation: 1, entries: Arc::new(ppds) },
+            ppds_error: Some("Partial driver list".into()),
+            ..Default::default()
+        };
+        shell_hits.clear();
+        body_hits.clear();
+        let (_shell, cap_body) = build_printer_details_modal(
+            &theme,
+            &populated_state,
+            "Office_Laser",
+            &info,
+            &location,
+            &device_uri,
+            false,
+            &ppd_search,
+            Some("drv:///sample.drv/model_01.ppd"),
+            PrinterDetailsField::PpdSearch,
+            Some("Invalid URI"),
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut shell_hits,
+            &mut body_hits,
+        );
+        let cap_texts = collect_all_texts(&[cap_body]);
+        assert!(cap_texts.iter().any(|t| t == "Keep current driver"));
+        assert!(cap_texts
+            .iter()
+            .any(|t| t == "Showing first 40 of 50 matching drivers — type to refine"));
+        assert!(cap_texts.iter().any(|t| t == "Partial driver list"));
+        assert!(body_hits
+            .values()
+            .any(|a| *a == SettingsAction::SelectPrinterDetailsPpd(None)));
+
+        // 3. Unmatched search query shows No matching drivers found.
+        ppd_search.set_text("nonexistent_driver");
+        shell_hits.clear();
+        body_hits.clear();
+        let (_shell, no_match_body) = build_printer_details_modal(
+            &theme,
+            &populated_state,
+            "Office_Laser",
+            &info,
+            &location,
+            &device_uri,
+            false,
+            &ppd_search,
+            None,
+            PrinterDetailsField::PpdSearch,
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            0,
+            &mut shell_hits,
+            &mut body_hits,
+        );
+        let no_match_texts = collect_all_texts(&[no_match_body]);
+        assert!(no_match_texts
+            .iter()
+            .any(|t| t == "No matching drivers found."));
     }
 }

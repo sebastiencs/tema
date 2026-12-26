@@ -173,6 +173,17 @@ pub enum SettingsModal {
         pending: BTreeMap<String, String>,
         error: Option<String>,
     },
+    PrinterDetails {
+        printer_name: String,
+        info: TextInput,
+        location: TextInput,
+        device_uri: TextInput,
+        shared: bool,
+        ppd_search: TextInput,
+        selected_ppd: Option<String>,
+        focused: PrinterDetailsField,
+        error: Option<String>,
+    },
 }
 
 /// Outcome of routing a key press through [`SettingsView::handle_key`].
@@ -699,6 +710,97 @@ impl SettingsView {
         }
     }
 
+    /// Open the Printer Details modal pre-filled from `printer`.
+    pub fn open_printer_details_modal(&mut self, printer: &crate::printers::PrinterInfo) {
+        let mut info = TextInput::new(128);
+        info.set_text(&printer.info);
+        let mut location = TextInput::new(128);
+        location.set_text(&printer.location);
+        let mut device_uri = TextInput::new(256);
+        device_uri.set_text(&printer.device_uri);
+        self.modal = Some(SettingsModal::PrinterDetails {
+            printer_name: printer.name.clone(),
+            info,
+            location,
+            device_uri,
+            shared: printer.is_shared,
+            ppd_search: TextInput::new(128),
+            selected_ppd: None,
+            focused: PrinterDetailsField::Info,
+            error: None,
+        });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Focus a text field inside the Printer Details modal.
+    pub fn focus_printer_details_field(&mut self, field: PrinterDetailsField) {
+        if let Some(SettingsModal::PrinterDetails { focused, .. }) = &mut self.modal {
+            *focused = field;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Toggle the network sharing flag inside the Printer Details modal.
+    pub fn toggle_printer_details_shared(&mut self) {
+        if let Some(SettingsModal::PrinterDetails { shared, error, .. }) = &mut self.modal {
+            *shared = !*shared;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Select or clear the pending PPD driver inside the Printer Details modal.
+    pub fn select_printer_details_ppd(&mut self, ppd: Option<String>) {
+        if let Some(SettingsModal::PrinterDetails { selected_ppd, error, .. }) = &mut self.modal {
+            *selected_ppd = ppd;
+            *error = None;
+            self.layout_valid = false;
+        }
+    }
+
+    /// Validate and consume the Printer Details modal submission, returning
+    /// `(name, info, location, device_uri, shared, new_ppd)`.
+    #[allow(clippy::type_complexity)]
+    pub fn take_printer_details_submission(
+        &mut self,
+    ) -> Result<(String, String, String, String, bool, Option<String>), String> {
+        let Some(SettingsModal::PrinterDetails {
+            printer_name,
+            info,
+            location,
+            device_uri,
+            shared,
+            selected_ppd,
+            error,
+            ..
+        }) = &mut self.modal
+        else {
+            return Err("Printer Details modal is not open".to_string());
+        };
+
+        let uri_val = device_uri.text().trim().to_string();
+        if !uri_val.contains("://") {
+            let msg = "Enter a valid device URI (e.g. ipp://, socket://, usb://)".to_string();
+            *error = Some(msg.clone());
+            self.layout_valid = false;
+            return Err(msg);
+        }
+
+        let name_val = printer_name.clone();
+        let info_val = info.text().trim().to_string();
+        let location_val = location.text().trim().to_string();
+        let shared_val = *shared;
+        let ppd_val = selected_ppd.clone();
+
+        self.modal = None;
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+        Ok((name_val, info_val, location_val, uri_val, shared_val, ppd_val))
+    }
+
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -721,7 +823,8 @@ impl SettingsView {
             Some(SettingsModal::WifiPassword { error: slot, .. })
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
             | Some(SettingsModal::AddPrinter { error: slot, .. })
-            | Some(SettingsModal::PrinterOptions { error: slot, .. }) => {
+            | Some(SettingsModal::PrinterOptions { error: slot, .. })
+            | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
                 *slot = error;
             }
             _ => {}
@@ -953,6 +1056,56 @@ impl SettingsView {
                 }
                 if is_enter {
                     return SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterOptions);
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::PrinterDetails {
+                info,
+                location,
+                device_uri,
+                ppd_search,
+                focused,
+                error,
+                ..
+            } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterDetails);
+                }
+                let is_shift_tab = keysym == xkbcommon::xkb::keysyms::KEY_ISO_Left_Tab
+                    || (keysym == xkbcommon::xkb::keysyms::KEY_Tab && modifiers.shift);
+                let is_tab = keysym == xkbcommon::xkb::keysyms::KEY_Tab && !modifiers.shift;
+                if is_shift_tab {
+                    *focused = match *focused {
+                        PrinterDetailsField::Info => PrinterDetailsField::PpdSearch,
+                        PrinterDetailsField::Location => PrinterDetailsField::Info,
+                        PrinterDetailsField::DeviceUri => PrinterDetailsField::Location,
+                        PrinterDetailsField::PpdSearch => PrinterDetailsField::DeviceUri,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_tab {
+                    *focused = match *focused {
+                        PrinterDetailsField::Info => PrinterDetailsField::Location,
+                        PrinterDetailsField::Location => PrinterDetailsField::DeviceUri,
+                        PrinterDetailsField::DeviceUri => PrinterDetailsField::PpdSearch,
+                        PrinterDetailsField::PpdSearch => PrinterDetailsField::Info,
+                    };
+                    return SettingsKeyOutcome::Redraw;
+                }
+                let target = match *focused {
+                    PrinterDetailsField::Info => info,
+                    PrinterDetailsField::Location => location,
+                    PrinterDetailsField::DeviceUri => device_uri,
+                    PrinterDetailsField::PpdSearch => ppd_search,
+                };
+                if target.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
                 }
                 SettingsKeyOutcome::Redraw
             }
@@ -1671,6 +1824,40 @@ impl SettingsView {
                         pending,
                         error.as_deref(),
                         &dbus.printers,
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        self.spinner_frame,
+                        &mut self.modal_hits,
+                        &mut self.modal_body_hits,
+                    );
+                    (shell, Some(body))
+                }
+                SettingsModal::PrinterDetails {
+                    printer_name,
+                    info,
+                    location,
+                    device_uri,
+                    shared,
+                    ppd_search,
+                    selected_ppd,
+                    focused,
+                    error,
+                } => {
+                    let (shell, body) = printers::build_printer_details_modal(
+                        &config.theme,
+                        &dbus.printers,
+                        printer_name,
+                        info,
+                        location,
+                        device_uri,
+                        *shared,
+                        ppd_search,
+                        selected_ppd.as_deref(),
+                        *focused,
+                        error.as_deref(),
                         self.hovered.as_ref(),
                         w,
                         h,
@@ -5456,5 +5643,147 @@ mod tests {
         );
         assert!(view.scroll_by(32.0));
         assert!((view.modal_scroll - 32.0_f32.min(view.modal_max_scroll)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn printer_details_modal_cycles_focus_toggles_shared_and_validates_uri() {
+        use xkbcommon::xkb::keysyms;
+
+        let printer = crate::printers::PrinterInfo {
+            name: "Office_Laser".into(),
+            info: "Front Desk".into(),
+            location: "Room 101".into(),
+            device_uri: "ipp://192.168.1.50/ipp/print".into(),
+            is_shared: false,
+            ..Default::default()
+        };
+
+        let mut view = SettingsView::new();
+        view.open_printer_details_modal(&printer);
+        let no_mods = KeyModifiers::default();
+        let shift_mods = KeyModifiers { shift: true, ..Default::default() };
+
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails {
+                focused: PrinterDetailsField::Info,
+                shared: false,
+                selected_ppd: None,
+                ..
+            })
+        ));
+
+        // Tab cycles Info -> Location -> DeviceUri -> PpdSearch -> Info.
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Location, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::DeviceUri, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::PpdSearch, .. })
+        ));
+        view.handle_key(keysyms::KEY_a, "a", no_mods);
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Info, .. })
+        ));
+
+        // Shift+Tab cycles Info -> PpdSearch -> DeviceUri -> Location -> Info.
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", shift_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::PpdSearch, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::DeviceUri, .. })
+        ));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_ISO_Left_Tab, "", no_mods),
+            SettingsKeyOutcome::Redraw
+        );
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Location, .. })
+        ));
+        assert_eq!(view.handle_key(keysyms::KEY_Tab, "\t", shift_mods), SettingsKeyOutcome::Redraw);
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails { focused: PrinterDetailsField::Info, .. })
+        ));
+
+        // Toggle shared and select/clear PPD.
+        view.toggle_printer_details_shared();
+        view.select_printer_details_ppd(Some("drv:///sample.drv/generic.ppd".into()));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::PrinterDetails {
+                shared: true,
+                selected_ppd: Some(ref p),
+                ..
+            }) if p == "drv:///sample.drv/generic.ppd"
+        ));
+
+        // Invalid URI fails validation, sets error, invalidates layout, keeps modal open.
+        view.focus_printer_details_field(PrinterDetailsField::DeviceUri);
+        if let Some(SettingsModal::PrinterDetails { device_uri, info, location, .. }) =
+            &mut view.modal
+        {
+            device_uri.set_text("not-a-uri");
+            info.set_text("  Updated Info  ");
+            location.set_text("  Room 202  ");
+        }
+        view.layout_valid = true;
+        assert!(view.take_printer_details_submission().is_err());
+        assert!(!view.layout_valid);
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterDetails { error: Some(_), .. })));
+
+        // Typing clears error; Enter emits SubmitPrinterDetails without closing modal.
+        view.handle_key(keysyms::KEY_x, "x", no_mods);
+        assert!(matches!(view.modal(), Some(SettingsModal::PrinterDetails { error: None, .. })));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitPrinterDetails)
+        );
+        assert!(view.modal().is_some());
+
+        // Valid URI succeeds, trims info/location/device_uri, and closes modal.
+        if let Some(SettingsModal::PrinterDetails { device_uri, ppd_search, .. }) = &mut view.modal
+        {
+            assert_eq!(ppd_search.text(), "a");
+            device_uri.set_text("  socket://192.168.1.99:9100  ");
+        }
+        let submitted = view
+            .take_printer_details_submission()
+            .expect("valid Printer Details submission should succeed");
+        assert_eq!(
+            submitted,
+            (
+                "Office_Laser".to_string(),
+                "Updated Info".to_string(),
+                "Room 202".to_string(),
+                "socket://192.168.1.99:9100".to_string(),
+                true,
+                Some("drv:///sample.drv/generic.ppd".to_string()),
+            )
+        );
+        assert!(view.modal().is_none());
+
+        // Escape closes Printer Details modal.
+        view.open_printer_details_modal(&printer);
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
     }
 }
