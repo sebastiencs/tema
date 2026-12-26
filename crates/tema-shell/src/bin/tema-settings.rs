@@ -27,7 +27,7 @@ use tema_shell::{
         TextRenderingMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
-    dbus::{DbusRuntime, DbusSnapshot, LocaleCommand, LocaleState},
+    dbus::{DbusRuntime, DbusSnapshot, FingerprintCommand, LocaleCommand, LocaleState},
     ipc::TemaIpcClient,
     launcher::desktop,
     network::NetworkCommand,
@@ -812,6 +812,10 @@ fn apply_shell_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::SelectFingerprintFinger(_)
+        | SettingsAction::StartFingerprintEnroll(_)
+        | SettingsAction::CancelFingerprintEnroll
+        | SettingsAction::DeleteAllFingerprints
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     };
@@ -1330,6 +1334,10 @@ fn apply_compositor_action(
         | SettingsAction::SetLocaleLang(_)
         | SettingsAction::SetLocaleCategory { .. }
         | SettingsAction::LaunchImeConfig(_)
+        | SettingsAction::SelectFingerprintFinger(_)
+        | SettingsAction::StartFingerprintEnroll(_)
+        | SettingsAction::CancelFingerprintEnroll
+        | SettingsAction::DeleteAllFingerprints
         | SettingsAction::ToggleDropdown(_)
         | SettingsAction::CloseDropdown => return false,
     }
@@ -2544,6 +2552,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_vpn(VpnCommand::RefreshAll);
     } else if opts.initial_page == Some(SettingsPage::Locale) {
         dbus.send_locale(LocaleCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::UsersAbout) {
+        dbus.send_fingerprint(FingerprintCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -2971,7 +2981,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                             }
                             match action {
                                 SettingsAction::SelectPage(page) => {
+                                    let prev = window.view.active_page();
                                     window.view.set_active_page(page);
+                                    if prev == SettingsPage::UsersAbout
+                                        && page != SettingsPage::UsersAbout
+                                    {
+                                        dbus.send_fingerprint(FingerprintCommand::CancelAndRelease);
+                                    }
                                     if page == SettingsPage::Wifi {
                                         dbus.send_network(NetworkCommand::Refresh);
                                         dbus.send_vpn(VpnCommand::RefreshAll);
@@ -2987,6 +3003,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::Locale {
                                         dbus.send_locale(LocaleCommand::Refresh);
+                                    } else if page == SettingsPage::UsersAbout
+                                        && prev != SettingsPage::UsersAbout
+                                    {
+                                        dbus.send_fingerprint(FingerprintCommand::Refresh);
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
                                         desktop_ui.notification_apps =
@@ -3139,6 +3159,20 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     handle_launch_ime_config(&tool, &mut window);
                                     window.dirty = true;
                                     window.layout_dirty = true;
+                                }
+                                SettingsAction::SelectFingerprintFinger(finger) => {
+                                    window.view.set_selected_enroll_finger(finger);
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::StartFingerprintEnroll(finger) => {
+                                    dbus.send_fingerprint(FingerprintCommand::StartEnroll(finger));
+                                }
+                                SettingsAction::CancelFingerprintEnroll => {
+                                    dbus.send_fingerprint(FingerprintCommand::CancelAndRelease);
+                                }
+                                SettingsAction::DeleteAllFingerprints => {
+                                    dbus.send_fingerprint(FingerprintCommand::DeleteAll);
                                 }
                                 SettingsAction::SetDnd(enabled) => {
                                     match send_ctl_request(

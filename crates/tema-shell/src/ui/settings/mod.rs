@@ -43,6 +43,7 @@ mod chrome;
 mod datetime;
 mod desktop;
 mod displays;
+mod fingerprint;
 mod input;
 mod keyboard;
 mod locale;
@@ -568,8 +569,15 @@ pub enum SettingsAction {
     SetDevicesNotifyMtp(bool),
     SetDevicesNotifyGamepads(bool),
     SetLocaleLang(String),
-    SetLocaleCategory { category: LocaleCategory, value: Option<String> },
+    SetLocaleCategory {
+        category: LocaleCategory,
+        value: Option<String>,
+    },
     LaunchImeConfig(String),
+    SelectFingerprintFinger(String),
+    StartFingerprintEnroll(String),
+    CancelFingerprintEnroll,
+    DeleteAllFingerprints,
     ToggleDropdown(DropdownId),
     CloseDropdown,
 }
@@ -604,6 +612,7 @@ pub enum DropdownId {
     NotificationNormalTimeout,
     LauncherTerminal,
     AddAutostartApp,
+    FingerprintFinger,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -704,6 +713,7 @@ pub struct SettingsView {
     confirming_remove_printer: Option<String>,
     confirm_remove_vpn: Option<String>,
     tailscale_peers_expanded: bool,
+    selected_enroll_finger: String,
     layout_valid: bool,
     laid_out_size: (u32, u32, u32), // (phys_w, phys_h, scale.to_bits())
     laid_out_atlas_gen: u64,
@@ -771,6 +781,7 @@ impl SettingsView {
             confirming_remove_printer: None,
             confirm_remove_vpn: None,
             tailscale_peers_expanded: false,
+            selected_enroll_finger: "right-index-finger".to_string(),
             layout_valid: false,
             laid_out_size: (0, 0, 0),
             laid_out_atlas_gen: 0,
@@ -1656,6 +1667,18 @@ impl SettingsView {
         self.layout_valid = false;
     }
 
+    /// Return the currently selected finger identifier for fingerprint enrollment.
+    pub fn selected_enroll_finger(&self) -> &str {
+        &self.selected_enroll_finger
+    }
+
+    /// Set the finger identifier selected for fingerprint enrollment.
+    pub fn set_selected_enroll_finger(&mut self, finger: String) {
+        self.selected_enroll_finger = finger;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
     /// Switches page, resetting `scroll_offset = 0.0` and `hovered = None`.
     pub fn set_active_page(&mut self, page: SettingsPage) {
         self.close_dropdown();
@@ -2302,6 +2325,7 @@ impl SettingsView {
             self.confirming_remove_printer.as_deref(),
             self.confirm_remove_vpn.as_deref(),
             self.tailscale_peers_expanded,
+            &self.selected_enroll_finger,
             self.open_dropdown,
             &mut dropdown_registry,
             &mut self.content_hits,
@@ -9172,5 +9196,334 @@ mod tests {
         assert!(view.toggle_dropdown(DropdownId::KeyboardLayout));
         assert!(view.close_dropdown());
         assert!(!view.close_dropdown());
+    }
+
+    #[test]
+    fn fingerprint_section_hidden_when_unavailable() {
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let audio = AudioState::default();
+        let about = SystemAboutInfo::default();
+        let desktop = DesktopUiData::default();
+        let status = SettingsStatus::default();
+
+        let mut hits = HashMap::new();
+        let mut dropdowns = HashMap::new();
+        let mut next_hit_id = FIRST_CONTENT_HIT_ID;
+        assert!(fingerprint::build_fingerprint_section(
+            &dbus.fingerprint,
+            "right-index-finger",
+            &config.theme,
+            None,
+            1.0,
+            1.0,
+            None,
+            &mut dropdowns,
+            &mut next_hit_id,
+            &mut hits,
+        )
+        .is_none());
+
+        let nodes = pages::build_page_content_with_options(
+            SettingsPage::UsersAbout,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            None,
+            false,
+            "right-index-finger",
+            None,
+            &mut dropdowns,
+            &mut hits,
+        );
+        let mut texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains("Fingerprint")),
+            "unexpected fingerprint texts when unavailable: {texts:?}"
+        );
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::UsersAbout);
+        let mut text = TextEngine::new();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(!view.content_hits.values().any(|act| matches!(
+            act,
+            SettingsAction::ToggleDropdown(DropdownId::FingerprintFinger)
+                | SettingsAction::StartFingerprintEnroll(_)
+                | SettingsAction::CancelFingerprintEnroll
+                | SettingsAction::DeleteAllFingerprints
+                | SettingsAction::SelectFingerprintFinger(_)
+        )));
+    }
+
+    #[test]
+    fn fingerprint_section_emits_enroll_cancel_and_delete_actions() {
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let about = SystemAboutInfo::default();
+        let desktop = DesktopUiData::default();
+        let status = SettingsStatus::default();
+        let mut text = TextEngine::new();
+
+        // 1. Sensor available with 0 enrolled fingers: shows "No fingerprints enrolled",
+        //    Enroll button, and omits Delete All Fingerprints.
+        let mut dbus = DbusSnapshot::default();
+        dbus.fingerprint.probed = true;
+        dbus.fingerprint.available = true;
+        dbus.fingerprint.scan_type = "press".to_string();
+
+        let mut dropdowns = HashMap::new();
+        let mut hits = HashMap::new();
+        let nodes = pages::build_page_content_with_options(
+            SettingsPage::UsersAbout,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            None,
+            false,
+            "right-index-finger",
+            None,
+            &mut dropdowns,
+            &mut hits,
+        );
+        let mut empty_texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut empty_texts);
+        }
+        assert!(empty_texts
+            .iter()
+            .any(|t| t == "Fingerprint Authentication"));
+        assert!(empty_texts
+            .iter()
+            .any(|t| t.contains("No fingerprints enrolled")));
+        assert!(empty_texts.iter().any(|t| t.contains("press")));
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::UsersAbout);
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        assert!(
+            hit_center(&view, &SettingsAction::DeleteAllFingerprints).is_none(),
+            "Delete All Fingerprints should be hidden when no fingers are enrolled"
+        );
+        let enroll_default =
+            SettingsAction::StartFingerprintEnroll("right-index-finger".to_string());
+        let (ex, ey) = hit_center(&view, &enroll_default).expect("missing enroll hit");
+        assert_eq!(view.hit_test(ex, ey), Some(enroll_default));
+
+        // 2. Sensor with 1 enrolled finger: dropdown selects a different finger,
+        //    Enroll emits the selected finger, and Delete All Fingerprints is clickable.
+        dbus.fingerprint.enrolled_fingers = vec!["right-index-finger".to_string()];
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        open_dropdown_and_hit_option(
+            &mut view,
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &desktop,
+            &status,
+            920,
+            900,
+            DropdownId::FingerprintFinger,
+            &SettingsAction::SelectFingerprintFinger("left-thumb".to_string()),
+        );
+        view.close_dropdown();
+        view.set_selected_enroll_finger("left-thumb".to_string());
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            900,
+            1.0,
+        );
+
+        let enroll_thumb = SettingsAction::StartFingerprintEnroll("left-thumb".to_string());
+        let (ex, ey) = hit_center(&view, &enroll_thumb).expect("missing enroll hit for left-thumb");
+        assert_eq!(view.hit_test(ex, ey), Some(enroll_thumb));
+
+        let (dx, dy) = hit_center(&view, &SettingsAction::DeleteAllFingerprints)
+            .expect("missing delete all fingerprints hit");
+        assert_eq!(view.hit_test(dx, dy), Some(SettingsAction::DeleteAllFingerprints));
+
+        // 3. During enrollment: Cancel button emits CancelFingerprintEnroll.
+        dbus.fingerprint.enroll = crate::dbus::FingerprintEnrollPhase::Enrolling {
+            finger: "left-thumb".to_string(),
+            completed_stages: 1,
+            total_stages: 5,
+            status_message: "Touch the sensor...".to_string(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        let (cx, cy) = hit_center(&view, &SettingsAction::CancelFingerprintEnroll)
+            .expect("missing cancel hit");
+        assert_eq!(view.hit_test(cx, cy), Some(SettingsAction::CancelFingerprintEnroll));
+    }
+
+    #[test]
+    fn fingerprint_section_renders_progress_during_enrollment() {
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let audio = AudioState::default();
+        let about = SystemAboutInfo::default();
+        let desktop = DesktopUiData::default();
+        let status = SettingsStatus::default();
+
+        let mut dbus = DbusSnapshot::default();
+        dbus.fingerprint.probed = true;
+        dbus.fingerprint.available = true;
+        dbus.fingerprint.scan_type = "swipe".to_string();
+        dbus.fingerprint.num_enroll_stages = 5;
+        dbus.fingerprint.enrolled_fingers = vec!["right-index-finger".to_string()];
+        dbus.fingerprint.enroll = crate::dbus::FingerprintEnrollPhase::Enrolling {
+            finger: "left-index-finger".to_string(),
+            completed_stages: 2,
+            total_stages: 5,
+            status_message: "Scan accepted — lift and touch again".to_string(),
+        };
+
+        let mut dropdowns = HashMap::new();
+        let mut hits = HashMap::new();
+        let nodes = pages::build_page_content_with_options(
+            SettingsPage::UsersAbout,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            None,
+            false,
+            "right-index-finger",
+            None,
+            &mut dropdowns,
+            &mut hits,
+        );
+        let mut texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut texts);
+        }
+
+        assert!(texts.iter().any(|t| t == "Fingerprint Authentication"));
+        assert!(texts.iter().any(|t| t.contains("1 enrolled")));
+        assert!(texts.iter().any(|t| t.contains("swipe")));
+        assert!(texts.iter().any(|t| t == "Right Index Finger"));
+        assert!(texts.iter().any(|t| t.contains("Left Index Finger")));
+        assert!(texts.iter().any(|t| t == "2 / 5"));
+        assert!(texts
+            .iter()
+            .any(|t| t == "Scan accepted — lift and touch again"));
+        assert!(texts.iter().any(|t| t == "Cancel"));
+
+        assert!(hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::CancelFingerprintEnroll)));
+        assert!(!hits.values().any(|a| matches!(
+            a,
+            SettingsAction::StartFingerprintEnroll(_) | SettingsAction::DeleteAllFingerprints
+        )));
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::UsersAbout);
+        let mut text = TextEngine::new();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &about,
+            &desktop,
+            &status,
+            920,
+            900,
+            1.0,
+        );
+        assert!(view
+            .content_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::CancelFingerprintEnroll)));
     }
 }
