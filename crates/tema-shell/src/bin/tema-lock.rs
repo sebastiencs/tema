@@ -6,10 +6,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::{
-        mpsc::{self, TryRecvError},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,14 +28,14 @@ use tema_shell::{
         default_ctl_socket_path, send_ctl_request_with_timeout, CtlReply, CtlRequest,
         LockNotificationItem,
     },
-    pam::{self, AuthResult},
+    lock_auth::{LockAuthController, LockAuthOutcome},
+    pam,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
         SwapchainError, TextEngine,
     },
     ui::{
-        compute_layout, PasswordEvent, PasswordInput, TextSpec, UiBackground, UiContent, UiNode,
-        WallpaperRenderer,
+        compute_layout, PasswordInput, TextSpec, UiBackground, UiContent, UiNode, WallpaperRenderer,
     },
     wayland::{
         client::{LockSurfaceIds, ShellEvent, WaylandClient},
@@ -48,7 +45,6 @@ use tema_shell::{
 };
 
 const DEFAULT_PAM_SERVICE: &str = "login";
-const MAX_ANIM_DT_SECS: f32 = 0.05;
 
 struct StderrLogger {
     max_level: log::LevelFilter,
@@ -632,7 +628,7 @@ fn build_lock_card_tree(
     let (pill_text, pill_color) = if password.is_submitting() {
         ("Authenticating...".to_string(), theme.secondary_text)
     } else if !password.is_empty() {
-        (password.masked_dots(), theme.text)
+        (password.display_text(), theme.text)
     } else {
         ("Enter password".to_string(), theme.muted)
     };
@@ -772,6 +768,25 @@ fn build_lock_card_tree(
                 font_size_px: 13.0 * scale,
                 bold: false,
                 color: theme.danger,
+            }),
+        });
+    } else if let Some(info_msg) = password.info_message() {
+        card_children.push(UiNode {
+            style: Style {
+                max_size: Size {
+                    width: LengthPercentageAuto::length(inner_w),
+                    height: LengthPercentageAuto::auto(),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: info_msg.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 13.0 * scale,
+                bold: false,
+                color: theme.secondary_text,
             }),
         });
     }
@@ -1237,11 +1252,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         }
     }
 
-    let mut password = PasswordInput::new();
-    let mut session_locked = false;
-    let mut pending_unlock = false;
-    let mut auth_rx: Option<mpsc::Receiver<AuthResult>> = None;
-    let mut last_anim_tick = Instant::now();
+    let mut auth = LockAuthController::new(opts.pam_service.clone(), username.clone());
     let mut last_clock_minute = format_local_time(b"%H:%M\0");
     let notif_poller = LockNotifPoller::start(config.notifications.lock_screen, &wakeup_write);
     let mut lock_notifs = LockNotificationsSnapshot::default();
@@ -1263,7 +1274,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         let any_frame_pending = surfaces
             .iter()
             .any(|s| s.configured.is_some() && s.frame_pending);
-        let timeout = if password.is_animating() && !any_frame_pending {
+        let timeout = if auth.is_animating() && !any_frame_pending {
             PollTimeout::from(16u16)
         } else {
             PollTimeout::from(millis_until_next_minute())
@@ -1290,7 +1301,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         &mut surfaces,
                         &config,
                         &username,
-                        &password,
+                        auth.password(),
                         &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
@@ -1309,11 +1320,10 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             match event {
                 ShellEvent::SessionLocked => {
                     log::info!("session locked");
-                    session_locked = true;
                     if let Some(fd) = readiness_fd.take() {
                         signal_readiness_pipe(fd);
                     }
-                    if pending_unlock {
+                    if auth.on_session_locked() == LockAuthOutcome::UnlockNow {
                         if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
                             break 'main_loop Err(err);
                         }
@@ -1366,7 +1376,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                             surface,
                             &config,
                             &username,
-                            &password,
+                            auth.password(),
                             &lock_notifs,
                         ) {
                             break 'main_loop Err(err);
@@ -1385,7 +1395,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 surface,
                                 &config,
                                 &username,
-                                &password,
+                                auth.password(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
@@ -1429,7 +1439,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 surface,
                                 &config,
                                 &username,
-                                &password,
+                                auth.password(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
@@ -1438,42 +1448,27 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                     }
                 }
                 ShellEvent::Key { keysym, utf8, pressed, .. } => {
-                    match password.handle_key(keysym, &utf8, pressed) {
-                        PasswordEvent::Changed | PasswordEvent::Cleared => {
+                    match auth.handle_key(keysym, &utf8, pressed, Some(&wakeup_write)) {
+                        LockAuthOutcome::Redraw => {
                             if let Err(err) = redraw_configured_surfaces(
                                 &mut client,
                                 gpu.as_mut(),
                                 &mut surfaces,
                                 &config,
                                 &username,
-                                &password,
+                                auth.password(),
                                 &lock_notifs,
                             ) {
                                 break 'main_loop Err(err);
                             }
                         }
-                        PasswordEvent::Submit => {
-                            let pw = password.take_password();
-                            let wakeup = wakeup_write.try_clone().ok();
-                            auth_rx = Some(pam::spawn_auth_worker(
-                                opts.pam_service.clone(),
-                                username.clone(),
-                                pw,
-                                wakeup,
-                            ));
-                            if let Err(err) = redraw_configured_surfaces(
-                                &mut client,
-                                gpu.as_mut(),
-                                &mut surfaces,
-                                &config,
-                                &username,
-                                &password,
-                                &lock_notifs,
-                            ) {
+                        LockAuthOutcome::UnlockNow => {
+                            if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
                                 break 'main_loop Err(err);
                             }
+                            break 'main_loop Ok(());
                         }
-                        PasswordEvent::None => {}
+                        LockAuthOutcome::None => {}
                     }
                 }
                 ShellEvent::PointerEnter { serial, .. } => {
@@ -1506,78 +1501,34 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             }
         }
 
-        if let Some(rx) = auth_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(AuthResult::Authenticated) => {
-                    auth_rx = None;
-                    if session_locked {
-                        if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
-                            break 'main_loop Err(err);
-                        }
-                        break 'main_loop Ok(());
-                    }
-                    pending_unlock = true;
+        match auth.poll_auth(Instant::now()) {
+            LockAuthOutcome::UnlockNow => {
+                if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
+                    break 'main_loop Err(err);
                 }
-                Ok(AuthResult::Failed(msg)) => {
-                    auth_rx = None;
-                    let msg = if msg.trim().is_empty() {
-                        "Authentication failed".to_string()
-                    } else {
-                        msg
-                    };
-                    password.trigger_error(msg);
-                    last_anim_tick = Instant::now();
-                    if let Err(err) = redraw_configured_surfaces(
-                        &mut client,
-                        gpu.as_mut(),
-                        &mut surfaces,
-                        &config,
-                        &username,
-                        &password,
-                        &lock_notifs,
-                    ) {
-                        break 'main_loop Err(err);
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    auth_rx = None;
-                    password.trigger_error("Authentication failed");
-                    last_anim_tick = Instant::now();
-                    if let Err(err) = redraw_configured_surfaces(
-                        &mut client,
-                        gpu.as_mut(),
-                        &mut surfaces,
-                        &config,
-                        &username,
-                        &password,
-                        &lock_notifs,
-                    ) {
-                        break 'main_loop Err(err);
-                    }
+                break 'main_loop Ok(());
+            }
+            LockAuthOutcome::Redraw => {
+                if let Err(err) = redraw_configured_surfaces(
+                    &mut client,
+                    gpu.as_mut(),
+                    &mut surfaces,
+                    &config,
+                    &username,
+                    auth.password(),
+                    &lock_notifs,
+                ) {
+                    break 'main_loop Err(err);
                 }
             }
+            LockAuthOutcome::None => {}
         }
 
         let any_frame_pending = surfaces
             .iter()
             .any(|s| s.configured.is_some() && s.frame_pending);
-        let mut anim_redraw = false;
-        if password.is_animating() {
-            if frame_done_received || !any_frame_pending {
-                let now = Instant::now();
-                let dt = now
-                    .saturating_duration_since(last_anim_tick)
-                    .as_secs_f32()
-                    .min(MAX_ANIM_DT_SECS);
-                last_anim_tick = now;
-                if dt > 0.0 && password.step_animation(dt) {
-                    anim_redraw = true;
-                }
-            }
-        } else {
-            last_anim_tick = Instant::now();
-        }
+        let anim_redraw =
+            auth.step_animation(Instant::now(), frame_done_received || !any_frame_pending);
 
         let mut clock_redraw = false;
         let current_clock_minute = format_local_time(b"%H:%M\0");
@@ -1593,7 +1544,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 &mut surfaces,
                 &config,
                 &username,
-                &password,
+                auth.password(),
                 &lock_notifs,
             ) {
                 break 'main_loop Err(err);
@@ -1617,7 +1568,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         surface,
                         &config,
                         &username,
-                        &password,
+                        auth.password(),
                         &lock_notifs,
                     ) {
                         break 'main_loop Err(err);
@@ -1670,7 +1621,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, tema_shell::ui::DrawOp};
+    use {
+        super::*,
+        tema_shell::ui::{DrawOp, PasswordEvent},
+    };
 
     #[test]
     fn cli_parses_defaults_daemonize_config_and_pam_service() {
@@ -2011,5 +1965,62 @@ mod tests {
 
         assert_eq!(make_snapshot(5), make_snapshot(45));
         assert_ne!(make_snapshot(59), make_snapshot(60));
+    }
+
+    #[test]
+    fn lock_card_layout_renders_info_message_and_echo_visible_text() {
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+        let mut pw = PasswordInput::new();
+        let empty_notifs = LockNotificationsSnapshot::default();
+
+        pw.set_echo_visible(true);
+        pw.set_info_message(Some("Touch security key".to_string()));
+        assert_eq!(pw.handle_key(0x0034, "4", true), PasswordEvent::Changed);
+        assert_eq!(pw.handle_key(0x0032, "2", true), PasswordEvent::Changed);
+
+        let tree_info = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &empty_notifs,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_info = compute_layout(&tree_info, 1920.0, 1080.0, &mut text);
+        assert!(out_info.hit_rects.is_empty());
+
+        let mut texts = Vec::new();
+        collect_node_texts(&tree_info, &mut texts);
+        assert!(texts.contains(&"42".to_string()));
+        assert!(!texts.contains(&"••".to_string()));
+        assert!(texts.contains(&"Touch security key".to_string()));
+
+        // Error message takes precedence over info_message while preserving info_message state.
+        pw.trigger_error("Verification failed");
+        let tree_err = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            &empty_notifs,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_err = compute_layout(&tree_err, 1920.0, 1080.0, &mut text);
+        assert!(out_err
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.danger)));
+        let mut err_texts = Vec::new();
+        collect_node_texts(&tree_err, &mut err_texts);
+        assert!(err_texts.contains(&"Verification failed".to_string()));
+        assert!(!err_texts.contains(&"Touch security key".to_string()));
+        assert_eq!(pw.info_message(), Some("Touch security key"));
     }
 }

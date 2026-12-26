@@ -28,6 +28,9 @@ pub struct PasswordInput {
     shake: SpringFloat,
     error_message: Option<String>,
     submitting: bool,
+    echo_visible: bool,
+    allow_empty_submit: bool,
+    info_message: Option<String>,
 }
 
 impl PasswordInput {
@@ -38,6 +41,9 @@ impl PasswordInput {
             shake: SpringFloat::new(0.0, 520.0, 14.0),
             error_message: None,
             submitting: false,
+            echo_visible: false,
+            allow_empty_submit: false,
+            info_message: None,
         }
     }
 
@@ -56,11 +62,12 @@ impl PasswordInput {
                 }
             }
             XKB_KEY_RETURN | XKB_KEY_KP_ENTER => {
-                if self.buffer.is_empty() {
-                    PasswordEvent::None
-                } else {
+                if !self.buffer.is_empty() || self.allow_empty_submit {
                     self.submitting = true;
+                    self.error_message = None;
                     PasswordEvent::Submit
+                } else {
+                    PasswordEvent::None
                 }
             }
             XKB_KEY_ESCAPE => self.clear_with_event(),
@@ -144,6 +151,45 @@ impl PasswordInput {
     /// Masked bullet representation capped at 32 characters.
     pub fn masked_dots(&self) -> String {
         "•".repeat(self.buffer.chars().count().min(MAX_MASKED_DOTS))
+    }
+
+    /// Set whether `display_text` reveals plaintext (`true`) or masked dots (`false`).
+    pub fn set_echo_visible(&mut self, visible: bool) {
+        self.echo_visible = visible;
+    }
+
+    /// Whether `display_text` reveals plaintext.
+    pub fn is_echo_visible(&self) -> bool {
+        self.echo_visible
+    }
+
+    /// Set whether Return / KP_Enter emits [`PasswordEvent::Submit`] when the buffer is empty.
+    pub fn set_allow_empty_submit(&mut self, allow: bool) {
+        self.allow_empty_submit = allow;
+    }
+
+    /// Whether Return / KP_Enter is allowed to submit an empty buffer.
+    pub fn allow_empty_submit(&self) -> bool {
+        self.allow_empty_submit
+    }
+
+    /// Non-destructively set or clear the info message banner without altering buffer, submitting, or shake.
+    pub fn set_info_message(&mut self, message: Option<String>) {
+        self.info_message = message;
+    }
+
+    /// Current info message banner, if any.
+    pub fn info_message(&self) -> Option<&str> {
+        self.info_message.as_deref()
+    }
+
+    /// Returns plaintext when `echo_visible` is true, or `masked_dots()` when false.
+    pub fn display_text(&self) -> String {
+        if self.echo_visible {
+            self.buffer.clone()
+        } else {
+            self.masked_dots()
+        }
     }
 
     /// Current authentication error message, if any.
@@ -293,5 +339,85 @@ mod tests {
         // Typing a new character clears the error message.
         assert_eq!(input.handle_key(0x0061, "a", true), PasswordEvent::Changed);
         assert_eq!(input.error_message(), None);
+    }
+
+    #[test]
+    fn password_input_echo_visible_returns_plaintext_and_masked_returns_dots() {
+        let mut input = PasswordInput::new();
+        assert!(!input.is_echo_visible());
+        assert_eq!(input.display_text(), "");
+
+        assert_eq!(input.handle_key(0x0061, "a", true), PasswordEvent::Changed);
+        assert_eq!(input.handle_key(0x00e9, "é", true), PasswordEvent::Changed);
+        assert_eq!(input.display_text(), "••");
+
+        input.set_echo_visible(true);
+        assert!(input.is_echo_visible());
+        assert_eq!(input.display_text(), "aé");
+
+        input.set_echo_visible(false);
+        assert!(!input.is_echo_visible());
+        assert_eq!(input.display_text(), "••");
+    }
+
+    #[test]
+    fn password_input_allow_empty_submit_emits_submit_when_empty() {
+        let mut input = PasswordInput::new();
+        assert!(!input.allow_empty_submit());
+        assert_eq!(input.handle_key(XKB_KEY_RETURN, "\r", true), PasswordEvent::None);
+        assert!(!input.is_submitting());
+
+        input.set_allow_empty_submit(true);
+        assert!(input.allow_empty_submit());
+        input.set_error_message(Some("Previous error".to_string()));
+
+        assert_eq!(input.handle_key(XKB_KEY_RETURN, "\r", true), PasswordEvent::Submit);
+        assert!(input.is_submitting());
+        assert_eq!(input.error_message(), None);
+        assert_eq!(input.take_password(), "");
+
+        input.set_submitting(false);
+        assert_eq!(input.handle_key(XKB_KEY_KP_ENTER, "\r", true), PasswordEvent::Submit);
+        assert!(input.is_submitting());
+        assert_eq!(input.take_password(), "");
+
+        // Error and clear preserve allow_empty_submit.
+        input.trigger_error("Failed");
+        assert!(input.allow_empty_submit());
+        assert_eq!(input.handle_key(XKB_KEY_ESCAPE, "\x1b", true), PasswordEvent::Cleared);
+        assert!(input.allow_empty_submit());
+    }
+
+    #[test]
+    fn password_input_info_message_preserves_partially_typed_buffer() {
+        let mut input = PasswordInput::new();
+        assert_eq!(input.info_message(), None);
+
+        assert_eq!(input.handle_key(0x0061, "a", true), PasswordEvent::Changed);
+        assert_eq!(input.handle_key(0x0062, "b", true), PasswordEvent::Changed);
+        input.set_echo_visible(true);
+        input.set_allow_empty_submit(true);
+
+        input.set_info_message(Some("Touch your security key".to_string()));
+        assert_eq!(input.info_message(), Some("Touch your security key"));
+        assert_eq!(input.as_str(), "ab");
+        assert!(!input.is_submitting());
+        assert!(!input.is_animating());
+
+        input.set_info_message(None);
+        assert_eq!(input.info_message(), None);
+        assert_eq!(input.as_str(), "ab");
+
+        // Error and clear leave info_message, echo_visible, and allow_empty_submit untouched.
+        input.set_info_message(Some("Waiting for fingerprint".to_string()));
+        input.trigger_error("Try again");
+        assert_eq!(input.info_message(), Some("Waiting for fingerprint"));
+        assert!(input.is_echo_visible());
+        assert!(input.allow_empty_submit());
+
+        assert_eq!(input.handle_key(XKB_KEY_ESCAPE, "\x1b", true), PasswordEvent::Cleared);
+        assert_eq!(input.info_message(), Some("Waiting for fingerprint"));
+        assert!(input.is_echo_visible());
+        assert!(input.allow_empty_submit());
     }
 }

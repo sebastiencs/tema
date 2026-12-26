@@ -12,6 +12,7 @@ pub mod hotplug_udev;
 pub mod icons;
 pub mod ipc;
 pub mod launcher;
+pub mod lock_auth;
 pub mod media_art;
 pub mod mpris;
 pub mod network;
