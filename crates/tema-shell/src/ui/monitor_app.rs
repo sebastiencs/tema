@@ -21,6 +21,7 @@ use crate::{
             compute_layout, fade_rgba, DrawOp, HitId, LayoutOutput, TextSpec, UiBackground,
             UiContent, UiNode,
         },
+        monitor_filesystems::{build_filesystems_header, build_filesystems_rows},
         text_input::{TextInput, TextInputEvent},
     },
     wayland::xkb::KeyModifiers,
@@ -37,7 +38,7 @@ const FIRST_MODAL_HIT_ID: u64 = 20_000;
 
 const ROW_HEIGHT_LOGICAL: f32 = 30.0;
 const HEADER_HEIGHT_LOGICAL: f32 = 48.0;
-const COL_HEADER_HEIGHT_LOGICAL: f32 = 28.0;
+pub(crate) const COL_HEADER_HEIGHT_LOGICAL: f32 = 28.0;
 
 const COL_PID_W: f32 = 72.0;
 const COL_USER_W: f32 = 96.0;
@@ -45,8 +46,8 @@ const COL_CPU_W: f32 = 72.0;
 const COL_MEM_W: f32 = 92.0;
 const COL_DISK_W: f32 = 108.0;
 const COL_STATE_W: f32 = 56.0;
-const TABLE_ROW_PAD_X: f32 = 10.0;
-const TABLE_COL_GAP: f32 = 8.0;
+pub(crate) const TABLE_ROW_PAD_X: f32 = 10.0;
+pub(crate) const TABLE_COL_GAP: f32 = 8.0;
 
 /// Active top-level tab in [`MonitorAppView`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -166,6 +167,8 @@ pub enum MonitorAppAction {
     ConfirmModal,
     CancelModal,
     CloseDetails,
+    OpenMount(String),
+    UnmountMount(String),
     FocusSearch,
     ClearStatusBanner,
     StartWindowDrag,
@@ -345,6 +348,30 @@ impl MonitorAppView {
         self.status_banner.as_ref().map(|(m, e)| (m.as_str(), *e))
     }
 
+    #[cfg(test)]
+    pub(crate) fn table_hits_for_test(&self) -> &HashMap<HitId, MonitorAppAction> {
+        &self.table_hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_hit_rect_for_test(&self, id: HitId) -> Option<RectF> {
+        self.table_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == id)
+            .map(|hr| hr.rect)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_rect_for_test(&self) -> RectF {
+        self.table_rect
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_scroll_y_for_test(&self) -> f32 {
+        self.max_scroll_y
+    }
+
     /// Update hover state from physical coordinates, returning `true` if hover target changed.
     pub fn set_hovered(&mut self, x: f32, y: f32) -> bool {
         let next = self
@@ -437,6 +464,8 @@ impl MonitorAppView {
             MonitorAppAction::RequestSignal(_)
             | MonitorAppAction::SetNice(_)
             | MonitorAppAction::ConfirmModal
+            | MonitorAppAction::OpenMount(_)
+            | MonitorAppAction::UnmountMount(_)
             | MonitorAppAction::StartWindowDrag
             | MonitorAppAction::CloseWindow => {}
         }
@@ -682,6 +711,26 @@ impl MonitorAppView {
                 );
                 self.table_layout = table_layout;
             }
+        } else if self.tab == MonitorTab::FileSystems
+            && self.table_rect.width > 1.0
+            && self.table_rect.height > 1.0
+        {
+            let mut next_hit_id = FIRST_TABLE_HIT_ID;
+            let (root, content_h) = build_filesystems_rows(
+                &snapshot.mounts,
+                self.table_rect.width,
+                self.hovered_action.as_ref(),
+                theme,
+                s,
+                border_w,
+                &mut next_hit_id,
+                &mut self.table_hits,
+            );
+            self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+            let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
+            offset_layout(&mut table_layout, self.table_rect.x, self.table_rect.y - self.scroll_y);
+            self.table_layout = table_layout;
         } else {
             self.max_scroll_y = 0.0;
             self.scroll_y = 0.0;
@@ -718,7 +767,7 @@ impl MonitorAppView {
     ) {
         self.chrome_layout.paint(renderer, text);
 
-        if self.tab == MonitorTab::Processes
+        if matches!(self.tab, MonitorTab::Processes | MonitorTab::FileSystems)
             && self.table_rect.width > 1.0
             && self.table_rect.height > 1.0
         {
@@ -760,7 +809,7 @@ impl MonitorAppView {
             return self.modal_hits.get(&id).cloned();
         }
 
-        if self.tab == MonitorTab::Processes
+        if matches!(self.tab, MonitorTab::Processes | MonitorTab::FileSystems)
             && self.table_rect.width > 0.0
             && self.table_rect.height > 0.0
             && rect_contains(self.table_rect, x, y)
@@ -989,6 +1038,24 @@ impl MonitorAppView {
                         &mut next_hit_id,
                     ));
                 }
+            }
+            MonitorTab::FileSystems => {
+                body_children.push(build_filesystems_header(theme, s, border_w));
+                body_children.push(UiNode {
+                    style: Style {
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(0.0),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(0.0),
+                            height: LengthPercentageAuto::length(60.0 * s),
+                        },
+                        size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: Some(HIT_TABLE_SLOT),
+                    content: UiContent::Container(Vec::new()),
+                });
             }
             other_tab => {
                 body_children.push(self.build_placeholder_tab(other_tab, theme, s, border_w));
@@ -2375,7 +2442,7 @@ impl MonitorAppView {
     }
 }
 
-fn alloc_hit(
+pub(crate) fn alloc_hit(
     next_id: &mut u64,
     hits: &mut HashMap<HitId, MonitorAppAction>,
     action: MonitorAppAction,
@@ -2386,7 +2453,7 @@ fn alloc_hit(
     id
 }
 
-fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+pub(crate) fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
     taffy::Rect {
         left: LengthPercentage::length(v),
         right: LengthPercentage::length(v),
@@ -2395,11 +2462,11 @@ fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
     }
 }
 
-fn zero_rgba() -> Rgba {
+pub(crate) fn zero_rgba() -> Rgba {
     Rgba::new(0, 0, 0, 0)
 }
 
-fn rounded_style(
+pub(crate) fn rounded_style(
     fill: Rgba,
     radius: f32,
     border_width: f32,
@@ -2416,7 +2483,7 @@ fn rounded_style(
     }
 }
 
-fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) -> UiNode {
+pub(crate) fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) -> UiNode {
     UiNode {
         style: Style::default(),
         background: UiBackground::None,
@@ -2431,7 +2498,7 @@ fn text_node(label: impl Into<String>, size_px: f32, bold: bool, color: Rgba) ->
     }
 }
 
-fn bounded_text_node(
+pub(crate) fn bounded_text_node(
     label: impl Into<String>,
     size_px: f32,
     bold: bool,
@@ -2458,7 +2525,7 @@ fn bounded_text_node(
     }
 }
 
-fn mono_text_node(
+pub(crate) fn mono_text_node(
     label: impl Into<String>,
     theme: &ThemeConfig,
     size_px: f32,
@@ -2494,7 +2561,7 @@ fn icon_node(glyph: &str, theme: &ThemeConfig, size_px: f32, color: Rgba) -> UiN
     }
 }
 
-fn fixed_cell(child: UiNode, width: f32, justify_content: JustifyContent) -> UiNode {
+pub(crate) fn fixed_cell(child: UiNode, width: f32, justify_content: JustifyContent) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,

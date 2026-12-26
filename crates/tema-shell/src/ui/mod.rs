@@ -14,6 +14,7 @@ pub mod luks_modal;
 pub mod media;
 pub mod monitor;
 pub mod monitor_app;
+pub mod monitor_filesystems;
 pub mod notifications;
 pub mod osd;
 pub mod password;
