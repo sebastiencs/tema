@@ -1,3 +1,4 @@
+pub mod eis_client;
 pub mod inhibit;
 pub mod pipewire_stream;
 pub mod request;
