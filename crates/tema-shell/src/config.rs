@@ -502,6 +502,17 @@ impl Default for DevicesConfig {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AutostartConfig {
+    pub enabled: bool,
+}
+
+impl Default for AutostartConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -513,6 +524,7 @@ pub struct ShellConfig {
     pub switcher: SwitcherConfig,
     pub notifications: NotificationsConfig,
     pub devices: DevicesConfig,
+    pub autostart: AutostartConfig,
 }
 
 impl ShellConfig {
@@ -638,6 +650,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "switcher" => parse_switcher_node(node, &mut config.switcher)?,
             "notifications" => parse_notifications_node(node, &mut config.notifications)?,
             "devices" => parse_devices_node(node, &mut config.devices)?,
+            "autostart" => parse_autostart_node(node, &mut config.autostart)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -2422,6 +2435,54 @@ fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(),
     Ok(())
 }
 
+fn parse_autostart_node(
+    node: &KdlNode,
+    autostart: &mut AutostartConfig,
+) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("autostart", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("autostart.{key}");
+        match key.as_str() {
+            "enabled" => autostart.enabled = expect_bool(&field, entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("autostart.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("autostart.{key}");
+            match key.as_str() {
+                "enabled" => {
+                    ensure_no_children(child, &field)?;
+                    let mut arg_iter = child.entries().iter();
+                    let Some(first) = arg_iter.next() else {
+                        return Err(invalid(&field, "expected value argument"));
+                    };
+                    if first.name().is_some() || arg_iter.next().is_some() {
+                        return Err(invalid(&field, "expected single positional value argument"));
+                    }
+                    autostart.enabled = expect_bool(&field, first.value())?;
+                }
+                _ => {
+                    return Err(invalid(field, format!("unknown child node `{raw_key}`")));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -3782,6 +3843,37 @@ mod tests {
         assert!(matches!(
             err,
             ConfigError::InvalidValue { ref field, .. } if field == "theme.text-rendering"
+        ));
+    }
+
+    #[test]
+    fn autostart_defaults_and_kdl_parsing() {
+        let default_cfg = ShellConfig::default();
+        assert_eq!(default_cfg.autostart, AutostartConfig { enabled: true });
+
+        let prop_cfg = parse_kdl("autostart enabled=#false").expect("valid property syntax");
+        assert!(!prop_cfg.autostart.enabled);
+
+        let block_cfg = parse_kdl("autostart {\n enabled #false\n}").expect("valid block syntax");
+        assert!(!block_cfg.autostart.enabled);
+
+        let (unified_prop, saw_shell) =
+            parse_unified_kdl("shell { autostart enabled=#false }").expect("valid unified prop");
+        assert!(saw_shell);
+        assert!(!unified_prop.autostart.enabled);
+
+        let (unified_block, saw_shell) = parse_unified_kdl("shell { autostart { enabled #true } }")
+            .expect("valid unified block");
+        assert!(saw_shell);
+        assert!(unified_block.autostart.enabled);
+
+        assert!(matches!(
+            parse_kdl("autostart unknown=#true"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "autostart.unknown"
+        ));
+        assert!(matches!(
+            parse_kdl("autostart { enabled \"yes\" }"),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "autostart.enabled"
         ));
     }
 }

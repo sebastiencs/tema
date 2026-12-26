@@ -222,7 +222,7 @@ fn non_empty_string(s: &str) -> Option<String> {
     }
 }
 
-fn split_semicolon_list(s: &str) -> Vec<String> {
+pub(crate) fn split_semicolon_list(s: &str) -> Vec<String> {
     s.split(';')
         .map(str::trim)
         .filter(|part| !part.is_empty())
@@ -485,13 +485,13 @@ fn default_exec_args_for_terminal(program: &str) -> &'static [&'static str] {
     &["-e"]
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
 
-fn find_in_path(bin: &str, path_env: Option<&OsStr>) -> bool {
+pub(crate) fn find_in_path(bin: &str, path_env: Option<&OsStr>) -> bool {
     let Some(path_env) = path_env.filter(|v| !v.is_empty()) else {
         return false;
     };
@@ -612,7 +612,7 @@ pub fn spawn_shell_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn reap_child_detached(mut child: std::process::Child) {
+pub(crate) fn reap_child_detached(mut child: std::process::Child) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-launch-reap".into())
         .spawn(move || {
