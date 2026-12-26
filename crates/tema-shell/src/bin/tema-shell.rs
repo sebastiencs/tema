@@ -37,8 +37,8 @@ use tema_shell::{
     mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
     notifications::{
-        Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
-        CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
+        InternalActionRegistry, Notification, NotificationCommand, NotificationState,
+        CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
@@ -9863,6 +9863,14 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
     }
 }
 
+/// Shell-local action executed when an internal notification toast button is clicked.
+/// Subsequent milestones (M2–M5) extend this enum with storage, monitor, audio, and MTP actions.
+#[allow(dead_code)] // Constructed starting in M2 when device backends register toast actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShellNotificationAction {
+    DismissOnly,
+}
+
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     init_logger();
     install_signal_handlers()?;
@@ -9898,6 +9906,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut media_art = MediaArtLoader::start();
     let mut dbus_snap = dbus.snapshot();
     let mut pending_expired: HashSet<u32> = HashSet::new();
+    let mut internal_toast_actions: InternalActionRegistry<ShellNotificationAction> =
+        InternalActionRegistry::new();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -15984,20 +15994,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     {
                                         match action {
                                             ToastAction::Dismiss(id) => {
-                                                dbus.send_notification(
-                                                    NotificationCommand::Dismiss {
-                                                        id,
-                                                        reason: CLOSE_REASON_DISMISSED,
-                                                    },
-                                                );
+                                                if dbus_snap.notifications.is_internal(id) {
+                                                    internal_toast_actions.remove(id);
+                                                    dbus.dismiss_internal_notification(id);
+                                                } else {
+                                                    dbus.send_notification(
+                                                        NotificationCommand::Dismiss {
+                                                            id,
+                                                            reason: CLOSE_REASON_DISMISSED,
+                                                        },
+                                                    );
+                                                }
                                             }
                                             ToastAction::Invoke { id, key } => {
-                                                dbus.send_notification(
-                                                    NotificationCommand::InvokeAction {
-                                                        id,
-                                                        action_key: key,
-                                                    },
-                                                );
+                                                if dbus_snap.notifications.is_internal(id) {
+                                                    let resident = dbus_snap
+                                                        .notifications
+                                                        .active
+                                                        .iter()
+                                                        .find(|n| n.id == id)
+                                                        .is_some_and(|n| n.resident);
+                                                    let action = internal_toast_actions
+                                                        .resolve(id, &key, resident);
+                                                    if !resident {
+                                                        dbus.dismiss_internal_notification(id);
+                                                    }
+                                                    if let Some(action) = action {
+                                                        match action {
+                                                            ShellNotificationAction::DismissOnly => {
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    dbus.send_notification(
+                                                        NotificationCommand::InvokeAction {
+                                                            id,
+                                                            action_key: key,
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -18185,6 +18220,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     .iter()
                     .any(|n| n.id == *id && n.expires_at.is_some_and(|exp| exp <= wakeup_now))
             });
+            let active_ids: Vec<u32> = dbus_snap
+                .notifications
+                .active
+                .iter()
+                .map(|n| n.id)
+                .collect();
+            internal_toast_actions.retain_active(&active_ids);
             sync_tray_icon_textures(
                 gpu.as_mut(),
                 &dbus_snap.tray.items,

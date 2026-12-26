@@ -271,6 +271,65 @@ pub enum NotificationCommand {
     ClearHistory,
 }
 
+/// In-process registry mapping `(notification_id, action_key)` to typed shell actions
+/// for internal `tema-shell` notifications.
+#[derive(Debug)]
+pub struct InternalActionRegistry<A> {
+    entries: HashMap<u32, Vec<(String, A)>>,
+}
+
+impl<A> Default for InternalActionRegistry<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A> InternalActionRegistry<A> {
+    /// Create an empty internal action registry.
+    pub fn new() -> Self {
+        Self { entries: HashMap::new() }
+    }
+
+    /// Register or replace the action map for internal notification `id`.
+    pub fn register(&mut self, id: u32, actions: Vec<(String, A)>) {
+        self.entries.insert(id, actions);
+    }
+
+    /// Remove all registered actions for `id`.
+    pub fn remove(&mut self, id: u32) {
+        self.entries.remove(&id);
+    }
+
+    /// Drop entries whose notification IDs are no longer in `active_ids`.
+    pub fn retain_active(&mut self, active_ids: &[u32]) {
+        self.entries.retain(|id, _| active_ids.contains(id));
+    }
+
+    /// Return `true` if `id` currently has registered actions.
+    pub fn contains(&self, id: u32) -> bool {
+        self.entries.contains_key(&id)
+    }
+}
+
+impl<A: Clone> InternalActionRegistry<A> {
+    /// Resolve `(id, key)`. When `resident` is `false`, removes all callbacks for `id`;
+    /// when `resident` is `true`, keeps callbacks registered and returns a clone.
+    pub fn resolve(&mut self, id: u32, key: &str, resident: bool) -> Option<A> {
+        if resident {
+            self.entries.get(&id).and_then(|actions| {
+                actions
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, a)| a.clone())
+            })
+        } else {
+            self.entries
+                .remove(&id)
+                .and_then(|actions| actions.into_iter().find(|(k, _)| k == key).map(|(_, a)| a))
+        }
+    }
+}
+
 fn compute_expires_at(urgency: Urgency, expire_timeout_ms: i32, now: Instant) -> Option<Instant> {
     if expire_timeout_ms == 0 {
         return None;
@@ -870,5 +929,60 @@ mod tests {
                 .summary,
             "Internal Toast"
         );
+    }
+
+    #[test]
+    fn internal_action_registry_resolve_non_resident_removes_all_actions_for_id() {
+        let mut reg = InternalActionRegistry::new();
+        reg.register(7, vec![("open".to_string(), 10), ("eject".to_string(), 20)]);
+        assert!(reg.contains(7));
+
+        assert_eq!(reg.resolve(7, "open", false), Some(10));
+        assert!(!reg.contains(7));
+        assert_eq!(reg.resolve(7, "eject", false), None);
+
+        // Even an unknown key removes all callbacks for a non-resident toast.
+        reg.register(8, vec![("open".to_string(), 30)]);
+        assert_eq!(reg.resolve(8, "missing", false), None);
+        assert!(!reg.contains(8));
+    }
+
+    #[test]
+    fn internal_action_registry_resolve_resident_keeps_actions() {
+        let mut reg = InternalActionRegistry::new();
+        reg.register(11, vec![("retry".to_string(), "Retry"), ("cancel".to_string(), "Cancel")]);
+
+        assert_eq!(reg.resolve(11, "retry", true), Some("Retry"));
+        assert!(reg.contains(11));
+        assert_eq!(reg.resolve(11, "cancel", true), Some("Cancel"));
+        assert!(reg.contains(11));
+        assert_eq!(reg.resolve(11, "missing", true), None);
+        assert!(reg.contains(11));
+    }
+
+    #[test]
+    fn internal_action_registry_retain_active_prunes_expired_ids() {
+        let mut reg = InternalActionRegistry::new();
+        reg.register(1, vec![("a".to_string(), 1)]);
+        reg.register(2, vec![("b".to_string(), 2)]);
+        reg.register(3, vec![("c".to_string(), 3)]);
+
+        reg.retain_active(&[2, 99]);
+        assert!(!reg.contains(1));
+        assert!(reg.contains(2));
+        assert!(!reg.contains(3));
+
+        reg.remove(2);
+        assert!(!reg.contains(2));
+    }
+
+    #[test]
+    fn internal_action_registry_register_replaces_previous_actions_for_id() {
+        let mut reg = InternalActionRegistry::new();
+        reg.register(5, vec![("old".to_string(), 1)]);
+        reg.register(5, vec![("new".to_string(), 2)]);
+
+        assert_eq!(reg.resolve(5, "old", true), None);
+        assert_eq!(reg.resolve(5, "new", true), Some(2));
     }
 }
